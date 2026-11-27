@@ -361,3 +361,24 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# ===== 本项目补充（生产化阶段 A.1）=====
+# 构建输出目录（MSVC / WSL / CMake 预设产物，体积大且可重建）
+build-msvc/
+build-wsl/
+build-wsl-native/
+out/
+build/
+
+# 注释工程临时校验目录（工具生成，可重建）
+.annotate-check/
+
+# 根目录散落的编译中间产物与构建日志
+*.obj
+log.txt
+
+# 基准运行生成的临时键值数据目录（校验结论已归档在汇总文本中）
+baseline/**/_kv/
+
+# 数据库运行期目录（若基准在源码树内创建临时库）
+*.kv/

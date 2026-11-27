@@ -1,3 +1,26 @@
+// ============================================================================
+// 文件: benchmarks/bench_amplification.cpp
+// 模块: 放大系数对比基准（lsm_bench_amp）
+// 职责: 在 4 种配置组合（leveled / size-tiered / hybrid / leveled+simd）下
+//       测量写放大 WA、读放大 RA、空间放大 SA 与 Bloom 假阳性率 FPR，
+//       并输出写/读吞吐与 p99 延迟，用于 compaction 策略与 filter 选型。
+//
+// 设计要点:
+//   - 口径定义（与输出一致）:
+//     WA = (flush 字节 + compaction 输出字节) / 用户写入字节；
+//     RA = 物理块读次数 / Get 次数；
+//     SA = 数据库目录总字节 / 用户写入字节；
+//     FPR = filter 假阳性 / (假阳性 + 正确拒绝)。
+//   - 小阈值放大观察: memtable 2000 条/1MiB、SST 256KiB、L1 1MiB——
+//     故意让 4000 键的小工作集也触发多次 flush/compaction，
+//     使放大系数在秒级测试内可测（生产阈值下需更大数据量）。
+//   - 读负载 10% 未命中（i%10==0 查 miss- 键）：给 Bloom 拦截路径施压，
+//     FPR 才有统计意义。
+//   - 每行配置独立目录 + EngineCounters::Reset()，行际计数互不污染。
+// 性能相关: sync_wal=false、pipelined_compaction_io=true（读下一块与写
+//           上一块重叠）；hybrid_write_heavy_ratio=2.0 让写密集负载走 tiered。
+// 注意事项: 延迟采样 1/32（(i&31)==0）；行数固定 4，新增组合在 rows[] 加行。
+// ============================================================================
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -9,10 +32,12 @@
 #include "lsm/db.h"
 #include "lsm/metrics.h"
 
+// 功能: 返回自 t0 起经过的秒数。
 static double Secs(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// 功能: 取样本的第 p 分位（最近下标，不插值）；空样本返回 0。
 static uint64_t Percentile(std::vector<uint64_t> samples, double p) {
     if (samples.empty()) return 0;
     std::sort(samples.begin(), samples.end());
@@ -20,9 +45,12 @@ static uint64_t Percentile(std::vector<uint64_t> samples, double p) {
     return samples[idx];
 }
 
+// 功能: 递归统计目录下所有常规文件字节数（空间放大 SA 的分子）。
+// 注意: 含 WAL/MANIFEST/CURRENT 等全部文件，口径是"磁盘占用"而非纯 SST。
 static uint64_t DirectoryBytes(const std::filesystem::path& path) {
     uint64_t total = 0;
     std::error_code ec;
+    // 循环: 递归遍历目录；出错即停（ec 非空），已统计部分作为近似值。
     for (auto it = std::filesystem::recursive_directory_iterator(path, ec);
         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
         if (it->is_regular_file()) total += it->file_size(ec);
@@ -30,17 +58,21 @@ static uint64_t DirectoryBytes(const std::filesystem::path& path) {
     return total;
 }
 
+// 一行配置 = 一种 (compaction 策略, memtable 实现, filter 类型) 组合。
 struct Row {
-    const char* style;
-    lsm::CompactionStyle compaction;
-    lsm::MemTableType memtable;
-    lsm::FilterKind filter;
+    const char* style;               // 行名（也是子目录名）
+    lsm::CompactionStyle compaction; // leveled / size-tiered / hybrid
+    lsm::MemTableType memtable;      // skiplist / append-only-simd
+    lsm::FilterKind filter;          // standard / adaptive / learned bloom
 };
 
+// 功能: 对一行配置执行 写入→Flush→读(含 10% miss)→Compact→统计放大系数。
+// 参数: row=配置; keys=写键数; reads=读次数; root=基准根目录。
 static void RunRow(const Row& row, int keys, int reads, const std::filesystem::path& root) {
     const auto path = root / row.style;
     std::error_code ec;
     std::filesystem::remove_all(path, ec);
+    // 全局引擎计数器清零：本行的 block_reads/filter 计数不受上一行污染。
     lsm::EngineCounters::Reset();
 
     lsm::Options opt;
@@ -48,16 +80,19 @@ static void RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     opt.compaction_style = row.compaction;
     opt.memtable_type = row.memtable;
     opt.filter_kind = row.filter;
-    opt.memtable_entries = 2000;
-    opt.memtable_bytes = 1ull << 20;
-    opt.max_file_size = 256 * 1024;
-    opt.level0_trigger = 4;
-    opt.tiered_fanout = 4;
-    opt.max_bytes_for_level_base = 1ull << 20;
-    opt.block_cache_capacity = 8ull << 20;
-    opt.pipelined_compaction_io = true;
-    opt.sync_wal = false;
-    opt.hybrid_write_heavy_ratio = 2.0;
+    // 小阈值组（远小于库默认）：让 4000 键也产生多层/多文件布局，
+    // 放大系数才可测。4000/2000=2 次 flush 起步，256KiB SST 促发归并。
+    opt.memtable_entries = 2000;             // 默认 100000
+    opt.memtable_bytes = 1ull << 20;         // 1MiB（默认 4MiB）
+    opt.max_file_size = 256 * 1024;          // 256KiB（默认 2MiB）
+    opt.level0_trigger = 4;                  // 同默认
+    opt.tiered_fanout = 4;                   // tiered 同层攒 4 个文件才合并晋升
+    opt.max_bytes_for_level_base = 1ull << 20;  // L1 1MiB（默认 64MiB）
+    opt.block_cache_capacity = 8ull << 20;   // 8MiB：小缓存，让 RA 反映真实块读
+    opt.pipelined_compaction_io = true;      // 归并读写流水线（库默认即 true）
+    opt.sync_wal = false;                    // 基准口径：不逐批 fsync
+    opt.hybrid_write_heavy_ratio = 2.0;      // 默认 4.0；调低使本写密集负载
+                                             // 的 hybrid 年轻层确定走 tiered
 
     std::vector<uint64_t> write_us;
     std::vector<uint64_t> read_us;
@@ -70,9 +105,11 @@ static void RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     {
         lsm::DB db(opt);
         auto t0 = std::chrono::steady_clock::now();
+        // 循环: 顺序写 keys 个键；每 32 次采 1 个延迟样本（(i&31)==0）。
         for (int i = 0; i < keys; ++i) {
             auto op = std::chrono::steady_clock::now();
             std::string key = "k" + std::to_string(i);
+            // 写失败直接放弃本行（其余行继续），错误已打印。
             if (!db.Put(key, "value-" + std::to_string(i)).ok()) {
                 std::fprintf(stderr, "put failed at %d\n", i);
                 return;
@@ -83,6 +120,7 @@ static void RunRow(const Row& row, int keys, int reads, const std::filesystem::p
                         std::chrono::steady_clock::now() - op).count()));
             }
         }
+        // 写计时含收尾 Flush：残余 memtable 落盘后读阶段布局确定。
         if (!db.Flush().ok()) {
             std::fprintf(stderr, "flush failed\n");
             return;
@@ -92,12 +130,16 @@ static void RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         t0 = std::chrono::steady_clock::now();
         std::string value;
         int missing = 0;
+        // 循环: reads 次点查；每 10 次掺 1 次必然未命中的查询（10% miss），
+        // 给 Bloom 拦截路径施压以统计 FPR；命中查询按 i%keys 轮转覆盖全键。
         for (int i = 0; i < reads; ++i) {
             auto op = std::chrono::steady_clock::now();
             const bool want_miss = (i % 10) == 0;
             std::string key = want_miss ? ("miss-" + std::to_string(i))
                                         : ("k" + std::to_string(i % keys));
             auto status = db.Get(key, &value);
+            // 校验分支: miss 查询必须 NotFound；命中查询必须 OK。
+            // 违例计入 missing 并在行尾告警（不中断，保证矩阵跑完）。
             if (want_miss) {
                 if (!status.IsNotFound()) ++missing;
             } else if (!status.ok()) {
@@ -110,6 +152,8 @@ static void RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             }
         }
         read_sec = Secs(t0);
+        // 手动全量 Compact：把后台未完成的归并全部做完，WA/SA 才是
+        // 该策略的"最终态"口径（否则残留 L0 文件会低估写放大）。
         if (!db.Compact().ok()) {
             std::fprintf(stderr, "compact failed\n");
             return;
@@ -118,12 +162,17 @@ static void RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         if (missing) std::fprintf(stderr, "unexpected read mismatches: %d\n", missing);
     }
 
+    // 放大系数计算（分母防 0：无写入/无读时按 1 处理）。
     const uint64_t space = DirectoryBytes(path);
     const double user = static_cast<double>(st.user_write_bytes == 0 ? 1 : st.user_write_bytes);
+    // WA: 引擎实际写盘字节（flush + compaction 输出）/ 用户字节。
     const double write_amp = static_cast<double>(st.flush_bytes + st.compaction_output_bytes) / user;
+    // SA: 目录占用 / 用户字节（含 WAL/MANIFEST 与多版本冗余）。
     const double space_amp = static_cast<double>(space) / user;
+    // RA: 物理块读次数 / Get 次数（缓存命中的块读不计磁盘，口径见 metrics）。
     const double read_amp = static_cast<double>(st.block_reads) /
         static_cast<double>(reads == 0 ? 1 : reads);
+    // FPR: 假阳性 / (假阳性 + 正确拒绝)——只在"键不存在"的 filter 查询中统计。
     const double fpr_den = static_cast<double>(st.filter_false_positives + st.filter_rejects);
     const double fpr = fpr_den == 0 ? 0 : static_cast<double>(st.filter_false_positives) / fpr_den;
 
@@ -142,8 +191,11 @@ static void RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     std::filesystem::remove_all(path, ec);
 }
 
+// 功能: 入口。依次跑 4 行配置组合并输出放大系数矩阵。
+// 参数: argv[1]=键数(默认 4000) argv[2]=读次数(默认 4000)，下限均 100。
+// 返回: 恒 0（单行失败只跳过该行）。
 int main(int argc, char** argv) {
-    int keys = 4000;
+    int keys = 4000;    // 小工作集 + 小阈值：秒级完成且放大可测
     int reads = 4000;
     if (argc > 1) keys = std::atoi(argv[1]);
     if (argc > 2) reads = std::atoi(argv[2]);
@@ -156,6 +208,8 @@ int main(int argc, char** argv) {
     std::printf("WA=(flush+compaction bytes)/user bytes; RA=physical block reads/get; "
         "SA=directory bytes/user bytes\n");
 
+    // 对比矩阵：前三行固定 skiplist 只变 compaction/filter（隔离变量），
+    // 第四行换 SIMD memtable + learned bloom（组合最优配置参照）。
     const Row rows[] = {
         { "leveled", lsm::CompactionStyle::kLeveled, lsm::MemTableType::kSkipList,
             lsm::FilterKind::kStandardBloom },
@@ -166,6 +220,7 @@ int main(int argc, char** argv) {
         { "leveled+simd", lsm::CompactionStyle::kLeveled, lsm::MemTableType::kAppendOnlySimd,
             lsm::FilterKind::kLearnedBloom },
     };
+    // 循环: 逐行独立目录测量，行际互不干扰。
     for (const auto& row : rows) RunRow(row, keys, reads, root);
     std::error_code ec;
     std::filesystem::remove_all(root, ec);

@@ -1,3 +1,20 @@
+// ============================================================================
+// 文件: tests/test_advanced.cpp
+// 模块: 高级功能测试套件（lsm_test_advanced）
+// 职责: 覆盖基础回归之外的功能面：SIMD memtable（无分支二分/模型对照）、
+//       compaction 策略（tiered/hybrid 选择逻辑与 tombstone 不复活）、
+//       Bloom 变体（learned 包装/adaptive 调宽）、后台调度背压、
+//       流水线 compaction 字节统计，以及 P0 系列修复的守护用例
+//       （层布局标志、跨策略重开、目录互斥锁、MANIFEST 治理、大规模插入）。
+//
+// 设计要点:
+//   - 与 test_lsm.cpp 相同的轻量 CHECK 计数断言；main 顺序跑全部用例，
+//     失败计数非零则退出码 1。
+//   - BaseOptions 统一小阈值（32 条轮转/L0 触发 2），少量数据即可
+//     触发轮转/归并路径。
+//   - 模型对照: AppendOnlySimd 与 SkipList/std::map 行为必须逐项一致。
+// 注意事项: 平台分支仅限临时目录选择；db 析构后再删目录。
+// ============================================================================
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -17,16 +34,20 @@
 #include "lsm/flat_memtable.h"
 #include "lsm/memtable.h"
 #include "lsm/metrics.h"
+#include "lsm/version_set.h"
 
 #ifdef _WIN32
 #include <windows.h>
 #endif
 
-static int failures = 0;
+static int failures = 0;   // 失败断言计数（决定退出码）
+// 轻量断言：失败打印文件/行号/条件并计数，不中断用例。
 #define CHECK(cond) do { \
     if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++failures; } \
 } while (0)
 
+// 功能: 生成并清空唯一测试目录（lsm_adv_<name>）。
+// 平台分支仅限临时目录选择（Windows %TEMP% / POSIX /tmp）。
 static std::string FreshPath(const char* name) {
     std::filesystem::path path;
 #ifdef _WIN32
@@ -41,6 +62,8 @@ static std::string FreshPath(const char* name) {
     return path.string();
 }
 
+// 功能: 各用例共用的基础选项——小阈值让百条级数据即可触发
+// 轮转/flush/compaction（32 条轮转、L0 触发 2、tiered 扇出 2、L1 64KiB）。
 static lsm::Options BaseOptions(const char* name) {
     lsm::Options opt;
     opt.db_path = FreshPath(name);
@@ -57,6 +80,9 @@ static lsm::Options BaseOptions(const char* name) {
     return opt;
 }
 
+// 验证意图: AppendOnlySimdTable 的无分支 lower_bound 与朴素线性扫描
+// 结果必须逐查询一致（含同 user_key 多 seq、边界键、越界键）。
+// 守护 SIMD/无分支优化不改变二分语义。
 static void TestBranchlessLowerBound() {
     // 构造最小记录：u32 klen | u32 vlen | key | value，key 是内部键。
     std::vector<std::string> storage;
@@ -71,6 +97,7 @@ static void TestBranchlessLowerBound() {
         std::memcpy(rec.data() + 8, ikey.data(), ikey.size());
         storage.push_back(std::move(rec));
     };
+    // 样本含同键多版本（a@3/a@1）：internal_key 排序 user_key 升序、seq 降序。
     push("a", 3); push("a", 1); push("b", 5); push("c", 2); push("m", 9); push("z", 1);
     std::sort(storage.begin(), storage.end(), [](const std::string& a, const std::string& b) {
         lsm::Slice ka(a.data() + 8, a.size() - 8);
@@ -79,16 +106,19 @@ static void TestBranchlessLowerBound() {
     });
     for (auto& rec : storage) keys.push_back(rec.data());
 
+    // 期望闭包: 对目标键分别跑无分支二分与线性 lower_bound，下标必须相等。
     auto expect = [&](const std::string& user, uint64_t seq) {
         std::string target = lsm::MakeInternalKey(user, seq, lsm::ValueType::kValue);
         size_t idx = lsm::AppendOnlySimdTable::BranchlessLowerBound(keys, lsm::Slice(target));
         size_t linear = 0;
+        // 参照循环: 线性推进到第一个 >= target 的位置（lower_bound 定义）。
         while (linear < keys.size() &&
             lsm::CompareInternal(lsm::Slice(keys[linear] + 8,
                 *reinterpret_cast<const uint32_t*>(keys[linear])), lsm::Slice(target)) < 0)
             ++linear;
         CHECK(idx == linear);
     };
+    // 查询点覆盖: 同键中间 seq、精确命中、键间隙、末键之前、越界键。
     expect("a", 100);
     expect("a", 2);
     expect("b", 5);
@@ -97,13 +127,17 @@ static void TestBranchlessLowerBound() {
     expect("zzz", 1);
 }
 
+// 验证意图: AppendOnlySimd 与 SkipList 两种 memtable 在相同随机操作
+// 序列下行为逐项一致（found/type/value），迭代器严格有序且条数一致。
+// 守护"换实现不换语义"的等价性。
 static void TestFlatMatchesSkipList() {
     lsm::MemTable skiplist(lsm::MemTableType::kSkipList);
     lsm::MemTable flat(lsm::MemTableType::kAppendOnlySimd);
-    std::mt19937 rng(42);
+    std::mt19937 rng(42);   // 固定种子可复现
     std::uniform_int_distribution<int> key_dist(0, 80);
     std::uniform_int_distribution<int> op_dist(0, 9);
     uint64_t seq = 1;
+    // 循环: 500 次操作同步写入两个实现；约 1/10 删除。
     for (int i = 0; i < 500; ++i) {
         std::string key = "k" + std::to_string(key_dist(rng));
         if (op_dist(rng) == 0) {
@@ -115,6 +149,7 @@ static void TestFlatMatchesSkipList() {
             flat.Add(seq, key, value, lsm::ValueType::kValue);
         }
         ++seq;
+        // 每 7 次操作用当前快照对 40 键全量比对（含未写过的键）。
         if (i % 7 == 0) {
             uint64_t snap = seq;
             for (int k = 0; k < 40; ++k) {
@@ -127,6 +162,7 @@ static void TestFlatMatchesSkipList() {
             }
         }
     }
+    // 迭代器校验: 内部键严格递增（同键多版本也按 seq 降序排列）。
     auto it = flat.NewIterator();
     std::string prev;
     bool have = false;
@@ -142,6 +178,8 @@ static void TestFlatMatchesSkipList() {
     CHECK(flat.Size() == skiplist.Size());
 }
 
+// 验证意图: SIMD memtable 作为 DB 底层时的端到端正确性——
+// 写入/删除/覆盖/flush/compact/重启全链路，统计口径确认实现确实生效。
 static void TestAppendOnlyDatabase() {
     auto opt = BaseOptions("simd_db");
     opt.memtable_type = lsm::MemTableType::kAppendOnlySimd;
@@ -170,6 +208,10 @@ static void TestAppendOnlyDatabase() {
     std::filesystem::remove_all(opt.db_path);
 }
 
+// 验证意图: tiered 与 hybrid 策略的选择逻辑——
+// tiered: 同层攒满扇出（3）个文件才合并，且只合本层（不拉 L1 文件）；
+// hybrid: 写密集（ratio=20 > 阈值 4）走 tiered 行为，
+//         读密集（ratio=0.1）走 leveled 行为（拉入重叠的 L1 文件）。
 static void TestPolicies() {
     lsm::Options opt;
     opt.level0_trigger = 2;
@@ -193,6 +235,7 @@ static void TestPolicies() {
     v.AddFile(0, c, nullptr);
     v.AddFile(1, l1, nullptr);
 
+    // tiered: L0 三文件一起合并晋升 L1，不拉入 L1 已有文件（3 号）。
     lsm::TieredPolicy tiered;
     auto tiered_in = tiered.PickCompaction(v, opt);
     CHECK(tiered_in.size() == 1);
@@ -204,6 +247,7 @@ static void TestPolicies() {
     for (auto n : tiered_in[0].input_file_numbers) if (n == 3) pulled_l1 = true;
     CHECK(!pulled_l1);
 
+    // hybrid 写密集分支: ratio=20 ≥ 4 → 年轻层走 tiered（同样不拉 L1）。
     lsm::HybridPolicy hybrid;
     opt.observed_write_read_ratio = 20;
     auto heavy = hybrid.PickCompaction(v, opt);
@@ -211,6 +255,7 @@ static void TestPolicies() {
     CHECK(heavy[0].input_file_numbers.size() == 3);
     CHECK(hybrid.Name() == "hybrid");
 
+    // hybrid 读密集分支: ratio=0.1 < 4 → 走 leveled，必须拉入重叠的 L1 文件。
     opt.observed_write_read_ratio = 0.1;
     auto light = hybrid.PickCompaction(v, opt);
     CHECK(light.size() == 1);
@@ -219,10 +264,13 @@ static void TestPolicies() {
     CHECK(light_has_l1);
 }
 
+// 验证意图: size-tiered 多轮合并后删除键不"复活"（tombstone 压制旧值），
+// 再写新值又能正常读到；重启后语义不变。顺带断言流水线 compaction
+// I/O 口径（pipelined-async）确实生效。
 static void TestTieredNoResurrection() {
     auto opt = BaseOptions("tiered_del");
     opt.compaction_style = lsm::CompactionStyle::kSizeTiered;
-    opt.memtable_entries = 100000;
+    opt.memtable_entries = 100000;   // 关自动轮转，flush 时机完全由用例控制
     {
         lsm::DB db(opt);
         CHECK(db.Put("k", "v1").ok());
@@ -260,6 +308,11 @@ static void TestTieredNoResurrection() {
     std::filesystem::remove_all(opt.db_path);
 }
 
+// 验证意图: 两段——
+// (1) hybrid + SIMD memtable + learned bloom 组合可用：learned 前缀模型
+//     正确拒绝不存在的键（filter_rejects>=1，无假阴性）；
+// (2) adaptive bloom 在观测到高假阳性率后 RetuneFilter 加宽位宽
+//     （TunedBloomBits 增大），守护运行期自适应逻辑。
 static void TestHybridAndAdaptiveAndLearned() {
     auto opt = BaseOptions("hybrid");
     opt.compaction_style = lsm::CompactionStyle::kHybrid;
@@ -284,6 +337,8 @@ static void TestHybridAndAdaptiveAndLearned() {
     }
     std::filesystem::remove_all(opt.db_path);
 
+    // 第二段: adaptive bloom。起始 4 bits/key（偏窄，容易假阳性），
+    // 目标 FPR 1%，允许调宽到 16。
     auto adapt = BaseOptions("adapt");
     adapt.filter_kind = lsm::FilterKind::kAdaptiveBloom;
     adapt.bloom_bits_per_key = 4;
@@ -298,22 +353,29 @@ static void TestHybridAndAdaptiveAndLearned() {
         lsm::DB db(adapt);
         CHECK(db.Put("a", "left").ok());
         CHECK(db.Put("z", "right").ok());
+        // 循环: 写 30 个 m 前缀键，让窄 filter 产生可观测的假阳性。
         for (int i = 0; i < 30; ++i)
             CHECK(db.Put("m" + std::to_string(i), "v").ok());
         CHECK(db.Flush().ok());
         const int before = db.TunedBloomBits();
         std::string v;
+        // 探针循环: 800 次必然 miss 的查询（m-miss- 前缀不存在），
+        // 累积假阳性/拒绝计数供调宽决策。
         for (int i = 0; i < 800; ++i)
             CHECK(db.Get("m-miss-" + std::to_string(i), &v).IsNotFound());
         auto st = db.GetStats();
         CHECK(st.filter_lookups >= 64);
         CHECK(st.filter_false_positives + st.filter_rejects >= 64);
+        // 手动触发调宽: 观测 FPR 高于目标 → 位宽必须增大。
         db.RetuneFilter();
         CHECK(db.TunedBloomBits() > before);
     }
     std::filesystem::remove_all(adapt.db_path);
 }
 
+// 验证意图: WrapLearnedBloom 在经典 Bloom 外加精确前缀模型后——
+// 包装体更大（含模型数据）、已插入键仍命中（无假阴性）、
+// 域外键被拒绝；经典 filter 行为不受影响。
 static void TestLearnedWrapperUnit() {
     lsm::BloomBuilder builder(8);
     std::string blob;
@@ -336,6 +398,9 @@ static void TestLearnedWrapperUnit() {
     CHECK(classic_filter.MightContain(lsm::Slice(std::string("aa"))));
 }
 
+// 验证意图: flush/compaction 池各 1 线程 + compaction 积压阈值 1 的
+// 最紧调度下，4 写者并发必须全部完成（背压减速但不死锁），
+// 调度器/flush/字节计数器均被正确填充。
 static void TestSchedulerBackpressureProgress() {
     auto opt = BaseOptions("sched");
     opt.memtable_entries = 40;
@@ -345,12 +410,13 @@ static void TestSchedulerBackpressureProgress() {
     opt.immutable_stop_threshold = 4;
     opt.flush_threads = 1;
     opt.compaction_threads = 1;
-    opt.max_compaction_backlog = 1;
+    opt.max_compaction_backlog = 1;   // 排队 1 个即额外减速，逼出背压路径
     lsm::EngineCounters::Reset();
     {
         lsm::DB db(opt);
         std::atomic<bool> failed{ false };
         std::vector<std::thread> writers;
+        // 循环: 4 写者各 150 条独占键，32B 值。
         for (int t = 0; t < 4; ++t) {
             writers.emplace_back([&, t] {
                 for (int i = 0; i < 150; ++i) {
@@ -376,6 +442,9 @@ static void TestSchedulerBackpressureProgress() {
     std::filesystem::remove_all(opt.db_path);
 }
 
+// 验证意图: pipelined_compaction_io=true 时归并确实走了预取路径
+//（prefetch_blocks>0），输出字节被统计，写放大 WA>=1（物理下限），
+// 且归并后数据完整。守护流水线 I/O 的收益观测与正确性。
 static void TestPipelinedCompactionBytes() {
     auto opt = BaseOptions("pipe");
     opt.memtable_entries = 100000;
@@ -383,6 +452,7 @@ static void TestPipelinedCompactionBytes() {
     lsm::EngineCounters::Reset();
     {
         lsm::DB db(opt);
+        // 两批不相交键各成一个 SST，手动 Compact 触发一次真实归并。
         for (int i = 0; i < 80; ++i)
             CHECK(db.Put(std::to_string(i), std::string(64, 'a' + (i % 26))).ok());
         CHECK(db.Flush().ok());
@@ -403,8 +473,229 @@ static void TestPipelinedCompactionBytes() {
     std::filesystem::remove_all(opt.db_path);
 }
 
+// ============================================================================
+// P0-1：层布局标志必须反映磁盘上的真实区间，而不是本次打开进程的配置
+// ============================================================================
+// 验证意图: IsLevelDisjoint 随 AddFile/RemoveFile 实时正确更新——
+// 不相交层可走二分快路径，插入横跨文件立即降级为重叠（线性扫），
+// 删除后恢复；L0 判定按 key 区间而非文件号序；越界层号保守 false。
+// 守护不变量: 布局标志误报"不相交"会导致二分漏读（数据丢失级缺陷）。
+static void TestLevelLayoutFlag() {
+    auto ik = [](const std::string& user, uint64_t seq) {
+        return lsm::MakeInternalKey(user, seq, lsm::ValueType::kValue);
+    };
+    lsm::Version v;
+    v.levels.resize(4);
+    v.level_disjoint.assign(4, true);
+
+    // L1 三个互不相交的区间 → 可二分
+    v.AddFile(1, {1, 10, ik("a", 1), ik("c", 1), 100}, nullptr);
+    v.AddFile(1, {1, 11, ik("d", 1), ik("f", 1), 100}, nullptr);
+    v.AddFile(1, {1, 12, ik("g", 1), ik("z", 1), 100}, nullptr);
+    CHECK(v.IsLevelDisjoint(1));
+
+    // 插入一个横跨的文件 → 必须立刻变成"重叠"
+    v.AddFile(1, {1, 13, ik("b", 2), ik("e", 2), 100}, nullptr);
+    CHECK(!v.IsLevelDisjoint(1));
+
+    // 删掉它 → 恢复不相交
+    v.RemoveFile(1, 13);
+    CHECK(v.IsLevelDisjoint(1));
+
+    // L0 按文件号排序，但布局判定必须按 key 区间
+    v.AddFile(0, {0, 30, ik("m", 3), ik("n", 3), 100}, nullptr);
+    v.AddFile(0, {0, 20, ik("a", 4), ik("b", 4), 100}, nullptr);
+    CHECK(v.IsLevelDisjoint(0));
+    v.AddFile(0, {0, 40, ik("b", 5), ik("z", 5), 100}, nullptr);
+    CHECK(!v.IsLevelDisjoint(0));
+
+    // 越界层号保守返回 false（宁可线性扫，不可漏读）
+    CHECK(!v.IsLevelDisjoint(-1));
+    CHECK(!v.IsLevelDisjoint(99));
+}
+
+// 先以 size-tiered 写入并压出重叠层，再以 leveled 打开同一个库，全部键必须可读。
+// 验证意图: 读路径的层布局判定必须依据磁盘真实区间（P0-1），
+// 不能按本进程配置的 compaction_style 想当然走二分——
+// tiered 留下的重叠层若被 leveled 配置误判为不相交，点查会漏读。
+static void TestCrossStyleReopen() {
+    auto opt = BaseOptions("cross_style");
+    opt.memtable_entries = 16;
+    opt.level0_trigger = 2;
+    opt.tiered_fanout = 2;
+    opt.compaction_style = lsm::CompactionStyle::kSizeTiered;
+
+    std::vector<std::string> keys;
+    for (int i = 0; i < 120; ++i)
+        keys.push_back("xk-" + std::to_string(1000 + i));
+
+    {
+        // 3 轮全量覆盖写 + flush：tiered 扇出 2 会合并出区间重叠的层。
+        lsm::DB db(opt);
+        for (int round = 0; round < 3; ++round) {
+            for (size_t i = 0; i < keys.size(); ++i)
+                CHECK(db.Put(keys[i], "r" + std::to_string(round) + "-" + std::to_string(i)).ok());
+            CHECK(db.Flush().ok());
+        }
+    }
+
+    // 换成 leveled 打开：磁盘上的年轻层仍可能重叠，点查不能按配置走二分。
+    auto opt2 = opt;
+    opt2.compaction_style = lsm::CompactionStyle::kLeveled;
+    {
+        lsm::DB db(opt2);
+        for (size_t i = 0; i < keys.size(); ++i) {
+            std::string v;
+            auto st = db.Get(keys[i], &v);
+            CHECK(st.ok());
+            CHECK(v == "r2-" + std::to_string(i));
+        }
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
+// ============================================================================
+// P0-3：同一个目录不允许被打开两次（跨进程由文件锁保证，同进程由登记表保证）
+// ============================================================================
+// 验证意图: 第二个实例打开同目录必须抛异常（双写者会互相覆盖
+// MANIFEST/WAL，数据必坏）；首实例不受影响；析构后锁与登记释放，
+// 可重新打开。守护目录级互斥不变量。
+static void TestDbLockExclusive() {
+    auto opt = BaseOptions("lock_excl");
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put("k", "v").ok());
+
+        bool threw = false;
+        try {
+            lsm::DB second(opt);
+        }
+        catch (const std::exception&) {
+            threw = true;
+        }
+        CHECK(threw);
+
+        // 第一个实例仍然可用
+        std::string v;
+        CHECK(db.Get("k", &v).ok());
+        CHECK(v == "v");
+    }
+    // 析构后必须能重新打开（锁与登记都已释放）
+    {
+        lsm::DB db(opt);
+        std::string v;
+        CHECK(db.Get("k", &v).ok());
+        CHECK(v == "v");
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
+// ============================================================================
+// P0-8：MANIFEST 达到阈值后重写全量快照，重启数据完整且文件不无限增长
+// ============================================================================
+// 功能: 统计目录下 MANIFEST- 前缀文件个数（治理后应 <=2：新旧短暂共存）。
+static size_t CountManifests(const std::string& path) {
+    size_t n = 0;
+    for (const auto& e : std::filesystem::directory_iterator(path)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("MANIFEST-", 0) == 0) ++n;
+    }
+    return n;
+}
+
+// 验证意图: 低阈值（4 条记录/4KiB）下 12 轮 flush 触发多次 MANIFEST
+// 重写——文件数不无限增长（<=2），且快照切换后重启 192 键全部完整。
+// 守护"治理不丢版本状态"的不变量。
+static void TestManifestCompaction() {
+    auto opt = BaseOptions("manifest_compact");
+    opt.memtable_entries = 8;
+    opt.manifest_compaction_records = 4;
+    opt.manifest_compaction_bytes = 4096;
+
+    std::vector<std::pair<std::string, std::string>> expect;
+    {
+        lsm::DB db(opt);
+        // 循环: 12 轮×16 键，每轮 flush 产生多条 VersionEdit。
+        for (int round = 0; round < 12; ++round) {
+            for (int i = 0; i < 16; ++i) {
+                const std::string k = "mk-" + std::to_string(round * 16 + i);
+                const std::string v = "mv-" + std::to_string(round) + "-" + std::to_string(i);
+                CHECK(db.Put(k, v).ok());
+                expect.emplace_back(k, v);
+            }
+            CHECK(db.Flush().ok());
+        }
+        CHECK(CountManifests(opt.db_path) <= 2);
+    }
+    CHECK(CountManifests(opt.db_path) <= 2);
+    {
+        lsm::DB db(opt);
+        for (const auto& kv : expect) {
+            std::string v;
+            auto st = db.Get(kv.first, &v);
+            CHECK(st.ok());
+            CHECK(v == kv.second);
+        }
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
+// ============================================================================
+// P0-6：分片 run 归并后的大规模插入，点查与迭代都必须与朴素模型一致
+// ============================================================================
+// 验证意图: 2 万次插入（4096 键域，大量同键多版本）触发分片 run 归并后，
+// 最新快照点查与 std::map 模型一致、历史快照（seq=0）读不到任何数据、
+// 迭代器严格有序且条数=插入数。守护归并不丢版本、不破坏排序。
+static void TestFlatLargeInsert() {
+    lsm::AppendOnlySimdTable table;
+    std::mt19937 rng(7);
+    std::uniform_int_distribution<int> key_dist(0, 4095);
+    std::map<std::string, std::string> model;
+    constexpr int kOps = 20000;   // 2 万次：足以触发多轮分片归并
+    // 循环: 同步写 table 与模型；seq 单调递增。
+    for (int i = 0; i < kOps; ++i) {
+        const std::string key = "fk-" + std::to_string(key_dist(rng));
+        const std::string value = "fv-" + std::to_string(i);
+        table.Add(static_cast<uint64_t>(i) + 1, key, value, lsm::ValueType::kValue);
+        model[key] = value;
+    }
+    CHECK(table.Size() == static_cast<size_t>(kOps));
+
+    // 最新快照: 每个键的最新值必须与模型一致。
+    const uint64_t snap = static_cast<uint64_t>(kOps) + 1;
+    for (const auto& kv : model) {
+        auto r = table.Get(kv.first, snap);
+        CHECK(r.found);
+        CHECK(r.value == kv.second);
+    }
+    CHECK(!table.Get("absent-key", snap).found);
+
+    // 历史快照：第 1 条写入之前的快照必须什么都读不到
+    CHECK(!table.Get(model.begin()->first, 0).found);
+
+    // 迭代校验: 全部 2 万条内部键严格递增（含同键多版本）。
+    size_t count = 0;
+    std::string prev;
+    bool have_prev = false;
+    for (auto it = table.NewIterator(); it.Valid(); it.Next()) {
+        const std::string cur(it.Key().data(), it.Key().size());
+        if (have_prev)
+            CHECK(lsm::CompareInternal(lsm::Slice(prev), lsm::Slice(cur)) < 0);
+        prev = cur;
+        have_prev = true;
+        ++count;
+    }
+    CHECK(count == static_cast<size_t>(kOps));
+}
+
+// 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。
 int main() {
     TestBranchlessLowerBound();
+    TestLevelLayoutFlag();
+    TestCrossStyleReopen();
+    TestDbLockExclusive();
+    TestManifestCompaction();
+    TestFlatLargeInsert();
     TestFlatMatchesSkipList();
     TestAppendOnlyDatabase();
     TestPolicies();

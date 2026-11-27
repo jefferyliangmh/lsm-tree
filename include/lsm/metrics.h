@@ -1,3 +1,18 @@
+// ============================================================================
+// 文件: include/lsm/metrics.h
+// 模块: 引擎观测计数
+// 职责: 定义进程级 I/O 计数（EngineCounters）与单库过滤器遥测（FilterTelemetry）。
+//
+// 设计要点:
+//   - 全部 atomic + relaxed：纯观测量，不承载任何数据同步语义，
+//     热路径 fetch_add 在 x86 上就是一条 lock add，开销极低。
+//   - EngineCounters 是 static 进程级：TableReader 不持 DB 指针，只能记到全局。
+//   - FilterTelemetry 每 DB 一份，是自适应 Bloom 调参（Tune）的数据来源。
+// 性能相关: 计数本身可忽略；观测的是读放大（块读/缓存命中/预取）与
+//           过滤器有效性（假阳性率），是性能调优的主要依据。
+// 注意事项: 多 DB 并发时 EngineCounters 混在一起，单库结论需隔离运行；
+//           Reset/ResetWindow 只能在没有并发读数的测量边界调用。
+// ============================================================================
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -6,13 +21,15 @@ namespace lsm {
 
     // 进程级 I/O 计数。TableReader 不持有 DB 指针，块读在这里累计。
     // 基准程序在每次运行前 Reset。多 DB 并发时这些计数会混在一起。
+    // 全部字段 relaxed 读写：只用于统计快照，允许瞬时不一致。
     struct EngineCounters {
-        static std::atomic<uint64_t> block_reads;
-        static std::atomic<uint64_t> block_read_bytes;
-        static std::atomic<uint64_t> block_cache_hits;
-        static std::atomic<uint64_t> prefetch_blocks;
-        static std::atomic<uint64_t> prefetch_bytes;
+        static std::atomic<uint64_t> block_reads;         // 真实下盘的数据块读次数（次，不含缓存命中）
+        static std::atomic<uint64_t> block_read_bytes;    // 真实下盘读取的字节数（字节）
+        static std::atomic<uint64_t> block_cache_hits;    // block cache 命中次数（次）
+        static std::atomic<uint64_t> prefetch_blocks;     // 预取的数据块数（块，迭代器扫描/compaction 流水线）
+        static std::atomic<uint64_t> prefetch_bytes;      // 预取的字节数（字节）
 
+        // 功能: 全部清零。仅测量边界（基准每轮开始前）调用，无并发读写时安全。
         static void Reset() noexcept {
             block_reads.store(0, std::memory_order_relaxed);
             block_read_bytes.store(0, std::memory_order_relaxed);
@@ -23,14 +40,21 @@ namespace lsm {
     };
 
     // 单库过滤器遥测。假阳性 = Bloom/前缀模型判可能存在，但表内没有该 user key。
+    // 每 DB 一份（DB::filter_telemetry_，shared_ptr 同时交给各 TableReader）。
+    // 全部字段 relaxed：观测 + 调参依据，无需精确同步。
     struct FilterTelemetry {
-        std::atomic<uint64_t> lookups{ 0 };
-        std::atomic<uint64_t> bloom_rejects{ 0 };
-        std::atomic<uint64_t> bloom_hits{ 0 };
-        std::atomic<uint64_t> false_positives{ 0 };
-        std::atomic<uint64_t> found{ 0 };
+        std::atomic<uint64_t> lookups{ 0 };         // 过滤器查询总次数（次，含命中与拒绝）
+        std::atomic<uint64_t> bloom_rejects{ 0 };   // 判"一定不存在"次数（真阴性，省一次磁盘读）
+        std::atomic<uint64_t> bloom_hits{ 0 };      // 判"可能存在"次数（含假阳性）
+        std::atomic<uint64_t> false_positives{ 0 }; // 判可能存在但表内实际无此 key（次）
+        std::atomic<uint64_t> found{ 0 };           // 表内真实找到该 key 的次数（次）
+        // 当前调参后的位宽（bit/key）。DB 构造时初始化为 max(1, bloom_bits_per_key)，
+        // RetuneFilter 周期性写入；建表时读取（TableBuildOptions）。
         std::atomic<int> tuned_bits{ 10 };
 
+        // 功能: 清零假阳性观测窗口（rejects/hits/false_positives），开始新一轮采样。
+        // 由 AdaptiveBloomPolicy::Tune 在完成一次调参后调用；lookups/found/tuned_bits
+        // 是累计量，不清。线程安全: relaxed store，仅调参线程（后台循环）调用。
         void ResetWindow() noexcept {
             bloom_rejects.store(0, std::memory_order_relaxed);
             bloom_hits.store(0, std::memory_order_relaxed);

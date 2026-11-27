@@ -1,8 +1,33 @@
+// ============================================================================
+// 文件: include/lsm/memtable.h
+// 模块: 内存表（memtable）
+// 职责: 承接写入的最新数据，提供 MVCC 点查与有序迭代，满了轮转为 immutable
+//   后由 flush 落成 SST。
+//
+// 设计要点:
+//   - 两种实现：kSkipList（默认，分片跳表）与 kAppendOnlySimd（flat_memtable，
+//     追加式有序数组 + SIMD 比较）。
+//   - 分片写：user key 经 FNV-1a 哈希取模选分片，各分片独立 Arena/跳表/互斥锁，
+//     不同分片写者互不竞争（实测 memtable_lock 争用恒 0）。
+//   - internal key = user_key + seq + type，排序 user_key 升序、seq 降序，
+//     FindGE(user_key, snapshot_seq) 一步命中可见最新版本。
+//   - 迭代器对多个分片做 min-heap k 路归并，Next() O(log 分片数)。
+// 性能相关: memtable_bytes=4MiB / entries=100000 触发轮转（bench 覆盖
+//   entries=35000）；分片数按硬件并发与预算自适应（ComputeOptimalShards）。
+// 注意事项: kSkipList 的 Add 内部自带分片锁（IsThreadSafeAdd=true）；
+//   flat 路径写者须由上层 DB::memtable_mu_ 串行化。读路径全程无写锁。
+// ============================================================================
 #pragma once
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 #include "lsm/arena.h"
 #include "lsm/flat_memtable.h"
 #include "lsm/internal_key.h"
@@ -11,45 +36,119 @@
 
 namespace lsm {
 
+    // internal key 比较器仿函数：委托 CompareInternal——
+    // user_key 字节序升序，同 user_key 时 seq 降序（新版本排前）、type 降序。
     struct InternalComparator {
         int operator()(const Slice& a, const Slice& b) const {
             return CompareInternal(a, b);
         }
     };
 
+    // 内存表门面：按类型分派到分片跳表或 AppendOnlySimdTable，
+    // 对外统一 Add/Get/迭代/统计接口。
     class MemTable {
     public:
-        using Table = SkipList<InternalComparator>;
+        // 分片上限 16：限制锁/数组开销，且保证 shards 为 2 的幂以便位与取模。
+        static constexpr int kMaxShards = 16;
+        using Table = SkipList<InternalComparator>;  // 单分片跳表类型
 
-        MemTable() : MemTable(MemTableType::kSkipList) {}
+        // 默认构造：单分片跳表。
+        MemTable() : MemTable(MemTableType::kSkipList, 1) {}
 
-        explicit MemTable(MemTableType type) : type_(type) {
+        // 功能: 按实现类型构造 memtable。
+        // 参数: type 实现类型；shards 期望分片数（向上取 2 的幂，封顶 kMaxShards）。
+        // 线程安全: 构造期单线程。跳表路径为每个分片建独立 Arena + 跳表；
+        //   flat 路径整表一个 AppendOnlySimdTable（内部自带 32 分片索引）。
+        explicit MemTable(MemTableType type, int shards = 1)
+            : type_(type), num_shards_(NormalizeShards(shards)) {
             if (type_ == MemTableType::kSkipList) {
-                arena_ = std::make_unique<Arena>();
-                table_ = std::make_unique<Table>(InternalComparator{}, arena_.get());
-            } else {
+                for (int i = 0; i < num_shards_; ++i) {
+                    arenas_[i] = std::make_unique<Arena>();
+                    tables_[i] = std::make_unique<Table>(InternalComparator{},
+                        arenas_[i].get());
+                }
+            }
+            else {
                 flat_ = std::make_unique<AppendOnlySimdTable>();
             }
         }
 
-        MemTableType type() const noexcept { return type_; }
-
-        void Add(uint64_t seq, const std::string& user_key,
-            const std::string& value, ValueType type) {
-            if (flat_) flat_->Add(seq, user_key, value, type);
-            else {
-                std::string ikey = MakeInternalKey(user_key, seq, type);
-                table_->Insert(ikey, value);
-            }
+        // 功能: 计算最优分片数。用户显式指定则规整后直接用；否则自适应：
+        //   min(硬件并发线程数, 预算/512KiB)，再向上取 2 的幂、封顶 kMaxShards。
+        // 原理: 分片数≈并发写者数时锁竞争最小；每分片至少摊 512KiB 预算，
+        //   避免小 memtable 被切得过碎（每片节点太少、迭代归并开销白付）。
+        // 参数: opt 配置项。返回: 2 的幂分片数（1..kMaxShards）。无状态，可并发。
+        static int ComputeOptimalShards(const Options& opt) {
+            if (opt.memtable_shards > 0)
+                return NormalizeShards(opt.memtable_shards);
+            constexpr size_t kMinShardBytes = 512 * 1024;  // 每分片最小预算（字节）
+            const int hw = static_cast<int>(std::thread::hardware_concurrency());
+            const int concurrent = hw > 0 ? hw : 4;  // 探测失败时按 4 核估计
+            size_t budget = opt.memtable_bytes > 0 ? opt.memtable_bytes
+                : (4ull * 1024 * 1024);              // 缺省按默认 4MiB 预算
+            int max_by_bytes = static_cast<int>(budget / kMinShardBytes);
+            if (max_by_bytes < 1) max_by_bytes = 1;
+            if (max_by_bytes > kMaxShards) max_by_bytes = kMaxShards;
+            int target = std::min(concurrent, max_by_bytes);
+            if (target < 1) target = 1;
+            int n = 1;
+            // 向上取 2 的幂：使 ShardOf 可用位与代替取模。
+            while (n < target && n < kMaxShards) n <<= 1;
+            return n;
         }
 
+        MemTableType type() const noexcept { return type_; }          // 实现类型（构造后不变）
+        int num_shards() const noexcept { return num_shards_; }        // 跳表分片数（构造后不变）
+        // Add 是否内部自带并发保护：跳表路径 true（分片锁）；flat 路径 false，
+        // 须由上层 DB::memtable_mu_ 串行化写者。
+        bool IsThreadSafeAdd() const noexcept {
+            return type_ == MemTableType::kSkipList;
+        }
+
+        // 功能: 写入一条记录（Put 或 Delete/tombstone）。
+        // 原理: user key 哈希选分片，只锁该分片的 shard_mu_——不同 key 大概率
+        //   落不同分片，写者并行、几乎无锁竞争（实测 memtable_lock 恒 0）。
+        //   锁外做 internal key 编码与统计累加，缩短临界区。
+        // 参数: seq 全局递增序列号（MVCC 版本）；user_key 用户键；value 值
+        //   （删除时为空）；type kValue/kDeletion。返回: 无。
+        // 线程安全: 跳表路径可多线程并发调用；flat 路径需上层串行化。
+        void Add(uint64_t seq, const std::string& user_key,
+            const std::string& value, ValueType type) {
+            // 分支：flat 实现整表转发（其内部另有分片索引与快照发布协议）。
+            if (flat_) {
+                flat_->Add(seq, user_key, value, type);
+                return;
+            }
+            const uint32_t h = ShardOf(user_key);
+            std::string ikey = MakeInternalKey(user_key, seq, type);
+            const size_t add_bytes = ikey.size() + value.size();
+            {
+                // 临界区仅覆盖跳表插入；同分片写者在此串行化。
+                std::lock_guard lk(shard_mu_[h]);
+                tables_[h]->Insert(ikey, value);
+            }
+            // relaxed 统计：轮转阈值判断允许瞬时误差，无需同步语义。
+            size_.fetch_add(1, std::memory_order_relaxed);
+            bytes_.fetch_add(add_bytes, std::memory_order_relaxed);
+        }
+
+        // 点查结果：found 是否命中；value 值拷贝；type kValue=存在 / kDeletion=墓碑。
         struct Lookup {
             bool        found = false;
             std::string value;
             ValueType   type = ValueType::kValue;
         };
 
+        // 功能: MVCC 点查——返回 user_key 在 snapshot_seq 快照下可见的最新记录
+        //   （可能是墓碑 kDeletion，由调用方决定终止查找）。
+        // 原理: 构造 target=(user_key, snapshot_seq, kValue)。因排序为
+        //   user_key 升序 + seq 降序，FindGE(target) 命中的第一个节点恰是
+        //   该 key 中 seq <= snapshot 的最新版本，一次 O(log n) 查找完成。
+        // 参数: user_key 用户键；snapshot_seq 读快照序列号。
+        // 返回: Lookup（found=false 表示本表无可见版本）。
+        // 线程安全: 无锁读，可与写者并发（跳表 release/acquire 协议）。
         Lookup Get(const std::string& user_key, uint64_t snapshot_seq) const {
+            // 分支：flat 实现走其快照索引二分路径。
             if (flat_) {
                 auto r = flat_->Get(user_key, snapshot_seq);
                 Lookup out;
@@ -59,16 +158,19 @@ namespace lsm {
                 return out;
             }
             Lookup r;
+            const uint32_t h = ShardOf(user_key);
             std::string target = MakeInternalKey(user_key, snapshot_seq,
                 ValueType::kValue);
-            const auto* n = table_->FindGE(Slice(target));
-            if (!n) return r;
+            const auto* n = tables_[h]->FindGE(Slice(target));
+            if (!n) return r;                       // 表尾：无 >= target 的节点
             Slice k = n->Key();
-            if (k.size() < 8) return r;
-            size_t ul = k.size() - 8;
+            if (k.size() < 8) return r;             // 防御：internal key 至少含 8 字节 tag
+            size_t ul = k.size() - 8;               // user_key 部分长度
+            // 命中节点可能是别的 user key（本 key 完全不存在），逐字节校验。
             if (ul != user_key.size()) return r;
             if (std::memcmp(k.data(), user_key.data(), ul) != 0) return r;
-            uint64_t tag = DecodeFixed64BE(k.data() + ul);
+            uint64_t tag = DecodeFixed64BE(k.data() + ul);  // 高 56 位 seq + 低 8 位 type
+            // 防御性再验可见性：正常路径 FindGE 已保证 seq <= snapshot。
             if ((tag >> 8) > snapshot_seq) return r;
             r.found = true;
             Slice v = n->Value();
@@ -77,51 +179,144 @@ namespace lsm {
             return r;
         }
 
+        // k-way merge：min-heap 维护各 shard 当前最小 internal key 的下标，
+        // Next() 从 O(N) 降到 O(log N)。
+        // 全表有序迭代器：对 num_shards_ 个分片跳表做 k 路归并，
+        // 输出全局 internal key 升序（供 flush 构建 SST）。
+        // 线程安全: 迭代器单线程使用；底层跳表读无锁，可与写者并发。
         class Iterator {
         public:
+            Iterator() = default;                                  // 空迭代器（Invalid）
+            Iterator(const Iterator&) = delete;                    // 禁拷贝：持有堆与游标状态
+            Iterator& operator=(const Iterator&) = delete;
+            Iterator(Iterator&&) noexcept = default;               // 可移动
+            Iterator& operator=(Iterator&&) noexcept = default;
+
+            // 功能: 构造并定位到全表最小 internal key。
+            // 原理: 每个分片一个第 0 层迭代器；把有效分片下标入 min-heap，
+            //   堆顶即全局最小。flat 路径直接复用其预归并迭代器。
             explicit Iterator(const MemTable* mem)
-                : flat_(mem->flat_ != nullptr) {
-                if (flat_) flat_it_ = mem->flat_->NewIterator();
-                else skip_it_ = mem->table_->NewIterator();
+                : flat_(mem->flat_ != nullptr), num_shards_(mem->num_shards_) {
+                if (flat_) {
+                    flat_it_ = mem->flat_->NewIterator();
+                }
+                else {
+                    for (int i = 0; i < num_shards_; ++i)
+                        skip_its_[i] = mem->tables_[i]->NewIterator();
+                    heap_.reserve(static_cast<size_t>(num_shards_));
+                    // 只有非空分片入堆；make_heap 用反比 Cmp 实现最小堆语义。
+                    for (int i = 0; i < num_shards_; ++i)
+                        if (skip_its_[i].Valid()) heap_.push_back(i);
+                    std::make_heap(heap_.begin(), heap_.end(), Cmp{ this });
+                    Load();
+                }
             }
 
-            bool Valid() const noexcept {
-                return flat_ ? flat_it_.Valid() : skip_it_.Valid();
+            bool Valid() const noexcept {                          // 是否还有未遍历记录
+                return flat_ ? flat_it_.Valid() : valid_;
             }
-            Slice Key() const noexcept {
-                return flat_ ? flat_it_.Key() : skip_it_.Key();
+            Slice Key() const noexcept {                           // 当前 internal key（零拷贝）
+                return flat_ ? flat_it_.Key() : cur_key_;
             }
-            Slice Value() const noexcept {
-                return flat_ ? flat_it_.Value() : skip_it_.Value();
+            Slice Value() const noexcept {                         // 当前 value（零拷贝）
+                return flat_ ? flat_it_.Value() : cur_value_;
             }
+            // 功能: 推进到下一条全局最小记录，O(log 分片数)。
+            // 原理: 堆顶分片前进一步后调整堆——仍有效则下沉回堆（push_heap），
+            //   耗尽则移出堆；随后 Load 缓存新堆顶的 key/value。
             void Next() {
-                if (flat_) flat_it_.Next();
-                else skip_it_.Next();
+                if (flat_) { flat_it_.Next(); return; }
+                if (!valid_) return;
+                skip_its_[cur_shard_].Next();
+                // pop_heap 把旧堆顶换到末尾；据其新状态决定回堆还是剔除。
+                std::pop_heap(heap_.begin(), heap_.end(), Cmp{ this });
+                if (skip_its_[heap_.back()].Valid())
+                    std::push_heap(heap_.begin(), heap_.end(), Cmp{ this });
+                else
+                    heap_.pop_back();
+                Load();
             }
 
         private:
-            bool flat_ = false;
-            Table::Iterator skip_it_{};
-            AppendOnlySimdTable::Iterator flat_it_{};
+            // 堆比较器：比较两个分片当前游标处的 internal key。
+            struct Cmp {
+                const Iterator* it;
+                bool operator()(int a, int b) const {
+                    // make_heap 是大顶堆，反比使最小 key 位于堆顶
+                    return CompareInternal(it->skip_its_[a].Key(),
+                        it->skip_its_[b].Key()) > 0;
+                }
+            };
+
+            // 缓存堆顶（全局最小）分片的当前 key/value，供 Key()/Value() 零成本返回。
+            void Load() {
+                valid_ = !heap_.empty();
+                if (valid_) {
+                    cur_shard_ = heap_.front();
+                    cur_key_ = skip_its_[cur_shard_].Key();
+                    cur_value_ = skip_its_[cur_shard_].Value();
+                }
+            }
+
+            bool flat_ = false;                                    // true=flat 路径，false=分片跳表
+            int  num_shards_ = 1;                                  // 参与归并的分片数
+            AppendOnlySimdTable::Iterator flat_it_{};              // flat 路径的预归并迭代器
+            std::array<Table::Iterator, kMaxShards> skip_its_{};   // 各分片第 0 层游标
+            std::vector<int> heap_;                                // min-heap：有效分片下标
+            int  cur_shard_ = -1;                                  // 当前堆顶分片下标；-1=无效
+            Slice cur_key_{};                                      // 当前 internal key 缓存视图
+            Slice cur_value_{};                                    // 当前 value 缓存视图
+            bool valid_ = false;                                   // 堆非空即有效
         };
 
+        // 创建全表有序迭代器；无锁，可并发调用。
         Iterator NewIterator() const { return Iterator(this); }
+
+        // 条目数（条），用于轮转阈值判断；relaxed 读，瞬时近似值。
         size_t Size() const noexcept {
-            return flat_ ? flat_->Size() : table_->Size();
+            if (flat_) return flat_->Size();
+            return size_.load(std::memory_order_relaxed);
         }
+        // internal key + value 逻辑字节数，用于 memtable_bytes 轮转阈值。
         size_t Bytes() const noexcept {
-            return flat_ ? flat_->Bytes() : table_->Bytes();
+            if (flat_) return flat_->Bytes();
+            return bytes_.load(std::memory_order_relaxed);
         }
+        // 实际占用内存（字节）：跳表路径累加各分片 Arena 已分配块；
+        // 含节点头/指针/块内碎片，通常大于 Bytes()。用于内存核算。
         size_t MemoryUsage() const noexcept {
-            return flat_ ? flat_->MemoryUsage() : arena_->MemoryUsage();
+            if (flat_) return flat_->MemoryUsage();
+            size_t total = 0;
+            for (int i = 0; i < num_shards_; ++i) total += arenas_[i]->MemoryUsage();
+            return total;
         }
 
     private:
         friend class Iterator;
-        MemTableType type_;
-        std::unique_ptr<Arena> arena_;
-        std::unique_ptr<Table> table_;
-        std::unique_ptr<AppendOnlySimdTable> flat_;
+
+        // 分片数规整：向上取 2 的幂并封顶 kMaxShards，保证位与取模合法。
+        static int NormalizeShards(int shards) {
+            if (shards <= 1) return 1;
+            int n = 1;
+            while (n < shards && n < kMaxShards) n <<= 1;
+            return n;
+        }
+
+        // user key → 分片下标。num_shards_ 为 2 的幂，位与等价取模且更快。
+        uint32_t ShardOf(const std::string& user_key) const noexcept {
+            // 与 AppendOnlySimdTable 共用同一份 FNV-1a 实现，避免分片分布分叉。
+            return HashUserKeyFNV1a(user_key.data(), user_key.size()) &
+                static_cast<uint32_t>(num_shards_ - 1);
+        }
+
+        MemTableType type_;                                        // 实现类型，构造后不变
+        int num_shards_ = 1;                                       // 跳表分片数（2 的幂），构造后不变
+        std::array<std::unique_ptr<Arena>, kMaxShards> arenas_;    // 各分片独立 Arena；受对应 shard_mu_ 保护
+        std::array<std::unique_ptr<Table>, kMaxShards> tables_;    // 各分片跳表；写受 shard_mu_，读无锁
+        std::array<std::mutex, kMaxShards> shard_mu_;              // 分片写锁：同分片写者串行化的唯一互斥点
+        std::atomic<size_t> size_{ 0 };                            // 条目数（条）；relaxed 统计
+        std::atomic<size_t> bytes_{ 0 };                           // 逻辑字节数；relaxed 统计
+        std::unique_ptr<AppendOnlySimdTable> flat_;                // flat 实现；非空即走 flat 路径，写需上层串行化
     };
 
 } // namespace lsm

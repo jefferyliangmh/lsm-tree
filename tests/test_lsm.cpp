@@ -1,3 +1,25 @@
+// ============================================================================
+// 文件: tests/test_lsm.cpp
+// 模块: 主回归测试套件（lsm_test）
+// 职责: 覆盖引擎全部核心功能面的正确性回归：Arena、MANIFEST 往返、
+//       compaction 选择与执行、SuperVersion 生命周期、WAL 组提交/重置/恢复、
+//       CRUD 与重启、并发压力与背压、模型对照随机操作，以及一整套
+//       故障注入用例（I/O 失败必须可观察、不得静默吞数据）。
+//
+// 设计要点:
+//   - 轻量断言宏 CHECK: 失败计数但不中断，单个用例可暴露多处问题；
+//     RunTest 捕获异常并按用例计 OK/FAILED，最终按 failures 决定退出码。
+//   - 故障注入用 test_support.h 的 FaultPlan + FaultInjectingFileSystem，
+//     一次性触发指定操作点的 IOError，验证错误传播与恢复。
+//   - 守护的核心不变量:
+//     * 已确认写入（Put 返回 OK）在 flush 失败/重启后不得丢失；
+//     * 损坏/缺失的 SST、MANIFEST、WAL 必须报错，绝不能伪装成 NotFound
+//       或空版本被静默接受；
+//     * compaction 不得丢弃未参与文件、不得在深层仍有数据时丢 tombstone；
+//     * 背压 stop 后写者必须能继续推进（无死锁/滞留）。
+//   - LSM_TEST_DB_ROOT 环境变量可指定测试数据根目录（原生文件系统）。
+// 注意事项: 平台分支仅限临时目录选择；db 必须先析构再删目录。
+// ============================================================================
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -28,8 +50,9 @@
 #include <windows.h>
 #endif
 
-static int failures = 0;
-static int tests_run = 0;
+static int failures = 0;    // 全局失败断言计数（决定进程退出码）
+static int tests_run = 0;   // 已执行用例数
+// 轻量断言：失败打印条件与行号并计数，不中断用例——一次运行暴露全部问题。
 #define CHECK(cond) do { \
     if (!(cond)) { std::fprintf(stderr, "FAIL: %s (line %d)\n", #cond, __LINE__); ++failures; } \
 } while (0)
@@ -46,9 +69,14 @@ static void SafeRemoveAll(const std::string& path) {
     }
 }
 
+// 功能: 生成并清空一个唯一的测试目录（lsm_prod_<n>）。
+// 参数: n=用例专属后缀。 返回: 绝对路径。
+// 注意: LSM_TEST_DB_ROOT 优先（可指向原生文件系统）；否则用系统临时目录。
+//       平台分支仅限临时目录选择（库业务代码不允许 #ifdef）。
 static std::string FreshPath(const char* n) {
     const char* configured_root = std::getenv("LSM_TEST_DB_ROOT");
     std::filesystem::path path;
+    // 分支: 显式配置根目录 → 创建父目录（失败抛异常终止用例）。
     if (configured_root && *configured_root) {
         path = std::filesystem::path(configured_root) / (std::string("lsm_prod_") + n);
         std::error_code ec;
@@ -70,6 +98,9 @@ static std::string FreshPath(const char* n) {
 // ============================================================================
 // [1] Arena
 // ============================================================================
+// 验证意图: bump-pointer 分配器的基本契约——小块顺序推进（p2>p1）、
+// 超大块（8000B，超过常规块尺寸）走独立分配、MemoryUsage 统计正确、
+// Reset 后归零且可继续分配。守护 memtable 内存管理的基础不变量。
 static void TestArena() {
     lsm::Arena a;
     char* p1 = a.Allocate(100);
@@ -87,6 +118,9 @@ static void TestArena() {
 // ============================================================================
 // [2] MANIFEST round-trip：用 DB 端到端验证
 // ============================================================================
+// 验证意图: VersionEdit 写入 MANIFEST → 关闭 → 重开回放的完整往返。
+// 守护不变量: 重启后 VersionSet 恢复出相同的文件布局（L0 有 SST），
+// 且全部键值可读、seq 计数一致。小阈值（100 条/1KiB SST）保证快速触发。
 static void TestManifestRoundTrip() {
     lsm::Options opt;
     opt.db_path = FreshPath("manifest");
@@ -98,6 +132,7 @@ static void TestManifestRoundTrip() {
     uint64_t seq_after_flush = 0;
     {
         lsm::DB db(opt);
+        // 循环: 写 20 条并 flush 成 SST，制造需要持久化的版本变更。
         for (int i = 0; i < 20; ++i)
             CHECK(db.Put("k" + std::to_string(i), "v" + std::to_string(i)).ok());
         CHECK(db.Flush().ok());
@@ -105,6 +140,7 @@ static void TestManifestRoundTrip() {
         CHECK(seq_after_flush == 20);
     }
     {
+        // 重开: 走 MANIFEST 回放路径恢复 VersionSet。
         lsm::DB db(opt);
         auto st = db.GetStats();
         // L0 至少一个文件，数据完整
@@ -112,6 +148,7 @@ static void TestManifestRoundTrip() {
         CHECK(st.level_files[0] >= 1);
 
         std::string v;
+        // 循环: 逐键校验值，确认回放后的文件元数据指向正确数据。
         for (int i = 0; i < 20; ++i) {
             CHECK(db.Get("k" + std::to_string(i), &v).ok());
             CHECK(v == "v" + std::to_string(i));
@@ -123,6 +160,10 @@ static void TestManifestRoundTrip() {
 // ============================================================================
 // [3] Clean-cut expansion：只测 PickCompaction 逻辑，reader 传 nullptr
 // ============================================================================
+// 验证意图: L0 文件键区间互相重叠时，PickCompaction 必须把全部重叠文件
+// 一起选入（clean-cut 扩展），否则归并输出会与未参与文件区间交叠，
+// 破坏 Ln 层内不重叠不变量。构造 [a1,a3]/[a3,a5]/[a5,a7] 三个首尾相接
+// 的 L0 文件（端点相等也算重叠），断言 1/2/3 号全部入选。
 static void TestCleanCutExpansion() {
     lsm::Options opt;
     opt.level0_trigger = 2;
@@ -157,6 +198,8 @@ static void TestCleanCutExpansion() {
 // ============================================================================
 // [4] SuperVersion 延迟释放
 // ============================================================================
+// 验证意图: 两个 VersionManager 各自安装的 SuperVersion 互不可见
+//（读视图隔离）；GetReadView/Unref 引用配对正确。
 static void TestVersionManagerIsolation() {
     lsm::VersionManager first;
     lsm::VersionManager second;
@@ -181,6 +224,10 @@ static void TestVersionManagerIsolation() {
     second_view->Unref();
 }
 
+// 验证意图: 读线程持有旧 SuperVersion 期间，主线程连续 Install 新版本
+// 并 PurgeObsolete——旧视图必须延迟到最后一个 Unref 后才释放，
+// 读线程全程无崩溃、无读空。守护无锁读路径（5.5 acquire 语义）的
+// 生命周期不变量: 正在被引用的视图绝不提前销毁。
 static void TestSuperVersionDeferredRelease() {
     lsm::VersionManager vm;
 
@@ -191,6 +238,7 @@ static void TestSuperVersionDeferredRelease() {
 
     std::atomic<bool> stop{ false };
     std::atomic<int> reads{ 0 };
+    // 读线程: 循环取视图→读→Unref，与安装/清理并发竞争。
     std::thread reader([&] {
         while (!stop.load()) {
             auto* sv = vm.GetReadView();
@@ -200,6 +248,7 @@ static void TestSuperVersionDeferredRelease() {
         }
         });
 
+    // 循环: 安装 100 个新版本并立即清理旧版本，制造释放竞争窗口。
     for (int i = 0; i < 100; ++i) {
         auto* sv = new lsm::SuperVersion();
         sv->mutable_mem = std::make_shared<lsm::MemTable>();
@@ -217,12 +266,18 @@ static void TestSuperVersionDeferredRelease() {
 // ============================================================================
 // [5] WAL GroupCommit
 // ============================================================================
+// 验证意图: leader/follower 组提交协议的正确性与聚合收益——
+// 8 线程×2000 条并发 Append 后 Recover 必须一条不丢（16000 条），
+// 且 batches < records（确实发生了批聚合，而非逐条刷盘）。
+// 守护不变量: 每个写者的记录恰好落盘一次；票号发布后跟随者才返回。
 static void TestWalGroupCommit() {
     std::string path = FreshPath("wal.log");
     {
+        // 参数: sync=false（基准口径）、起始 seq=1、开启写路径统计。
         lsm::WAL wal(path, false, 1, true);
-        constexpr int T = 8, N = 2000;
+        constexpr int T = 8, N = 2000;   // 8 线程×2000 条：足以形成批聚合
         std::vector<std::thread> ts;
+        // 循环: 每线程写独占键空间 k<t>_<i>，便于精确断言总数。
         for (int t = 0; t < T; ++t)
             ts.emplace_back([&, t] {
             for (int i = 0; i < N; ++i)
@@ -235,11 +290,15 @@ static void TestWalGroupCommit() {
         const auto write_stats = wal.GetWriteStats();
         CHECK(write_stats.records == static_cast<uint64_t>(T * N));
         CHECK(write_stats.batches > 0);
+        // 关键断言: 批数 < 记录数 → 组提交确实把多条记录聚进同一批。
         CHECK(write_stats.batches < write_stats.records);
     }
     SafeRemoveAll(path);
 }
 
+// 验证意图: collect_write_path_stats=true 时各分段计数器确实被填充
+//（WAL 记录数=写入次数 3：两 Put 一 Delete；append/IO/memtable 计时>0）。
+// 守护诊断口径本身的可信度——基准报告依赖这些计数器。
 static void TestWritePathDiagnostics() {
     const std::string path = FreshPath("write_path_diagnostics");
     lsm::Options opt;
@@ -262,15 +321,19 @@ static void TestWritePathDiagnostics() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: 写者并发 Append 期间主线程连续 Reset（对应 memtable 轮转
+// 换 WAL 的场景）——所有 Append 必须成功（无失败/挂死），Reset 后
+// 新写入从空日志重新计数。守护轮转与组提交并发交错的正确性。
 static void TestWalResetDuringWrites() {
     std::string path = FreshPath("wal_reset.log");
     {
         lsm::WAL wal(path, false);
-        constexpr int T = 4, N = 1000;
+        constexpr int T = 4, N = 1000;   // 4 写者×1000 条，与 20 次 Reset 交错
         std::atomic<int> append_failures{ 0 };
         std::atomic<int> ready{ 0 };
         std::atomic<bool> start{ false };
         std::vector<std::thread> writers;
+        // 循环: 创建写线程；ready/start 双闸门保证全部就绪后同时开写。
         for (int t = 0; t < T; ++t) {
             writers.emplace_back([&, t] {
                 ready.fetch_add(1, std::memory_order_release);
@@ -284,14 +347,17 @@ static void TestWalResetDuringWrites() {
             });
         }
 
+        // 等全部写者就绪再放行，最大化 Reset 与 Append 的交错窗口。
         while (ready.load(std::memory_order_acquire) != T)
             std::this_thread::yield();
         start.store(true, std::memory_order_release);
+        // 循环: 写入进行中连续 20 次 Reset，模拟高频轮转。
         for (int i = 0; i < 20; ++i)
             CHECK(wal.Reset().ok());
         for (auto& writer : writers) writer.join();
 
         CHECK(append_failures.load(std::memory_order_relaxed) == 0);
+        // 最终 Reset 后只写 1 条 → Recover 应恰好 1 条（旧内容已清空）。
         CHECK(wal.Reset().ok());
         CHECK(wal.Append("after", "reset", lsm::ValueType::kValue).ok());
         auto recs = wal.Recover();
@@ -307,6 +373,9 @@ static void TestWalResetDuringWrites() {
 // ============================================================================
 // [6] CRUD + 重启恢复
 // ============================================================================
+// 验证意图: Put/Delete/Get 基本语义 + tombstone 跨重启生效。
+// 守护不变量: 删除的键（k100）在 flush 与重启后仍 NotFound，
+// 其余 499 键值完整。500 条/200 阈值触发多次轮转，覆盖多 SST 布局。
 static void TestCrudAndRestart() {
     lsm::Options opt;
     opt.db_path = FreshPath("crud");
@@ -315,6 +384,7 @@ static void TestCrudAndRestart() {
     opt.block_cache_capacity = 16 * 1024 * 1024;
     {
         lsm::DB db(opt);
+        // 循环: 写 500 键（跨多个 memtable 代际）。
         for (int i = 0; i < 500; ++i)
             CHECK(db.Put("k" + std::to_string(i), "v" + std::to_string(i)).ok());
         CHECK(db.Delete("k100").ok());
@@ -323,6 +393,7 @@ static void TestCrudAndRestart() {
         CHECK(db.Flush().ok());
     }
     {
+        // 重开校验: tombstone 必须压制旧值，其余键值不变。
         lsm::DB db(opt);
         std::string v;
         for (int i = 0; i < 500; ++i) {
@@ -339,6 +410,9 @@ static void TestCrudAndRestart() {
 // ============================================================================
 // [7] Compaction 保留未参与文件
 // ============================================================================
+// 验证意图: compaction 只替换参与归并的文件，未参与文件必须原样保留。
+// 守护不变量: 手动 Compact 后 300 键全部可读——若 VersionEdit 误删
+// 未参与文件会立即丢键。小阈值（50 条/4KiB/L1 32KiB）制造多层布局。
 static void TestCompactionPreservesUninvolved() {
     lsm::Options opt;
     opt.db_path = FreshPath("compact");
@@ -370,6 +444,10 @@ static void TestCompactionPreservesUninvolved() {
 // ============================================================================
 // [8] 并发压力
 // ============================================================================
+// 验证意图: 4 写者+4 读者同池并发、同键覆盖写（键域仅 300）——
+// 高频轮转/flush/compaction 与读写交错下引擎不崩溃、计数不丢。
+// 本用例只断言操作计数（值被并发覆盖，无法断言具体内容；
+// 精确值校验由 backpressure/model 用例负责）。
 static void TestConcurrentStress() {
     lsm::Options opt;
     opt.db_path = FreshPath("stress");
@@ -379,14 +457,16 @@ static void TestConcurrentStress() {
 
     {
         lsm::DB db(opt);
-        constexpr int W = 4, R = 4, OPS = 4000;
+        constexpr int W = 4, R = 4, OPS = 4000;   // 4 写+4 读，各 4000 次
         std::vector<std::thread> ts;
+        // 循环: 写线程随机覆盖 300 键域（制造同键多版本竞争）。
         for (int t = 0; t < W; ++t)
             ts.emplace_back([&, t] {
             std::mt19937 rng(t);
             for (int i = 0; i < OPS; ++i)
                 db.Put("k" + std::to_string(rng() % 300), "v" + std::to_string(i));
                 });
+        // 循环: 读线程随机读同一键域（可能 NotFound，不作值断言）。
         for (int t = 0; t < R; ++t)
             ts.emplace_back([&] {
             std::mt19937 rng(100 + t);
@@ -410,9 +490,14 @@ static void TestConcurrentStress() {
 // ============================================================================
 // [9] Leveled Compaction 多层
 // ============================================================================
+// 验证意图: 极端背压条件下（immutable 1 个即 slowdown、2 个即 stop）
+// 8 线程并发写必须全部完成且 write_stops>0（确实触发过停写），
+// 停写后能恢复推进——守护"背压不死锁、不丢写"的不变量。
+// 重启后 8000 键逐条精确校验（键空间按线程隔离）。
 static void TestConcurrentWriterBackpressureMakesProgress() {
     lsm::Options opt;
     opt.db_path = FreshPath("writer_backpressure_progress");
+    // 极小阈值组：128 条/64KiB 轮转 + 1ms 后台周期，强制频繁触发背压。
     opt.memtable_entries = 128;
     opt.memtable_bytes = 64 * 1024;
     opt.immutable_slowdown_threshold = 1;
@@ -431,6 +516,7 @@ static void TestConcurrentWriterBackpressureMakesProgress() {
         lsm::DB db(opt);
         std::vector<std::thread> writers;
         writers.reserve(thread_count);
+        // 循环: 创建写线程，start 闸门齐跑；键 writer_<t>_<i> 线程隔离。
         for (int thread = 0; thread < thread_count; ++thread) {
             writers.emplace_back([&, thread] {
                 while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
@@ -447,10 +533,12 @@ static void TestConcurrentWriterBackpressureMakesProgress() {
         const auto stats = db.GetStats();
         CHECK(errors.load(std::memory_order_relaxed) == 0);
         CHECK(stats.puts == static_cast<uint64_t>(thread_count * operations_per_thread));
+        // 关键断言: 确实发生过停写（否则本用例没测到背压路径）。
         CHECK(stats.write_stops > 0);
         CHECK(db.Flush().ok());
 
         std::string value;
+        // 双层循环: 8000 键逐条精确校验（停写期间不得丢任何一条）。
         for (int thread = 0; thread < thread_count; ++thread) {
             for (int i = 0; i < operations_per_thread; ++i) {
                 const std::string key = "writer_" + std::to_string(thread) + "_" + std::to_string(i);
@@ -462,6 +550,7 @@ static void TestConcurrentWriterBackpressureMakesProgress() {
         }
     }
     {
+        // 重启后再验一遍：背压期间的写入必须全部持久化。
         lsm::DB db(opt);
         std::string value;
         for (int thread = 0; thread < thread_count; ++thread) {
@@ -477,6 +566,8 @@ static void TestConcurrentWriterBackpressureMakesProgress() {
     SafeRemoveAll(opt.db_path);
 }
 
+// 验证意图: 小 L1 容量（16KiB）下 600 键×64B 必然溢出到 L2——
+// 手动 Compact 后断言 L2 非空且全部键可读，守护多层逐级下沉路径。
 static void TestLeveledCompactionMultiLevel() {
     lsm::Options opt;
     opt.db_path = FreshPath("leveled");
@@ -512,6 +603,8 @@ static void TestLeveledCompactionMultiLevel() {
 // ============================================================================
 // [10] Leveled Compaction 层内不重叠
 // ============================================================================
+// 验证意图: 更小的 L1（8KiB）制造更多归并轮次后，全部 400 键仍可读——
+// 若归并破坏 Ln 层内不重叠（输出与未参与文件交叠），读会丢键/串值。
 static void TestLeveledNoOverlap() {
     lsm::Options opt;
     opt.db_path = FreshPath("leveled_nov");
@@ -540,8 +633,11 @@ static void TestLeveledNoOverlap() {
     SafeRemoveAll(opt.db_path);
 }
 
+// 功能: 把 DB 当前状态与 std::map 参照模型逐键比对（80 键全域）。
+// 守护不变量: 模型中不存在 → NotFound；存在 → 值必须逐字节相等。
 static void CheckModel(lsm::DB& db, const std::map<std::string, std::string>& model) {
     std::string value;
+    // 循环: 覆盖整个键域（含从未写过的键），检验删除与覆盖语义。
     for (int i = 0; i < 80; ++i) {
         std::string key = "model_" + std::to_string(i);
         auto it = model.find(key);
@@ -557,6 +653,10 @@ static void CheckModel(lsm::DB& db, const std::map<std::string, std::string>& mo
     }
 }
 
+// 验证意图: 模型对照（differential testing）——随机 Put/Delete 序列
+// 同步作用于 DB 与 std::map，周期性 Flush 后全量比对，重启后再比对。
+// 极小阈值（23 条轮转/128B 块/512B SST）让 500 次操作产生大量
+// 轮转/多块 SST/归并，覆盖删除+覆盖+多版本交织的语义正确性。
 static void TestModelBasedOperationsAndRestart() {
     lsm::Options opt;
     opt.db_path = FreshPath("model");
@@ -568,9 +668,11 @@ static void TestModelBasedOperationsAndRestart() {
     std::map<std::string, std::string> model;
     {
         lsm::DB db(opt);
-        std::mt19937 rng(0x51A7);
+        std::mt19937 rng(0x51A7);   // 固定种子：失败可复现
+        // 循环: 500 次随机操作，键域 80。
         for (int i = 0; i < 500; ++i) {
             std::string key = "model_" + std::to_string(rng() % 80);
+            // 分支: 约 1/5 概率删除，否则覆盖写；模型同步更新。
             if (rng() % 5 == 0) {
                 CHECK(db.Delete(key).ok());
                 model.erase(key);
@@ -579,6 +681,7 @@ static void TestModelBasedOperationsAndRestart() {
                 CHECK(db.Put(key, value).ok());
                 model[key] = std::move(value);
             }
+            // 每 41 次操作（质数间隔，避免与轮转周期共振）Flush 并全量比对。
             if (i % 41 == 0) {
                 CHECK(db.Flush().ok());
                 CheckModel(db, model);
@@ -588,12 +691,16 @@ static void TestModelBasedOperationsAndRestart() {
         CheckModel(db, model);
     }
     {
+        // 重启后模型仍须一致：持久化不改变语义。
         lsm::DB db(opt);
         CheckModel(db, model);
     }
     SafeRemoveAll(opt.db_path);
 }
 
+// 验证意图: 同一 user_key 的多个版本被切进不同数据块（96B 超小块）时，
+// 点查必须返回 seq 最大的最新版本（internal_key 排序: user_key 升序、
+// seq 降序）。守护跨块版本选择与块内二分的边界正确性。
 static void TestRepeatedKeyAcrossDataBlocks() {
     lsm::Options opt;
     opt.db_path = FreshPath("hot_key_blocks");
@@ -604,6 +711,7 @@ static void TestRepeatedKeyAcrossDataBlocks() {
     {
         lsm::DB db(opt);
         CHECK(db.Put("hot", "old-value").ok());
+        // 循环: 热点键 80 个版本 + 交错旁键，强制版本跨多个数据块。
         for (int i = 0; i < 80; ++i) {
             CHECK(db.Put("hot", "revision-" + std::to_string(i) + std::string(20, 'x')).ok());
             CHECK(db.Put("side-" + std::to_string(i), "side-value").ok());
@@ -616,11 +724,15 @@ static void TestRepeatedKeyAcrossDataBlocks() {
     SafeRemoveAll(opt.db_path);
 }
 
+// 验证意图: 连续 3 轮"开库→写→flush→关库"后文件号分配不回退、
+// 不冲突（MANIFEST 持久化 next_file_number），第 4 次打开全部数据可读。
+// 守护文件号单调性——号段回退会导致新 SST 覆盖旧文件。
 static void TestFileNumbersSurviveMultipleRestarts() {
     lsm::Options opt;
     opt.db_path = FreshPath("file_numbers");
     opt.memtable_entries = 1000;
     opt.block_cache_capacity = 1024 * 1024;
+    // 循环: 每轮独立 DB 生命周期，制造多次重启边界。
     for (int round = 0; round < 3; ++round) {
         lsm::DB db(opt);
         CHECK(db.Put("persist_" + std::to_string(round), "v" + std::to_string(round)).ok());
@@ -638,6 +750,9 @@ static void TestFileNumbersSurviveMultipleRestarts() {
     SafeRemoveAll(opt.db_path);
 }
 
+// 验证意图: SST Sync 失败导致 Flush 失败后——已确认写入不丢（仍在
+// memtable/WAL）、后续写入继续可用、重启后两条键都在。
+// 守护不变量: flush 失败不得吞数据（immutable 回退/重试路径正确）。
 static void TestFlushFailurePreservesWrites() {
     std::string path = FreshPath("flush_failure");
     auto plan = std::make_shared<test::FaultPlan>();
@@ -650,6 +765,7 @@ static void TestFlushFailurePreservesWrites() {
     {
         lsm::DB db(opt);
         CHECK(db.Put("before_failure", "kept").ok());
+        // 注入: 下一次 .sst 的 Sync 失败 → Flush 必须报错。
         plan->Arm(test::FaultPoint::kSync, ".sst");
         CHECK(!db.Flush().ok());
         std::string value;
@@ -667,6 +783,8 @@ static void TestFlushFailurePreservesWrites() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: MANIFEST 引用的 SST 被外部删除后，打开必须失败——
+// 绝不能静默跳过缺失文件当作"部分数据可用"（静默丢数据比拒绝服务更糟）。
 static void TestMissingManifestSstIsNotSilentlySalvaged() {
     std::string path = FreshPath("missing_sst");
     lsm::Options opt;
@@ -691,6 +809,9 @@ static void TestMissingManifestSstIsNotSilentlySalvaged() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: SST 首字节被翻转（破坏块内容/校验和）后，Get 必须返回
+// Corruption 类错误而非 NotFound——守护"损坏≠不存在"的状态语义，
+// 否则上层会把坏数据当成键从未写入。
 static void TestCorruptSstReadIsNotNotFound() {
     std::string path = FreshPath("corrupt_sst");
     lsm::Options opt;
@@ -707,6 +828,7 @@ static void TestCorruptSstReadIsNotNotFound() {
         if (entry.path().extension() == ".sst") { sst = entry.path(); break; }
     }
     CHECK(!sst.empty());
+    // 破坏手法: 首字节 XOR 0x7f（多位翻转，必然破坏 CRC32C 校验）。
     if (!sst.empty()) {
         std::fstream file(sst, std::ios::binary | std::ios::in | std::ios::out);
         char byte = 0;
@@ -725,6 +847,8 @@ static void TestCorruptSstReadIsNotNotFound() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: MANIFEST Sync 失败必须让 Flush 报错（版本变更未持久化
+// 就不能确认 flush 成功），错误可观察、不被吞掉。
 static void TestInjectedManifestFailureIsObservable() {
     std::string path = FreshPath("manifest_failure");
     auto plan = std::make_shared<test::FaultPlan>();
@@ -743,6 +867,8 @@ static void TestInjectedManifestFailureIsObservable() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: 恢复阶段读 CURRENT 失败必须让打开失败——
+// 读不到 CURRENT 就不知道用哪个 MANIFEST，绝不能当作新库继续。
 static void TestInjectedRecoveryReadFailureIsNotIgnored() {
     std::string path = FreshPath("read_failure");
     lsm::Options opt;
@@ -765,6 +891,8 @@ static void TestInjectedRecoveryReadFailureIsNotIgnored() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: WAL Append 失败必须传播到 Put 返回值——WAL 没写成功
+// 就绝不能向用户确认写入（否则崩溃后丢已确认数据）。
 static void TestInjectedWalAppendFailurePropagates() {
     std::string path = FreshPath("wal_write_failure");
     auto plan = std::make_shared<test::FaultPlan>();
@@ -781,6 +909,8 @@ static void TestInjectedWalAppendFailurePropagates() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: CURRENT.tmp → CURRENT 的原子重命名失败时，新库创建必须
+// 中止——CURRENT 是 MANIFEST 指针的原子切换点，半成品状态不可接受。
 static void TestCurrentRenameFailureStopsOpen() {
     std::string path = FreshPath("rename_failure");
     auto plan = std::make_shared<test::FaultPlan>();
@@ -797,6 +927,8 @@ static void TestCurrentRenameFailureStopsOpen() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: SyncDir 失败（新文件目录项未持久化）必须让打开失败——
+// 崩溃后目录项可能消失，文件"存在"只是假象，不能带病运行。
 static void TestDirectorySyncFailureStopsOpen() {
     std::string path = FreshPath("dirsync_failure");
     auto plan = std::make_shared<test::FaultPlan>();
@@ -813,6 +945,8 @@ static void TestDirectorySyncFailureStopsOpen() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: 读 SST 时底层 I/O 失败，Get 必须返回错误而非 NotFound——
+// 与损坏用例同一不变量: "读不到"≠"不存在"，防止 I/O 故障被误判为删键。
 static void TestSstReadFailureIsNotReportedAsNotFound() {
     std::string path = FreshPath("sst_read_failure");
     lsm::Options opt;
@@ -838,6 +972,8 @@ static void TestSstReadFailureIsNotReportedAsNotFound() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: MANIFEST 首条记录长度字段被改成非法值（模拟截断/损坏）后，
+// 打开必须失败——绝不能把解码失败当成"空版本"接受（等于静默丢全部数据）。
 static void TestTruncatedManifestIsNotAcceptedAsEmptyVersion() {
     std::string path = FreshPath("truncated_manifest");
     lsm::Options opt;
@@ -859,6 +995,8 @@ static void TestTruncatedManifestIsNotAcceptedAsEmptyVersion() {
     CHECK(!manifest.empty());
     if (!manifest.empty()) {
         std::fstream file(manifest, std::ios::binary | std::ios::in | std::ios::out);
+        // 破坏手法: 首 4 字节（记录长度前缀）改成 0x7fffffff（约 2GiB，
+        // 远超文件实际大小），解码器必须识别为非法而非读到 EOF 当空。
         const uint32_t invalid_length = 0x7fffffffu;
         file.write(reinterpret_cast<const char*>(&invalid_length), sizeof(invalid_length));
     }
@@ -869,6 +1007,10 @@ static void TestTruncatedManifestIsNotAcceptedAsEmptyVersion() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: L0 有 tombstone、更深层（L3）仍有同键旧值时，
+// PickCompaction 绝不能把该轮标记为 is_bottommost——
+// 底层归并会丢弃 tombstone，导致深层旧值"复活"。
+// 守护不变量: 只有确认更深层无该键数据时才允许丢删除标记。
 static void TestCompactionDoesNotDropTombstoneAboveDeeperData() {
     lsm::Options opt;
     opt.level0_trigger = 1;
@@ -884,9 +1026,15 @@ static void TestCompactionDoesNotDropTombstoneAboveDeeperData() {
     if (!inputs.empty()) CHECK(!inputs[0].is_bottommost);
 }
 
+// 验证意图: LRU 命中必须刷新 recency——同分片容量只容 2 个 16B 条目，
+// 插入第 3 个前 Lookup 第 1 个，若命中未刷新则第 1 个会被误逐出。
+// 守护分片 LRU 的淘汰顺序正确性（热点块不被冷块挤掉）。
 static void TestBlockCacheHitRefreshesRecency() {
     constexpr int shard_bits = 4;
+    // 每分片容量 160B（约 2 个 16B 条目 + 句柄开销），逼出淘汰竞争。
     lsm::ShardedLRUCache cache(160 * (1 << shard_bits), shard_bits);
+    // 复刻缓存内部的分片哈希（splitmix64 变体，常量与 block_cache.cpp
+    // 一致），用于构造落在同一分片的 3 个键。
     auto shard_index = [](uint64_t file_number, uint64_t block_offset) {
         uint64_t h = file_number * 0x9E3779B97F4A7C15ULL + block_offset;
         h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ULL;
@@ -895,12 +1043,15 @@ static void TestBlockCacheHitRefreshesRecency() {
         return static_cast<size_t>(h >> (64 - shard_bits));
     };
     std::vector<lsm::ShardedLRUCache::CacheKey> same_shard;
+    // 循环: 递增 offset 直到凑齐 3 个同分片键（终止条件: size==3）。
     for (uint64_t offset = 1; same_shard.size() < 3; ++offset) {
         lsm::ShardedLRUCache::CacheKey key{1, offset};
         if (same_shard.empty() || shard_index(key.file_number, key.block_offset) ==
             shard_index(same_shard.front().file_number, same_shard.front().block_offset))
             same_shard.push_back(key);
     }
+    // 序列: 插 A → 查 A → 插 B（满）→ 查 A（刷新 recency）→ 插 C
+    //（应逐出 B 而非 A）→ 查 A 必须仍命中。
     cache.Insert(same_shard[0], std::string(16, 'a'));
     CHECK(cache.Lookup(same_shard[0]) != nullptr);
     cache.Insert(same_shard[1], std::string(16, 'b'));
@@ -909,6 +1060,8 @@ static void TestBlockCacheHitRefreshesRecency() {
     CHECK(cache.Lookup(same_shard[0]) != nullptr);
 }
 
+// 验证意图: 数据块 trailer 中的 CRC 被翻转后，SST 迭代器必须
+// 立即失效并报 Corruption——顺序扫描路径与点查一样不能吞坏块。
 static void TestSstIteratorRejectsBadBlockChecksum() {
     std::string path = FreshPath("iterator_crc");
     lsm::Options opt;
@@ -925,6 +1078,12 @@ static void TestSstIteratorRejectsBadBlockChecksum() {
         if (entry.path().extension() == ".sst") { sst = entry.path(); break; }
     }
     CHECK(!sst.empty());
+    // 破坏手法（按磁盘格式定位，只读不改格式定义）:
+    // footer 固定 44B 在文件尾 → 前 8B 是 index 块 offset；
+    // index 每项布局: u32 klen | u64 block_offset | u64 block_size | ikey，
+    // 故 index_off+4 跳过 klen 即首项的 block_offset/block_size；
+    // 数据块尾 trailer=5B（1B 类型+4B CRC），offset+size+1 即 CRC 首字节，
+    // 翻转最低位制造校验失败。
     if (!sst.empty()) {
         std::fstream file(sst, std::ios::binary | std::ios::in | std::ios::out);
         file.seekg(-44, std::ios::end);
@@ -953,6 +1112,10 @@ static void TestSstIteratorRejectsBadBlockChecksum() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: compaction 的两类 I/O 错误都必须传播且不破坏现场——
+// (a) 输入 SST 损坏 → Run 返回 Corruption、无输出文件、输入文件保留；
+// (b) 输出 Sync 失败 → Run 报错、半成品输出被清理、输入保留。
+// 守护不变量: 归并失败绝不删除输入（否则丢数据），也不留下半成品输出。
 static void TestCompactionPropagatesInputAndOutputErrors() {
     std::string db_path = FreshPath("compaction_error_source");
     std::string output_path = FreshPath("compaction_error_output");
@@ -976,6 +1139,7 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
     }
     CHECK(!sst_path.empty());
 
+    // 场景 (a): 翻转输入 SST 首字节制造块损坏。
     if (!sst_path.empty()) {
         std::fstream file(sst_path, std::ios::binary | std::ios::in | std::ios::out);
         char byte = 0;
@@ -997,13 +1161,14 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
             input.is_bottommost = true;
             lsm::SyncCompactionIO compaction;
             std::vector<lsm::VersionEdit::FileMeta> outputs;
-            uint64_t next_number = 9000;
+            uint64_t next_number = 9000;   // 独立号段，避免与 DB 内文件号冲突
             auto status = compaction.Run(input, { reader }, output_path,
                 [&next_number](uint64_t* number) {
                     *number = next_number++;
                     return lsm::Status::OK();
                 },
                 opt, &outputs);
+            // 断言: 报 Corruption、零输出、输入仍在、无半成品 9000.sst。
             CHECK(!status.ok());
             CHECK(status.IsCorruption());
             CHECK(outputs.empty());
@@ -1016,6 +1181,7 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
     SafeRemoveAll(output_path);
     SafeRemoveAll(db_path);
 
+    // 场景 (b): 干净输入 + 输出目录 Sync 注入失败。
     db_path = FreshPath("compaction_output_failure_source");
     output_path = FreshPath("compaction_output_failure_dest");
     opt.db_path = db_path;
@@ -1039,6 +1205,7 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
     auto reader = lsm::TableReader::Open(sst_path.string(), cache);
     CHECK(reader != nullptr);
     if (reader) {
+        // 注入: 输出目录下文件的 Sync 失败（路径子串匹配输出目录）。
         plan->Arm(test::FaultPoint::kSync, output_path);
         lsm::CompactionPolicy::Input input;
         input.from_level = 0;
@@ -1065,10 +1232,13 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
     SafeRemoveAll(db_path);
 }
 
+// 验证意图: WAL 尾部有半截记录（模拟崩溃时写了一半）时，Recover 只
+// 回放完整记录、丢弃残尾，且后续 Append 的 seq 从已恢复最大 seq 续接。
+// 守护不变量: 残尾不产生幽灵记录；seq 单调不回退。
 static void TestWalTruncatedTailKeepsOnlyCompleteRecords() {
     std::string path = FreshPath("wal_tail");
     {
-        lsm::WAL wal(path, false, 40);
+        lsm::WAL wal(path, false, 40);   // 起始 seq=40（非 1，验证外部起点）
         uint64_t first_sequence = 0, second_sequence = 0;
         CHECK(wal.Append("a", "one", lsm::ValueType::kValue,
             &first_sequence).ok());
@@ -1078,11 +1248,14 @@ static void TestWalTruncatedTailKeepsOnlyCompleteRecords() {
         CHECK(second_sequence == 41);
     }
     {
+        // 追加 3 字节残尾: 长度前缀声称 12 字节但实际没有后续内容——
+        // 典型的"崩溃时写了一半"形态。
         std::ofstream file(path, std::ios::binary | std::ios::app);
         const char tail[] = { 12, 0, 0 };
         file.write(tail, sizeof(tail));
     }
     {
+        // 恢复: 恰好 2 条完整记录（残尾被丢弃），seq 保持 40/41。
         lsm::WAL wal(path, false);
         std::vector<lsm::WAL::Record> records;
         CHECK(wal.Recover(0, &records).ok());
@@ -1091,12 +1264,14 @@ static void TestWalTruncatedTailKeepsOnlyCompleteRecords() {
             CHECK(records[0].sequence == 40);
             CHECK(records[1].sequence == 41);
         }
+        // 续写: 新记录 seq 必须是 42（截断残尾后从正确位置续接）。
         uint64_t next_sequence = 0;
         CHECK(wal.Append("c", "three", lsm::ValueType::kValue,
             &next_sequence).ok());
         CHECK(next_sequence == 42);
     }
     {
+        // 再次恢复: 3 条记录，第 3 条 seq=42——续写内容完整落盘。
         lsm::WAL wal(path, false);
         std::vector<lsm::WAL::Record> records;
         CHECK(wal.Recover(0, &records).ok());
@@ -1106,6 +1281,8 @@ static void TestWalTruncatedTailKeepsOnlyCompleteRecords() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: WAL 记录 CRC 被翻转（非尾部截断，是完整记录内容损坏）时，
+// Recover 必须报 Corruption 且零回放——坏记录绝不能被当作有效数据。
 static void TestWalChecksumCorruptionIsReported() {
     std::string path = FreshPath("wal_corrupt_crc");
     {
@@ -1131,6 +1308,8 @@ static void TestWalChecksumCorruptionIsReported() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: MANIFEST 末字节 CRC 损坏 → 打开必须失败。
+// 版本日志损坏意味着文件布局不可信，带病打开可能读错/丢数据。
 static void TestManifestChecksumCorruptionIsReported() {
     std::string path = FreshPath("manifest_crc");
     lsm::Options opt;
@@ -1166,10 +1345,15 @@ static void TestManifestChecksumCorruptionIsReported() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: flush 首次失败（注入 AppendAt 错误）后 immutable 滞留 →
+// 触发 stop 背压；后台重试成功后队列排空，后续写入恢复，三条键
+// 全部可读且重启后仍在。守护"失败重试 + 背压解除"闭环，
+// 且 immutable 峰值不超过 stop 阈值（背压真的拦住了写者）。
 static void TestImmutableQueueBackpressureAndRetry() {
     const std::string path = FreshPath("immutable_backpressure");
     lsm::Options opt;
     opt.db_path = path;
+    // 每条即轮转（entries=1）+ 慢后台（500ms）：保证队列堆到 stop 阈值。
     opt.memtable_entries = 1;
     opt.memtable_bytes = 1024 * 1024;
     opt.immutable_slowdown_threshold = 1;
@@ -1184,20 +1368,26 @@ static void TestImmutableQueueBackpressureAndRetry() {
     lsm::Stats pressure_stats;
     {
         lsm::DB db(opt);
+        // 注入: 首个 SST 的 AppendAt 失败 → 首次 flush 失败，immutable 滞留。
         plan->Arm(test::FaultPoint::kAppendAt, ".sst");
         CHECK(db.Put("first", "v1").ok());
 
+        // 等待循环: 最多 3 秒，直到故障被后台重试消耗（IsArmed 变 false）。
+        // 超时上限防挂死：重试若永不发生，用例要失败而不是卡住。
         const auto deadline = std::chrono::steady_clock::now() +
             std::chrono::seconds(3);
         while (plan->IsArmed() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         CHECK(!plan->IsArmed());
+        // 再等 50ms 让重试后的 flush 完整收尾（队列排空）。
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
+        // 背压解除后写入必须恢复；两条新写各触发一次轮转。
         CHECK(db.Put("second", "v2").ok());
         CHECK(db.Put("third", "v3").ok());
         pressure_stats = db.GetStats();
         CHECK(pressure_stats.write_stops > 0);
+        // 关键: 峰值不超过 stop 阈值 → 停写确实拦住了队列增长。
         CHECK(pressure_stats.immutable_memtables_peak <= opt.immutable_stop_threshold);
         CHECK(db.Flush().ok());
         std::string value;
@@ -1215,6 +1405,10 @@ static void TestImmutableQueueBackpressureAndRetry() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: sync_wal=true + 频繁轮转（2 条/代）产生多个 WAL 代际后——
+// (1) 重启数据完整；(2) VersionSet 恢复出的 LogNumber 指向正确的活动 WAL；
+// (3) 向该 WAL 以 LastSequence+1 续写，重开 DB 能回放出新键。
+// 守护 WAL 代际与 MANIFEST 中 log_number/last_sequence 的一致性。
 static void TestDurableWalGenerationRestart() {
     const std::string path = FreshPath("durable_wal_generations");
     lsm::Options opt;
@@ -1239,6 +1433,7 @@ static void TestDurableWalGenerationRestart() {
         }
     }
 
+    // 直接用 VersionSet 恢复元数据，取活动 WAL 号与最大 seq。
     uint64_t active_log = 0;
     uint64_t last_sequence = 0;
     {
@@ -1249,6 +1444,7 @@ static void TestDurableWalGenerationRestart() {
         last_sequence = versions.LastSequence();
     }
     std::string active_wal_path;
+    // 循环: 扫描 WAL-<代际>.log 文件，解析代际号找到活动 WAL。
     for (const auto& entry : std::filesystem::directory_iterator(path)) {
         const std::string name = entry.path().filename().string();
         if (name.rfind("WAL-", 0) != 0 || entry.path().extension() != ".log")
@@ -1260,6 +1456,7 @@ static void TestDurableWalGenerationRestart() {
         if (generation == active_log) active_wal_path = entry.path().string();
     }
     CHECK(active_log != 0 && !active_wal_path.empty());
+    // 模拟"崩溃前最后一笔写入": 直接向活动 WAL 续写一条（seq 接续）。
     if (!active_wal_path.empty()) {
         lsm::WAL wal(active_wal_path, true, last_sequence + 1);
         CHECK(wal.OpenStatus().ok());
@@ -1269,6 +1466,7 @@ static void TestDurableWalGenerationRestart() {
         CHECK(appended_sequence == last_sequence + 1);
     }
     {
+        // 重开 DB: WAL 回放必须把这条"崩溃前写入"恢复出来。
         lsm::DB db(opt);
         std::string value;
         CHECK(db.Get("wal-replay-key", &value).ok());
@@ -1277,6 +1475,10 @@ static void TestDurableWalGenerationRestart() {
     SafeRemoveAll(path);
 }
 
+// 验证意图: 4 线程对同一个键高频 Put/Delete（8 条即轮转，跨多个 WAL
+// 代际）——seq 排序必须保证最终写入胜出；重启后 final-value 仍在；
+// 删除全部 WAL 代际文件后打开必须失败（MANIFEST 引用的 WAL 缺失
+// 不可静默接受）。守护同键多版本跨代际的全序正确性。
 static void TestConcurrentSameKeyAcrossWalGenerations() {
     const std::string path = FreshPath("same_key_wal_generations");
     lsm::Options opt;
@@ -1289,6 +1491,7 @@ static void TestConcurrentSameKeyAcrossWalGenerations() {
         lsm::DB db(opt);
         std::atomic<int> errors{ 0 };
         std::vector<std::thread> writers;
+        // 循环: 4 写者各 80 次操作，约 1/3 删除、2/3 覆盖写同一键。
         for (int thread = 0; thread < 4; ++thread) {
             writers.emplace_back([&, thread] {
                 for (int i = 0; i < 80; ++i) {
@@ -1302,17 +1505,20 @@ static void TestConcurrentSameKeyAcrossWalGenerations() {
         }
         for (auto& writer : writers) writer.join();
         CHECK(errors.load(std::memory_order_relaxed) == 0);
+        // join 后单线程写最终值：seq 最大，必须压制所有并发版本。
         CHECK(db.Put("shared-key", "final-value").ok());
         CHECK(db.Flush().ok());
         std::string value;
         CHECK(db.Get("shared-key", &value).ok() && value == "final-value");
     }
     {
+        // 重启后最终值不变。
         lsm::DB db(opt);
         std::string value;
         CHECK(db.Get("shared-key", &value).ok() && value == "final-value");
     }
 
+    // 收集全部 WAL 代际文件并删除，验证缺失 WAL 时打开必须失败。
     std::vector<std::filesystem::path> wal_generations;
     for (const auto& entry : std::filesystem::directory_iterator(path)) {
         const std::string name = entry.path().filename().string();
@@ -1332,6 +1538,9 @@ static void TestConcurrentSameKeyAcrossWalGenerations() {
     SafeRemoveAll(path);
 }
 
+// 功能: 用例执行器——打印 RUN/OK/FAILED 与耗时，捕获异常计为失败。
+// 原理: 比较执行前后 failures 差值判定本用例结果；异常不中断整个套件，
+//       后续用例继续跑，一次运行暴露全部问题。
 template<class F>
 static void RunTest(const char* name, F&& test) {
     ++tests_run;
@@ -1357,6 +1566,7 @@ static void RunTest(const char* name, F&& test) {
 // ============================================================================
 // main
 // ============================================================================
+// 功能: 套件入口。顺序注册全部用例；返回 0=全过，1=存在失败断言/异常。
 int main() {
     const auto suite_started = std::chrono::steady_clock::now();
     std::printf("=== LSM-Tree regression tests ===\n");

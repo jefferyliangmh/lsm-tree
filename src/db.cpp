@@ -1,3 +1,32 @@
+// ============================================================================
+// 文件: src/db.cpp
+// 模块: LSM-Tree KV 引擎核心（DB 门面）
+// 职责: 串联写路径（WAL→memtable→轮转）、读路径（SuperVersion 无锁视图）、
+//       flush/compaction 后台流水线与崩溃恢复（MANIFEST 回放 + WAL 重放）。
+//
+// 设计要点:
+//   - 写路径总调度: Put/Delete/Write 统一进 WriteInternal（P1-7 合并单条路径，
+//     P1-8 支持 WriteBatch 批量）；顺序固定为 背压等待 → WAL 追加 → memtable
+//     插入 → 轮转判断。WAL 先行（先日志后数据）保证崩溃可恢复。
+//   - 背压: immutable 队列长度达到 slowdown(默认2)/stop(默认4) 阈值分别
+//     短睡/停等；compaction 积压达 max_compaction_backlog 再短睡；
+//     P1-5 lock_free_backpressure 用原子镜像做无锁快路径，避免拿全局锁。
+//   - 轮转（P1-6）: WAL 创建 + SyncDir 移出 write_mu_ 独占区，rotate_mu_
+//     串行化轮转 I/O；memtable/WAL 指针替换段仍持 write_mu_ 独占（正确性关键）。
+//   - flush（P1-4）: BuildImmutableSst 可并行构建，FlushImmutablesParallel
+//     按队列顺序串行提交 VersionEdit（MANIFEST 顺序性）；flush_threads 默认 1。
+//   - 读路径: SuperVersion（mem/imm/version 引用组合）+ seq_ acquire 快照（5.5），
+//     全程不拿写锁，是读吞吐核心；CompareUserKeys 直接比 Slice（5.3）。
+//   - compaction: 策略选文件 → DoCompaction 归并（4.5 一次遍历建索引）→
+//     LogAndApply 安装新版本 → 清理旧 SST；在途/排队计入背压 backlog。
+//   - 恢复: 先回放 MANIFEST 重建 VersionSet，再按代际从旧到新重放 WAL；
+//     sequence <= manifest_sequence 的记录已固化进 SST，跳过即幂等。
+// 性能相关: 写吞吐取决于 WAL 组提交与背压阈值；读吞吐取决于无锁读视图与
+//           block cache；flush/compaction 分池并行，不阻塞前台读写。
+// 注意事项: 写者持 write_mu_ 共享端，仅轮转指针替换取独占；memtable_mu_ 保护
+//           队列与指针；rotate_mu_/flush_mu_/compaction_mu_ 各自串行化对应段；
+//           file_number_mu_ 只保护取号；VersionEdit 必须经 LogAndApply 串行落盘。
+// ============================================================================
 #include "lsm/db.h"
 #include "lsm/env.h"
 
@@ -5,12 +34,23 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace lsm {
 
     namespace {
+        // 功能: 解析 "WAL-<代际号>.log" 文件名，提取十进制代际号。
+        // 参数: name 目录中的文件名；generation 出参，解析成功时写入代际号。
+        // 返回: 前后缀完全匹配且数字段被完整消费时为 true。
+        // 线程安全: 纯函数，可并发。
+        // 注意: 前缀 "WAL-" 与后缀 ".log" 各 4 字节（与命名格式约定一致）；
+        //       from_chars 要求 parsed.ptr == end，拒绝 "WAL-12x.log" 之类
+        //       带多余字符的文件，避免把垃圾文件误当 WAL 重放。
         bool ParseWalGeneration(const std::string& name, uint64_t* generation) {
             constexpr const char* prefix = "WAL-";
             constexpr const char* suffix = ".log";
@@ -26,9 +66,39 @@ namespace lsm {
             return parsed.ec == std::errc{} && parsed.ptr == end;
         }
 
+        // 功能: 计算从 started 到当前的耗时，单位纳秒。
+        // 原理: steady_clock 单调递增、不受系统改时影响，适合延迟测量；
+        //       仅在 collect_write_path_stats 开启时被调用，关闭时零开销。
         uint64_t ElapsedNanos(std::chrono::steady_clock::time_point started) {
             return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - started).count());
+
+        }
+
+        // 同进程内已打开的目录登记表。文件锁只能挡住"另一个进程"，
+        // POSIX fcntl 对同进程的第二个 fd 直接放行，会让两个 DB 实例
+        // 同时重放 WAL、同时追加 MANIFEST。这里补齐这一层。
+        std::mutex g_open_dirs_mu;
+        std::map<std::string, int> g_open_dirs;
+
+        // 功能: 把 db_path 规范化为同进程登记表的键。
+        // 原理: weakly_canonical 允许路径尚不存在；失败时退回 lexically_normal
+        //       保证总能得到键。Windows 下统一分隔符为 '/' 并转小写，
+        //       使 "C:\Foo" 与 "c:/foo" 视为同一目录（NTFS 大小写不敏感）。
+        // 线程安全: 纯函数；登记表互斥由调用方持 g_open_dirs_mu 保证。
+        std::string CanonicalDbPath(const std::string& path) {
+            std::error_code ec;
+            auto canonical = std::filesystem::weakly_canonical(
+                std::filesystem::path(path), ec);
+            std::string key = ec ? std::filesystem::path(path).lexically_normal().string()
+                : canonical.string();
+#ifdef _WIN32
+            for (auto& c : key) {
+                if (c == '\\') c = '/';
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+#endif
+            return key;
         }
     }
 
@@ -36,6 +106,17 @@ namespace lsm {
     // 构造与析构
     // ============================================================================
 
+    // 功能: 打开（或创建）数据库：取目录锁 → 校验选项 → Recover 回放 MANIFEST
+    //       → 重放 WAL 到 memtable → 打开活动 WAL → 发布首个 SuperVersion
+    //       → 启动后台调度线程。
+    // 原理: 恢复顺序是正确性关键——MANIFEST 先重建"哪些 SST 已固化到哪个
+    //       sequence"，WAL 只重放比 manifest_sequence 更新的记录；两者互补
+    //       且不重叠，保证幂等（重复打开同一目录得到相同状态）。
+    // 参数: opt 全量配置（背压阈值、memtable 大小、线程数、P1 开关等）。
+    // 返回: 无（失败抛异常，栈上成员析构自动释放已取得的锁）。
+    // 线程安全: 构造期间单线程；构造完成后各接口方可并发调用。
+    // 注意: 成员初始化顺序即声明顺序（见 db.h）：block_cache_ 必须先于
+    //       versions_ 构造；任何一步失败都不能登记 g_open_dirs。
     DB::DB(Options opt)
         : opt_(std::move(opt)),
         block_cache_(std::make_shared<ShardedLRUCache>(
@@ -46,6 +127,30 @@ namespace lsm {
         if (!st_dir.ok())
             throw std::runtime_error("create db dir: " + st_dir.ToString());
 
+        // ★ 进程间互斥必须在 Recover 之前取得：否则两个进程会同时重放 WAL、
+        // 同时追加 MANIFEST、同时做 compaction，元数据互相覆盖。
+        Status st_lock = FileSystem::Default()->LockFile(opt_.db_path + "/LOCK",
+            &lock_handle_);
+        if (!st_lock.ok())
+            throw std::runtime_error(
+                "lock db dir (already opened by another process?): " + st_lock.ToString());
+
+        // 同进程重复打开：POSIX fcntl 不会拒绝，这里统一拒绝，保证双平台一致。
+        lock_key_ = CanonicalDbPath(opt_.db_path);
+        {
+            std::lock_guard lk(g_open_dirs_mu);
+            if (g_open_dirs.find(lock_key_) != g_open_dirs.end()) {
+                FileSystem::Default()->UnlockFile(lock_handle_);
+                lock_handle_ = nullptr;
+                throw std::runtime_error(
+                    "db dir already opened in this process: " + opt_.db_path);
+            }
+        }
+
+        // 选项合法性校验（错误分支）：stop 阈值必须为正且 >= slowdown，
+        // 后台周期为正，tiered 扇出 >= 2，线程数 >= 1，bloom bits 在
+        // [1,30] 区间（30 为 bits_per_key 上限，防止 filter 块膨胀），
+        // backlog 上限非 0。任何一项不满足立即拒绝打开，避免运行期除零/死等。
         if (opt_.immutable_stop_threshold == 0 ||
             opt_.immutable_slowdown_threshold > opt_.immutable_stop_threshold ||
             opt_.bg_interval_ms <= 0 ||
@@ -54,33 +159,48 @@ namespace lsm {
             opt_.bloom_bits_min < 1 || opt_.bloom_bits_max < opt_.bloom_bits_min ||
             opt_.bloom_bits_max > 30 || opt_.max_compaction_backlog == 0)
             throw std::invalid_argument("invalid immutable queue, background, compaction, or bloom options");
+        // 分片数必须为 2 的幂（0 表示自动选择）：位与判幂，哈希取模用掩码。
+        if (opt_.memtable_shards != 0 &&
+            (opt_.memtable_shards & (opt_.memtable_shards - 1)) != 0)
+            throw std::invalid_argument("memtable_shards must be a power of 2");
 
+        // 过滤器遥测（单库级）：tuned_bits 是当前 bloom bits 的原子镜像，
+        // 由 RetuneFilter 按假阳性窗口调整，建 SST 时读取（见 TableBuildOptions）。
         filter_telemetry_ = std::make_shared<FilterTelemetry>();
         filter_telemetry_->tuned_bits.store(std::max(1, opt_.bloom_bits_per_key),
             std::memory_order_relaxed);
         filter_policy_ = MakeFilterPolicy(opt_.filter_kind);
         versions_.SetFilterTelemetry(filter_telemetry_.get());
         policy_ = MakeCompactionPolicy(opt_.compaction_style);
+        // 开关分派: pipelined_compaction_io=true（默认）时读下一块与写上一块
+        // 流水线重叠；false 走同步 I/O，作 A/B 对照与回退路径。
         if (opt_.pipelined_compaction_io)
             compaction_io_ = std::make_unique<PipelinedCompactionIO>();
         else
             compaction_io_ = std::make_unique<SyncCompactionIO>();
 
+        // 关键: 恢复第一步——回放 MANIFEST（VersionEdit 日志）重建 VersionSet：
+        // 各层 SST 清单、last_sequence、log_number。此时尚无 WAL 重放。
         auto st = versions_.Recover();
         if (!st.ok()) throw std::runtime_error("VersionSet recover: " + st.ToString());
 
+        // 构造期单线程，relaxed 足够；发布 SuperVersion 前会再更新。
         seq_.store(versions_.LastSequence(), std::memory_order_relaxed);
 
+        // manifest_sequence: 已固化进 SST 的最大序列号，WAL 重放的幂等分界线。
         const uint64_t manifest_sequence = versions_.LastSequence();
         if (manifest_sequence == (std::numeric_limits<uint64_t>::max)())
             throw std::runtime_error("sequence number space exhausted");
 
+        // 收集目录中的 WAL：兼容旧版单文件 "wal.log"（代际 0）与新版
+        // "WAL-<代际>.log" 多代际文件；按代际升序排序，重放必须从旧到新。
         std::vector<std::string> children;
         st = FileSystem::Default()->GetChildren(opt_.db_path, &children);
         if (!st.ok()) throw std::runtime_error("list WAL files: " + st.ToString());
         const bool legacy_wal_exists = std::find(children.begin(), children.end(),
             "wal.log") != children.end();
         std::vector<std::pair<uint64_t, std::string>> wal_generations;
+        // 循环意图: 挑出所有合法 WAL 文件名并解析代际号；非法名字直接忽略。
         for (const auto& child : children) {
             uint64_t generation = 0;
             if (ParseWalGeneration(child, &generation))
@@ -88,6 +208,10 @@ namespace lsm {
         }
         std::sort(wal_generations.begin(), wal_generations.end());
 
+        // minimum_log: MANIFEST 记录的"仍需重放的最小 WAL 代际"。
+        // 一致性校验（错误分支）：MANIFEST 引用了不存在的 WAL 代际，或库有
+        // 数据（sequence != 0）却找不到任何 WAL，都说明目录被破坏/误删，
+        // 必须拒绝打开而不是静默丢数据。
         const uint64_t minimum_log = versions_.LogNumber();
         if (minimum_log != 0 && std::none_of(wal_generations.begin(),
             wal_generations.end(), [minimum_log](const auto& entry) {
@@ -98,6 +222,9 @@ namespace lsm {
             manifest_sequence != 0)
             throw std::runtime_error("database is missing its referenced WAL");
 
+        // 构造重放清单：只取 >= minimum_log 的代际（更旧的已被 flush 固化，
+        // 其 WAL 已可删除）。全新空库（无 MANIFEST 数据且无 WAL）补一个
+        // 代际 0 的 wal.log 作为首个活动日志。
         struct WalInput { uint64_t generation; std::string path; };
         std::vector<WalInput> wal_inputs;
         if (legacy_wal_exists && minimum_log == 0)
@@ -109,10 +236,15 @@ namespace lsm {
         if (wal_inputs.empty() && minimum_log == 0 && manifest_sequence == 0)
             wal_inputs.push_back({ 0, opt_.db_path + "/wal.log" });
 
-        mutable_mem_ = std::make_shared<MemTable>(opt_.memtable_type);
+        // 恢复第二步——WAL 重放：所有未固化记录进同一个新建 memtable
+        //（恢复期单线程，无并发写）。recovered_sequence 单调推进，
+        // 既是重放游标也是跨代际的乱序/重复检测基准。
+        mutable_mem_ = std::make_shared<MemTable>(opt_.memtable_type,
+            MemTable::ComputeOptimalShards(opt_));
         uint64_t recovered_sequence = manifest_sequence;
         uint64_t replay_minimum_log = wal_inputs.empty() ? minimum_log :
             wal_inputs.front().generation;
+        // 循环意图: 按代际从旧到新逐个打开 WAL 并重放；终止于清单耗尽。
         for (const auto& input : wal_inputs) {
             if (recovered_sequence == (std::numeric_limits<uint64_t>::max)())
                 throw std::runtime_error("sequence number space exhausted");
@@ -123,8 +255,12 @@ namespace lsm {
             std::vector<WAL::Record> records;
             st = recovery.Recover(recovered_sequence, &records);
             if (!st.ok()) throw std::runtime_error("WAL recover: " + st.ToString());
+            // 循环意图: 逐条重放本代 WAL 记录。
             for (const auto& record : records) {
+                // 关键（幂等性）: sequence <= manifest_sequence 的记录已随
+                // flush 固化进 SST，跳过即可——重复重放不会重复插入。
                 if (record.sequence <= manifest_sequence) continue;
+                // 跨代际必须严格递增；否则说明 WAL 被拼接/损坏，拒绝打开。
                 if (record.sequence <= recovered_sequence)
                     throw std::runtime_error("WAL generations contain duplicate or unordered sequences");
                 mutable_mem_->Add(record.sequence, record.key, record.value, record.type);
@@ -132,15 +268,26 @@ namespace lsm {
             }
         }
 
+        // 打开活动 WAL 供后续写入：有代际文件则续写最新一代（追加模式），
+        // 否则用旧版 wal.log。起始序列号 = recovered_sequence + 1，与重放无缝衔接。
+        // 关键: Tuning 第三参数 write_buffer_bytes（P1-1 用户态写缓冲）必须
+        // 传递——历史上轮转/重开路径漏传导致缓冲失效，已修复；三处 WAL 构造
+        // （此处两分支 + RotateMemtable）必须保持一致。sync_wal=true 时缓冲
+        // 置 0：每批都要 fsync，缓冲无意义且徒增复杂度。
         if (!wal_generations.empty()) {
             current_wal_number_ = wal_generations.back().first;
             wal_ = std::make_unique<WAL>(opt_.db_path + "/" +
                 wal_generations.back().second, opt_.sync_wal, recovered_sequence + 1,
-                opt_.collect_write_path_stats);
-        } else {
+                opt_.collect_write_path_stats,
+                WAL::Tuning{ opt_.wal_spin_ns, opt_.wal_direct_encode,
+                    opt_.sync_wal ? 0 : opt_.write_buffer_bytes });
+        }
+        else {
             current_wal_number_ = 0;
             wal_ = std::make_unique<WAL>(opt_.db_path + "/wal.log", opt_.sync_wal,
-                recovered_sequence + 1, opt_.collect_write_path_stats);
+                recovered_sequence + 1, opt_.collect_write_path_stats,
+                WAL::Tuning{ opt_.wal_spin_ns, opt_.wal_direct_encode,
+                    opt_.sync_wal ? 0 : opt_.write_buffer_bytes });
         }
         if (!wal_->OpenStatus().ok())
             throw std::runtime_error("open active WAL: " + wal_->OpenStatus().ToString());
@@ -148,23 +295,77 @@ namespace lsm {
         mutable_log_number_ = replay_minimum_log;
         seq_.store(recovered_sequence, std::memory_order_relaxed);
 
+        // 发布首个读视图：恢复出的 memtable + MANIFEST 重建的 Version。
         PublishSuperVersionLocked();
 
+        // 后台流水线：flush 池与 compaction 池分离（默认各 1 线程），
+        // bg_ 是周期巡检线程（兜底调度 + 回收旧视图 + 调 bloom）。
         scheduler_ = std::make_unique<BackgroundScheduler>(
             opt_.flush_threads, opt_.compaction_threads);
         bg_ = std::thread([this] { BackgroundLoop(); });
+
+        // 构造完全成功才登记；中途抛异常时不登记，由栈上对象析构释放文件锁。
+        {
+            std::lock_guard lk(g_open_dirs_mu);
+            ++g_open_dirs[lock_key_];
+        }
+        lock_registered_ = true;
     }
 
+    // 功能: 关闭数据库：注销同进程登记 → 置 shutdown 唤醒所有等待者 →
+    //       join 后台线程 → 关线程池 → 最终 flush + compact → RAII 释放目录锁。
+    // 原理: 最终 flush 把 memtable 残留数据固化成 SST，最终 compact 整理层级，
+    //       使下次打开重放量最小；失败只打日志不抛（析构必须 noexcept 语义）。
+    // 线程安全: 调用方须保证无并发前台读写；shutdown_ 用 release 发布，
+    //       各等待路径以 acquire 读取后退出。
+    // 注意: 目录锁用栈上 RAII 释放，覆盖下面多条提前 return 路径。
     DB::~DB() {
+        if (lock_registered_) {
+            std::lock_guard lk(g_open_dirs_mu);
+            auto it = g_open_dirs.find(lock_key_);
+            if (it != g_open_dirs.end()) {
+                if (--it->second <= 0) g_open_dirs.erase(it);
+            }
+        }
+        // 关键: 先发布关闭信号再 join——后台巡检线程与背压等待者都靠
+        // shutdown_ + notify 退出，否则 join 会死等。
         shutdown_.store(true, std::memory_order_release);
         background_cv_.notify_all();
         memtable_cv_.notify_all();
+
+        // ★ 用 RAII 释放目录锁：下面 try 块里有多条提前 return 路径，
+        // 直接写在末尾会被跳过，导致同进程内无法重新打开同一个库。
+        struct LockRelease {
+            void** handle;
+            ~LockRelease() {
+                if (!*handle) return;
+                Status st = FileSystem::Default()->UnlockFile(*handle);
+                *handle = nullptr;
+                if (!st.ok())
+                    std::fprintf(stderr, "[DB::~DB] unlock failed: %s\n",
+                        st.ToString().c_str());
+            }
+        } lock_release{ &lock_handle_ };
 
         // ★ 析构必须 noexcept：任何异常都吞掉，绝不让 std::terminate 触发
         try {
             if (bg_.joinable()) bg_.join();
             if (scheduler_) scheduler_->Shutdown();
 
+            // 如果 db_path 已被外部删除（例如 benchmark / 测试在 db 析构前
+            // remove_all），跳过 final flush/compact。否则 Flush() →
+            // RotateMemtable() 会尝试在已删除的目录里创建新 WAL，
+            // 产生 "[lsm] failed to remove unopened WAL" 和
+            // "[DB::~DB] final flush failed" 的 IOError 噪声。
+            // 这不是正确性问题（数据已无法持久化），但会误导观察者。
+            if (FileSystem::Default()->FileExists(opt_.db_path).IsNotFound()) {
+                std::fprintf(stderr,
+                    "[DB::~DB] db_path missing; skipping final flush/compact\n");
+                return;
+            }
+
+            // 错误分支: MANIFEST 提交状态不确定（此前 LogAndApply 半途失败）
+            // 时不能再写元数据，直接跳过收尾，留给重开时恢复流程裁决。
             if (versions_.CommitStateUncertain()) return;
             Status flush_status = Flush();
             if (!flush_status.ok()) {
@@ -190,6 +391,15 @@ namespace lsm {
     // SuperVersion 发布
     // ============================================================================
 
+    // 功能: 把当前 mutable memtable + immutable 队列 + Version 组合成新的
+    //       SuperVersion 并 Install 为当前读视图。
+    // 原理: 读视图是三个 shared_ptr 的快照组合；Install 后旧视图进延迟释放
+    //       队列，仍被读者引用的对象等 PurgeObsolete 时回收——写者换视图
+    //       不阻塞读者，这是无锁读吞吐的基础。
+    // 线程安全: 必须持 memtable_mu_（函数名 Locked 即此约定）；Install 内部
+    //       另有 VersionManager 自己的短临界区。
+    // 注意: 每次轮转/flush 弹出/compaction 安装后都要调用，否则读者停留在
+    //       旧视图上看不到新数据布局。
     void DB::PublishSuperVersionLocked() {
         auto* sv = new SuperVersion();
         sv->mutable_mem = mutable_mem_;
@@ -204,88 +414,54 @@ namespace lsm {
     // 写路径
     // ============================================================================
 
+    // 功能: 写入一条 key→value。P1-7：包装成单条 WriteBatch 走统一写入主体。
+    // 线程安全: 可多线程并发；背压/WAL 组提交/轮转均在 WriteInternal 内处理。
     Status DB::Put(const std::string& key, const std::string& value) {
-        while (true) {
-            const auto capacity_started = opt_.collect_write_path_stats
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            Status capacity_status = WaitForWriteCapacity();
-            if (opt_.collect_write_path_stats)
-                stats_.capacity_wait_ns.fetch_add(ElapsedNanos(capacity_started),
-                    std::memory_order_relaxed);
-            if (!capacity_status.ok()) return capacity_status;
-
-            const auto write_lock_started = opt_.collect_write_path_stats
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            std::shared_lock write_lk(write_mu_);
-            if (opt_.collect_write_path_stats)
-                stats_.write_lock_wait_ns.fetch_add(ElapsedNanos(write_lock_started),
-                    std::memory_order_relaxed);
-            bool capacity_available = false;
-            {
-                std::lock_guard lk(memtable_mu_);
-                capacity_available = immutable_mems_.size() < opt_.immutable_stop_threshold;
-            }
-            if (!capacity_available) {
-                write_lk.unlock();
-                continue;
-            }
-
-            uint64_t s = 0;
-            const auto wal_started = opt_.collect_write_path_stats
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            auto st = wal_->Append(key, value, ValueType::kValue, &s);
-            if (opt_.collect_write_path_stats)
-                stats_.wal_append_ns.fetch_add(ElapsedNanos(wal_started),
-                    std::memory_order_relaxed);
-            if (!st.ok()) {
-                if (s != 0) AdvanceFailedSequence(s);
-                return st;
-            }
-
-            bool need_flush = false;
-            {
-                const auto memtable_lock_started = opt_.collect_write_path_stats
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                std::lock_guard lk(memtable_mu_);
-                if (opt_.collect_write_path_stats)
-                    stats_.memtable_lock_wait_ns.fetch_add(ElapsedNanos(memtable_lock_started),
-                        std::memory_order_relaxed);
-                const auto memtable_add_started = opt_.collect_write_path_stats
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                mutable_mem_->Add(s, key, value, ValueType::kValue);
-                if (opt_.collect_write_path_stats)
-                    stats_.memtable_add_ns.fetch_add(ElapsedNanos(memtable_add_started),
-                        std::memory_order_relaxed);
-                stats_.user_write_bytes.fetch_add(key.size() + value.size(),
-                    std::memory_order_relaxed);
-                // Internal-key ordering allows WAL-completed writes to reach the memtable out of order.
-                if (s > seq_.load(std::memory_order_relaxed))
-                    seq_.store(s, std::memory_order_release);
-                if (mutable_mem_->Size() >= opt_.memtable_entries ||
-                    mutable_mem_->Bytes() >= opt_.memtable_bytes) {
-                    need_flush = true;
-                }
-            }
-            stats_.puts.fetch_add(1, std::memory_order_relaxed);
-
-            if (need_flush) {
-                write_lk.unlock();
-                const auto rotation_started = opt_.collect_write_path_stats
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                Status rotate_status = RotateMemtable();
-                if (opt_.collect_write_path_stats)
-                    stats_.rotation_ns.fetch_add(ElapsedNanos(rotation_started),
-                        std::memory_order_relaxed);
-                if (!rotate_status.ok())
-                    std::fprintf(stderr, "[lsm] automatic memtable rotation deferred: %s\n",
-                        rotate_status.ToString().c_str());
-                ScheduleFlush();
-            }
-            return Status::OK();
-        }
+        WriteBatch batch;
+        batch.Put(key, value);
+        return WriteInternal(batch.entries);
     }
 
+    // 功能: 删除一个 key（写入 kDeletion 墓碑，读路径遇墓碑返回 NotFound；
+    //       真正回收空间发生在 compaction）。同样走 WriteInternal。
     Status DB::Delete(const std::string& key) {
+        WriteBatch batch;
+        batch.Delete(key);
+        return WriteInternal(batch.entries);
+    }
+
+    // 功能: P1-8 批量提交入口：整批一次 WAL 组提交，批内序列号连续，
+    //       背压按整批判定一次；批要么全部可见要么全部不可见（原子性）。
+    Status DB::Write(const WriteBatch& batch) {
+        return WriteInternal(batch.entries);
+    }
+
+    // ============================================================================
+    // 写入主体：单条与批量共用一条路径。
+    //
+    // 原来 Put / Delete 是两份近 90 行的重复代码，唯一差别是 ValueType 和
+    // 是否带 value；合并后只有一处需要维护背压、序列号推进和轮转判定。
+    // ============================================================================
+    // 功能: 单条与批量共用的写入主体。固定顺序：
+    //       ① WaitForWriteCapacity 背压 → ② 取 write_mu_ 共享锁并复核容量
+    //       → ③ WAL 追加（先日志）→ ④ memtable 插入（后数据）→ ⑤ 轮转判断。
+    // 原理: WAL 先行保证崩溃恢复不丢已确认写入；write_mu_ 用 shared_mutex：
+    //       写者之间取共享端可并发（WAL 内部组提交、SkipList 分片自带锁），
+    //       只有轮转的指针替换段取独占端，把互斥开销压到最小。
+    //       先插 memtable 再判轮转，保证触发轮转的那批数据已在旧表中。
+    // 参数: entries 待写条目（key/value/type）；空批直接返回 OK。
+    // 返回: OK 或背压/IO 错误；WAL 失败时序列号已推进的部分由
+    //       AdvanceFailedSequence 补齐，避免号段回退。
+    // 线程安全: 可并发；持 write_mu_ 共享端期间 memtable 指针不会切换。
+    // 注意: 外层 while(true) 是背压重试循环——拿到共享锁后发现容量又满
+    //       （其它写者抢先填满），放锁回到 ① 重新等待；正常路径一次即返回。
+    Status DB::WriteInternal(const std::vector<WriteBatch::Entry>& entries) {
+        if (entries.empty()) return Status::OK();
+        // single: 单条快路径开关——走 WAL::Append 免批编码开销。
+        const bool single = entries.size() == 1;
+        const WriteBatch::Entry* first = &entries[0];
+
+        // 背压重试循环: 每轮先等容量再抢共享锁复核；终止于写入成功或出错。
         while (true) {
             const auto capacity_started = opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -297,58 +473,110 @@ namespace lsm {
 
             const auto write_lock_started = opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            // 关键: 写者只取共享端；此锁覆盖 WAL 追加 + memtable 插入 + 轮转判断，
+            // 直到函数返回（或轮转前主动 unlock）。轮转指针替换取独占端时，
+            // 所有在途写者都已完成，保证 Add 与 shared_ptr 赋值不竞争。
             std::shared_lock write_lk(write_mu_);
             if (opt_.collect_write_path_stats)
                 stats_.write_lock_wait_ns.fetch_add(ElapsedNanos(write_lock_started),
                     std::memory_order_relaxed);
-            bool capacity_available = false;
-            {
+            // 拿到锁后复核 stop 阈值（默认 4）：WaitForWriteCapacity 到这里
+            // 之间队列可能又被别的写者填满。
+            bool capacity_available;
+            if (opt_.lock_free_backpressure) {
+                // P1-5 快路径: 只读 immutable_count_ 原子镜像（acquire 与
+                // 队列增删处的 release 配对），不抢 memtable_mu_ 全局锁。
+                capacity_available = immutable_count_.load(std::memory_order_acquire)
+                    < opt_.immutable_stop_threshold;
+            }
+            else {
+                // 慢路径（默认）: 加锁读真实队列长度，语义与快路径一致。
                 std::lock_guard lk(memtable_mu_);
                 capacity_available = immutable_mems_.size() < opt_.immutable_stop_threshold;
             }
             if (!capacity_available) {
+                // 容量又满: 放掉共享锁回到循环开头重新走背压等待，
+                // 避免持锁睡眠挡住轮转的独占端。
                 write_lk.unlock();
                 continue;
             }
 
+            // s: 本批在 WAL 组提交中分到的首个序列号（批内连续递增）。
             uint64_t s = 0;
             const auto wal_started = opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            auto st = wal_->Append(key, "", ValueType::kDeletion, &s);
+            // 开关分派: 单条走 Append，多条走 AppendBatch（P1-8，整批一次
+            // leader/follower 组提交）。返回即代表本批已按 sync_wal 口径落盘。
+            Status st = single
+                ? wal_->Append(first->key, first->value, first->type, &s)
+                : wal_->AppendBatch(entries, &s);
             if (opt_.collect_write_path_stats)
                 stats_.wal_append_ns.fetch_add(ElapsedNanos(wal_started),
                     std::memory_order_relaxed);
             if (!st.ok()) {
-                if (s != 0) AdvanceFailedSequence(s);
+                // 错误分支: WAL 已分配号段但写盘失败——数据不会进 memtable，
+                // 但号段必须记为已消耗，防止后续写入复用造成序列号冲突。
+                if (s != 0) AdvanceFailedSequence(s + entries.size() - 1);
                 return st;
             }
 
             bool need_flush = false;
-            {
-                const auto memtable_lock_started = opt_.collect_write_path_stats
+            size_t user_bytes = 0;
+            // 循环意图: 累计本批用户字节数（key+value，不含内部编码开销），供统计。
+            for (const auto& e : entries) user_bytes += e.key.size() + e.value.size();
+
+            // SkipList 分片自带锁，可并发 Add；AppendOnly 表必须整体串行。
+            const auto add_started = opt_.collect_write_path_stats
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (mutable_mem_->IsThreadSafeAdd()) {
+                // 快路径（SkipList 分片表）: 不抢 memtable_mu_，分片内部锁
+                // 已保证并发安全，实测 memtable_lock 等待恒 0。
+                uint64_t seq = s;
+                // 循环意图: 批内按 WAL 分配的连续序列号逐条插入。
+                for (const auto& e : entries)
+                    mutable_mem_->Add(seq++, e.key, e.value, e.type);
+                if (opt_.collect_write_path_stats)
+                    stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
+                        std::memory_order_relaxed);
+                const uint64_t last = s + entries.size() - 1;
+                // 关键: seq_ 只前进不后退（并发批次乱序完成时取最大者），
+                // release 发布与读侧 Get 的 acquire 配对（5.5），保证读者
+                // 看到该序列号时对应写入已可见。
+                if (last > seq_.load(std::memory_order_relaxed))
+                    seq_.store(last, std::memory_order_release);
+                // 轮转阈值: 条数 >= memtable_entries 或字节 >= memtable_bytes
+                //（默认 4MiB；bench 覆盖 entries=35000）。任一命中即触发轮转。
+                need_flush = mutable_mem_->Size() >= opt_.memtable_entries ||
+                    mutable_mem_->Bytes() >= opt_.memtable_bytes;
+            }
+            else {
+                // 慢路径（AppendOnly 等非线程安全表）: 整段持 memtable_mu_
+                // 串行插入，逻辑与快路径逐句对应，仅多一把锁。
+                const auto lock_started = opt_.collect_write_path_stats
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 std::lock_guard lk(memtable_mu_);
                 if (opt_.collect_write_path_stats)
-                    stats_.memtable_lock_wait_ns.fetch_add(ElapsedNanos(memtable_lock_started),
+                    stats_.memtable_lock_wait_ns.fetch_add(ElapsedNanos(lock_started),
                         std::memory_order_relaxed);
-                const auto memtable_add_started = opt_.collect_write_path_stats
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                mutable_mem_->Add(s, key, "", ValueType::kDeletion);
+                uint64_t seq = s;
+                for (const auto& e : entries)
+                    mutable_mem_->Add(seq++, e.key, e.value, e.type);
                 if (opt_.collect_write_path_stats)
-                    stats_.memtable_add_ns.fetch_add(ElapsedNanos(memtable_add_started),
+                    stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
                         std::memory_order_relaxed);
-                stats_.user_write_bytes.fetch_add(key.size(), std::memory_order_relaxed);
-                // Internal-key ordering allows WAL-completed writes to reach the memtable out of order.
-                if (s > seq_.load(std::memory_order_relaxed))
-                    seq_.store(s, std::memory_order_release);
-                if (mutable_mem_->Size() >= opt_.memtable_entries ||
-                    mutable_mem_->Bytes() >= opt_.memtable_bytes) {
-                    need_flush = true;
-                }
+                const uint64_t last = s + entries.size() - 1;
+                if (last > seq_.load(std::memory_order_relaxed))
+                    seq_.store(last, std::memory_order_release);
+                need_flush = mutable_mem_->Size() >= opt_.memtable_entries ||
+                    mutable_mem_->Bytes() >= opt_.memtable_bytes;
             }
-            stats_.puts.fetch_add(1, std::memory_order_relaxed);
+            stats_.user_write_bytes.fetch_add(user_bytes, std::memory_order_relaxed);
+            stats_.puts.fetch_add(entries.size(), std::memory_order_relaxed);
 
             if (need_flush) {
+                // 关键: 先放掉共享锁再轮转——RotateMemtable 的指针替换段要
+                // 取独占端，持共享锁去等独占会自死锁。本批数据已插入旧表，
+                // 放锁不影响其可见性。
                 write_lk.unlock();
                 const auto rotation_started = opt_.collect_write_path_stats
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -357,6 +585,8 @@ namespace lsm {
                     stats_.rotation_ns.fetch_add(ElapsedNanos(rotation_started),
                         std::memory_order_relaxed);
                 if (!rotate_status.ok())
+                    // 错误分支: 轮转失败不算写入失败（数据已在 WAL+memtable），
+                    // 只打日志推迟轮转；后台巡检线程会重试。
                     std::fprintf(stderr, "[lsm] automatic memtable rotation deferred: %s\n",
                         rotate_status.ToString().c_str());
                 ScheduleFlush();
@@ -365,6 +595,10 @@ namespace lsm {
         }
     }
 
+    // 功能: WAL 写盘失败后把已分配的号段记为已消耗（只前进不后退）。
+    // 原理: 序列号是全局单调资源，失败批的号即使没写入数据也不能复用，
+    //       否则会与 WAL 中可能残留的同号记录冲突。
+    // 线程安全: 持 memtable_mu_ 串行化推进；release 与读侧 acquire 配对。
     void DB::AdvanceFailedSequence(uint64_t sequence) {
         std::lock_guard lk(memtable_mu_);
         if (sequence > seq_.load(std::memory_order_relaxed))
@@ -375,12 +609,31 @@ namespace lsm {
     // 读路径：完全无锁
     // ============================================================================
 
+    // 功能: 点查 key：按 新→旧 顺序查 mutable memtable → immutable 队列
+    //       （逆序）→ L0（文件号新→旧线性）→ L1+（leveled 二分 / 重叠层线性），
+    //       首个命中即返回；墓碑（kDeletion）等价 NotFound。
+    // 原理: 全程不拿写锁——GetReadView 取 SuperVersion 快照（内部只有
+    //       VersionManager 的极短临界区做 指针读取+Ref），之后 memtable/
+    //       SST 都靠 shared_ptr 保活，写者换视图不影响在途读者。这是读吞吐核心。
+    // 参数: key 用户键；value 出参，命中 kValue 时写入。
+    // 返回: OK / NotFound（不存在或墓碑）/ IO 错误。
+    // 线程安全: 可并发，与写入/flush/compaction 并行；用完必须 sv->Unref()。
+    // 注意: 新→旧顺序保证读到最新版本（internal_key 排序 user_key 升序、
+    //       seq 降序，新值优先）；5.3 的 CompareUserKeys 在本函数共 7 处调用，
+    //       全部直接比较 Slice，避免 ToString 堆分配拷贝。
     Status DB::Get(const std::string& key, std::string* value) {
+        // 取读视图并 Ref（5.5 acquire 语义见下一段注释）；引用计数保证
+        // 视图内的 memtable/Version 在本次查询期间不被回收。
         SuperVersion* sv = version_mgr_.GetReadView();
-        uint64_t snap = seq_.load(std::memory_order_relaxed);
+        // 5.5：读侧快照用 acquire，与写侧 seq_.store(release) 配对，
+        // 保证看到该序列号时其之前的 memtable 写入对读者可见。
+        // 与 RotateMemtable 中既有的 acquire 读（见下）保持一致。
+        uint64_t snap = seq_.load(std::memory_order_acquire);
         bool found = false;
         ValueType type = ValueType::kValue;
 
+        // try_mem: 在单个 memtable 内按快照 snap 查 key；命中（含墓碑）返回
+        // true 终止后续查找。move 出 value 避免一次字符串拷贝。
         auto try_mem = [&](const std::shared_ptr<MemTable>& m) -> bool {
             if (!m) return false;
             auto r = m->Get(key, snap);
@@ -394,6 +647,8 @@ namespace lsm {
             };
 
         if (!try_mem(sv->mutable_mem)) {
+            // 循环意图: immutable 队列按入队顺序从旧到新存放，逆序遍历
+            // 即新→旧；首个命中终止。
             for (auto it = sv->immutable_mems.rbegin();
                 it != sv->immutable_mems.rend(); ++it) {
                 if (try_mem(*it)) break;
@@ -405,11 +660,16 @@ namespace lsm {
             Slice target_user(key);
 
             // L0：线性遍历（key range 重叠，新→旧）
+            // 循环意图: L0 文件由 flush 直接产出、key 区间互相重叠，不能二分；
+            // Version::AddFile 已把 L0 按文件号降序排好（新→旧），顺序扫即
+            // 最新优先。命中或 IO 错误终止；范围过滤先用 CompareUserKeys
+            // 排除与目标 key 不相交的文件，省掉无效磁盘读。
             for (auto& f : sv->version->levels[0]) {
                 Slice smallest_user = UserKeyOf(Slice(f.smallest_ikey));
                 Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
-                if (smallest_user.compare(target_user) > 0) continue;
-                if (largest_user.compare(target_user) < 0) continue;
+                // 5.3：统一用 CompareUserKeys（SSE2 加速），与 Slice::compare 符号等价。
+                if (CompareUserKeys(smallest_user, target_user) > 0) continue;
+                if (CompareUserKeys(largest_user, target_user) < 0) continue;
 
                 auto r = f.reader->Get(Slice(key));
                 if (!r.status.ok()) {
@@ -427,30 +687,31 @@ namespace lsm {
             // L1+：leveled 层二分；tiered / hybrid 年轻层按文件号从新到旧线性扫，
             // 因为这些层允许 key range 重叠。
             if (!found && read_status.ok()) {
+                // ★ 依据该层"实际"文件布局决定扫描方式，而不是本次打开进程的
+                // compaction_style 配置。库可能先以 tiered 写入、再以 leveled
+                // 打开（或反之），配置与磁盘布局未必一致；按配置走二分会在
+                // 重叠层上漏读，表现为静默丢数据。
                 const auto overlap_scan = [&](size_t level) {
-                    if (opt_.compaction_style == CompactionStyle::kSizeTiered) return true;
-                    if (opt_.compaction_style == CompactionStyle::kHybrid &&
-                        static_cast<int>(level) < opt_.hybrid_leveled_from)
-                        return true;
-                    return false;
+                    return !sv->version->IsLevelDisjoint(static_cast<int>(level));
                 };
                 for (size_t lvl_i = 1; lvl_i < sv->version->levels.size(); ++lvl_i) {
                     auto& lvl = sv->version->levels[lvl_i];
                     if (lvl.empty()) continue;
 
                     if (overlap_scan(lvl_i)) {
-                        std::vector<size_t> order(lvl.size());
-                        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-                        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                            return lvl[a].number > lvl[b].number;
-                        });
-                        for (size_t idx : order) {
+                        // 5.2：用 Version 预排序的 by-number 降序索引，
+                        // 消除每次 Get 的 vector 分配 + sort。
+                        const auto& order = sv->version->OrderByNumberDesc(
+                            static_cast<int>(lvl_i));
+                        // 循环意图: 重叠层按文件号新→旧逐个试查；命中或
+                        // IO 错误终止本层，随后跳出整个层循环。
+                        for (uint32_t idx : order) {
                             auto& f = lvl[idx];
                             if (!f.reader) continue;
                             Slice smallest_user = UserKeyOf(Slice(f.smallest_ikey));
                             Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
-                            if (smallest_user.compare(target_user) > 0) continue;
-                            if (largest_user.compare(target_user) < 0) continue;
+                            if (CompareUserKeys(smallest_user, target_user) > 0) continue;
+                            if (CompareUserKeys(largest_user, target_user) < 0) continue;
                             auto r = f.reader->Get(Slice(key));
                             if (!r.status.ok()) {
                                 read_status = r.status;
@@ -467,11 +728,15 @@ namespace lsm {
                         continue;
                     }
 
+                    // 二分意图: 层内文件按 smallest_ikey 升序且两两不相交，
+                    // upper_bound 找最后一个 smallest_user <= target 的文件，
+                    // 它是唯一可能包含 target 的候选；lo==0 说明 target 比
+                    // 所有文件都小，本层必无。终止条件 lo==hi。
                     size_t lo = 0, hi = lvl.size();
                     while (lo < hi) {
                         size_t mid = lo + (hi - lo) / 2;
                         Slice mid_user = UserKeyOf(Slice(lvl[mid].smallest_ikey));
-                        if (mid_user.compare(target_user) <= 0) lo = mid + 1;
+                        if (CompareUserKeys(mid_user, target_user) <= 0) lo = mid + 1;
                         else hi = mid;
                     }
                     if (lo == 0) continue;
@@ -480,8 +745,8 @@ namespace lsm {
 
                     Slice smallest_user = UserKeyOf(Slice(f.smallest_ikey));
                     Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
-                    if (smallest_user.compare(target_user) > 0) continue;
-                    if (largest_user.compare(target_user) < 0) continue;
+                    if (CompareUserKeys(smallest_user, target_user) > 0) continue;
+                    if (CompareUserKeys(largest_user, target_user) < 0) continue;
 
                     auto r = f.reader->Get(Slice(key));
                     if (!r.status.ok()) {
@@ -498,23 +763,69 @@ namespace lsm {
             }
         }
 
+        // 关键: 查询结束必须 Unref；最后一个引用释放后由后台
+        // PurgeObsolete 真正 delete，读者路径自身不做回收。
         sv->Unref();
         stats_.gets.fetch_add(1, std::memory_order_relaxed);
         if (!read_status.ok()) return read_status;
         if (!found) return Status::NotFound();
+        // 墓碑: 最新版本是删除标记，对外等价于不存在。
         if (type == ValueType::kDeletion) return Status::NotFound();
         return Status::OK();
     }
 
+    // 功能: 写前背压闸门，三级压力判定：
+    //       ① stop: immutable 数 >= immutable_stop_threshold（默认 4）→ 停等
+    //          flush 腾位；② slowdown: >= immutable_slowdown_threshold（默认 2，
+    //          0 表示禁用）→ 短睡 write_slowdown_delay_ms（默认 1ms）；
+    //       ③ compaction backlog: 在途 + 排队 >= max_compaction_backlog（默认 2）
+    //          → 再短睡。另有 level0_trigger（默认 4）控制 L0 文件数触发
+    //          compaction，与本函数队列背压联动构成完整流控。
+    // 原理: P1-5 lock_free_backpressure 开启时先走无锁快路径——只读原子镜像
+    //       （immutable_count_ / queued_ / inflight 标志），无压力时一把互斥锁
+    //       都不拿；读计数拿全局锁会与 flush/轮转的队列增删互相争抢，是原写
+    //       路径的固定开销。确有压力才回落加锁慢路径做条件变量等待。
+    // 返回: OK 可写；IOError 表示关闭中或提交状态不确定。
+    // 线程安全: 可并发；慢路径持 memtable_mu_ + memtable_cv_ 等待。
+    // 注意: 快慢路径阈值判断必须一致；等待谓词都带 shutdown/uncertain 逃生口，
+    //       防止关闭时写者永久滞留。
     Status DB::WaitForWriteCapacity() {
+        if (opt_.lock_free_backpressure) {
+            // 快路径：只读原子镜像。无背压时一把互斥锁都不抢，
+            // 这是写路径上原来每次 Put 都要付的三把锁（版本集 / 内存表 / 线程池）。
+            if (versions_.CommitStateUncertainFast())
+                return Status::IOError("database commit state is uncertain; reopen database");
+            if (shutdown_.load(std::memory_order_acquire))
+                return Status::IOError("database is shutting down");
+            // acquire 与队列增删处的 release 配对：读到计数即读到对应队列状态。
+            const size_t imm = immutable_count_.load(std::memory_order_acquire);
+            const bool stop = imm >= opt_.immutable_stop_threshold;
+            const bool slowdown = opt_.immutable_slowdown_threshold != 0 &&
+                imm >= opt_.immutable_slowdown_threshold;
+            bool backlog_pressure = false;
+            if (scheduler_ && opt_.max_compaction_backlog > 0) {
+                // backlog = 在途(0/1，compaction_mu_ 保证同时至多一个) + 排队数；
+                // CompactionQueuedFast 读原子镜像，不抢线程池锁。
+                const size_t backlog =
+                    (compaction_inflight_.load(std::memory_order_acquire) ? 1u : 0u) +
+                    scheduler_->CompactionQueuedFast();
+                backlog_pressure = backlog >= opt_.max_compaction_backlog;
+            }
+            if (!stop && !slowdown && !backlog_pressure) return Status::OK();
+            // 确有压力才回落到下面的加锁慢路径，等待与统计逻辑保持不变。
+        }
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
+        // 慢路径: 持 memtable_mu_ 读真实队列，条件变量等待 flush 弹出通知。
         std::unique_lock lk(memtable_mu_);
         const auto below_stop = [this] {
             return immutable_mems_.size() < opt_.immutable_stop_threshold ||
                 shutdown_.load(std::memory_order_acquire) ||
                 versions_.CommitStateUncertain();
         };
+        // stop 停等循环: 队列满则反复 wait_for；50ms 超时是防丢通知的兜底
+        // 轮询周期（魔数：经验值，非磁盘格式），谓词含关闭/不确定逃生口，
+        // 终止于容量恢复或错误状态。
         while (!below_stop()) {
             stats_.write_stops.fetch_add(1, std::memory_order_relaxed);
             memtable_cv_.wait_for(lk, std::chrono::milliseconds(50), below_stop);
@@ -523,6 +834,8 @@ namespace lsm {
             return Status::IOError("database is shutting down");
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
+        // slowdown 分支: 未达 stop 但已过 slowdown 阈值——短睡降速而非停等，
+        // 给 flush 追赶时间；期间队列降回阈值以下或关闭则提前醒。
         if (opt_.immutable_slowdown_threshold != 0 &&
             immutable_mems_.size() >= opt_.immutable_slowdown_threshold) {
             stats_.write_slowdowns.fetch_add(1, std::memory_order_relaxed);
@@ -537,6 +850,8 @@ namespace lsm {
             if (versions_.CommitStateUncertain())
                 return Status::IOError("database commit state is uncertain; reopen database");
         }
+        // backlog 分支: compaction 消化不过来时同样短睡，防止 L0 堆积
+        // 拖垮读放大；这里用加锁版 CompactionQueued（已在慢路径，语义精确）。
         if (scheduler_ && opt_.max_compaction_backlog > 0) {
             const size_t backlog =
                 (compaction_inflight_.load(std::memory_order_acquire) ? 1u : 0u) +
@@ -552,11 +867,35 @@ namespace lsm {
         return Status::OK();
     }
 
+    // 功能: memtable 轮转：旧表封存进 immutable 队列（连同其 WAL 代际与
+    //       last_sequence），创建新 WAL + 新空 memtable 并原子切换。
+    // 参数: 无。返回: OK；空表无事可做也返回 OK；kBusy 表示期间已有别的
+    //       线程完成轮转（本线程建的新 WAL 由析构清理）；IO 错误则回滚。
+    // 线程安全: 见下方 P1-6 锁协议；可由写者或后台 flush 线程并发调用，
+    //       rotate_mu_（异步模式）或 write_mu_ 独占（同步模式）保证串行。
     Status DB::RotateMemtable() {
-        std::unique_lock write_lk(write_mu_);
+        // P1-6：async_rotation_io 开启时，把「创建新 WAL + SyncDir」这段纯 I/O
+        // 移出 write_mu_ 独占区，其它写者不必陪着等目录同步。
+        //
+        // ★ 关键约束：替换 mutable_mem_ / wal_ 的那一小段仍然必须持 write_mu_
+        // 独占。SkipList 的快路径 Add 不持 memtable_mu_，只靠「轮转期间没有写者」
+        // 这一条保证安全；若连切换都不独占，写者会与 shared_ptr 赋值竞争。
+        //
+        // rotate_mu_ 保证同一时刻只有一个线程在做轮转 I/O，避免 N 个写者
+        // 各自建一个 WAL 再互相作废（浪费文件号 + 目录里堆垃圾文件）。
+        // 等 rotate_mu_ 时并不持有 write_mu_，所以写入仍可继续。
+        // 开关分派: 异步模式先拿 rotate_mu_（只串行化轮转者，不挡写者）；
+        // 同步模式（默认）直接拿 write_mu_ 独占，整个轮转期间写入暂停。
+        // defer_lock 让两把锁按模式各取所需，避免无谓加锁。
+        std::unique_lock rotate_serial_lk(rotate_mu_, std::defer_lock);
+        if (opt_.async_rotation_io) { rotate_serial_lk.lock(); }
+        std::unique_lock write_lk(write_mu_, std::defer_lock);
+        if (!opt_.async_rotation_io) { write_lk.lock(); }
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
 
+        // 快照段: 短暂持 memtable_mu_ 记下旧表指针、当前序列号与旧 WAL 代际。
+        // old 用于稍后 CAS 式复核（指针没变才提交本次轮转）。
         std::shared_ptr<MemTable> old;
         uint64_t last_sequence = 0;
         uint64_t old_log_number = 0;
@@ -570,6 +909,8 @@ namespace lsm {
 
         if (last_sequence == (std::numeric_limits<uint64_t>::max)())
             return Status::Corruption("sequence number space exhausted");
+        // 取新文件号（WAL 与 SST 共用同一号码空间）；只持 file_number_mu_
+        // 这一把小锁，不阻塞其它路径。
         uint64_t new_log_number = 0;
         Status st;
         {
@@ -578,10 +919,18 @@ namespace lsm {
         }
         if (!st.ok()) return st;
 
+        // 关键: 创建新 WAL 是纯 I/O，异步模式下此刻不持 write_mu_，写者
+        // 继续向旧 WAL/旧表写入。Tuning 第三参数 write_buffer_bytes 必须
+        // 传递（历史漏传缺陷已修，P1-1 缓冲曾在此路径失效）；sync_wal=true
+        // 时置 0（每批 fsync，缓冲无意义）。
         const std::string new_wal_path = opt_.db_path + "/WAL-" +
             std::to_string(new_log_number) + ".log";
         auto new_wal = std::make_unique<WAL>(new_wal_path, opt_.sync_wal,
-            last_sequence + 1, opt_.collect_write_path_stats);
+            last_sequence + 1, opt_.collect_write_path_stats,
+            WAL::Tuning{ opt_.wal_spin_ns, opt_.wal_direct_encode,
+                opt_.sync_wal ? 0 : opt_.write_buffer_bytes });
+        // 错误分支: WAL 打开失败——删掉半成品文件后返回，旧表/旧 WAL 原样
+        // 保留，写入不受影响（调用方推迟轮转）。
         if (!new_wal->OpenStatus().ok()) {
             st = new_wal->OpenStatus();
             new_wal.reset();
@@ -591,8 +940,11 @@ namespace lsm {
                     cleanup.ToString().c_str());
             return st;
         }
+        // 关键: SyncDir 把"新 WAL 目录项"固化，防止掉电后 MANIFEST 引用的
+        // WAL 文件名丢失。这是轮转里最贵的 I/O，P1-6 正是把它移出独占区。
         st = FileSystem::Default()->SyncDir(opt_.db_path);
         if (!st.ok()) {
+            // 错误分支: 目录同步失败同样整体回滚，不留未提交的 WAL。
             new_wal.reset();
             Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
             if (!cleanup.ok() && !cleanup.IsNotFound())
@@ -602,15 +954,33 @@ namespace lsm {
         }
 
         {
+            // 异步路径在此刻才取独占锁：I/O 已经做完，临界区只剩指针替换。
+            if (opt_.async_rotation_io) { write_lk.lock(); }
             std::lock_guard lk(memtable_mu_);
+            // 防御性复核: 快照到替换之间旧表指针若已变化则放弃本次返回
+            // kBusy（正常协议下 rotate_mu_/独占锁已排除并发轮转，此分支
+            // 是不变量守护）。新建的空 WAL 文件留在目录中，下次打开会被
+            // 当作空代际重放，无害。
             if (mutable_mem_ != old)
                 return Status(Code::kBusy, "memtable changed during rotation");
+            // 关键: 以下替换段必须在 write_mu_ 独占 + memtable_mu_ 内完成：
+            // 旧表封存（带旧 WAL 代际与 last_sequence，flush 据此推进
+            // log_number）、原子镜像同步、指针切换、发布新读视图，四者
+            // 对外必须表现为一个原子步骤。
             immutable_mems_.push_back({ old, old_log_number, last_sequence });
+            // release 发布计数镜像，与背压快路径的 acquire 读配对（P1-5）。
+            immutable_count_.store(immutable_mems_.size(), std::memory_order_release);
             size_t queue_size = immutable_mems_.size();
             size_t peak = stats_.immutable_memtables_peak.load(std::memory_order_relaxed);
+            // CAS 循环: 只在刷新历史峰值时竞争；失败说明别人已写入更大值
+            // 或弱 CAS 伪失败，peak 被更新后重判，peak >= queue_size 即终止。
             while (peak < queue_size && !stats_.immutable_memtables_peak.compare_exchange_weak(
-                peak, queue_size, std::memory_order_relaxed)) {}
-            mutable_mem_ = std::make_shared<MemTable>(opt_.memtable_type);
+                peak, queue_size, std::memory_order_relaxed)) {
+            }
+            // 新空表 + 新代际号；wal_ 切换前先把旧 WAL 的累计写路径统计
+            // 转存进 DB 级计数器，否则换对象后这段历史就丢了。
+            mutable_mem_ = std::make_shared<MemTable>(opt_.memtable_type,
+                MemTable::ComputeOptimalShards(opt_));
             mutable_log_number_ = new_log_number;
             current_wal_number_ = new_log_number;
             if (opt_.collect_write_path_stats && wal_) {
@@ -629,17 +999,27 @@ namespace lsm {
                     std::memory_order_relaxed);
             }
             wal_ = std::move(new_wal);
+            // 发布新读视图：读者从此看到新空表 + 封存队列。
             PublishSuperVersionLocked();
         }
+        // 唤醒背压等待者重新评估（注意: 轮转使队列变长，等待者可能继续等，
+        // 真正放行靠 flush 弹出后的 notify）。
         memtable_cv_.notify_all();
         return Status::OK();
     }
 
+    // 功能: 删除代际号 < minimum_log_number 的旧 WAL（其数据已固化进 SST）。
+    // 参数: minimum_log_number MANIFEST 当前记录的最小需重放代际；0 表示
+    //       仍依赖旧版 wal.log，不能删任何文件，直接返回。
+    // 线程安全: 由 flush 提交路径串行调用（flush_mu_ 保护）。
+    // 注意: 旧版 "wal.log" 仅在 minimum_log != 0（已切换到代际制）时删除；
+    //       NotFound 视为已删成功（幂等），其它错误上抛。
     Status DB::CleanupObsoleteWals(uint64_t minimum_log_number) {
         if (minimum_log_number == 0) return Status::OK();
         std::vector<std::string> children;
         Status st = FileSystem::Default()->GetChildren(opt_.db_path, &children);
         if (!st.ok()) return st;
+        // 循环意图: 遍历目录，删旧代际 WAL；>= 阈值的跳过（仍需重放）。
         for (const auto& child : children) {
             if (child == "wal.log") {
                 st = FileSystem::Default()->DeleteFile(opt_.db_path + "/" + child);
@@ -655,9 +1035,72 @@ namespace lsm {
         return Status::OK();
     }
 
+    // P1-4：把一个 immutable 构建成 SST 并打开 reader。这一段不碰任何共享状态，
+    // 因此可以在 memtable_mu_ / flush_mu_ 之外并行执行。
+    // 成功时回填 smallest/largest/size；失败时删除半成品文件。
+    // 功能: 遍历 immutable memtable（已按 internal_key 排序）→ TableBuilder
+    //       顺序写 SST → Finish → SyncDir 固化目录项 → 打开 TableReader。
+    // 参数: pending 待刷的封存表；path 输出文件路径；file_number 文件号
+    //       （此处仅透传，未参与逻辑）；smallest/largest 出参内部键边界；
+    //       size 出参文件字节数；reader_out 出参已打开的读句柄。
+    // 返回: OK 或 IO 错误（失败已自行清理半成品）。
+    // 线程安全: 可多实例并行（P1-4 并行 flush 的构建阶段）；immutable 表
+    //       只读，builder/reader 均为局部对象。
+    // 注意: L0 构建用 TableBuildOptions(0)——bloom bits 按 L0 档位取值。
+    Status DB::BuildImmutableSst(const ImmutableMemTable& pending,
+        const std::string& path, uint64_t file_number,
+        std::string* smallest, std::string* largest, uint64_t* size,
+        std::shared_ptr<TableReader>* reader_out) {
+        const Options build_opt = TableBuildOptions(0);
+        auto builder = std::make_unique<TableBuilder>(path, build_opt);
+        auto cleanup_output = [&] {
+            builder.reset();
+            Status cleanup = FileSystem::Default()->DeleteFile(path);
+            if (!cleanup.ok() && !cleanup.IsNotFound())
+                std::fprintf(stderr, "[lsm] failed to remove incomplete SST: %s\n",
+                    cleanup.ToString().c_str());
+        };
+        bool first = true;
+        auto it = pending.memtable->NewIterator();
+        // 循环意图: 按 internal_key 升序（user_key 升序、seq 降序）全量
+        // 顺序写入 SST；首键记 smallest、末键记 largest；终止于迭代器耗尽。
+        while (it.Valid()) {
+            Slice key = it.Key();
+            Slice value = it.Value();
+            if (first) { smallest->assign(key.data(), key.size()); first = false; }
+            largest->assign(key.data(), key.size());
+            builder->Add(key, value);
+            it.Next();
+        }
+        // 三个错误分支统一走 cleanup_output：Finish 失败 / SyncDir 失败 /
+        // reader 打开失败都删半成品，绝不把不完整文件留给提交阶段。
+        Status st = builder->Finish();
+        if (!st.ok()) { cleanup_output(); return st; }
+        st = FileSystem::Default()->SyncDir(opt_.db_path);
+        if (!st.ok()) { cleanup_output(); return st; }
+        auto reader = TableReader::Open(path, block_cache_);
+        if (!reader) {
+            cleanup_output();
+            return Status::IOError("cannot open flushed SST: " + path);
+        }
+        *size = builder->ApproxSize();
+        *reader_out = std::move(reader);
+        (void)file_number;
+        return Status::OK();
+    }
+
+    // 功能: 串行 flush 一个队首 immutable：构建 SST → LogAndApply 提交
+    //       VersionEdit → 弹出队列 → 清理旧 WAL → 触发 compaction。
+    // 原理: 默认路径（flush_threads=1）。只能刷队首：VersionEdit 的
+    //       last_sequence/log_number 必须单调递增，MANIFEST 回放依赖提交顺序。
+    // 返回: OK（含队列已空的无事可做）；构建/提交失败上抛由调用方重试。
+    // 线程安全: 调用方持 flush_mu_；内部只在快照/弹出段短暂持 memtable_mu_，
+    //       构建与提交期间不持队列锁，不阻塞前台写。
     Status DB::FlushOldestImmutable() {
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
+        // 快照段: 取队首及其"下一个代际"——本表刷完后，仍需重放的最小 WAL
+        // 就是队列中下一张表的代际（队列空了则是当前活动代际）。
         ImmutableMemTable pending;
         uint64_t next_log_number = 0;
         {
@@ -676,49 +1119,24 @@ namespace lsm {
         }
         if (!st.ok()) return st;
         const std::string path = opt_.db_path + "/" + std::to_string(file_number) + ".sst";
-        const Options build_opt = TableBuildOptions(0);
-        auto builder = std::make_unique<TableBuilder>(path, build_opt);
-        auto cleanup_output = [&] {
-            builder.reset();
-            Status cleanup = FileSystem::Default()->DeleteFile(path);
-            if (!cleanup.ok() && !cleanup.IsNotFound())
-                std::fprintf(stderr, "[lsm] failed to remove incomplete SST: %s\n",
-                    cleanup.ToString().c_str());
-        };
         std::string smallest, largest;
-        auto it = pending.memtable->NewIterator();
-        bool first = true;
-        while (it.Valid()) {
-            Slice key = it.Key();
-            Slice value = it.Value();
-            if (first) { smallest.assign(key.data(), key.size()); first = false; }
-            largest.assign(key.data(), key.size());
-            builder->Add(key, value);
-            it.Next();
-        }
-        st = builder->Finish();
-        if (!st.ok()) {
-            cleanup_output();
-            return st;
-        }
-        st = FileSystem::Default()->SyncDir(opt_.db_path);
-        if (!st.ok()) {
-            cleanup_output();
-            return st;
-        }
+        uint64_t sst_size = 0;
+        std::shared_ptr<TableReader> reader;
+        st = BuildImmutableSst(pending, path, file_number,
+            &smallest, &largest, &sst_size, &reader);
+        if (!st.ok()) return st;
 
-        auto reader = TableReader::Open(path, block_cache_);
-        if (!reader) {
-            cleanup_output();
-            return Status::IOError("cannot open flushed SST: " + path);
-        }
-
+        // 提交段: VersionEdit 描述"新增 L0 文件 + 推进 last_sequence/log_number"，
+        // LogAndApply 写 MANIFEST 并安装新 Version——这一步必须串行（MANIFEST
+        // 顺序性），是 flush 不能整体并行的根本原因。
         VersionEdit edit;
-        edit.AddFile(0, file_number, smallest, largest, builder->ApproxSize());
+        edit.AddFile(0, file_number, smallest, largest, sst_size);
         edit.SetLastSequence(pending.last_sequence);
         edit.SetLogNumber(next_log_number);
         st = versions_.LogAndApply(&edit, { reader });
         if (!st.ok()) {
+            // 错误分支: 提交失败删掉未入版本的 SST；但提交状态不确定时
+            // MANIFEST 可能已部分写入，文件保留交给恢复流程裁决。
             if (!versions_.CommitStateUncertain()) {
                 Status cleanup = FileSystem::Default()->DeleteFile(path);
                 if (!cleanup.ok() && !cleanup.IsNotFound())
@@ -730,31 +1148,202 @@ namespace lsm {
 
         {
             std::lock_guard lk(memtable_mu_);
+            // 不变量守护: flush_mu_ 下队首不可能被别人换掉；若变了说明
+            // 内部状态被破坏，报 Corruption 而不是误弹别的表。
             if (immutable_mems_.empty() ||
                 immutable_mems_.front().memtable != pending.memtable)
                 return Status::Corruption("immutable flush queue changed unexpectedly");
             immutable_mems_.erase(immutable_mems_.begin());
+            // release 同步原子镜像（P1-5 背压快路径据此放行写者）。
+            immutable_count_.store(immutable_mems_.size(), std::memory_order_release);
             PublishSuperVersionLocked();
         }
+        // 队列变短，唤醒 stop/slowdown 中的写者。
         memtable_cv_.notify_all();
         stats_.flushes.fetch_add(1, std::memory_order_relaxed);
-        stats_.flush_bytes.fetch_add(builder->ApproxSize(), std::memory_order_relaxed);
+        stats_.flush_bytes.fetch_add(sst_size, std::memory_order_relaxed);
+        // 本表数据已固化，其对应旧 WAL 可删；再触发 compaction 消化新 L0。
         st = CleanupObsoleteWals(next_log_number);
         if (!st.ok()) return st;
         ScheduleCompaction();
         return Status::OK();
     }
 
+    // ============================================================================
+    // P1-4：并行 flush
+    //
+    // 构建 SST（遍历 memtable + 写文件 + SyncDir + 打开 reader）是纯计算与 I/O，
+    // 不触碰共享状态，可以并行。提交必须串行且按队列顺序：
+    //   - VersionEdit 的 last_sequence / log_number 必须单调，
+    //   - immutable_mems_ 只能从队首弹出，否则 WAL 代际会回退、清理会误删。
+    // 因此这里「先并行建好一批，再按原顺序逐个提交」。
+    // 任一构建失败即整批放弃提交，已建好的文件删除，回到串行重试路径。
+    // ============================================================================
+    // 参数: max_builders 本批最多构建几个（= parallel_flush_builders）。
+    // 返回: OK 或首个失败状态。线程安全: 调用方持 flush_mu_；构建阶段临时
+    //       线程只写各自 Job 字段；提交阶段在本线程串行执行。
+    // 注意: 仅当 parallel_flush_builders>1 且 flush_threads>1 时被选用
+    //       （默认 1/1，走串行路径）；构建并行度再受 flush_threads 上限约束。
+    Status DB::FlushImmutablesParallel(size_t max_builders) {
+        // Job: 一个待刷表的完整工单——输入快照 + 预分配文件号 + 构建产物。
+        struct Job {
+            ImmutableMemTable pending;
+            uint64_t next_log_number = 0;
+            uint64_t file_number = 0;
+            std::string path;
+            std::string smallest, largest;
+            uint64_t size = 0;
+            std::shared_ptr<TableReader> reader;
+            Status build_status;
+        };
+
+        // 快照段: 一次锁内取队首起连续 n 张表；next_log_number 取下一张
+        // 表的代际（批内最后一张则取当前活动代际），与串行路径同一规则。
+        std::vector<Job> jobs;
+        {
+            std::lock_guard lk(memtable_mu_);
+            const size_t n = std::min(max_builders, immutable_mems_.size());
+            jobs.reserve(n);
+            // 循环意图: 按队列顺序生成工单，顺序即稍后的提交顺序。
+            for (size_t i = 0; i < n; ++i) {
+                Job j;
+                j.pending = immutable_mems_[i];
+                j.next_log_number = (i + 1 < immutable_mems_.size())
+                    ? immutable_mems_[i + 1].minimum_log_number : mutable_log_number_;
+                jobs.push_back(std::move(j));
+            }
+        }
+        if (jobs.empty()) return Status::OK();
+
+        // 文件号一次性按序领取，保证与队列顺序一致。
+        {
+            std::lock_guard number_lock(file_number_mu_);
+            for (auto& j : jobs) {
+                Status st = versions_.NewFileNumber(&j.file_number);
+                if (!st.ok()) return st;
+                j.path = opt_.db_path + "/" + std::to_string(j.file_number) + ".sst";
+            }
+        }
+
+        // 并行构建。每个 Job 只写自己的字段，无共享写入。
+        // workers: 实际并行度 = min(工单数, flush_threads)；flush_threads
+        // 默认 1，即默认不并行（本函数只在配置显式开启时被调用）。
+        const size_t workers = std::min(jobs.size(),
+            static_cast<size_t>((std::max)(1, opt_.flush_threads)));
+        // next_index: 无锁工单游标，fetch_add 领号，各线程互不重复。
+        std::atomic<size_t> next_index{ 0 };
+        auto build_worker = [&] {
+            // 领单循环: 每次原子领一个下标，越界即所有工单已被领完，退出。
+            // relaxed 足够——只要求唯一性，不传递数据可见性。
+            while (true) {
+                const size_t idx = next_index.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= jobs.size()) return;
+                Job& j = jobs[idx];
+                // 异常兜底: 构建线程抛异常不能逃逸（会 terminate），
+                // 转成 IOError 记入工单，由提交前检查统一处理。
+                try {
+                    j.build_status = BuildImmutableSst(j.pending, j.path, j.file_number,
+                        &j.smallest, &j.largest, &j.size, &j.reader);
+                }
+                catch (const std::exception& e) {
+                    j.build_status = Status::IOError(std::string("flush build failed: ") + e.what());
+                }
+                catch (...) {
+                    j.build_status = Status::IOError("flush build failed: unknown exception");
+                }
+            }
+        };
+        // 分支: 单工单/单线程直接本线程跑（省线程创建）；否则起 workers-1
+        // 个临时线程 + 本线程也参与，join 齐后进入提交阶段。
+        if (workers <= 1) {
+            build_worker();
+        }
+        else {
+            std::vector<std::thread> pool;
+            pool.reserve(workers - 1);
+            for (size_t i = 1; i < workers; ++i) pool.emplace_back(build_worker);
+            build_worker();
+            for (auto& t : pool) t.join();
+        }
+
+        // drop_built_files: 从下标 from 起删除未提交的产物（先 reset reader
+        // 释放句柄再删文件，Windows 上打开句柄会挡删除）。
+        auto drop_built_files = [&](size_t from) {
+            for (size_t i = from; i < jobs.size(); ++i) {
+                if (jobs[i].path.empty()) continue;
+                jobs[i].reader.reset();
+                Status cleanup = FileSystem::Default()->DeleteFile(jobs[i].path);
+                if (!cleanup.ok() && !cleanup.IsNotFound())
+                    std::fprintf(stderr, "[lsm] failed to remove uncommitted SST: %s\n",
+                        cleanup.ToString().c_str());
+            }
+        };
+
+        // 构建阶段有失败：不提交任何一个，整批退回串行路径重试。
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if (!jobs[i].build_status.ok()) {
+                drop_built_files(0);
+                return jobs[i].build_status;
+            }
+        }
+
+        // 按队列顺序串行提交。
+        // 关键: 构建可并行（纯计算+独立文件 I/O），提交必须串行且按序——
+        // MANIFEST 是追加日志，VersionEdit 的 last_sequence/log_number 必须
+        // 单调，乱序提交会让恢复回放得到错误版本。每单提交后立即弹队首、
+        // 同步镜像、发布视图、清旧 WAL，与串行路径逐句一致。
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            Job& j = jobs[i];
+            VersionEdit edit;
+            edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size);
+            edit.SetLastSequence(j.pending.last_sequence);
+            edit.SetLogNumber(j.next_log_number);
+            Status st = versions_.LogAndApply(&edit, { j.reader });
+            if (!st.ok()) {
+                // 错误分支: 第 i 单提交失败——前 i-1 单已提交生效（不回滚），
+                // 第 i 单起全部删产物退回重试；状态不确定时保留文件待恢复裁决。
+                if (!versions_.CommitStateUncertain()) drop_built_files(i);
+                return st;
+            }
+            {
+                std::lock_guard lk(memtable_mu_);
+                if (immutable_mems_.empty() ||
+                    immutable_mems_.front().memtable != j.pending.memtable)
+                    return Status::Corruption("immutable flush queue changed unexpectedly");
+                immutable_mems_.erase(immutable_mems_.begin());
+                immutable_count_.store(immutable_mems_.size(), std::memory_order_release);
+                PublishSuperVersionLocked();
+            }
+            memtable_cv_.notify_all();
+            stats_.flushes.fetch_add(1, std::memory_order_relaxed);
+            stats_.flush_bytes.fetch_add(j.size, std::memory_order_relaxed);
+            st = CleanupObsoleteWals(j.next_log_number);
+            if (!st.ok()) return st;
+        }
+        ScheduleCompaction();
+        return Status::OK();
+    }
+
+    // 功能: 请求一次 flush：置 pending 标志唤醒后台巡检 + 直接向线程池投单。
+    // 线程安全: 可并发；重复调用由 flush_inflight_ CAS 去重。
     void DB::ScheduleFlush() {
         flush_pending_.store(true, std::memory_order_release);
         background_cv_.notify_one();
         ScheduleFlushWork();
     }
 
+    // 功能: 向 flush 线程池投递一个工作单（带去重与失败退避）。
+    // 原理: flush_inflight_ CAS false→true 保证同一时刻至多一个在途工单，
+    //       避免队列里堆积重复任务；工单尾部自查"还有活"再续投，形成
+    //       自驱动流水而不依赖巡检周期。
+    // 线程安全: 可并发；CAS 失败（已有在途）直接返回，活不会丢——在途
+    //       工单结束时会重新检查队列。
     void DB::ScheduleFlushWork() {
         if (shutdown_.load(std::memory_order_acquire) || !scheduler_) return;
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+        // 失败退避分支: 上次 flush 失败后设了重试时间窗（bg_interval_ms，
+        // 默认 50ms），窗口内不投单，防止对持续性 IO 错误空转刷屏。
         if (now_ms < flush_retry_not_before_ms_.load(std::memory_order_acquire)) return;
         bool expected = false;
         if (!flush_inflight_.compare_exchange_strong(expected, true,
@@ -769,6 +1358,8 @@ namespace lsm {
             } catch (...) {
                 std::fprintf(stderr, "[lsm] flush worker unknown exception\n");
             }
+            // 工单收尾: 先释放在途标志（让新投单可行），失败或关闭则停链；
+            // 否则检查队列/阈值，还有活就自我续投——循环由"没活"终止。
             flush_inflight_.store(false, std::memory_order_release);
             if (!ok || shutdown_.load(std::memory_order_acquire)) return;
             bool more = false;
@@ -780,9 +1371,16 @@ namespace lsm {
             }
             if (more) ScheduleFlushWork();
         });
+        // 错误分支: 池已关闭投单失败，回滚在途标志，避免永久卡死后续调度。
         if (!queued) flush_inflight_.store(false, std::memory_order_release);
     }
 
+    // 功能: flush 线程池里执行的工作体：必要时先轮转，再刷一批 immutable。
+    // 返回: true 本轮成功（可续投）；false 失败（进入退避窗口）。
+    // 原理: flush_running_/compaction_running_ 计数用于统计两池 I/O 重叠
+    //       事件（分池设计的收益证据）；RAII Guard 保证异常路径也递减。
+    // 线程安全: 池线程调用；flush_mu_ 串行化实际刷盘段（多 flush 线程时
+    //       构建段仍可并行，见 FlushImmutablesParallel）。
     bool DB::FlushWorkerBody() {
         flush_running_.fetch_add(1, std::memory_order_acq_rel);
         if (compaction_running_.load(std::memory_order_acquire) > 0)
@@ -792,6 +1390,8 @@ namespace lsm {
             ~RunningGuard() { running.fetch_sub(1, std::memory_order_acq_rel); }
         } guard{ flush_running_ };
 
+        // 后台兜底轮转: 队列空但活动表已超阈值（前台轮转失败被推迟的场景），
+        // 由后台补做，避免数据长期滞留内存。
         bool need_rotate = false;
         {
             std::lock_guard lk(memtable_mu_);
@@ -818,13 +1418,20 @@ namespace lsm {
 
         const auto flush_started = opt_.collect_write_path_stats
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        Status st = FlushOldestImmutable();
+        // 开关分派（P1-4）: 两个条件同时满足才走并行构建路径；默认
+        // parallel_flush_builders=1、flush_threads=1，走串行单表路径。
+        Status st = (opt_.parallel_flush_builders > 1 && opt_.flush_threads > 1)
+            ? FlushImmutablesParallel(static_cast<size_t>(opt_.parallel_flush_builders))
+            : FlushOldestImmutable();
         if (opt_.collect_write_path_stats) {
             stats_.background_flush_ns.fetch_add(ElapsedNanos(flush_started),
                 std::memory_order_relaxed);
             stats_.background_flushes.fetch_add(1, std::memory_order_relaxed);
         }
         if (!st.ok()) {
+            // 错误分支: 设置重试时间窗（now + bg_interval_ms，默认 50ms），
+            // ScheduleFlushWork 在窗口内拒绝投单；返回 false 停止续投链，
+            // 由后台巡检线程在窗口过后重新拉起。
             std::fprintf(stderr, "[lsm] background flush failed: %s\n", st.ToString().c_str());
             const auto retry_at = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(opt_.bg_interval_ms);
@@ -841,11 +1448,17 @@ namespace lsm {
     // Compaction
     // ============================================================================
 
+    // 功能: 请求 compaction：置 pending 标志并尝试投单（flush 完成后调用）。
     void DB::ScheduleCompaction() {
         compaction_pending_.store(true, std::memory_order_release);
         ScheduleCompactionWork();
     }
 
+    // 功能: 向 compaction 线程池投单，CAS 去重 + 尾部按 pending 续投。
+    // 原理: 与 flush 调度同构；compaction_inflight_ 同时是背压 backlog 的
+    //       "在途"分量（P1-5 快路径直接读它）。同一 DB 同时至多一个在途
+    //       compaction 工单，工单内再由 compaction_mu_ 兜底互斥。
+    // 线程安全: 可并发；投单失败回滚标志防卡死。
     void DB::ScheduleCompactionWork() {
         if (shutdown_.load(std::memory_order_acquire) || !scheduler_) return;
         bool expected = false;
@@ -860,6 +1473,7 @@ namespace lsm {
             } catch (...) {
                 std::fprintf(stderr, "[lsm] compaction worker unknown exception\n");
             }
+            // 收尾: 释放在途标志；期间若又有新 pending（flush 完成等）则续投。
             compaction_inflight_.store(false, std::memory_order_release);
             if (!shutdown_.load(std::memory_order_acquire) &&
                 compaction_pending_.load(std::memory_order_acquire))
@@ -868,6 +1482,10 @@ namespace lsm {
         if (!queued) compaction_inflight_.store(false, std::memory_order_release);
     }
 
+    // 功能: compaction 池线程的工作体：清 pending → 持 compaction_mu_ 执行
+    //       CompactLocked（循环直到策略选不出输入）。
+    // 线程安全: compaction_mu_ 保证同一 DB 同时只有一个归并在跑（前台
+    //       Compact() 与后台工单共用这把锁），避免两份任务选中同一批 SST。
     void DB::CompactionWorkerBody() {
         compaction_pending_.store(false, std::memory_order_release);
         std::lock_guard lk(compaction_mu_);
@@ -882,6 +1500,8 @@ namespace lsm {
                 st.ToString().c_str());
     }
 
+    // 功能: 前台同步 compaction 入口：持 compaction_mu_ 跑到无活可做。
+    // 线程安全: 与后台工单互斥；返回后清 pending 防止后台空转一轮。
     Status DB::Compact() {
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
@@ -891,10 +1511,18 @@ namespace lsm {
         return st;
     }
 
+    // 功能: 反复"策略选输入 → 逐个归并 → 发布新视图"，直到无活可做。
+    // 原理: 每轮把实测读写比喂给策略（tiered/hybrid 据此权衡写放大与读放大）；
+    //       L0 触发条件 level0_trigger（默认 4）由策略内部判定。
+    // 线程安全: 调用方必须持 compaction_mu_（Locked 约定）。
+    // 注意: 外层 while(true) 是 compaction 轮次循环，终止条件是策略返回空
+    //       （所有层都达标）；单轮内任一 DoCompaction 失败立即上抛，
+    //       已完成的轮次不回滚（各自已独立提交）。
     Status DB::CompactLocked() {
         while (true) {
             const uint64_t puts = stats_.puts.load(std::memory_order_relaxed);
             const uint64_t gets = stats_.gets.load(std::memory_order_relaxed);
+            // gets==0 时按 1 计，避免除零（纯写负载视为极高读写比）。
             opt_.observed_write_read_ratio = static_cast<double>(puts) /
                 static_cast<double>(gets == 0 ? 1 : gets);
 
@@ -902,12 +1530,15 @@ namespace lsm {
             auto inputs = policy_->PickCompaction(*current, opt_);
             if (inputs.empty()) break;
 
+            // 循环意图: 本轮选出的每个归并任务依次执行（L0 任务必须取全部
+            // 重叠文件一起归并，由策略保证）；失败即停。
             for (auto& in : inputs) {
                 auto st = DoCompaction(in);
                 if (!st.ok()) return st;
                 stats_.compactions.fetch_add(1, std::memory_order_relaxed);
             }
             {
+                // 本轮版本已变，发布新读视图让读者看到归并后的布局。
                 std::lock_guard lk(memtable_mu_);
                 PublishSuperVersionLocked();
             }
@@ -915,45 +1546,67 @@ namespace lsm {
         return Status::OK();
     }
 
+    // 功能: 执行一次归并：收集输入 reader → compaction_io_->Run 归并产出
+    //       输出 SST → SyncDir → 打开输出 reader → VersionEdit（删输入+加输出）
+    //       → LogAndApply 安装 → 清理旧 SST 与缓存。
+    // 参数: input 策略选定的任务（from_level/to_level/输入文件号集合）。
+    // 返回: OK 或错误；提交失败时输入输出文件都保留（见下），由恢复裁决。
+    // 线程安全: 调用方持 compaction_mu_；取号走 file_number_mu_；
+    //       LogAndApply 内部串行写 MANIFEST。
+    // 注意: 输入选取在策略（PickCompaction）：L0 因 key 重叠必须整簇归并，
+    //       Ln 按 score/size 选；本函数只负责执行与安装。背压联动：在途
+    //       compaction 计入 backlog（见 WaitForWriteCapacity）。
     Status DB::DoCompaction(const CompactionPolicy::Input& input) {
         auto current = versions_.Current();
 
+        // P1 4.5：一次遍历版本的所有层，建 文件号 → (reader, size, level) 索引。
+        // 原实现对每个输入文件做三次 O(files×levels) 嵌套扫描
+        // （收 reader / 累加 input_bytes / 构造 DeleteFile），此处合并为
+        // 一次建索引 + 按输入号查表。文件号在版本内唯一，语义不变。
+        struct InputFileInfo {
+            std::shared_ptr<TableReader> reader;
+            uint64_t size;
+            int level;
+        };
+        std::unordered_map<uint64_t, InputFileInfo> input_index;
+        // 预留 2 倍桶数降低哈希冲突（经验系数，非格式常量）。
+        input_index.reserve(input.input_file_numbers.size() * 2);
+        // 双层循环意图: 全版本仅遍历这一次，把所有文件登记进索引；
+        // 终止于层/文件耗尽。此后三处使用（reader/size/DeleteFile）均 O(1) 查表。
+        for (int lvl = 0; lvl < static_cast<int>(current->levels.size()); ++lvl) {
+            for (const auto& f : current->levels[lvl]) {
+                input_index.emplace(f.number, InputFileInfo{ f.reader, f.file_size, lvl });
+            }
+        }
+
         // 收集 reader（从 Version 里拿，不再重新打开）
         std::vector<std::shared_ptr<TableReader>> readers;
+        readers.reserve(input.input_file_numbers.size());
+        uint64_t input_bytes = 0;
+        // 循环意图: 按输入号查表取 reader 并累计输入字节；查不到说明
+        // 版本与策略输入不一致（错误分支），拒绝执行而不是静默漏文件。
         for (uint64_t num : input.input_file_numbers) {
-            bool found = false;
-            for (auto& lvl : current->levels) {
-                for (auto& f : lvl) {
-                    if (f.number == num) {
-                        readers.push_back(f.reader);
-                        found = true;
-                        break;
-                    }
-                }
-                if (found) break;
-            }
-            if (!found) {
+            auto it = input_index.find(num);
+            if (it == input_index.end()) {
                 std::fprintf(stderr,
                     "[DoCompaction] reader not found for file %llu\n",
                     (unsigned long long)num);
                 return Status::IOError("input SST not in version");
             }
+            readers.push_back(it->second.reader);
+            input_bytes += it->second.size;
         }
 
-        uint64_t input_bytes = 0;
-        for (uint64_t num : input.input_file_numbers) {
-            for (auto& lvl : current->levels) {
-                for (auto& f : lvl) {
-                    if (f.number == num) input_bytes += f.file_size;
-                }
-            }
-        }
-
+        // 输出 SST 的构建选项按目标层取 bloom 档位（深层 bits 更少）。
         const Options build_opt = TableBuildOptions(input.to_level);
+        // allocate: 归并过程中按需领输出文件号的回调（小锁，只护取号）。
         auto allocate = [this](uint64_t* number) -> Status {
             std::lock_guard number_lock(file_number_mu_);
             return versions_.NewFileNumber(number);
         };
+        // Run: 多路归并输入，每个 user key 只保留最新版本；墓碑在最底层
+        // 归并时丢弃、非底层保留（下层可能还有旧值）。输出按 max_file_size
+        // （默认 2MiB）切分；pipelined 实现读下一块与写上一块重叠。
         std::vector<VersionEdit::FileMeta> outputs;
         Status st = compaction_io_->Run(input, readers, opt_.db_path, allocate,
             build_opt, &outputs);
@@ -967,6 +1620,8 @@ namespace lsm {
         for (const auto& output : outputs) output_bytes += output.file_size;
         stats_.compaction_output_bytes.fetch_add(output_bytes, std::memory_order_relaxed);
 
+        // 关键: 提交前先 SyncDir 固化输出文件目录项；失败则删全部输出回滚
+        // （尚未提交，输入文件仍在版本中，删除输出是安全的）。
         st = FileSystem::Default()->SyncDir(opt_.db_path);
         if (!st.ok()) {
             for (const auto& output : outputs)
@@ -976,6 +1631,8 @@ namespace lsm {
         }
 
         // 打开输出 reader
+        // 循环意图: 逐个打开输出 SST 供新版本使用；任一失败删全部输出回滚
+        // （仍未提交，安全）。reader 挂到 Version 后读者无需再开文件。
         std::vector<std::shared_ptr<TableReader>> out_readers;
         for (auto& m : outputs) {
             std::string path = opt_.db_path + "/" +
@@ -993,20 +1650,14 @@ namespace lsm {
             out_readers.push_back(std::move(r));
         }
 
-        // 构造 VersionEdit
+        // 构造 VersionEdit（P1 4.5：直接查前面建好的索引，不再嵌套扫描）
+        // 一次编辑同时"删输入 + 加输出"，LogAndApply 原子安装：读者要么看到
+        // 归并前布局、要么看到归并后布局，不会看到中间态。
         VersionEdit edit;
         for (uint64_t num : input.input_file_numbers) {
-            for (int lvl = 0; lvl < static_cast<int>(current->levels.size()); ++lvl) {
-                bool found = false;
-                for (auto& f : current->levels[lvl]) {
-                    if (f.number == num) {
-                        edit.DeleteFile(lvl, num);
-                        found = true;
-                        break;
-                    }
-                }
-                if (found) break;
-            }
+            auto it = input_index.find(num);
+            if (it != input_index.end())
+                edit.DeleteFile(it->second.level, num);
         }
         for (auto& m : outputs) {
             edit.AddFile(input.to_level, m.file_number,
@@ -1017,6 +1668,9 @@ namespace lsm {
         // ★ LogAndApply，失败则回滚所有输出 SST
         st = versions_.LogAndApply(&edit, out_readers);
         if (!st.ok()) {
+            // 错误分支: MANIFEST 写入失败时可能已部分落盘（提交状态不确定），
+            // 此时删文件反而可能删掉恢复需要的数据——输入输出都保留，
+            // 由下次打开的恢复流程按 MANIFEST 实际内容裁决。
             std::fprintf(stderr,
                 "[DoCompaction] LogAndApply FAILED (L%d→L%d); preserving inputs and outputs: %s\n",
                 input.from_level, input.to_level, st.ToString().c_str());
@@ -1029,6 +1683,9 @@ namespace lsm {
         //    input.input_file_numbers.size(), outputs.size());
 
         // 清理旧 SST
+        // 循环意图: 新版本已安装，输入文件退出历史舞台——先逐出其在
+        // block cache 中的缓存块（防占内存），再删文件。删除失败只告警
+        // 不影响正确性（下次打开时按版本清单仍可识别孤儿文件）。
         for (uint64_t num : input.input_file_numbers) {
             if (block_cache_) block_cache_->EvictFile(num);
             Status delete_status = FileSystem::Default()->DeleteFile(
@@ -1041,6 +1698,11 @@ namespace lsm {
         return Status::OK();
     }
 
+    // 功能: 前台同步 flush：先轮转把活动表封存，再把 immutable 队列全部
+    //       刷成 SST。返回后所有已确认写入都已固化（WAL 可清理）。
+    // 线程安全: flush_mu_ 与后台 flush 工单互斥；轮转自身有锁协议。
+    // 注意: while(true) 是排空循环——每轮刷一批（串行路径一批=1 张表），
+    //       终止于队列空；任一批失败立即上抛，剩余队列留给后台重试。
     Status DB::Flush() {
         Status st = RotateMemtable();
         if (!st.ok()) return st;
@@ -1050,7 +1712,10 @@ namespace lsm {
                 std::lock_guard memtable_lock(memtable_mu_);
                 if (immutable_mems_.empty()) return Status::OK();
             }
-            st = FlushOldestImmutable();
+            // 开关分派: 与后台工作体同一条件（P1-4），默认走串行。
+            st = (opt_.parallel_flush_builders > 1 && opt_.flush_threads > 1)
+                ? FlushImmutablesParallel(static_cast<size_t>(opt_.parallel_flush_builders))
+                : FlushOldestImmutable();
             if (!st.ok()) return st;
         }
     }
@@ -1059,6 +1724,14 @@ namespace lsm {
     // 后台线程
     // ============================================================================
 
+    // 功能: 后台巡检线程主循环：周期醒来（或被 flush 请求唤醒）做四件事——
+    //       兜底调度 flush、补投 compaction、回收无人引用的旧 SuperVersion、
+    //       按假阳性窗口调 bloom bits。
+    // 原理: 直接投单路径（ScheduleFlushWork 等）是低延迟主路径；本循环是
+    //       兜底——失败退避窗口过后的重试、漏通知的补偿都靠它。
+    // 线程安全: 单线程（bg_）；shutdown_ acquire 读与析构 release 配对。
+    // 注意: 循环终止于 shutdown_；wait_for 超时 bg_interval_ms（默认 50ms）
+    //       保证即使无人 notify 也会周期巡检。
     void DB::BackgroundLoop() {
         while (!shutdown_.load(std::memory_order_acquire)) {
             {
@@ -1082,14 +1755,19 @@ namespace lsm {
                         mutable_mem_->Bytes() >= opt_.memtable_bytes);
             }
 
+            // 兜底分支: 有积压就补投（in-flight CAS 会自动去重）。
             if (has_immutable || mutable_over_threshold) ScheduleFlushWork();
             if (compaction_pending_.load(std::memory_order_acquire))
                 ScheduleCompactionWork();
+            // 回收引用计数归零的旧读视图（读者路径只 Unref 不 delete）。
             version_mgr_.PurgeObsolete();
             RetuneFilter();
         }
     }
 
+    // 功能: 生成建 SST 用的选项副本：bloom bits 按目标层档位取值
+    //       （深层文件命中概率低，bits 可更少，省空间与构建 CPU）。
+    // 线程安全: 只读 opt_ 与原子 tuned_bits（relaxed，调参允许短暂滞后）。
     Options DB::TableBuildOptions(int level) const {
         Options build = opt_;
         const int tuned = filter_telemetry_
@@ -1100,6 +1778,8 @@ namespace lsm {
         return build;
     }
 
+    // 功能: 按最近假阳性窗口调整 tuned_bits（影响后续新建 SST，不改已有文件）。
+    // 线程安全: 后台巡检线程周期调用，也可外部调用；原子读写，无锁。
     void DB::RetuneFilter() {
         if (!filter_policy_ || !filter_telemetry_) return;
         const int current = filter_telemetry_->tuned_bits.load(std::memory_order_relaxed);
@@ -1107,6 +1787,14 @@ namespace lsm {
         filter_telemetry_->tuned_bits.store(next, std::memory_order_relaxed);
     }
 
+    // 功能: 汇总一份统计快照（计数器、写路径分段耗时、层级布局、缓存/过滤器
+    //       遥测、调度队列深度），供基准与观测使用。
+    // 原理: 各计数器独立 relaxed 读——快照允许字段间瞬时不一致（观测用途，
+    //       不参与正确性判定），换取零锁开销；只有 WAL 统计与 memtable 状态
+    //       需要短暂持锁读一致值。
+    // 线程安全: const 可并发；stats_ 与 EngineCounters 均为 atomic。
+    // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
+    //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
     Stats DB::GetStats() const {
         Stats s;
         s.puts = stats_.puts.load(std::memory_order_relaxed);
@@ -1126,6 +1814,7 @@ namespace lsm {
         s.write_path.background_flush_ns = stats_.background_flush_ns.load(std::memory_order_relaxed);
         s.write_path.background_flushes = stats_.background_flushes.load(std::memory_order_relaxed);
         {
+            // 共享锁保障 wal_ 指针读取与轮转的独占替换互斥。
             std::shared_lock write_lk(write_mu_);
             const auto wal_stats = wal_ ? wal_->GetWriteStats() : WAL::WriteStats{};
             s.write_path.wal_mutex_wait_ns = stats_.wal_mutex_wait_ns.load(std::memory_order_relaxed) +
@@ -1148,6 +1837,7 @@ namespace lsm {
             s.immutable_memtables = immutable_mems_.size();
         }
         auto cur = versions_.Current();
+        // 双层循环意图: 逐层统计文件数与字节数（写放大/空间放大观测）。
         for (auto& lvl : cur->levels) {
             s.level_files.push_back(lvl.size());
             uint64_t bytes = 0;
@@ -1178,6 +1868,7 @@ namespace lsm {
             s.scheduler_flush_tasks = scheduler_->FlushCompleted();
             s.scheduler_compaction_tasks = scheduler_->CompactionCompleted();
             s.flush_queue_depth = scheduler_->FlushQueued();
+            // compaction 深度 = 排队 + 在途(0/1)，与背压 backlog 同口径。
             s.compaction_queue_depth = scheduler_->CompactionQueued() +
                 (compaction_inflight_.load(std::memory_order_relaxed) ? 1 : 0);
         }

@@ -1,3 +1,31 @@
+// ============================================================================
+// 文件: benchmarks/bench_mt.cpp
+// 模块: 多线程端到端基准（lsm_bench_mt）
+// 职责: 测量多线程写/读/混合吞吐与分位延迟，验证并发正确性（写入不丢、
+//       读不串值），并在重启后全量校验 290 万键的持久化完整性。
+//
+// 设计要点:
+//   - 命令行: lsm_bench_mt [线程数=8] [基线键数=500000] [每线程操作数=200000]
+//             [sync_wal:0|1=0] [db-root=临时目录] [diagnostics:0|1=0]
+//     验收口径即默认值: 8 线程 × 200000 ops，sync=0，db-root 指向原生文件系统
+//     （如 benchroot；WSL /mnt/c 的 fsync 不落真盘，结论无效）。
+//   - 三阶段吞吐口径:
+//     写 = 8 线程并发各写 200000 个独占键 mt_<t>_<i>（另有单线程预写 50 万基线键）；
+//     读 = 8 线程各随机读 200000 次基线键（SuperVersion 无锁读路径）；
+//     混合 = 8 线程各 200000 次操作，偶数下标写 mix_<t>_<i>、奇数下标读基线键，
+//     恰好 50% puts。
+//   - 延迟采样: 每线程独立 vector，每 64 次操作采 1 个 µs 样本，join 后合并
+//     计算 min/p50/p95/p99/max——避免跨线程共享采样容器的锁争用污染测量。
+//   - diagnostics=1 时开启 collect_write_path_stats，输出写路径分段耗时
+//     （capacity/write_lock/WAL/memtable_lock/memtable_add/rotation）、
+//     WAL 细分（mutex/queue/append_io/sync）与 avg_batch（组提交聚合度）。
+//   - bench::ApplyP1Tuning 从环境变量注入 P1 开关（LSM_P1=1 全开等），
+//     库默认全关；A/B 对比只改环境变量、不改代码。
+//   - 重启校验: 50 万基线 + 160 万并发写 + 80 万混合写 = 290 万键逐条比对。
+// 性能相关: P1 验收（写 2.57×/混合 3.72×）的数据来源；avg_batch 是组提交
+//           收益的核心观测量（批聚合把 N 次小 I/O 摊成 1 次）。
+// 注意事项: 任一阶段出现丢失/串值立即失败退出；正确性优先于吞吐数字。
+// ============================================================================
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -14,25 +42,36 @@
 #include <utility>
 #include <vector>
 #include "lsm/db.h"
+#include "p1_tuning.h"
 
+// 单调时钟：不受系统时间调整影响，适合测耗时。
 using Clock = std::chrono::steady_clock;
+
+// 功能: 返回自 t0 起经过的秒数（double）。
 static double SecsSince(Clock::time_point t0) {
     return std::chrono::duration<double>(Clock::now() - t0).count();
 }
 
+// 功能: 严格解析十进制整数并做闭区间 [minimum, maximum] 校验。
+// 返回: 成功且在范围内 true；失败不改动 *value。
 static bool ParseInteger(const char* text, int minimum, int maximum, int* value) {
     if (!text || !value) return false;
     const char* end = text;
+    // 循环: 定位字符串结尾，供 from_chars 使用。
     while (*end != '\0') ++end;
     int parsed = 0;
     const auto result = std::from_chars(text, end, parsed);
+    // 拒绝：非法数字 / 有残余字符 / 越界。
     if (result.ec != std::errc{} || result.ptr != end ||
         parsed < minimum || parsed > maximum) return false;
     *value = parsed;
     return true;
 }
 
+// 功能: 打印一个阶段合并后的延迟分位（µs）。样本按值传入（调用处 move），
+//       排序后按 p*(n-1) 向下取整取分位，不插值。
 static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
+    // 无样本时仅提示，避免越界。
     if (samples.empty()) {
         std::printf("[%s-LAT] no samples\n", label);
         return;
@@ -48,10 +87,18 @@ static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
         (unsigned long long)samples.back());
 }
 
+// 功能: 累计计数器求差；防御回绕（after<before 时按 0 处理）。
 static uint64_t Delta(uint64_t before, uint64_t after) {
     return after >= before ? after - before : 0;
 }
 
+// 功能: 输出一个阶段内写路径各分段的耗时增量（diagnostics=1 时调用）。
+// 原理: 引擎累计 ns 计数器取阶段前后差值，除以操作数得 avg ns/op，
+//       再按分段占比定位瓶颈（背压等待/写锁/WAL/memtable 锁/插入/轮转）。
+//       WAL-DETAIL 的 avg_batch=records/batches 是组提交聚合度：
+//       值越大说明一次刷盘摊薄的记录越多（leader/follower 批聚合收益）。
+// 参数: before/after=阶段前后快照; operations=该阶段写操作数（分母口径：
+//       纯写阶段=总写数；混合阶段=仅 puts 数）。
 static void PrintWritePathDelta(const lsm::WritePathStats& before,
     const lsm::WritePathStats& after, uint64_t operations) {
     const uint64_t capacity = Delta(before.capacity_wait_ns, after.capacity_wait_ns);
@@ -60,6 +107,7 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     const uint64_t mem_lock = Delta(before.memtable_lock_wait_ns, after.memtable_lock_wait_ns);
     const uint64_t mem_add = Delta(before.memtable_add_ns, after.memtable_add_ns);
     const uint64_t rotation = Delta(before.rotation_ns, after.rotation_ns);
+    // measured = 六个已计时分段之和（不含未插桩部分），作为占比分母。
     const uint64_t measured = capacity + lock + wal + mem_lock + mem_add + rotation;
     const auto ns_per_op = [operations](uint64_t value) {
         return operations == 0 ? 0.0 : static_cast<double>(value) / operations;
@@ -92,8 +140,9 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
         flushes == 0 ? 0.0 : flush_ns / 1e6 / flushes);
 }
 
+// RAII 目录清理器：任何退出路径都删除基准目录；失败仅告警。
 struct TempDirCleanup {
-    std::filesystem::path path;
+    std::filesystem::path path;  // 待清理的数据库目录
     ~TempDirCleanup() {
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
@@ -101,12 +150,17 @@ struct TempDirCleanup {
     }
 };
 
+// 功能: 多线程基准入口。写(含背压)→读→混合→重启校验 290 万键。
+// 参数: argv[1]=线程数 argv[2]=基线键数 argv[3]=每线程操作数
+//       argv[4]=sync_wal(0|1) argv[5]=db-root argv[6]=diagnostics(0|1)。
+// 返回: 0=全部通过；1=正确性/操作失败；2=参数或目录错误。
 int main(int argc, char** argv) {
-    int num_threads = 8;
-    int num_keys = 500000;
-    int ops_per_thread = 200000;
-    int sync_wal_arg = 0;
-    int diagnostics_arg = 0;
+    int num_threads = 8;          // 验收口径 8 线程（上限 256 防误输入）
+    int num_keys = 500000;        // 基线键 50 万：单线程预写，供读阶段随机命中
+    int ops_per_thread = 200000;  // 每线程 20 万次：8×200000=160 万并发写
+    int sync_wal_arg = 0;         // 默认 sync=0：不逐批 fsync（验收口径）
+    int diagnostics_arg = 0;      // 默认关写路径插桩：计时本身有开销，A/B 需同口径
+    // 参数校验 + 溢出防御：threads×ops 不得超过 size_t 上限。
     if (argc > 7 || (argc > 1 && !ParseInteger(argv[1], 1, 256, &num_threads)) ||
         (argc > 2 && !ParseInteger(argv[2], 1, (std::numeric_limits<int>::max)(), &num_keys)) ||
         (argc > 3 && !ParseInteger(argv[3], 1, (std::numeric_limits<int>::max)(), &ops_per_thread)) ||
@@ -117,12 +171,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: lsm_bench_mt [threads:1..256] [key-count] [ops-per-thread] [sync-wal: 0|1] [db-root] [diagnostics: 0|1]\n");
         return 2;
     }
+    // 时钟计数作运行 ID，目录唯一；db-root 建议指向原生文件系统（如 benchroot），
+    // WSL /mnt/c 的 9p 不落真盘，性能结论无效。
     const auto run_id = Clock::now().time_since_epoch().count();
     const std::filesystem::path db_root = argc > 5
         ? std::filesystem::path(argv[5])
         : std::filesystem::temp_directory_path();
     std::error_code cleanup_error;
     std::filesystem::create_directories(db_root, cleanup_error);
+    // 根目录创建失败：直接退出（返回 2）。
     if (cleanup_error) {
         std::fprintf(stderr, "cannot create benchmark database root: %s\n",
             cleanup_error.message().c_str());
@@ -131,7 +188,9 @@ int main(int argc, char** argv) {
     const std::filesystem::path path = db_root /
         ("lsm_bench_mt_db_" + std::to_string(run_id));
     cleanup_error.clear();
+    // 防御性清空同名残留，保证从空库开始。
     std::filesystem::remove_all(path, cleanup_error);
+    // 清不掉则放弃，避免在污染目录上测量。
     if (cleanup_error) {
         std::fprintf(stderr, "cannot prepare benchmark directory: %s\n",
             cleanup_error.message().c_str());
@@ -139,18 +198,30 @@ int main(int argc, char** argv) {
     }
     TempDirCleanup cleanup{ path };
 
+    // 基准覆盖参数（与 bench.cpp 完全同口径；括号为 options.h 库默认值）:
+    // 调小 memtable 让轮转/flush/背压真实发生，放大文件与缓存贴近生产布局。
     lsm::Options opt;
     opt.db_path = path.string();
     opt.sync_wal = sync_wal_arg != 0;
-    opt.level0_trigger = 4;
-    opt.memtable_entries = 35000;
-    opt.memtable_bytes = 4ull * 1024 * 1024;
-    opt.max_file_size = 16ull * 1024 * 1024;
-    opt.max_bytes_for_level_base = 256ull * 1024 * 1024;
-    opt.block_cache_capacity = 512ull * 1024 * 1024;
-    opt.block_cache_shard_bits = 8;
-    opt.block_restart_interval = 8;
+    opt.level0_trigger = 4;                    // 同默认：L0 满 4 文件触发 compaction
+    opt.memtable_entries = 35000;              // 默认 100000；210 万写 ≈ 60 次轮转，
+                                               // 足以观测背压 slowdown/stop 与并行 flush
+    opt.memtable_bytes = 4ull * 1024 * 1024;   // 同默认 4MiB（与条数阈值先到先触发）
+    opt.max_file_size = 16ull * 1024 * 1024;   // 默认 2MiB → 16MiB：减少碎 SST
+    opt.max_bytes_for_level_base = 256ull * 1024 * 1024;  // 默认 64MiB → 256MiB
+    opt.block_cache_capacity = 512ull * 1024 * 1024;      // 默认 64MiB → 512MiB：热读走缓存
+    opt.block_cache_shard_bits = 8;            // 默认 4 → 8：256 分片降低 LRU 锁争用
+    opt.block_restart_interval = 8;            // 默认 16 → 8：块内重启点更密
     opt.collect_write_path_stats = diagnostics_arg != 0;
+    // P1 开关注入：读 LSM_P1/LSM_WAL_SPIN_NS/LSM_WRITE_BUF/LSM_PAR_FLUSH 等
+    // 环境变量；全部未设置时保持库默认（全关），行为与改造前一致。
+    // A/B 用法：同一二进制，LSM_P1=1 与不设环境变量各跑若干轮取中位。
+    bench::ApplyP1Tuning(&opt);
+    std::printf("  P1 tuning: %s (spin_ns=%u direct=%d lockfree_bp=%d wbuf=%zu "
+        "async_rotate=%d par_flush=%d flush_threads=%d)\n",
+        bench::P1ModeName(), opt.wal_spin_ns, opt.wal_direct_encode ? 1 : 0,
+        opt.lock_free_backpressure ? 1 : 0, opt.write_buffer_bytes,
+        opt.async_rotation_io ? 1 : 0, opt.parallel_flush_builders, opt.flush_threads);
 
     std::printf("=== Multi-thread benchmark (%d threads; keys=%d; ops/thread=%d; "
         "sync_wal=%s; diagnostics=%s; latency sample interval=64 ops) ===\n  DB root: %s\n",
@@ -159,24 +230,32 @@ int main(int argc, char** argv) {
 
     const int kKeys = num_keys;
     const int kOpsPerThread = ops_per_thread;
+    // 混合阶段按下标奇偶分流：偶数下标(0,2,...)写。每线程写数 = ceil(ops/2)，
+    // 故总 puts = threads × (ops/2 + ops%2)；默认 8×100000 = 80 万。
+    // 该值同时用于吞吐报告、诊断分母与重启校验总数（290 万 = 50万+160万+80万）。
     const uint64_t mixed_puts_expected = static_cast<uint64_t>(num_threads) *
         (static_cast<uint64_t>(kOpsPerThread) / 2 +
             static_cast<uint64_t>(kOpsPerThread) % 2);
-    std::string val(100, 'x');
+    std::string val(100, 'x');    // 基线值固定 100 字节，读校验直接比内容
 
     {
+        // 作用域 1：全部读写阶段。析构时 ~DB 收尾落盘，制造重启边界。
         lsm::DB db(opt);
 
         // ====================================================================
         // 阶段 1：写入 + 诊断
+        // 先单线程预写 50 万基线键（后续读阶段的数据集），再进入 8 线程
+        // 并发写阶段测组提交/背压。预写不计入并发吞吐口径。
         // ====================================================================
         std::printf("--- Write phase ---\n");
         auto t_write = Clock::now();
 
         int put_errors = 0;
+        // 循环: 顺序写基线键 key_0..key_{kKeys-1}，值为固定 100 字节。
         for (int i = 0; i < kKeys; ++i) {
             auto st = db.Put("key_" + std::to_string(i), val);
             if (!st.ok()) {
+                // 错误日志限流：只打前 10 条，避免故障时刷屏拖慢退出。
                 if (put_errors < 10)
                     std::fprintf(stderr, "[Put FAIL] key_%d: %s\n",
                         i, st.ToString().c_str());
@@ -190,22 +269,29 @@ int main(int argc, char** argv) {
 
         std::printf("--- Concurrent write/backpressure phase (%d threads) ---\n",
             num_threads);
+        // 每线程独立采样容器：无共享写，测量路径零额外争用。
         std::vector<std::vector<uint64_t>> latency_by_thread(num_threads);
         std::atomic<uint64_t> concurrent_write_errors{ 0 };
         std::vector<std::thread> writers;
         writers.reserve(num_threads);
+        // 诊断快照：阶段前后差值才是本阶段的分段耗时。
         const auto write_path_before = db.GetStats().write_path;
         auto concurrent_write_start = Clock::now();
+        // 循环: 启动 num_threads 个写线程；键空间按线程号隔离（mt_<t>_<i>），
+        // 无跨线程同键覆盖，重启校验可逐键断言精确值。
         for (int thread = 0; thread < num_threads; ++thread) {
             writers.emplace_back([&, thread] {
                 auto& samples = latency_by_thread[thread];
                 samples.reserve(static_cast<size_t>(ops_per_thread / 64 + 1));
+                // 循环: 本线程写 ops_per_thread 个独占键；1/64 延迟抽样。
                 for (int i = 0; i < ops_per_thread; ++i) {
                     const auto operation_start = (i % 64 == 0)
                         ? Clock::now() : Clock::time_point{};
                     auto status = db.Put("mt_" + std::to_string(thread) + "_" +
                         std::to_string(i), std::to_string(thread) + ":" +
                         std::to_string(i));
+                    // 失败计数用 relaxed：只需最终总数，无顺序依赖；继续写完
+                    // 剩余操作以保持负载形状，join 后统一判失败。
                     if (!status.ok()) {
                         concurrent_write_errors.fetch_add(1, std::memory_order_relaxed);
                         continue;
@@ -217,25 +303,31 @@ int main(int argc, char** argv) {
                 }
             });
         }
+        // 等全部写线程结束再停表：吞吐口径含最慢线程的收尾。
         for (auto& writer : writers) writer.join();
         const double concurrent_write_secs = SecsSince(concurrent_write_start);
+        // 任一写失败即整体失败：吞吐数字必须建立在完整写入之上。
         if (concurrent_write_errors.load(std::memory_order_relaxed) != 0) {
             std::fprintf(stderr, "concurrent write failures: %llu\n",
                 (unsigned long long)concurrent_write_errors.load());
             return 1;
         }
         std::vector<uint64_t> write_latency_us;
+        // 循环: 合并各线程样本后统一算分位（此时已 join，无并发访问）。
         for (auto& samples : latency_by_thread)
             write_latency_us.insert(write_latency_us.end(), samples.begin(), samples.end());
+        // 总写数 = 线程数 × 每线程操作数（默认 8×200000 = 160 万）。
         const uint64_t concurrent_ops = static_cast<uint64_t>(num_threads) *
             static_cast<uint64_t>(ops_per_thread);
         std::printf("  Writes: %llu ops in %.3fs => %.0f ops/s\n",
             (unsigned long long)concurrent_ops, concurrent_write_secs,
             concurrent_ops / concurrent_write_secs);
         PrintLatency("MT-WRITE", std::move(write_latency_us));
+        // 分支: diagnostics=1 才输出分段诊断（插桩有开销，默认关保口径）。
         if (opt.collect_write_path_stats)
             PrintWritePathDelta(write_path_before, db.GetStats().write_path, concurrent_ops);
 
+        // 显式 Flush 把残余 memtable 落成 SST，读阶段面对确定磁盘布局。
         auto t_flush = Clock::now();
         auto st_flush = db.Flush();
         double flush_secs = SecsSince(t_flush);
@@ -243,6 +335,8 @@ int main(int argc, char** argv) {
             flush_secs, st_flush.ok() ? "OK" : st_flush.ToString().c_str());
         if (!st_flush.ok()) return 1;
 
+        // 引擎计数：flush/compaction 次数、immutable 峰值与背压 slowdown/stop
+        // 次数，用于解释吞吐差异（如 P1 背压快路径减少 stop）。
         auto stats = db.GetStats();
         std::printf("  Stats: puts=%llu flushes=%llu compactions=%llu immutable=%zu "
             "immutable_peak=%zu slowdowns=%llu stops=%llu levels=",
@@ -253,17 +347,21 @@ int main(int argc, char** argv) {
             stats.immutable_memtables_peak,
             (unsigned long long)stats.write_slowdowns,
             (unsigned long long)stats.write_stops);
+        // 循环: 打印各层 SST 文件数，观察 leveled 布局是否符合预期。
         for (auto n : stats.level_files) std::printf(" %zu", n);
         std::printf("\n");
 
         // ====================================================================
         // 阶段 2：单线程全量验证（关键：定位 2% 丢失）
+        // 历史缺陷背景：早期并发写曾出现约 2% 键丢失，此阶段用单线程读
+        // 排除并发读干扰，先确认数据本身完整，再多线程测读吞吐。
         // ====================================================================
         std::printf("--- Single-thread verify phase ---\n");
         auto t_verify = Clock::now();
         int get_missing = 0;
         int get_wrong_value = 0;
         std::string vv;
+        // 循环: 逐个校验 50 万基线键；区分"丢失"与"值错"两类故障并限流打印。
         for (int i = 0; i < kKeys; ++i) {
             std::string k = "key_" + std::to_string(i);
             auto s = db.Get(k, &vv);
@@ -272,6 +370,7 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "[Verify MISSING] %s\n", k.c_str());
                 ++get_missing;
             }
+            // 分支: 键存在但值不等于写入值 → 串值/覆盖缺陷，单独计数。
             else if (vv != val) {
                 if (get_wrong_value < 10)
                     std::fprintf(stderr, "[Verify WRONG] %s value_size=%zu\n",
@@ -293,9 +392,12 @@ int main(int argc, char** argv) {
 
         // ====================================================================
         // 阶段 3：多线程并发读
+        // 全部线程只读基线键，走 SuperVersion 无锁读视图（不拿写锁），
+        // 测读路径的横向扩展能力；任何 miss/wrong 都判失败。
         // ====================================================================
         std::printf("--- Multi-thread read phase (%d threads) ---\n", num_threads);
         auto t0 = Clock::now();
+        // 线程本地计数、结束时一次性 fetch_add 汇总，避免热路径原子争用。
         std::atomic<uint64_t> total_hits{ 0 };
         std::atomic<uint64_t> total_miss{ 0 };
         std::atomic<uint64_t> total_wrong{ 0 };
@@ -303,6 +405,8 @@ int main(int argc, char** argv) {
         std::vector<std::thread> ts;
         ts.reserve(num_threads);
 
+        // 循环: 启动读线程；每线程独立 RNG（种子含线程号），键序列可复现
+        // 且线程间不同，避免所有线程命中同一热点键。
         for (int t = 0; t < num_threads; ++t) {
             ts.emplace_back([&, t] {
                 auto& latency = read_latency_by_thread[t];
@@ -310,11 +414,13 @@ int main(int argc, char** argv) {
                 std::mt19937_64 rng(t * 123456789ULL + 42);
                 std::string v;
                 uint64_t hits = 0, miss = 0, wrong = 0;
+                // 循环: 随机读 kOpsPerThread 次基线键；三分类计数 + 1/64 抽样。
                 for (int i = 0; i < kOpsPerThread; ++i) {
                     const auto operation_start = (i % 64 == 0)
                         ? Clock::now() : Clock::time_point{};
                     std::string key = "key_" + std::to_string(rng() % kKeys);
                     auto status = db.Get(key, &v);
+                    // 三分类：读不到=丢失；读到但值错=串值；否则命中。
                     if (!status.ok()) ++miss;
                     else if (v != val) ++wrong;
                     else ++hits;
@@ -328,6 +434,7 @@ int main(int argc, char** argv) {
                 total_wrong.fetch_add(wrong, std::memory_order_relaxed);
                 });
         }
+        // 等全部读线程结束再停表与汇总。
         for (auto& th : ts) th.join();
 
         double dt = SecsSince(t0);
@@ -343,11 +450,16 @@ int main(int argc, char** argv) {
             (unsigned long long)wrong,
             total_ops > 0 ? 100.0 * hits / total_ops : 0.0);
         std::vector<uint64_t> read_latency_us;
+        // 循环: 合并各线程延迟样本统一算分位。
         for (auto& samples : read_latency_by_thread)
             read_latency_us.insert(read_latency_us.end(), samples.begin(), samples.end());
         PrintLatency("MT-READ", std::move(read_latency_us));
+        // 读阶段命中率必须 100%（键全部已写入且 Flush 过）。
         if (miss != 0 || wrong != 0) return 1;
 
+        // 混合阶段：读写同池并发。偶数下标写新键、奇数下标读基线键，
+        // 恰好 50% puts（确定性分流，比随机分流更可复现）。
+        // 守护不变量: 写触发的轮转/flush/背压不得让并发读丢键或串值。
         std::printf("--- Concurrent mixed read/write phase (%d threads; 50%% puts) ---\n",
             num_threads);
         std::vector<std::vector<uint64_t>> mixed_latency_by_thread(num_threads);
@@ -356,15 +468,19 @@ int main(int argc, char** argv) {
         ts.reserve(num_threads);
         const auto mixed_write_path_before = db.GetStats().write_path;
         auto mixed_start = Clock::now();
+        // 循环: 启动混合线程；RNG 只用于读键选择（分流由下标奇偶决定）。
         for (int t = 0; t < num_threads; ++t) {
             ts.emplace_back([&, t] {
                 auto& latency = mixed_latency_by_thread[t];
                 latency.reserve(static_cast<size_t>(kOpsPerThread / 64 + 1));
                 std::mt19937_64 rng(static_cast<uint64_t>(t) * 987654321ULL + 17);
                 std::string value;
+                // 循环: 每线程 kOpsPerThread 次操作，1/64 延迟抽样。
                 for (int i = 0; i < kOpsPerThread; ++i) {
                     const auto operation_start = (i % 64 == 0)
                         ? Clock::now() : Clock::time_point{};
+                    // 分支: 偶数下标 → 写线程独占新键 mix_<t>_<i>；
+                    // 奇数下标 → 随机读基线键并校验值。
                     if ((i % 2) == 0) {
                         const std::string key = "mix_" + std::to_string(t) + "_" +
                             std::to_string(i);
@@ -386,6 +502,7 @@ int main(int argc, char** argv) {
                 }
             });
         }
+        // 等全部混合线程结束再停表。
         for (auto& th : ts) th.join();
         const double mixed_secs = SecsSince(mixed_start);
         const uint64_t mixed_total_ops = static_cast<uint64_t>(num_threads) *
@@ -396,13 +513,16 @@ int main(int argc, char** argv) {
             (unsigned long long)(mixed_total_ops - mixed_puts_expected),
             (unsigned long long)mixed_errors.load(std::memory_order_relaxed));
         std::vector<uint64_t> mixed_latency_us;
+        // 循环: 合并各线程样本统一算分位。
         for (auto& samples : mixed_latency_by_thread)
             mixed_latency_us.insert(mixed_latency_us.end(), samples.begin(), samples.end());
         PrintLatency("MT-MIXED", std::move(mixed_latency_us));
         if (mixed_errors.load(std::memory_order_relaxed) != 0) return 1;
+        // 诊断分母只用 puts 数（读操作不走写路径，计入会稀释 ns/op）。
         if (opt.collect_write_path_stats)
             PrintWritePathDelta(mixed_write_path_before, db.GetStats().write_path,
                 mixed_puts_expected);
+        // 混合阶段收尾 Flush：把 mix_ 键全部落盘，供重启校验走 SST 路径。
         const auto mixed_flush_start = Clock::now();
         const auto mixed_flush_status = db.Flush();
         std::printf("[MT-MIXED-FLUSH] %.3fs status=%s\n", SecsSince(mixed_flush_start),
@@ -411,16 +531,20 @@ int main(int argc, char** argv) {
 
         // ====================================================================
         // 阶段 4：再次单线程验证（检查多线程读是否影响数据）
+        // 混合读写后再验基线键 + 全部 mix_ 键，排除"读路径破坏数据"的可能。
         // ====================================================================
         std::printf("--- Post-MT verify phase ---\n");
         int post_errors = 0;
+        // 循环: 基线键必须原值不变（混合阶段只写 mix_ 前缀，不应触碰 key_）。
         for (int i = 0; i < kKeys; ++i) {
             std::string k = "key_" + std::to_string(i);
             auto status = db.Get(k, &vv);
             if (!status.ok() || vv != val) ++post_errors;
         }
+        // 双层循环: 按线程号×下标重构每个 mix_ 键及其精确期望值。
         for (int thread = 0; thread < num_threads; ++thread) {
             for (int i = 0; i < kOpsPerThread; ++i) {
+                // 奇数下标是读操作，没有对应 mix_ 键，跳过。
                 if ((i % 2) != 0) continue;
                 const std::string expected = "mix:" + std::to_string(thread) + ":" +
                     std::to_string(i);
@@ -433,11 +557,15 @@ int main(int argc, char** argv) {
         if (post_errors != 0) return 1;
     }
 
+    // 重启校验：上面的 DB 已析构，重新打开同一目录走 MANIFEST 回放 + WAL 恢复。
+    // 默认口径共 290 万键 = 50 万基线 + 8×20 万并发写 + 8×10 万混合写，
+    // 逐条比对精确值——守护"正常关闭后所有写入必须完整恢复"的不变量。
     std::printf("--- Recovery verification ---\n");
     auto recovery_start = Clock::now();
     {
         lsm::DB db(opt);
         std::string value;
+        // 循环: 校验 50 万基线键。
         for (int i = 0; i < kKeys; ++i) {
             auto status = db.Get("key_" + std::to_string(i), &value);
             if (!status.ok() || value != val) {
@@ -446,6 +574,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        // 双层循环: 校验 160 万并发写键（全部下标）与 80 万混合写键（偶数下标）。
         for (int thread = 0; thread < num_threads; ++thread) {
             for (int i = 0; i < kOpsPerThread; ++i) {
                 const std::string expected = std::to_string(thread) + ":" +
@@ -459,6 +588,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (int i = 0; i < kOpsPerThread; ++i) {
+                // 奇数下标是读操作，无对应 mix_ 键，跳过。
                 if ((i % 2) != 0) continue;
                 const std::string expected = "mix:" + std::to_string(thread) + ":" +
                     std::to_string(i);
@@ -472,6 +602,7 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // 默认口径总数 = 500000 + 8×200000 + 800000 = 2900000（290 万键）。
     std::printf("  Verified %llu keys after restart in %.3fs\n",
         (unsigned long long)(static_cast<uint64_t>(kKeys) +
             static_cast<uint64_t>(num_threads) * kOpsPerThread + mixed_puts_expected),

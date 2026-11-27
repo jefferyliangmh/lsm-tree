@@ -1,4 +1,18 @@
+// ============================================================================
+// 文件：wal.cpp —— 预写日志实现：v2 磁盘格式 + leader/follower 组提交
+//
+// 运行逻辑总览：
+//   写者持 mu_ 入队并领取票号 → 无 leader 时自己成为 leader，swap 走整批，
+//   释放 mu_ 做一次 Append(+Sync) → 回锁推进 flushed/failed 水位并发布 →
+//   等待者按票号判定成败返回。协议细节与两条等待路径见 wal.h 类前注释。
+//
+// ★ 磁盘格式（v2）禁改：test_p1 逐字节守护。
+//   外层头 8 字节：u32 len(最高位=v2 标志) | u32 crc32c(payload)
+//   payload：marker(0xFF) | version(2) | type | u64 seq | u32 klen | u32 vlen | key | value
+//   兼容 legacy 无标志记录（恢复路径按 len 最高位区分）。
+// ============================================================================
 #include "lsm/wal.h"
+#include "lsm/buffered_writable_file.h"
 #include "lsm/crc32c.h"
 #include "lsm/env.h"
 
@@ -7,33 +21,51 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace lsm {
 
     namespace {
-        constexpr uint32_t kWalV2Flag = 0x80000000u;
-        constexpr uint8_t kWalV2Marker = 0xFF;
-        constexpr uint8_t kWalV2Version = 2;
+        // ★ v2 格式常量组：禁改（test_p1 逐字节守护）。
+        constexpr uint32_t kWalV2Flag = 0x80000000u;  // len 最高位：v2 标志，兼作单条尺寸上限
+        constexpr uint8_t kWalV2Marker = 0xFF;        // payload 首字节魔数
+        constexpr uint8_t kWalV2Version = 2;          // 格式版本号
+        // v2 payload 固定头：marker(1) + version(1) + type(1) + seq(8) + klen(4) + vlen(4)
+        constexpr size_t kV2HeaderSize = 19;
 
+        // 小端序追加 u32（逐字节移位，跨平台字节序一致）。
         void PutU32LE(std::string* out, uint32_t value) {
             for (unsigned shift = 0; shift < 32; shift += 8)
                 out->push_back(static_cast<char>((value >> shift) & 0xFF));
         }
+
+        // 小端序追加 u64。
         void PutU64LE(std::string* out, uint64_t value) {
             for (unsigned shift = 0; shift < 64; shift += 8)
                 out->push_back(static_cast<char>((value >> shift) & 0xFF));
         }
+
+        // 从小端字节读 u32（恢复路径用；先转 uint8_t 避免符号扩展）。
         uint32_t GetU32LE(const char* data) {
             uint32_t value = 0;
             for (unsigned i = 0; i < 4; ++i)
                 value |= static_cast<uint32_t>(static_cast<uint8_t>(data[i])) << (8 * i);
             return value;
         }
+
+        // 从小端字节读 u64。
         uint64_t GetU64LE(const char* data) {
             uint64_t value = 0;
             for (unsigned i = 0; i < 8; ++i)
                 value |= static_cast<uint64_t>(static_cast<uint8_t>(data[i])) << (8 * i);
             return value;
+        }
+
+        // 距 start 的纳秒数（steady_clock 不受系统时间调整影响）。
+        inline uint64_t NanosSince(std::chrono::steady_clock::time_point start) {
+            return static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count());
         }
     }
 
@@ -49,84 +81,206 @@ namespace lsm {
 
     WAL::WAL(std::string path, bool sync, uint64_t initial_sequence,
         bool collect_write_path_stats)
+        : WAL(std::move(path), sync, initial_sequence, collect_write_path_stats, Tuning{}) {
+    }
+
+    WAL::WAL(std::string path, bool sync, uint64_t initial_sequence,
+        bool collect_write_path_stats, const Tuning& tuning)
         : path_(std::move(path)), sync_(sync),
         collect_write_path_stats_(collect_write_path_stats),
+        tuning_(tuning),
         next_sequence_(initial_sequence) {
         open_status_ = FileSystem::Default()->NewAppendableFile(path_, &file_);
         if (!open_status_.ok()) last_error_ = open_status_;
+        // 缓冲装饰器：聚合小批写入减少系统调用；Sync 前必排空，落盘语义不变。
+        else if (tuning_.write_buffer_bytes > 0)
+            file_ = std::make_unique<BufferedWritableFile>(std::move(file_),
+                tuning_.write_buffer_bytes);
+        // 预留批容量，避免前几批反复扩容。
+        pending_.reserve(64);
+        batch_scratch_.reserve(64);
     }
 
     WAL::~WAL() = default;
 
+    // ============================================================================
+    // 就地编码：直接把 v2 记录写进目标缓冲末尾。
+    //
+    // 与「payload string → record string → 批拼接 string」三段式相比，
+    // 少了 2 次堆分配和 2 次全量 memcpy；产出的字节序列完全相同。
+    // ============================================================================
+    void WAL::EncodeRecord(std::string* buf, uint64_t sequence, ValueType type,
+        const std::string& key, const std::string& value) {
+        const size_t payload_size = kV2HeaderSize + key.size() + value.size();
+        const size_t begin = buf->size();
+        // 一次 resize 预留「外层头 8 字节 + payload」，先写 payload 再回填头。
+        buf->resize(begin + 8 + payload_size);
+        char* p = &(*buf)[begin + 8];
+
+        p[0] = static_cast<char>(kWalV2Marker);
+        p[1] = static_cast<char>(kWalV2Version);
+        p[2] = static_cast<char>(type);
+        for (unsigned i = 0; i < 8; ++i)
+            p[3 + i] = static_cast<char>((sequence >> (8 * i)) & 0xFF);
+        const uint32_t klen = static_cast<uint32_t>(key.size());
+        const uint32_t vlen = static_cast<uint32_t>(value.size());
+        for (unsigned i = 0; i < 4; ++i)
+            p[11 + i] = static_cast<char>((klen >> (8 * i)) & 0xFF);
+        for (unsigned i = 0; i < 4; ++i)
+            p[15 + i] = static_cast<char>((vlen >> (8 * i)) & 0xFF);
+        if (!key.empty()) std::memcpy(p + kV2HeaderSize, key.data(), key.size());
+        if (!value.empty())
+            std::memcpy(p + kV2HeaderSize + key.size(), value.data(), value.size());
+
+        // CRC 只覆盖 payload（不含外层头）；len 置最高位标记 v2。
+        const uint32_t crc = CRC32C::Compute(p, payload_size);
+        const uint32_t length = static_cast<uint32_t>(payload_size) | kWalV2Flag;
+        // 回填外层头。len/crc 本机字节序写入，与 legacy 及 Recover 读法一致。
+        std::memcpy(&(*buf)[begin], &length, sizeof(length));
+        std::memcpy(&(*buf)[begin + 4], &crc, sizeof(crc));
+    }
+
+    // 单条写入：直接委托 AppendInternal（与整批共用组提交协议）。
     Status WAL::Append(const std::string& key, const std::string& value,
         ValueType type, uint64_t* sequence) {
-        if (sequence) *sequence = 0;
-        if (key.size() > (std::numeric_limits<uint32_t>::max)() ||
-            value.size() > (std::numeric_limits<uint32_t>::max)())
-            return Status::InvalidArgument("WAL key/value is too large");
-        const uint64_t payload_size = 19ull + key.size() + value.size();
-        if (payload_size >= kWalV2Flag)
-            return Status::InvalidArgument("WAL record is too large");
+        return AppendInternal(key, value, type, sequence);
+    }
+
+    // 整批写入：一次入队、一个票号、一次 I/O。批内序列号连续递增。
+    // 流程：尺寸校验 → 持锁入队领票号 → 组提交主循环（leader 刷盘 /
+    // follower 等票号），与 AppendInternal 的循环结构完全一致。
+    Status WAL::AppendBatch(const std::vector<WriteBatch::Entry>& entries,
+        uint64_t* first_sequence) {
+        if (first_sequence) *first_sequence = 0;
+        if (entries.empty()) return Status::OK();
+
+        // 逐条校验尺寸，任一条超限则整批拒绝，不写入任何字节。
+        for (const auto& e : entries) {
+            if (e.key.size() > (std::numeric_limits<uint32_t>::max)() ||
+                e.value.size() > (std::numeric_limits<uint32_t>::max)())
+                return Status::InvalidArgument("WAL key/value is too large");
+            if (kV2HeaderSize + e.key.size() + e.value.size() >= kWalV2Flag)
+                return Status::InvalidArgument("WAL record is too large");
+        }
 
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
         if (collect_write_path_stats_)
-            mutex_wait_ns_.fetch_add(static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - lock_started).count()),
-                std::memory_order_relaxed);
+            mutex_wait_ns_.fetch_add(NanosSince(lock_started), std::memory_order_relaxed);
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
         if (!last_error_.ok()) return last_error_;
-        const uint64_t assigned_sequence = next_sequence_++;
 
-        std::string payload;
-        payload.reserve(static_cast<size_t>(payload_size));
-        payload.push_back(static_cast<char>(kWalV2Marker));
-        payload.push_back(static_cast<char>(kWalV2Version));
-        payload.push_back(static_cast<char>(type));
-        PutU64LE(&payload, assigned_sequence);
-        PutU32LE(&payload, static_cast<uint32_t>(key.size()));
-        PutU32LE(&payload, static_cast<uint32_t>(value.size()));
-        payload.append(key);
-        payload.append(value);
+        const uint64_t first = next_sequence_;
+        if (first_sequence) *first_sequence = first;
+        next_sequence_ += entries.size();
+        const uint64_t my_ticket = next_ticket_++;
 
-        uint32_t crc = CRC32C::Compute(payload.data(), payload.size());
-        uint32_t length = static_cast<uint32_t>(payload.size()) | kWalV2Flag;
-        std::string record;
-        record.reserve(8 + payload.size());
-        record.append(reinterpret_cast<const char*>(&length), sizeof(length));
-        record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
-        record.append(payload);
-        if (sequence) *sequence = assigned_sequence;
+        // 整批只占一个票号：批内所有记录要么全部刷盘、要么全部失败。
+        if (tuning_.direct_encode) {
+            uint64_t seq = first;
+            for (const auto& e : entries)
+                EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
+            pending_records_ += entries.size();
+        }
+        else {
+            // legacy 编码路径：逐条编码再拼接成 combined，输出字节与就地路径相同。
+            std::string combined;
+            uint64_t seq = first;
+            size_t total = 0;
+            for (const auto& e : entries)
+                total += 8 + kV2HeaderSize + e.key.size() + e.value.size();
+            combined.reserve(total);
+            for (const auto& e : entries) {
+                std::string payload;
+                payload.reserve(kV2HeaderSize + e.key.size() + e.value.size());
+                payload.push_back(static_cast<char>(kWalV2Marker));
+                payload.push_back(static_cast<char>(kWalV2Version));
+                payload.push_back(static_cast<char>(e.type));
+                PutU64LE(&payload, seq++);
+                PutU32LE(&payload, static_cast<uint32_t>(e.key.size()));
+                PutU32LE(&payload, static_cast<uint32_t>(e.value.size()));
+                payload.append(e.key);
+                payload.append(e.value);
+                const uint32_t crc = CRC32C::Compute(payload.data(), payload.size());
+                const uint32_t length =
+                    static_cast<uint32_t>(payload.size()) | kWalV2Flag;
+                combined.append(reinterpret_cast<const char*>(&length), sizeof(length));
+                combined.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
+                combined.append(payload);
+            }
+            pending_.push_back({ std::move(combined), my_ticket });
+            pending_records_ += entries.size();
+        }
 
-        uint64_t my_ticket = next_ticket_++;
-        pending_.push_back({ std::move(record), my_ticket });
-
+        // 与单条 Append 共用同一套 leader/follower 协议。
+        //
+        // ★ 滞留防护仅对自旋路径（spin_ns>0）生效：spin/atomic::wait 等待者
+        // 只在票号发布后才返回，不会像 cv 等待者那样醒来抢 leader 位，故 leader
+        // 必须带队排空，否则 I/O 期间挂进来的跟随者记录永久滞留。
+        // cv 路径（spin_ns==0，默认）下 PublishProgress 必 cv_.notify_all()，
+        // 被唤醒的跟随者回到循环顶重新竞争 leader 位带走新记录——票号发布即可
+        // 安全返回。若对 cv 路径也强制排空，会让单个 leader 串行独揽刷盘，
+        // 剥夺跟随者接手机会，批聚合崩溃、写吞吐显著下降（实测 ~15%）。
+        const bool spin_path = tuning_.spin_ns > 0;
         while (true) {
-            if (my_ticket < flushed_ticket_) return Status::OK();
-            if (my_ticket < failed_ticket_)  return last_error_;
+            const bool queue_nonempty = tuning_.direct_encode
+                ? !active_buf_.empty() : !pending_.empty();
+            // 循环顶出口：cv 路径（或队列已空）票号已发布即可返回；
+            // spin 路径队列非空时不在此返回，须继续带队/接手（防滞留）。
+            if (!queue_nonempty || !spin_path) {
+                if (my_ticket < flushed_ticket_) return Status::OK();
+                if (my_ticket < failed_ticket_)  return last_error_;
+            }
 
+            // 无 leader：自己接任，取走当前整批去刷盘。
             if (!leader_active_) {
-                if (pending_.empty()) {
+                if (!tuning_.direct_encode && pending_.empty()) {
                     cv_.notify_all();
                     return Status::IOError("WAL group commit queue is unexpectedly empty");
                 }
                 leader_active_ = true;
-                std::vector<PendingWrite> batch = std::move(pending_);
-                pending_.clear();
-                uint64_t batch_end = batch.back().ticket + 1;
+                const size_t record_count = pending_records_;
+                pending_records_ = 0;
+                std::string direct;
+                uint64_t batch_end;
+                if (tuning_.direct_encode) {
+                    direct.swap(active_buf_);
+                    // ★ 必须覆盖整批（含自己入队后、成为 leader 前挂进来的记录），
+                    // 否则那些写者的票号永远不会被发布 → 永久挂起。
+                    batch_end = next_ticket_;
+                }
+                else {
+                    batch_scratch_.swap(pending_);
+                    batch_end = batch_scratch_.back().ticket + 1;
+                }
                 if (collect_write_path_stats_) {
                     batches_.fetch_add(1, std::memory_order_relaxed);
-                    records_.fetch_add(batch.size(), std::memory_order_relaxed);
+                    records_.fetch_add(record_count, std::memory_order_relaxed);
                 }
 
                 lk.unlock();
-                Status st = FlushBatch(batch);
-                lk.lock();
+                Status st = FlushBatch(batch_scratch_,
+                    tuning_.direct_encode ? &direct : nullptr);
+                if (tuning_.direct_encode) {
+                    lk.lock();
+                    // ★ I/O 期间 follower 可能已把新记录编码进 active_buf_。
+                    // 绝不能无条件 swap-back：那会把新记录换进局部 direct 并
+                    // 随迭代析构丢弃，对应票号永不发布 → 永久挂死。
+                    // 仅当没有新记录时才归还大容量缓冲。
+                    if (active_buf_.empty()) {
+                        direct.clear();
+                        active_buf_.swap(direct);   // 归还容量
+                    }
+                    // 非空：新记录原样留在 active_buf_，由下一批带走；
+                    // direct（旧批字节）在此析构释放。
+                }
+                else {
+                    batch_scratch_.clear();
+                    lk.lock();
+                }
 
                 leader_active_ = false;
-
                 if (st.ok()) {
                     if (batch_end > flushed_ticket_) flushed_ticket_ = batch_end;
                 }
@@ -134,57 +288,307 @@ namespace lsm {
                     if (batch_end > failed_ticket_) failed_ticket_ = batch_end;
                     last_error_ = st;
                 }
-                cv_.notify_all();
+                PublishProgress();
 
-                if (my_ticket < flushed_ticket_) return Status::OK();
-                if (my_ticket < failed_ticket_)  return last_error_;
+                // ★ 仅 spin 路径要求排空才返回（spin 等待者不抢 leader 位）。
+                // cv 路径下 PublishProgress 已 notify_all，跟随者会醒来接手，
+                // 自己的票号发布即可返回，避免 leader 串行独揽刷盘。
+                const bool drained = tuning_.direct_encode
+                    ? active_buf_.empty() : pending_.empty();
+                if (drained || !spin_path) {
+                    if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                    if (my_ticket < failed_ticket_)  return last_error_;
+                }
                 continue;
             }
 
+            // follower（spin 路径）：释放锁后等票号，不占用组提交锁。
+            if (tuning_.spin_ns > 0) {
+                lk.unlock();
+                const bool ok = WaitForTicket(my_ticket);
+                lk.lock();
+                if (!ok)
+                    return last_error_.ok() ? Status::IOError("WAL append failed") : last_error_;
+                // 自己的票号已发布。spin 路径下若队列非空且此刻没有 leader，
+                // 必须接手带队；已有 leader 在跑则可以安全返回。
+                const bool pending_left = tuning_.direct_encode
+                    ? !active_buf_.empty() : !pending_.empty();
+                if (!pending_left || leader_active_) { return Status::OK(); }
+                continue;
+            }
+            // follower（cv 路径）：持锁睡在 cv_ 上，被 notify_all 唤醒后
+            // 回到循环顶重新竞争 leader 位（这是 cv 路径批聚合的来源）。
             const auto wait_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             cv_.wait(lk);
             if (collect_write_path_stats_)
-                queue_wait_ns_.fetch_add(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - wait_started).count()),
-                    std::memory_order_relaxed);
+                queue_wait_ns_.fetch_add(NanosSince(wait_started), std::memory_order_relaxed);
         }
     }
 
-    Status WAL::FlushBatch(const std::vector<PendingWrite>& batch) {
-        size_t total = 0;
-        for (auto& p : batch) total += p.record.size();
-        std::string buf;
-        buf.reserve(total);
-        for (auto& p : batch) buf.append(p.record);
+    Status WAL::AppendInternal(const std::string& key, const std::string& value,
+        ValueType type, uint64_t* sequence) {
+        if (sequence) *sequence = 0;
+        if (key.size() > (std::numeric_limits<uint32_t>::max)() ||
+            value.size() > (std::numeric_limits<uint32_t>::max)())
+            return Status::InvalidArgument("WAL key/value is too large");
+        const uint64_t payload_size = kV2HeaderSize + key.size() + value.size();
+        if (payload_size >= kWalV2Flag)
+            return Status::InvalidArgument("WAL record is too large");
+
+        const auto lock_started = collect_write_path_stats_
+            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        std::unique_lock lk(mu_);
+        if (collect_write_path_stats_)
+            mutex_wait_ns_.fetch_add(NanosSince(lock_started), std::memory_order_relaxed);
+        if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
+        if (!last_error_.ok()) return last_error_;
+        const uint64_t assigned_sequence = next_sequence_++;
+        if (sequence) *sequence = assigned_sequence;
+
+        const uint64_t my_ticket = next_ticket_++;
+        if (tuning_.direct_encode) {
+            EncodeRecord(&active_buf_, assigned_sequence, type, key, value);
+        }
+        else {
+            std::string payload;
+            payload.reserve(static_cast<size_t>(payload_size));
+            payload.push_back(static_cast<char>(kWalV2Marker));
+            payload.push_back(static_cast<char>(kWalV2Version));
+            payload.push_back(static_cast<char>(type));
+            PutU64LE(&payload, assigned_sequence);
+            PutU32LE(&payload, static_cast<uint32_t>(key.size()));
+            PutU32LE(&payload, static_cast<uint32_t>(value.size()));
+            payload.append(key);
+            payload.append(value);
+
+            const uint32_t crc = CRC32C::Compute(payload.data(), payload.size());
+            const uint32_t length = static_cast<uint32_t>(payload.size()) | kWalV2Flag;
+            std::string record;
+            record.reserve(8 + payload.size());
+            record.append(reinterpret_cast<const char*>(&length), sizeof(length));
+            record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
+            record.append(payload);
+            pending_.push_back({ std::move(record), my_ticket });
+        }
+        ++pending_records_;
+
+        // ★ 与 AppendBatch 相同：滞留防护仅对 spin 路径（spin_ns>0）生效。
+        // cv 路径（默认）下 PublishProgress 必 notify_all，跟随者醒来抢 leader
+        // 位带走新记录，票号发布即可返回；强制排空会让 leader 串行独揽刷盘。
+        const bool spin_path = tuning_.spin_ns > 0;
+        while (true) {
+            const bool queue_nonempty = tuning_.direct_encode
+                ? !active_buf_.empty() : !pending_.empty();
+            // 循环顶出口：cv 路径（或队列已空）票号已发布即可返回；
+            // spin 路径队列非空时不在此返回，须继续带队/接手（防滞留）。
+            if (!queue_nonempty || !spin_path) {
+                if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                if (my_ticket < failed_ticket_)  return last_error_;
+            }
+
+            // 无 leader：自己接任，取走当前整批去刷盘。
+            if (!leader_active_) {
+                if (!tuning_.direct_encode && pending_.empty()) {
+                    cv_.notify_all();
+                    return Status::IOError("WAL group commit queue is unexpectedly empty");
+                }
+                leader_active_ = true;
+                const size_t record_count = pending_records_;
+                pending_records_ = 0;
+
+                std::string direct;
+                uint64_t batch_end;
+                if (tuning_.direct_encode) {
+                    // active_buf_ 里就是本批全部字节，无需再拼接。
+                    direct.swap(active_buf_);
+                    // ★ 覆盖整批：自己入队后、成为 leader 前挂进来的记录也在这批里。
+                    batch_end = next_ticket_;
+                }
+                else {
+                    // swap 而非 move：pending_ 保留已分配的容量，下一批不再扩容。
+                    batch_scratch_.swap(pending_);
+                    batch_end = batch_scratch_.back().ticket + 1;
+                }
+                if (collect_write_path_stats_) {
+                    batches_.fetch_add(1, std::memory_order_relaxed);
+                    records_.fetch_add(record_count, std::memory_order_relaxed);
+                }
+
+                lk.unlock();
+                Status st = FlushBatch(batch_scratch_,
+                    tuning_.direct_encode ? &direct : nullptr);
+                if (tuning_.direct_encode) {
+                    lk.lock();
+                    // ★ 与 AppendBatch 相同：I/O 期间挂进来的新记录不能被
+                    // swap-back 丢弃，仅当 active_buf_ 为空时才归还容量。
+                    if (active_buf_.empty()) {
+                        direct.clear();
+                        active_buf_.swap(direct);
+                    }
+                }
+                else {
+                    batch_scratch_.clear();
+                    lk.lock();
+                }
+
+                leader_active_ = false;
+                if (st.ok()) {
+                    if (batch_end > flushed_ticket_) flushed_ticket_ = batch_end;
+                }
+                else {
+                    if (batch_end > failed_ticket_) failed_ticket_ = batch_end;
+                    last_error_ = st;
+                }
+                PublishProgress();
+
+                // ★ 与 AppendBatch 相同：仅 spin 路径要求排空才返回；
+                // cv 路径下跟随者会被 notify_all 唤醒接手，票号发布即可返回。
+                const bool drained = tuning_.direct_encode
+                    ? active_buf_.empty() : pending_.empty();
+                if (drained || !spin_path) {
+                    if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                    if (my_ticket < failed_ticket_)  return last_error_;
+                }
+                continue;
+            }
+
+            if (tuning_.spin_ns > 0) {
+                // ★ 关键：释放 mu_ 后再等。等待者不再占用组提交锁，
+                // Leader 发布进度和后续写者入队都不用排在唤醒者后面。
+                lk.unlock();
+                const bool ok = WaitForTicket(my_ticket);
+                lk.lock();
+                if (!ok)
+                    return last_error_.ok() ? Status::IOError("WAL append failed") : last_error_;
+                // 票号已发布。spin 路径下队列非空且此刻无 leader 时必须接手
+                // 带队；已有 leader 在跑才可以安全返回。
+                const bool pending_left = tuning_.direct_encode
+                    ? !active_buf_.empty() : !pending_.empty();
+                if (!pending_left || leader_active_) { return Status::OK(); }
+                continue;
+            }
+            // follower（cv 路径）：持锁睡在 cv_ 上，被 notify_all 唤醒后
+            // 回到循环顶重新竞争 leader 位（这是 cv 路径批聚合的来源）。
+            const auto wait_started = collect_write_path_stats_
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            cv_.wait(lk);
+            if (collect_write_path_stats_)
+                queue_wait_ns_.fetch_add(NanosSince(wait_started), std::memory_order_relaxed);
+        }
+    }
+
+    // 在 mu_ 内发布进度镜像，然后唤醒无锁等待者。
+    // 原理：等待者在 mu_ 外读原子镜像，release-store 与等待侧 acquire-load
+    // 配对，保证看到水位时批内数据已写完。epoch 每批自增（成败都增），
+    // 使失败也能唤醒 park 中的等待者，不会永久挂起。
+    void WAL::PublishProgress() {
+        published_ticket_.store(flushed_ticket_, std::memory_order_release);
+        failed_ticket_atomic_.store(failed_ticket_, std::memory_order_release);
+        publish_epoch_.fetch_add(1, std::memory_order_release);
+        if (tuning_.spin_ns > 0) {
+            // epoch 变了，所有 park 在旧 epoch 上的等待者都会被唤醒。
+            publish_epoch_.notify_all();
+        }
+        // cv 路径必 notify_all（跟随者靠它醒来接手）；spin 路径仅当
+        // Reset() 正在等排空时才广播，避免无谓开销。
+        if (tuning_.spin_ns == 0 || reset_waiters_.load(std::memory_order_relaxed) > 0)
+            cv_.notify_all();
+    }
+
+    // 自旋 spin_ns 纳秒，仍未完成则 park 在 publish_epoch_ 上。
+    // 返回 true 表示自己的票号已刷盘，false 表示已失败。
+    // 原理：短等待用自旋避免内核切换；长等待落到 C++20 atomic::wait
+    // （Windows=WaitOnAddress，Linux=futex）。全程不持 mu_，leader 发布
+    // 进度无需等待者让锁，消除 cv 路径的护航队列。
+    bool WAL::WaitForTicket(uint64_t my_ticket) {
+        const auto wait_started = collect_write_path_stats_
+            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        const uint64_t spin_budget = tuning_.spin_ns;
+        const auto spin_begin = std::chrono::steady_clock::now();
+
+        for (;;) {
+            if (my_ticket < published_ticket_.load(std::memory_order_acquire)) {
+                if (collect_write_path_stats_)
+                    queue_wait_ns_.fetch_add(NanosSince(wait_started),
+                        std::memory_order_relaxed);
+                return true;
+            }
+            if (my_ticket < failed_ticket_atomic_.load(std::memory_order_acquire)) {
+                if (collect_write_path_stats_)
+                    queue_wait_ns_.fetch_add(NanosSince(wait_started),
+                        std::memory_order_relaxed);
+                return false;
+            }
+            // 每 32 次自旋读一次时钟，避免 now() 本身成为热点。
+            if (NanosSince(spin_begin) < spin_budget) {
+                for (int i = 0; i < 32; ++i) LSM_CPU_PAUSE();
+                continue;
+            }
+            break;
+        }
+
+        // 先取 epoch 再复查条件，避免「复查后、park 前」丢失唤醒。
+        for (;;) {
+            const uint64_t epoch = publish_epoch_.load(std::memory_order_acquire);
+            if (my_ticket < published_ticket_.load(std::memory_order_acquire)) {
+                if (collect_write_path_stats_)
+                    queue_wait_ns_.fetch_add(NanosSince(wait_started),
+                        std::memory_order_relaxed);
+                return true;
+            }
+            if (my_ticket < failed_ticket_atomic_.load(std::memory_order_acquire)) {
+                if (collect_write_path_stats_)
+                    queue_wait_ns_.fetch_add(NanosSince(wait_started),
+                        std::memory_order_relaxed);
+                return false;
+            }
+            // epoch 未变才真正 park；若 leader 已推进 epoch 则立即返回复查。
+            publish_epoch_.wait(epoch, std::memory_order_acquire);
+        }
+    }
+
+    // leader 专用：整批一次 Append + 可选 Sync（在 mu_ 外执行）。
+    // direct_buf 非空=就地编码路径（字节已拼好，零拷贝直接写）；
+    // 否则把 batch 各记录拼进成员 io_buf_（容量跨批复用）。
+    Status WAL::FlushBatch(const std::vector<PendingWrite>& batch,
+        const std::string* direct_buf) {
+        const std::string* payload_buf = direct_buf;
+        if (!direct_buf) {
+            size_t total = 0;
+            for (const auto& p : batch) total += p.record.size();
+            // io_buf_ 是成员，容量跨批复用，不再每批 new 一次。
+            io_buf_.clear();
+            if (io_buf_.capacity() < total) io_buf_.reserve(total);
+            for (const auto& p : batch) io_buf_.append(p.record);
+            payload_buf = &io_buf_;
+        }
+        const size_t written_bytes = payload_buf->size();
+        if (written_bytes == 0) return Status::OK();
 
         const auto append_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        Status st = file_->Append(Slice(buf));
+        Status st = file_->Append(Slice(*payload_buf));
         if (collect_write_path_stats_)
-            append_io_ns_.fetch_add(static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    std::chrono::steady_clock::now() - append_started).count()),
-                std::memory_order_relaxed);
+            append_io_ns_.fetch_add(NanosSince(append_started), std::memory_order_relaxed);
         if (!st.ok()) return st;
 
-        bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
+        bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
 
+        // sync=true：每批 fsync 保证持久化；BufferedWritableFile 的 Sync
+        // 会先排空用户态缓冲再落盘，语义与无缓冲时一致。
         if (sync_) {
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Sync();
             if (collect_write_path_stats_)
-                sync_ns_.fetch_add(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - sync_started).count()),
-                    std::memory_order_relaxed);
+                sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
             if (!st.ok()) return st;
         }
         return Status::OK();
     }
 
+    // 统计快照：relaxed 读各计数器，允许轻微滞后（仅观测用，不参与判定）。
     WAL::WriteStats WAL::GetWriteStats() const noexcept {
         WriteStats stats;
         stats.mutex_wait_ns = mutex_wait_ns_.load(std::memory_order_relaxed);
@@ -196,6 +600,9 @@ namespace lsm {
         return stats;
     }
 
+    // 崩溃恢复：全量读 WAL → 逐条校验 CRC/格式 → 解码进 records。
+    // last_sequence：SST 已持久化的最大序列号，legacy 记录从它续号；
+    // v2 记录自带序列号，只校验严格递增。尾部半写记录截断后重新打开。
     Status WAL::Recover(uint64_t last_sequence, std::vector<Record>* records) {
         if (!records) return Status::InvalidArgument("null WAL recovery output");
         std::lock_guard lk(mu_);
@@ -206,6 +613,7 @@ namespace lsm {
         if (!st.ok()) return st;
 
         const uint64_t file_size = rf->Size();
+        // 恢复上限 1GiB：防止异常巨大的 WAL 撑爆内存（正常轮转远小于此）。
         if (file_size > 1024ull * 1024 * 1024)
             return Status::Corruption("WAL file exceeds recovery limit");
         std::string buf(static_cast<size_t>(file_size), '\0');
@@ -217,12 +625,13 @@ namespace lsm {
                 return Status::IOError("short read from WAL");
         }
 
-        size_t p = 0;
-        uint64_t sequence_cursor = last_sequence;
-        uint64_t last_record_sequence = 0;
+        size_t p = 0;                              // 解析游标（字节偏移）
+        uint64_t sequence_cursor = last_sequence;  // legacy 续号游标
+        uint64_t last_record_sequence = 0;         // v2 递增性校验用
+        // 逐条解析：外层头 8 字节 → CRC 校验 → 按 v2/legacy 分支解码。
         while (p < buf.size()) {
             const size_t remaining = buf.size() - p;
-            if (remaining < 8) break;
+            if (remaining < 8) break;   // 不足一个外层头：尾部半写，留待截断
             uint32_t header = 0, crc = 0;
             std::memcpy(&header, buf.data() + p, sizeof(header));
             std::memcpy(&crc, buf.data() + p + sizeof(header), sizeof(crc));
@@ -230,15 +639,17 @@ namespace lsm {
             const bool versioned = (header & kWalV2Flag) != 0;
             const uint32_t length = versioned ? (header & ~kWalV2Flag) : header;
             if (length == 0) return Status::Corruption("empty WAL record");
+            // payload 不完整：回退游标到本条头之前，按尾部半写截断。
             if (length > buf.size() - p) { p -= 8; break; }
             const char* payload = buf.data() + p;
+            // CRC 不符=文件中部损坏（非尾部半写），不可静默跳过，直接报错。
             if (CRC32C::Compute(payload, length) != crc)
                 return Status::Corruption("WAL checksum mismatch");
 
             Record record;
             if (versioned) {
-                constexpr size_t kHeaderSize = 19;
-                if (length < kHeaderSize ||
+                // v2：校验魔数/版本/类型/长度自洽，序列号必须严格递增。
+                if (length < kV2HeaderSize ||
                     static_cast<uint8_t>(payload[0]) != kWalV2Marker ||
                     static_cast<uint8_t>(payload[1]) != kWalV2Version)
                     return Status::Corruption("invalid WAL v2 record header");
@@ -249,15 +660,16 @@ namespace lsm {
                 record.sequence = GetU64LE(payload + 3);
                 const uint32_t key_length = GetU32LE(payload + 11);
                 const uint32_t value_length = GetU32LE(payload + 15);
-                if (static_cast<uint64_t>(kHeaderSize) + key_length + value_length != length)
+                if (static_cast<uint64_t>(kV2HeaderSize) + key_length + value_length != length)
                     return Status::Corruption("invalid WAL key/value lengths");
                 if (last_record_sequence != 0 && record.sequence <= last_record_sequence)
                     return Status::Corruption("WAL sequence is not increasing");
                 last_record_sequence = record.sequence;
                 sequence_cursor = std::max(sequence_cursor, record.sequence);
-                record.key.assign(payload + kHeaderSize, key_length);
-                record.value.assign(payload + kHeaderSize + key_length, value_length);
+                record.key.assign(payload + kV2HeaderSize, key_length);
+                record.value.assign(payload + kV2HeaderSize + key_length, value_length);
             } else {
+                // legacy：无序列号字段，从 sequence_cursor 续号（兼容旧文件）。
                 if (length < 9) return Status::Corruption("invalid legacy WAL record");
                 const uint8_t type = static_cast<uint8_t>(payload[0]);
                 if (type > static_cast<uint8_t>(ValueType::kValue))
@@ -279,6 +691,7 @@ namespace lsm {
             p += length;
         }
 
+        // 尾部半写：截断到最后一个完整记录处，重开追加句柄继续服务。
         if (p < buf.size()) {
             rf.reset();
             file_.reset();
@@ -292,27 +705,43 @@ namespace lsm {
         }
         if (sequence_cursor == (std::numeric_limits<uint64_t>::max)())
             return Status::Corruption("WAL sequence space exhausted");
+        // 恢复后把下一序列号抬到已见最大值之后，避免与重放记录冲突。
         next_sequence_ = std::max(next_sequence_, sequence_cursor + 1);
         return Status::OK();
     }
 
+    // 便捷重载：忽略错误、从 0 续号（仅测试/工具用）。
     std::vector<WAL::Record> WAL::Recover() {
         std::vector<Record> records;
         (void)Recover(0, &records);
         return records;
     }
 
+    // 只增不减地抬高下一序列号（DB 恢复后对齐号段用）。
     void WAL::SetNextSequence(uint64_t sequence) {
         std::lock_guard lk(mu_);
         next_sequence_ = std::max(next_sequence_, sequence);
     }
 
+    // WAL 轮转：等组提交完全排空（无 leader、两路队列皆空）后重建文件。
+    // reset_waiters_ 计数让 PublishProgress 知道需要 notify_all 唤醒本等待。
     Status WAL::Reset() {
         std::unique_lock lk(mu_);
+        ++reset_waiters_;
         cv_.wait(lk, [this] {
-            return !leader_active_ && pending_.empty();
-        });
+            return !leader_active_ && pending_.empty() && active_buf_.empty();
+            });
+        --reset_waiters_;
 
+        // 换文件前必须把用户态缓冲里的残留字节写进旧文件，
+        // 否则 Reset 之后这段数据既不在旧文件也不在新文件里。
+        if (file_) {
+            Status drain = file_->Flush();
+            if (!drain.ok()) {
+                last_error_ = drain;
+                return drain;
+            }
+        }
         file_.reset();
         std::unique_ptr<WritableFile> replacement;
         Status st = FileSystem::Default()->NewWritableFile(path_, &replacement);
@@ -320,10 +749,12 @@ namespace lsm {
             last_error_ = st;
             return st;
         }
+        if (tuning_.write_buffer_bytes > 0)
+            replacement = std::make_unique<BufferedWritableFile>(std::move(replacement),
+                tuning_.write_buffer_bytes);
 
         file_ = std::move(replacement);
         bytes_.store(0, std::memory_order_relaxed);
         return Status::OK();
     }
-
 } // namespace lsm

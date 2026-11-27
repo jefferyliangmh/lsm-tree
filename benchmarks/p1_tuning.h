@@ -1,0 +1,100 @@
+#pragma once
+// ============================================================================
+// 基准用的 P1 开关注入（仅 benchmark / 测试使用，库本身不读环境变量）
+//
+//   LSM_P1=1            一次性打开全部 P1 开关（推荐 A/B 用法）
+//   LSM_WAL_SPIN_NS     单独覆盖 wal_spin_ns
+//   LSM_WAL_DIRECT      单独覆盖 wal_direct_encode
+//   LSM_LOCKFREE_BP     单独覆盖 lock_free_backpressure
+//   LSM_WRITE_BUF       单独覆盖 write_buffer_bytes
+//   LSM_ASYNC_ROTATE    单独覆盖 async_rotation_io
+//   LSM_PAR_FLUSH       单独覆盖 parallel_flush_builders（同时把 flush_threads 抬到该值）
+//   LSM_HEAP_MERGE      单独覆盖 compaction_heap_merge（阶段 4.1 堆归并）
+//
+// 全部未设置时不改动任何选项，行为与改造前逐字节一致。
+//
+// 默认关原则: 库本体（options.h）所有 P1 项默认关闭，环境变量注入只发生在
+// 基准/测试进程；这样生产默认路径永远走改造前逻辑，任何优化都可一键回退。
+// A/B 用法: 同一二进制紧邻交错跑 `LSM_P1=1 lsm_bench_mt ...` 与不设变量的
+// 基线各若干轮取中位；单项归因时只设对应单项变量（如 LSM_WAL_SPIN_NS=12000）。
+// 注意: LSM_WIN_LOCKFREE_READ（Windows 去锁读开关）不在本文件处理，
+// 由平台层 src/env_win.cpp 直接读取；LSM_CRC_BACKEND/LSM_HASH_BACKEND
+// 同理在各自模块内读取。
+// ============================================================================
+#include <cstdlib>
+#include <string>
+#include "lsm/options.h"
+
+namespace bench {
+
+    // 功能: 布尔开关解析——仅当环境变量值恰为 "1" 时返回 true。
+    // 注意: "true"/"yes"/"01" 等一律视为关（严格匹配，避免误开）。
+    inline bool EnvFlag(const char* name) {
+        const char* v = std::getenv(name);
+        return v && std::string(v) == "1";
+    }
+
+    // 功能: 数值开关解析；未设置或空串返回 fallback（保持现值）。
+    // 注意: strtoul 十进制解析，非法输入得 0——调用方需自知 0 的语义
+    //（如 LSM_WAL_SPIN_NS=0 表示显式关闭自旋路径）。
+    inline unsigned long EnvNum(const char* name, unsigned long fallback) {
+        const char* v = std::getenv(name);
+        if (!v || !*v) return fallback;
+        return std::strtoul(v, nullptr, 10);
+    }
+
+    // 功能: 按环境变量把 P1 开关写入 Options。
+    // 原理: 先应用 LSM_P1=1 的"全开套餐"，再让单项变量覆盖——
+    //       单项优先级高于套餐，支持"全开但关某一项"的归因实验。
+    // 参数: opt=待修改选项（基准在构造 DB 前调用）。
+    // 线程安全: 仅单线程调用（DB 构造前）。
+    inline void ApplyP1Tuning(lsm::Options* opt) {
+        const bool all = EnvFlag("LSM_P1");
+        // 分支: LSM_P1=1 → 一次性打开全部 P1 项（验收推荐口径）。
+        if (all) {
+            opt->wal_spin_ns = 12000;          // P1-2: WAL 自旋 12µs + atomic::wait
+                                               //（建议区间 8000~20000ns 的中间值）
+            opt->wal_direct_encode = true;     // P1-3: WAL 记录就地编码，省三次分配/拷贝
+            opt->lock_free_backpressure = true; // P1-5: 原子镜像背压快路径，免抢全局锁
+            opt->write_buffer_bytes = 64 * 1024; // P1-1: 64KiB 用户态写缓冲，聚合小写
+            opt->async_rotation_io = true;     // P1-6: WAL 创建+SyncDir 移出写独占区
+            opt->flush_threads = 4;            // P1-4: flush 池 4 线程（默认 1）
+            opt->parallel_flush_builders = 4;  // P1-4: 并行构建 4 个 SST，提交仍串行
+            opt->compaction_heap_merge = true; // 4.1: min-heap k 路归并（O(log k)）
+        }
+        // 以下单项覆盖：设置了才生效，未设置保持上面（或库默认）的值。
+        // LSM_HEAP_MERGE: 阶段 4.1 堆归并；"1" 开、其他值关（可显式关套餐项）。
+        if (const char* v = std::getenv("LSM_HEAP_MERGE"))
+            opt->compaction_heap_merge = std::string(v) == "1";
+        // LSM_WAL_SPIN_NS: P1-2 自旋纳秒数；0=显式回落 condition_variable 路径。
+        opt->wal_spin_ns = static_cast<uint32_t>(
+            EnvNum("LSM_WAL_SPIN_NS", opt->wal_spin_ns));
+        // LSM_WAL_DIRECT: P1-3 就地编码开关（产出 WAL 字节与关闭时完全相同）。
+        if (const char* v = std::getenv("LSM_WAL_DIRECT"))
+            opt->wal_direct_encode = std::string(v) == "1";
+        // LSM_LOCKFREE_BP: P1-5 无锁背压快路径开关。
+        if (const char* v = std::getenv("LSM_LOCKFREE_BP"))
+            opt->lock_free_backpressure = std::string(v) == "1";
+        // LSM_WRITE_BUF: P1-1 写缓冲字节数；0=关闭（每次 Append 直接系统调用）。
+        opt->write_buffer_bytes = static_cast<size_t>(
+            EnvNum("LSM_WRITE_BUF", opt->write_buffer_bytes));
+        // LSM_ASYNC_ROTATE: P1-6 轮转 I/O 移出独占区开关（指针替换段仍持锁）。
+        if (const char* v = std::getenv("LSM_ASYNC_ROTATE"))
+            opt->async_rotation_io = std::string(v) == "1";
+        // LSM_PAR_FLUSH: P1-4 并行构建度；1=严格串行（默认）。
+        const unsigned long par = EnvNum("LSM_PAR_FLUSH",
+            static_cast<unsigned long>(opt->parallel_flush_builders));
+        opt->parallel_flush_builders = static_cast<int>(par);
+        // 关键: 构建并行度 >1 时必须同步抬高 flush 池线程数，否则并行构建
+        // 没有执行线程可用（parallel_flush_builders 仅在 flush_threads>1 时有意义）。
+        if (par > 1 && opt->flush_threads < static_cast<int>(par))
+            opt->flush_threads = static_cast<int>(par);
+    }
+
+    // 功能: 返回当前模式名（打印口径标识）：LSM_P1=1 → "P1-ALL-ON"，
+    //       否则 "baseline-default"。注意单项覆盖不改变此名。
+    inline const char* P1ModeName() {
+        return EnvFlag("LSM_P1") ? "P1-ALL-ON" : "baseline-default";
+    }
+
+} // namespace bench

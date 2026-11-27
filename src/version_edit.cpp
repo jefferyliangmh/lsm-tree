@@ -1,23 +1,54 @@
+// ============================================================================
+// 文件: src/version_edit.cpp
+// 模块: 版本变更日志记录编解码（VersionEdit / MANIFEST 记录格式）
+// 职责: 实现 VersionEdit 的 Encode/Decode——MANIFEST 的记录载荷格式。
+//   版本提交时 Encode 后经 version_set.cpp EncodeManifestRecord 包上
+//   「长度+CRC」头追加落盘；重启时 Recover 逐条 Decode 回放恢复 VersionSet。
+//
+// 设计要点（磁盘格式，禁止改动，有逐字节回归守护）:
+//   - 记录载荷 = tag(u32 小端) + 字段载荷 的平铺序列，仅写已设置字段：
+//     tag 1 = LastSequence(u64)   tag 2 = LogNumber(u64)
+//     tag 5 = NextFileNumber(u64)
+//     tag 3 = DeletedFiles: u32 条数 + 每条 (u32 level, u64 file_number)
+//     tag 4 = AddedFiles:   u32 条数 + 每条 (u32 level, u64 file_number,
+//             u64 file_size, 长度前缀串 smallest_ikey, 长度前缀串 largest_ikey)
+//   - 定长整数按本机字节序 memcpy（目标平台 x86/ARM 均小端）；字符串为
+//     u32 长度前缀 + 原始字节。tag 编号 1/2/5/3/4 是历史格式，禁止重排。
+//   - has_* 标志区分「未设置」与「设置为 0」：回放只覆盖记录里出现的字段，
+//     未出现的字段保留上一条记录的值（MANIFEST 是增量日志）。
+//   - Decode 遇未知 tag / 截断 / 越界立即返回 false，拒绝半写记录；
+//     外层还有 v2 CRC 校验（version_set.cpp）双重防护。
+// 性能相关: 仅在版本提交/启动恢复时编解码，不在读写热路径上。
+// 注意事项: 本类无内部锁，作为局部对象在提交/恢复线程内使用。
+// ============================================================================
 #include "lsm/version_edit.h"
 #include <cstring>
 
 namespace lsm {
 
 namespace {
+// —— MANIFEST 载荷原语（磁盘格式，禁止改动，有逐字节回归守护）——
+// 功能: 追加 8/4 字节定长整数（本机字节序，小端平台即小端格式）。
 void PutU64(std::string& s, uint64_t v) { s.append(reinterpret_cast<const char*>(&v), 8); }
 void PutU32(std::string& s, uint32_t v) { s.append(reinterpret_cast<const char*>(&v), 4); }
+// 功能: 追加长度前缀字符串：u32 长度 + 原始字节（ikey 编解码用）。
 void PutStr(std::string& s, const std::string& str) {
     PutU32(s, static_cast<uint32_t>(str.size()));
     s.append(str);
 }
+// 功能: 从游标 p 读 8 字节整数并前移；分支: 剩余不足 8 字节 → false（截断），
+//       p/输出值不动，调用者必须提前返回。lim 为记录末尾（不含）。
 bool GetU64(const char*& p, const char* lim, uint64_t& v) {
     if (p + 8 > lim) return false;
     std::memcpy(&v, p, 8); p += 8; return true;
 }
+// 功能: 读 4 字节整数并前移游标；不足 4 字节返回 false。
 bool GetU32(const char*& p, const char* lim, uint32_t& v) {
     if (p + 4 > lim) return false;
     std::memcpy(&v, p, 4); p += 4; return true;
 }
+// 功能: 读长度前缀字符串；分支: 长度头截断或长度超出剩余空间 → false
+//       （损坏长度在此拦截，避免越界读）。
 bool GetStr(const char*& p, const char* lim, std::string& s) {
     uint32_t n;
     if (!GetU32(p, lim, n)) return false;
@@ -26,23 +57,35 @@ bool GetStr(const char*& p, const char* lim, std::string& s) {
 }
 } // namespace
 
+// 功能: 序列化为 MANIFEST 记录载荷：按固定顺序写出已设置的字段
+//       （tag+载荷平铺；磁盘格式，禁止改动，有逐字节回归守护）。
+// 原理: 只写 has_* 为真/非空的字段，保持记录紧凑；tag 编号 1/2/5/3/4
+//   为历史磁盘格式（魔数来源：本格式定义，Decode 按同一编号解析），
+//   顺序固定保证同内容编码可复现，供逐字节比对守护。
+// 返回: 编码字节串（可能为空——全字段未设置时）。
+// 线程安全: const 只读，无共享可变状态，可并发。
 std::string VersionEdit::Encode() const {
     std::string out;
+    // 分支: 各可选字段仅在已设置时写出（has_* 区分「未设置」与「值为 0」）。
     if (has_last_sequence_) { PutU32(out, 1); PutU64(out, last_sequence_); }
     if (has_log_number_)    { PutU32(out, 2); PutU64(out, log_number_); }
     if (has_next_file_number_) { PutU32(out, 5); PutU64(out, next_file_number_); }
 
+    // 分支: 有删除文件时写 tag 3 + 条数 + 逐条 (level, file_number)。
     if (!deleted_files_.empty()) {
         PutU32(out, 3);
         PutU32(out, static_cast<uint32_t>(deleted_files_.size()));
+        // 循环: 逐条落盘删除项；条数即上界，与 Decode 的计数循环对称。
         for (auto& [lvl, num] : deleted_files_) {
             PutU32(out, static_cast<uint32_t>(lvl));
             PutU64(out, num);
         }
     }
+    // 分支: 有新增文件时写 tag 4 + 条数 + 逐条完整元数据（含 ikey 区间）。
     if (!added_files_.empty()) {
         PutU32(out, 4);
         PutU32(out, static_cast<uint32_t>(added_files_.size()));
+        // 循环: 逐条落盘新增 SST 元数据；回放端据此恢复层布局与 key 区间。
         for (auto& f : added_files_) {
             PutU32(out, static_cast<uint32_t>(f.level));
             PutU64(out, f.file_number);
@@ -54,14 +97,26 @@ std::string VersionEdit::Encode() const {
     return out;
 }
 
+// 功能: 从一条记录载荷解码并整体替换本对象内容（先清空再填充）。
+// 原理: 游标 p 顺序消费 tag(u32)+载荷；每个 Get* 原语自带边界校验，
+//   截断/越界立即失败，绝不越界读。结尾要求 p==lim——尾部残留不足
+//   一个 tag 的零头字节也算损坏（拒绝半写记录）。
+// 参数: data/size 单条记录的载荷（外层已剥掉长度/CRC 头并校验 CRC）。
+// 返回: true 成功；false=未知 tag/截断/越界（损坏），此时对象内容不可用。
+// 线程安全: 仅恢复/提交线程内单线程调用。
+// 注意: tag 编号是磁盘格式（来源见文件头），禁止改动；未知 tag 不做
+//   前向兼容跳过，直接判损坏——本引擎无版本协商机制。
 bool VersionEdit::Decode(const char* data, size_t size) {
-    const char* p = data;
-    const char* lim = data + size;
-    *this = VersionEdit{};
+    const char* p = data;        // 解码游标（记录内当前字节位置）
+    const char* lim = data + size;  // 记录末尾（不含），所有读取的上界
+    *this = VersionEdit{};       // 清空旧内容，保证解码结果只来自本条记录
 
+    // 循环: 逐个消费 tag+载荷；终止条件：剩余不足 4 字节（tag 头）即停，
+    // 每轮按 tag 分派解析一个字段。
     while (p + 4 <= lim) {
         uint32_t tag;
         std::memcpy(&tag, p, 4); p += 4;
+        // 分支: tag 1/2/5 为定长 u64 元数据字段；读到即置 has_* 标志。
         if (tag == 1) {
             if (!GetU64(p, lim, last_sequence_)) return false;
             has_last_sequence_ = true;
@@ -72,16 +127,20 @@ bool VersionEdit::Decode(const char* data, size_t size) {
             if (!GetU64(p, lim, next_file_number_)) return false;
             has_next_file_number_ = true;
         } else if (tag == 3) {
+            // 分支: tag 3 删除文件列表——u32 条数 + 逐条 (level, number)。
             uint32_t n;
             if (!GetU32(p, lim, n)) return false;
+            // 循环: 读满 n 条或中途截断失败；n 来自磁盘，越界由 Get* 拦截。
             for (uint32_t i = 0; i < n; ++i) {
                 uint32_t lvl; uint64_t num;
                 if (!GetU32(p, lim, lvl) || !GetU64(p, lim, num)) return false;
                 deleted_files_.push_back({static_cast<int>(lvl), num});
             }
         } else if (tag == 4) {
+            // 分支: tag 4 新增文件列表——逐条恢复完整 SST 元数据。
             uint32_t n;
             if (!GetU32(p, lim, n)) return false;
+            // 循环: 读满 n 条；任一字段截断立即失败，不留半条元数据。
             for (uint32_t i = 0; i < n; ++i) {
                 FileMeta f;
                 uint32_t lvl;
@@ -94,9 +153,11 @@ bool VersionEdit::Decode(const char* data, size_t size) {
                 added_files_.push_back(std::move(f));
             }
         } else {
+            // 分支: 未知 tag → 判损坏（无前向兼容跳过机制）。
             return false;
         }
     }
+    // 关键: 必须恰好消费完全部字节；有零头 = 截断的半写记录，拒绝。
     return p == lim;
 }
 

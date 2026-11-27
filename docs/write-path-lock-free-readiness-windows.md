@@ -63,7 +63,7 @@
 
 WAL 细分：队列条件变量等待中位数 **51.5 µs/op**，WAL mutex 获取等待 **10.1 µs/op**，Append I/O 约 **4.0 µs/op**，批次平均 **3.04 条记录**；`sync_wal=false`，Sync 为 0。五轮 immutable 峰值均为 4；slowdown 计数为 230–806，stop 计数为 8–40。后台 flush 记录的平均服务时间中位数约 21.7 ms。
 
-注意当前 flush 诊断的盲区：`BackgroundLoop` 先获取 `flush_mu_`，再启动 flush 计时；`CompactionLoop` 也持有同一个 `flush_mu_` 执行 compaction。因此已有 `background_flush_ns` 不含等待这把锁的时间，不能用其数值排除 flush 被 compaction 延迟。immutable 峰值和写 stop/slowdown 是存在真实背压的证据，但需要补充 `flush_mu_` 等待、immutable 排队时间和 compaction 持锁时长的独立统计来确认因果比例。
+注意当前 flush 诊断的盲区：`BackgroundLoop` 先获取 `flush_mu_`，再启动 flush 计时，因此已有 `background_flush_ns` 不含等待这把锁的时间，不能用其数值排除 flush 被排队延迟。（更正：compaction 走独立的 `compaction_mu_`，并不持有 `flush_mu_`；早期版本"两者共用同一把锁"的描述与当前实现不符。）immutable 峰值和写 stop/slowdown 是存在真实背压的证据，但需要补充 `flush_mu_` 等待、immutable 排队时间和 compaction 持锁时长的独立统计来确认因果比例。
 
 ## 优化顺序与无锁化决策
 

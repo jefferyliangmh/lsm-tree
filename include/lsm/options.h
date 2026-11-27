@@ -1,3 +1,18 @@
+// ============================================================================
+// 文件: include/lsm/options.h
+// 模块: 引擎配置项
+// 职责: 集中定义 DB 的全部可调选项（容量、背压、compaction、P1 优化开关）。
+//
+// 设计要点:
+//   - 所有性能优化开关默认关闭，关闭时行为与改造前逐字节一致（可 A/B 对照）。
+//   - 库本身不读环境变量；环境变量注入只发生在 benchmarks/p1_tuning.h：
+//     LSM_P1=1 一键全开；单项覆盖见各开关注释（LSM_WAL_SPIN_NS 等）。
+//   - Options 按值拷贝进 DB（DB::opt_），构造后对用户不可变；
+//     唯一例外 observed_write_read_ratio 由 DB 在挑 compaction 前回填。
+// 性能相关: memtable/背压/线程数决定写吞吐；block cache/bloom 决定读放大。
+// 注意事项: 部分选项在 DB 构造时校验（阈值关系、2 的幂等），非法值抛
+//           std::invalid_argument。字段单位见逐项注释。
+// ============================================================================
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -10,81 +25,211 @@ namespace lsm {
     // Hybrid：写密集时对年轻层走 tiered，读密集或深层走 leveled
     // （Amethyst 式的 segment 级策略选择，而不是全局静态 leveled）。
     enum class CompactionStyle : uint8_t {
-        kLeveled = 0,
-        kSizeTiered = 1,
-        kHybrid = 2
+        kLeveled = 0,     // 分层归并：层内无重叠，Get 可二分；写放大高
+        kSizeTiered = 1,  // 大小分层：同尺寸文件攒够 fanout 个合并晋升；写放大低
+        kHybrid = 2       // 混合：年轻层按读写比动态选 tiered/leveled，深层恒 leveled
     };
 
     // kSkipList：指针跳跃表，O(log n) 插入。
     // kAppendOnlySimd：arena 追加记录 + 分段排序，点查走无分支二分和 SIMD 键比较。
     enum class MemTableType : uint8_t {
-        kSkipList = 0,
-        kAppendOnlySimd = 1
+        kSkipList = 0,        // 分片跳表：Add 自带分片锁，可并发写（默认）
+        kAppendOnlySimd = 1   // 追加式平表：Add 非线程安全，DB 用 memtable_mu_ 串行
     };
 
     // kStandardBloom：建表时固定 bits-per-key。
     // kAdaptiveBloom：按观测假阳性率在运行期调整后续表的 bits-per-key，并按层倾斜。
     // kLearnedBloom：在 Bloom 前加精确前缀模型（无假阴性），再配合自适应位宽。
     enum class FilterKind : uint8_t {
-        kStandardBloom = 0,
-        kAdaptiveBloom = 1,
-        kLearnedBloom = 2
+        kStandardBloom = 0,   // 固定位宽 Bloom，Tune 为空操作（默认）
+        kAdaptiveBloom = 1,   // 自适应位宽：按假阳性窗口 ±1 bit，按层倾斜（L0 减 2，深层加 min(level,3)）
+        kLearnedBloom = 2     // 自适应位宽 + 精确前缀模型包装（前缀命中无假阴性）
     };
 
+    // 全部字段为普通值类型：构造 DB 时整体拷贝，之后用户侧只读。
+    // 库内除 observed_write_read_ratio 外不改写任何字段。
     struct Options {
+        // 数据库目录。默认 "./lsm_db"。LOCK/WAL/SST/MANIFEST 都放这里。
         std::string db_path = "./lsm_db";
+        // memtable 字节预算（字节）。默认 4MiB；达到即触发轮转。越大写放大越低、
+        // 恢复重放越久。也参与 memtable_shards=0 时的分片数自适应。
         size_t      memtable_bytes = 4ull * 1024 * 1024;
+        // memtable 条数上限（条）。默认 100000；与字节预算任一达到即轮转
+        //（基准测试常用 entries=35000 提前触发）。
         size_t      memtable_entries = 100000;
+        // Bloom 初始位宽（bit/key）。默认 10 ≈ 1% 假阳性率。越大读放大越低、
+        // 过滤器内存越高。自适应策略以此为调参起点。
         int         bloom_bits_per_key = 10;
+        // 索引项间隔（条/项）。默认 16。当前实现每个数据块固定生成一条索引项，
+        // 本字段暂未被建表路径消费，保留作后续稀疏索引扩展位。
         int         index_interval = 16;
+        // L0 文件数达到该值即触发 compaction（个）。默认 4。越小归并越勤、
+        // 写放大越高；越大 L0 重叠文件越多、点查越慢。也用作 tiered fanout 上限参考。
         int         level0_trigger = 4;
+        // 最大层数（层）。默认 7（L0..L6）。决定 Version 的层数组大小。
         int         max_levels = 7;
+        // 每批 WAL 是否 fsync。默认 false（基准口径，靠 OS 缓存，掉电可能丢尾批）；
+        // true 每批 FlushFileBuffers/fdatasync，吞吐从数十万跌到数百（磁盘物理上限）。
+        // 注意 true 时 write_buffer_bytes 被强制置 0（先落盘再确认，不能攒缓冲）。
         bool        sync_wal = false;
+        // 是否为 SST 构建 Bloom filter。默认 true；关闭省建表 CPU 与内存，
+        // 但点查需真读数据块，读放大显著上升。
         bool        use_bloom = true;
+        // 后台循环轮询/失败重试间隔（毫秒）。默认 50，必须 > 0（构造校验）。
+        // 越小后台响应越快、空转 CPU 越高。
         int         bg_interval_ms = 50;
+        // 数据块前缀压缩的重启点间隔（条）。默认 16。越小块内二分越快、
+        // 压缩率越低；越大省空间但解码需从重启点顺序还原。
         size_t      block_restart_interval = 16;
 
+        // 数据块目标大小（字节）。默认 4096。块是读 I/O 与缓存的最小单位：
+        // 越大顺序扫描越省 I/O 次数，点查读放大越高。
         size_t      block_size = 4096;
+        // block cache 总容量（字节）。默认 64MiB，按分片均分。命中率直接决定
+        // 读延迟；容量为 0 时每次读都下盘。
         size_t      block_cache_capacity = 64ull * 1024 * 1024;
+        // cache 分片位数：2^bits 个 LRU 分片。默认 4（16 片）；基准用 8（256 片）
+        // 降低多线程下的 LRU 锁争用。0 = 单片。
         int         block_cache_shard_bits = 4;
 
+        // 单个 SST 目标大小上限（字节）。默认 2MiB；compaction 输出按它切分。
+        // 越小文件越多、元数据越大；越大单文件归并 I/O 越重。
         size_t      max_file_size = 2ull * 1024 * 1024;
+        // L1 容量目标（字节）。默认 64MiB；逐层乘 multiplier 得各层预算，
+        // leveled 按 层实际字节/预算 的 score 挑归并。
         size_t      max_bytes_for_level_base = 64ull * 1024 * 1024;
+        // 层容量放大倍数。默认 10.0：L(n) 预算 = base × 10^(n-1)。
+        // 越大层数越少、写放大越高、读放大越低。
         double      max_bytes_for_level_multiplier = 10.0;
 
+        // 背压 slowdown 阈值（个 immutable）。默认 2：队列长度 ≥ 该值时每次写入
+        // 短睡 write_slowdown_delay_ms，给 flush 追赶时间。0 = 关闭 slowdown 档。
         size_t      immutable_slowdown_threshold = 2;
+        // 背压 stop 阈值（个 immutable）。默认 4：队列长度 ≥ 该值时写者阻塞等待
+        // flush 腾位（memtable_cv_，50ms 周期复查）。必须 ≥ slowdown 且 > 0（构造校验）。
         size_t      immutable_stop_threshold = 4;
+        // slowdown 档的短睡时长（毫秒）。默认 1。compaction backlog 触发的减速
+        // 也用它。越大限流越狠、写延迟越高。
         uint32_t    write_slowdown_delay_ms = 1;
+        // 是否采集写路径分段耗时（纳秒级计时 + WAL 内部统计）。默认 false：
+        // 关闭时跳过 steady_clock 取时，热路径零测量开销；开启用于性能剖析。
         bool        collect_write_path_stats = false;
 
         // --- compaction 策略（默认 leveled，与既有行为一致） ---
+        // 策略选择。默认 kLeveled。决定 PickCompaction 的选文件规则与
+        // 各层是否允许 key range 重叠（读路径按实际布局而非本配置扫描）。
         CompactionStyle compaction_style = CompactionStyle::kLeveled;
+        // tiered 同尺寸组的合并扇出（个）。默认 4，必须 ≥ 2（构造校验）。
+        // 攒够 fanout 个相近大小的文件才合并晋升；越大写放大越低、空间放大越高。
         int         tiered_fanout = 4;
-        // puts/gets >= 该比值时，hybrid 的年轻层改走 tiered。
+        // puts/gets >= 该比值时，hybrid 的年轻层改走 tiered。默认 4.0。
         double      hybrid_write_heavy_ratio = 4.0;
-        // 层号 >= 该值时 hybrid 始终 leveled，保证深层无重叠。
+        // 层号 >= 该值时 hybrid 始终 leveled，保证深层无重叠。默认 2，须 ≥ 1（构造校验）。
         int         hybrid_leveled_from = 2;
-        // 由 DB 在挑选 compaction 前写入，用户无需设置。
+        // 由 DB 在挑选 compaction 前写入（puts/gets，gets 为 0 时按 1 算），
+        // 用户无需设置。是 Options 中唯一被库内改写的字段，仅在 compaction_mu_ 下写。
         double      observed_write_read_ratio = 0.0;
 
         // --- 后台调度 ---
         // flush 必须按 immutable 队列顺序执行，因此 flush 池默认 1。
         // compaction 池与 flush 池分离，使归并 I/O 与前台 flush 重叠。
+        // flush 池线程数（个）。默认 1，须 ≥ 1（构造校验）。> 1 才可能启用
+        // parallel_flush_builders 的并行构建；提交仍串行。
+        // 开关：LSM_P1=1 置 4；LSM_PAR_FLUSH>1 时自动抬到该值。
         int         flush_threads = 1;
+        // compaction 池线程数（个）。默认 1，须 ≥ 1（构造校验）。同一 DB 同一
+        // 时刻仍只跑一个 compaction（compaction_mu_ 串行），多线程暂无额外收益。
         int         compaction_threads = 1;
-        // compaction 排队（含正在执行）达到该值时，写路径额外减速。
+        // compaction 排队（含正在执行）达到该值时，写路径额外减速。默认 2，
+        // 须 > 0（构造校验）。防归并积压导致层数/文件数失控。
         size_t      max_compaction_backlog = 2;
         // compaction 读阶段用 AsyncIOBackend 预取数据块，再与归并重叠。
+        // 默认 true（PipelinedCompactionIO）；false 走 SyncCompactionIO 逐块同步读。
         bool        pipelined_compaction_io = true;
 
+        // --- 阶段 4：compaction 归并效率（默认关闭，关闭时与改造前逐字节一致） ---
+        // 开启后归并主循环用 min-heap 做 k 路选择（O(log k) 取代 O(k) 线性扫描），
+        // 并用 Slice 比较 user key 变化、复用 last_user_key 缓冲，消除每记录一次
+        // ToString() 堆分配。堆的平局取小下标，与原线性扫描严格 <0 的选择顺序完全
+        // 一致，故输出 SST 逐字节相同。比较器直接读迭代器 live key（被弹出的迭代器
+        // 已离开堆，Next() 不会改动堆内成员的 key），无需快照拷贝。
+        // 默认 false（线性扫描）。开关：LSM_HEAP_MERGE=1 单开；LSM_P1=1 全开。
+        bool        compaction_heap_merge = false;
+
         // --- memtable / filter ---
+        // memtable 实现类型。默认 kSkipList（分片写无锁竞争，实测 memtable_lock 恒 0）。
         MemTableType memtable_type = MemTableType::kSkipList;
+        // 过滤器实现类型。默认 kStandardBloom（固定位宽，Tune 空操作）。
         FilterKind  filter_kind = FilterKind::kStandardBloom;
+        // 自适应 Bloom 的目标假阳性率。默认 0.01（1%）。观测 fpr > 1.5×目标则 +1 bit；
+        // 负样本 ≥ 256 且 fpr < 目标/4 则 −1 bit（见 AdaptiveBloomPolicy::Tune）。
         double      bloom_target_fpr = 0.01;
+        // 自适应位宽下限（bit/key）。默认 4，须 ≥ 1（构造校验）。防止调参把过滤器削没。
         int         bloom_bits_min = 4;
+        // 自适应位宽上限（bit/key）。默认 16，须 ≥ min 且 ≤ 30（构造校验）。封顶内存开销。
         int         bloom_bits_max = 16;
+
+        // 跳表分片数（个）。0 表示根据 memtable_bytes 和 hardware_concurrency() 自动计算
+        //（min(核数, 预算/512KiB) 向上取 2 的幂，见 ComputeOptimalShards）；
+        // 非 0 时必须是 2 的幂，DB 构造时校验。分片≈并发写者数时锁竞争最小。
+        int memtable_shards = 0;
+
+        // --- MANIFEST 治理 ---
+        // MANIFEST 是只追加的 VersionEdit 日志，长期运行会无限增长，
+        // Recover 需要整文件读入并逐条解码，启动耗时随之线性上升。
+        // 追加记录数或字节数达到任一阈值时，重写一份"当前全量状态"快照，
+        // 原子切换 CURRENT 后删除旧 MANIFEST。0 表示关闭该维度的触发。
+        // 追加记录数阈值（条）。默认 1024；达到即重写 MANIFEST 快照。0 = 关闭本维度。
+        uint64_t    manifest_compaction_records = 1024;
+        // 追加字节数阈值（字节）。默认 1MiB；达到即重写 MANIFEST 快照。0 = 关闭本维度。
+        uint64_t    manifest_compaction_bytes = 1ull * 1024 * 1024;
+        // 文件号预留批量：一次 MANIFEST 追加换取多少个连续文件号。默认 256。
+        // 越大则 MANIFEST 写入越稀疏，代价是崩溃后号段出现空洞（无害）。0 按 1 处理。
+        uint64_t    file_number_reservation_size = 256;
+
+        // --- P1 写路径优化（全部默认关闭，关闭时行为与改造前一致） ---
+
+        // P1-2。WAL 组提交等待：> 0 时写者先自旋这么多纳秒，再 park 到
+        // C++20 atomic::wait（Windows WaitOnAddress / Linux futex）。
+        // 等待期间不持有组提交锁，消除「唤醒后重新抢锁」的护航队列。
+        // 0 = 沿用 condition_variable 路径（默认）。建议 8000~20000（8~20µs）。
+        // 注意：spin 路径的跟随者不抢 leader 位，故 WAL 需要「队列排空才返回」
+        // 的滞留防护；cv 路径禁止该防护（会毁掉批聚合），详见 wal.cpp。
+        // 开关：LSM_WAL_SPIN_NS=<ns>；LSM_P1=1 置 12000。
+        uint32_t    wal_spin_ns = 0;
+
+        // P1-3。WAL 记录就地编码进批缓冲，省掉 payload/record/批拼接三次堆分配
+        // 与三次全量 memcpy。产出的 WAL 字节与关闭时完全相同。
+        // 默认 false。开关：LSM_WAL_DIRECT=1；LSM_P1=1 一并打开。
+        bool        wal_direct_encode = false;
+
+        // P1-5。背压快路径：用原子镜像读 immutable 队列长度、compaction 排队数与
+        // commit 状态，无背压时完全不抢 memtable_mu_ / VersionSet::mu_ /
+        // 线程池 mu_。仅在确实需要减速或停写时才回落到加锁慢路径。
+        // 默认 false。开关：LSM_LOCKFREE_BP=1；LSM_P1=1 一并打开。
+        bool        lock_free_backpressure = false;
+
+        // P1-1。SST/WAL 用户态写缓冲字节数。0 = 关闭（每次 Append 直接下发系统调用，默认）。
+        // 开启后小写入先在用户态聚合，攒满或 Sync/Finish 时一次下发，
+        // 显著减少 SetFilePointerEx+WriteFile / pwrite 的次数。
+        // sync_wal=true 时 DB 强制按 0 传给 WAL（每批必须真落盘）。
+        // 开关：LSM_WRITE_BUF=<字节>；LSM_P1=1 置 65536（64KiB）。
+        size_t      write_buffer_bytes = 0;
+
+        // P1-6。memtable 切换时把「创建新 WAL + SyncDir」移出 write_mu_ 独占区，
+        // 让其它写者不被目录同步阻塞。切换的原子性仍由 memtable_mu_ 保证；
+        // 指针替换段仍持 write_mu_ 独占（正确性关键，不可移出）。
+        // 默认 false。开关：LSM_ASYNC_ROTATE=1；LSM_P1=1 一并打开。
+        bool        async_rotation_io = false;
+
+        // P1-4。flush 并行度：> 1 时允许同时构建多个 immutable 的 SST，
+        // 但提交 VersionEdit 仍按队列顺序串行，保证 WAL 代际单调。
+        // 1 = 严格串行（默认）。仅在 flush_threads > 1 时有意义。
+        // 开关：LSM_PAR_FLUSH=<n>（同时把 flush_threads 抬到 n）；LSM_P1=1 置 4。
+        int         parallel_flush_builders = 1;
     };
 
+    // 功能: 枚举 → 展示名（统计/日志用）。未知值回落 "leveled"。无状态，可并发。
     inline const char* CompactionStyleName(CompactionStyle style) noexcept {
         switch (style) {
         case CompactionStyle::kSizeTiered: return "size-tiered";
@@ -94,6 +239,7 @@ namespace lsm {
         }
     }
 
+    // 功能: 枚举 → 展示名。未知值回落 "skiplist"。无状态，可并发。
     inline const char* MemTableTypeName(MemTableType type) noexcept {
         switch (type) {
         case MemTableType::kAppendOnlySimd: return "append-only-simd";
@@ -102,6 +248,7 @@ namespace lsm {
         }
     }
 
+    // 功能: 枚举 → 展示名。未知值回落 "standard-bloom"。无状态，可并发。
     inline const char* FilterKindName(FilterKind kind) noexcept {
         switch (kind) {
         case FilterKind::kAdaptiveBloom: return "adaptive-bloom";

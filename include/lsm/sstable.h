@@ -1,3 +1,23 @@
+// ============================================================================
+// 文件: include/lsm/sstable.h
+// 模块: SSTable 构建与读取（TableBuilder / TableReader）
+// 职责: TableBuilder 把有序内部键流写成 SST 文件；TableReader 提供点查（Get）、
+//   顺序迭代（Iterator）、批量打开（OpenBatch）与数据块预取（PrefetchDataBlocks）。
+//
+// 设计要点:
+//   - 磁盘布局: 数据块序列 + Bloom 块 + Index 块 + Footer(44B)，每数据块带
+//     5 字节 trailer（1B 压缩类型恒 0 + 4B crc32c），见下方布局图。
+//   - 读路径: Bloom 先挡不存在的 key → 索引二分定位块 → block cache 命中或
+//     读盘校验 crc → 块内 Seek；ReadBlock 用 eager Insert 同锁拿 Block 句柄。
+//   - OpenBatch: AsyncIOBackend 分两批并行读全部 Footer 与 Bloom+Index，
+//     把 N 张表的数十次同步 pread 摊成 2 次批量异步 I/O（Recover 提速核心）。
+//   - Iterator 顺序扫描自行读块（不经缓存），配合 PrefetchDataBlocks 把
+//     后续数据块提前灌入缓存，随机读转顺序读。
+// 性能相关: 块缓存命中免磁盘 I/O；Bloom 免无效读；批量打开决定重启耗时。
+// 注意事项: 全部格式常量与布局为磁盘格式，禁止改动（有逐字节回归守护）。
+//   TableBuilder 仅构建线程使用；TableReader 打开后元数据不可变，
+//   Get/NewIterator 可多线程并发（底层缓存与文件读取自身线程安全）。
+// ============================================================================
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -28,58 +48,84 @@ namespace lsm {
     //
     // 每个 DataBlock 尾部有 5 字节 trailer：
     //   u8 compression_type(恒 0) | u32 crc32c
+    //
+    // Footer 共 44 字节：前 36 字节为上述 4 个 u64 + magic，尾部 8 字节保留区
+    // （写入端显式清零保证字节可复现，读取端只解析前 36 字节）。
+    // 以上全部为磁盘格式，禁止改动（有逐字节回归守护）。
     // ============================================================================
 
+    // SST 魔数（footer 尾部 u32，小端字节序对应 "LSMS"）。
+    // 磁盘格式，禁止改动（有逐字节回归守护）。
     constexpr uint32_t kSSTMagic = 0x4c534d53u;
+    // 每数据块尾部 trailer 字节数 = 1B 压缩类型(恒 0) + 4B crc32c。
+    // 磁盘格式，禁止改动（有逐字节回归守护）。
     constexpr size_t   kBlockTrailerSize = 5;
 
     // ============================================================================
     // TableBuilder：构建 SSTable
     // ============================================================================
+    // 线程安全: 非线程安全，仅由单个 flush/compaction 构建线程独占使用。
     class TableBuilder {
     public:
+        // 功能: 创建输出文件；opt.write_buffer_bytes>0 时套 64KiB 级用户态写缓冲
+        //   （P1-1，聚合小写减少系统调用，磁盘字节序列不变）。
+        // 注意: 打开失败记入 error_，后续 Add 全部忽略，Finish 返回该错误。
         TableBuilder(const std::string& path, const Options& opt);
         ~TableBuilder();
 
+        // 功能: 追加一条 (内部键, 值)；键必须按 CompareInternal 序非递减传入。
+        // 原理: 写入当前数据块并累积 user_key 供 Bloom 批量哈希；块估算大小
+        //   达 block_size 即 FlushDataBlock。ikey 长度 <8 记 InvalidArgument。
         void Add(const Slice& ikey, const Slice& value);
+        // 功能: 收尾——落最后一块 → 批量哈希构建 Bloom（可选 LRNB 包装）→
+        //   写 Index 块 → 写 44B Footer → Sync 并关闭文件。
+        // 返回: 首个错误或 OK；幂等（重复调用返回缓存结果）。
         Status Finish();
 
-        size_t   NumEntries() const noexcept { return entries_; }
-        uint64_t ApproxSize() const noexcept { return offset_; }
+        size_t   NumEntries() const noexcept { return entries_; }   // 已写入条目数
+        uint64_t ApproxSize() const noexcept { return offset_; }    // 已写字节数（含 trailer）
 
     private:
+        // 索引项：每个数据块一条（首键 + 块位置）。
         struct IndexEntry {
-            std::string ikey;
-            BlockHandle handle;
+            std::string ikey;      // 该块第一条内部键（索引二分依据）
+            BlockHandle handle;    // 块体 (偏移,大小)，不含 trailer
         };
 
+        // 功能: 把当前数据块 Finish 后连同 5 字节 trailer 写盘，登记索引项并
+        //   Reset 复用块构建器；空块为无操作。返回: 写盘错误状态。
         Status FlushDataBlock();
 
-        std::string                   path_;
-        Options                       opt_;
-        std::unique_ptr<WritableFile> file_;
+        std::string                   path_;       // 输出文件路径（构造后不变）
+        Options                       opt_;        // 配置副本（构造后不变）
+        std::unique_ptr<WritableFile> file_;       // 输出句柄（可能被写缓冲装饰）
 
-        BlockBuilder                  data_block_;
-        std::string                   pending_first_key_;
-        std::string                   pending_last_key_;
-        std::vector<IndexEntry>       index_;
-        std::vector<BlockHandle>      data_blocks_;
+        BlockBuilder                  data_block_; // 当前数据块构建器
+        std::string                   pending_first_key_;  // 当前块首键（索引用）
+        std::string                   pending_last_key_;   // 当前块末键（跟踪用）
+        std::vector<IndexEntry>       index_;      // 已落盘各块的索引项
+        std::vector<BlockHandle>      data_blocks_;  // 已落盘各块位置（与 index_ 平行）
 
-        BloomBuilder                  bloom_;
-        std::string                   bloom_key_buffer_;
-        std::vector<std::pair<size_t, size_t>> bloom_key_offsets_;
+        BloomBuilder                  bloom_;      // Bloom 构建器（收集哈希）
+        std::string                   bloom_key_buffer_;   // 全部 user_key 连续字节
+        std::vector<std::pair<size_t, size_t>> bloom_key_offsets_;  // 各 key 的 (偏移,长度)
 
-        uint64_t                      offset_ = 0;
-        size_t                        entries_ = 0;
-        bool                          finished_ = false;
-        Status                        error_;
+        uint64_t                      offset_ = 0;     // 当前文件写偏移（字节）
+        size_t                        entries_ = 0;    // 已写入条目数
+        bool                          finished_ = false;  // Finish 幂等标志
+        Status                        error_;        // 首个错误（粘性，后续 Add 忽略）
     };
 
     // ============================================================================
     // TableReader：读取 SSTable
     // ============================================================================
+    // 线程安全: Open/ParseMeta 完成后元数据不可变；Get / NewIterator /
+    // PrefetchDataBlocks 可多线程并发（缓存与平台文件读取自身线程安全）。
     class TableReader {
     public:
+        // 功能: 打开单张 SST——打开文件、读 Footer 校验魔数、加载 Bloom 与索引。
+        // 参数: path 文件路径（文件号从文件名解析）；cache 共享块缓存（可空）。
+        // 返回: 成功返回共享读取器；打开失败或格式损坏返回 nullptr。
         static std::shared_ptr<TableReader> Open(
             const std::string& path,
             std::shared_ptr<ShardedLRUCache> cache);
@@ -90,8 +136,10 @@ namespace lsm {
         // 内部用 AsyncIOBackend 一次提交所有 Footer 读取，一次提交所有
         // Bloom+Index 读取。15 个 SST 从 45 次同步 pread 降到 2 次批量异步 I/O。
         //
-        // results 与 paths 一一对应；任何失败导致整个批次失败（不返回部分结果）。
-        // AsyncIOBackend 不可用或失败时，回退到逐个 Open。
+        // results 与 paths 一一对应；缺失的文件对应槽位为 nullptr（跳过，
+        // 由 Recover 统一判定修复）；现存文件 I/O 失败或损坏则整批返回错误
+        // （不返回部分结果）。全部缺失时返回 OK、results 全 nullptr。
+        // AsyncIOBackend 不可用时回退到逐个 Open；批量提交/等待失败直接报错。
         // ========================================================================
         static Status OpenBatch(
             const std::vector<std::string>& paths,
@@ -100,64 +148,93 @@ namespace lsm {
 
         ~TableReader();
 
+        // 点查结果：status 非 OK 表示 I/O/损坏；found=false 且 status OK
+        // 表示本表不含该 key（Bloom 拒绝或块内未命中）。
         struct Result {
-            Status      status;
-            bool        found = false;
-            std::string value;
-            ValueType   type = ValueType::kValue;
+            Status      status;       // I/O / 校验错误状态
+            bool        found = false;  // 是否命中该 user_key 的最新版本
+            std::string value;        // 命中值（墓碑时为空）
+            ValueType   type = ValueType::kValue;  // 命中记录类型（值/墓碑）
         };
 
+        // 功能: 在本表点查 user_key 的最新版本。
+        // 原理: Bloom 先挡（拒绝则零 I/O 返回）→ FindIndexPos 二分定位块 →
+        //   ReadBlock（缓存命中或读盘+crc 校验）→ 用 seq 取最大值的探测键 Seek，
+        //   命中第一条即最新版本；本块未命中再试下一块（目标键可能跨块边界）。
+        //   命中的 user_key 与目标不等则视为未命中，并记假阳性遥测。
+        // 返回: Result（found/type/value/status）。
+        // 线程安全: const，可多线程并发；遥测计数为 relaxed 原子加。
         Result Get(const Slice& user_key) const;
 
         // 把尚未缓存的数据块通过 AsyncIOBackend 读入 block cache。
         // 单个块失败不会使整个预取失败；Submit/Wait 失败则返回错误。
+        // 原理: 跳过已缓存/越界块，按 32 块窗口批量 Submit+Wait；逐块校验
+        //   crc 后以惰性 Insert（eager=false）只灌原始字节，不构造 Block，
+        //   避免对从未被读的块浪费 CPU。迭代器顺序扫描前调用，随机读转顺序读。
+        // 参数: backend 异步后端（空指针/空表为无操作）。线程安全: const，可并发。
         Status PrefetchDataBlocks(AsyncIOBackend* backend) const;
 
+        // 功能: 挂接过滤器遥测（lookups/bloom_hits/rejects/false_positives/found）。
+        // 注意: 裸指针，调用方保证生命周期；应在发布给读者前设置。
         void SetFilterTelemetry(FilterTelemetry* telemetry) noexcept {
             telemetry_ = telemetry;
         }
 
+        // 表内顺序迭代器：按写入序（内部键升序）逐条前进，自动跨块。
+        // 线程安全: 非线程安全，单个迭代器仅由一个线程使用；不同线程可各建各的。
         class Iterator {
         public:
+            // 功能: 构造并定位到第一条 entry；文件未打开时置错误状态。
             explicit Iterator(const TableReader* r);
             ~Iterator();
             Iterator(const Iterator&) = delete;
             Iterator& operator=(const Iterator&) = delete;
 
-            bool Valid() const noexcept { return valid_; }
+            bool Valid() const noexcept { return valid_; }   // 当前是否指向有效 entry
+            // 当前完整内部键（含 tag）；指向内部缓冲，Next 后失效。
             Slice Key()      const noexcept { return { key_.data(), key_.size() }; }
+            // 当前值；指向内部缓冲，Next 后失效。
             Slice Value()    const noexcept { return { val_.data(), val_.size() }; }
-            ValueType Type() const noexcept { return type_; }
-            const Status& status() const noexcept { return status_; }
+            ValueType Type() const noexcept { return type_; }   // 当前记录类型（值/墓碑）
+            const Status& status() const noexcept { return status_; }  // 迭代中的首个错误
+            // 功能: 前进一条；越过块尾自动加载下一块；到表尾或出错后 Valid=false。
             void Next();
 
         private:
+            // 功能: 解析下一条 entry（必要时先 LoadBlock），重建前缀压缩键，
+            //   更新 key_/val_/type_/offset_。返回 false 表示表尾或损坏（置 status_）。
             bool AdvanceEntry();
+            // 功能: 读入 block_idx_ 指向的数据块（直接读文件，不经块缓存），
+            //   校验 trailer/crc/restart 数组后重置块内游标；失败置 status_。
             bool LoadBlock();
 
-            const TableReader* r_;
-            std::string buf_;
-            uint32_t    restarts_offset_ = 0;
-            size_t      block_idx_ = 0;
-            uint32_t    offset_ = 0;
-            std::string prev_key_;
-            std::string key_, val_;
-            ValueType   type_ = ValueType::kValue;
-            Status      status_;
-            bool        valid_ = false;
+            const TableReader* r_;      // 宿主读取器（生命周期须覆盖迭代器）
+            std::string buf_;           // 当前块字节缓冲（不含 trailer）
+            uint32_t    restarts_offset_ = 0;  // 当前块 restart 数组起始偏移（字节）
+            size_t      block_idx_ = 0; // 下一个待加载块的下标（已加载数）
+            uint32_t    offset_ = 0;    // 当前块内解析游标（字节）
+            std::string prev_key_;      // 上一条完整键（前缀压缩重建依据）
+            std::string key_, val_;     // 当前键/值的稳定存储（Key()/Value() 指向此处）
+            ValueType   type_ = ValueType::kValue;  // 当前记录类型
+            Status      status_;        // 首个错误（粘性）
+            bool        valid_ = false; // 当前位置有效性
         };
 
+        // 功能: 新建顺序迭代器（构造即定位首条）。宿主须存活至迭代器销毁。
         Iterator NewIterator() const { return Iterator(this); }
 
+        // 注意: NumEntries 实为索引项数（= 数据块个数），并非记录条数；
+        //   记录级计数仅 TableBuilder 侧有。元数据打开后不变，可并发读。
         size_t NumEntries() const noexcept { return num_entries_; }
-        uint64_t FileSize() const noexcept { return file_size_; }
-        uint64_t FileNumber() const noexcept { return file_number_; }
-        const std::string& Path() const noexcept { return path_; }
+        uint64_t FileSize() const noexcept { return file_size_; }      // 文件字节数
+        uint64_t FileNumber() const noexcept { return file_number_; }  // 文件号（缓存键成分）
+        const std::string& Path() const noexcept { return path_; }     // 文件路径
 
     private:
+        // 索引项：块首键 + 块位置（与 TableBuilder::IndexEntry 对应）。
         struct IndexEntry {
-            std::string ikey;
-            BlockHandle handle;
+            std::string ikey;      // 块首内部键（FindIndexPos 按 user key 二分）
+            BlockHandle handle;    // 块体 (偏移,大小)，不含 trailer
         };
 
         // 普通构造：不打开文件（由 Open 设置 file_）
@@ -175,33 +252,46 @@ namespace lsm {
             file_number_(file_number), cache_(std::move(cache)) {
         }
 
+        // 功能: 读尾部 44B Footer，校验魔数与区间合法性，加载 Bloom 与索引。
+        // 返回: false=文件过小/读失败/格式损坏。仅 Open 路径（打开期）调用。
         bool ParseMeta();
 
         // ★ 从已读好的 buffer 初始化 bloom_ 和 index_，不进行 I/O
         //   payload_buf 是 [payload_start, payload_start + payload_len) 的字节，
         //   内部按 bloom_off / index_off 相对于 payload_start 的偏移拆分
+        // 返回: false=子区间越界或索引项损坏。OpenBatch 阶段 3 之后调用。
         bool InitFromPayload(const std::string& payload_buf,
             uint64_t payload_start,
             uint64_t bloom_off, uint64_t bloom_size,
             uint64_t index_off, uint64_t index_size);
 
+        // 功能: 在索引上按 user key 二分，返回可能包含目标的块下标
+        //   （最后一个首键 <= user_key 的块；目标小于全部首键时返回 0）。
+        // 原理: 索引项存块首键，目标只可能落在首键不大于它的最后一块。
+        // 线程安全: const 只读，可并发。
         size_t FindIndexPos(const Slice& user_key) const;
+        // 功能: 取一个数据块的 Block 句柄——先查缓存，未命中则读盘、校验
+        //   压缩类型与 crc32c，再以 eager=true Insert（同锁构造并返回句柄，
+        //   5.4：省二次哈希/加锁）；缓存拒收（超容量）时自行构造兜底。
+        // 参数: handle 块位置；block 出参。返回: OK / IOError / Corruption。
+        // 线程安全: const，可并发；缓存与计数各自线程安全。
         Status ReadBlock(const BlockHandle& handle,
             std::shared_ptr<Block>* block) const;
 
-        std::string                       path_;
-        std::unique_ptr<RandomAccessFile> file_;
-        uint64_t                          file_number_ = 0;
-        uint64_t                          file_size_ = 0;
-        std::shared_ptr<ShardedLRUCache>  cache_;
+        // 以下成员打开完成后不可变（除 telemetry_ 发布前设置），读者无锁并发访问。
+        std::string                       path_;        // 文件路径
+        std::unique_ptr<RandomAccessFile> file_;        // 随机读句柄（平台层保证并发读安全）
+        uint64_t                          file_number_ = 0;  // 文件号（缓存键成分）
+        uint64_t                          file_size_ = 0;    // 文件字节数（越界校验上界）
+        std::shared_ptr<ShardedLRUCache>  cache_;       // 共享块缓存（可为空=不缓存）
 
-        BloomFilter             bloom_;
-        std::vector<IndexEntry> index_;
-        uint64_t                bloom_off_ = 0;
-        uint64_t                bloom_size_ = 0;
-        uint64_t                data_end_ = 0;
-        uint64_t                num_entries_ = 0;
-        FilterTelemetry*        telemetry_ = nullptr;
+        BloomFilter             bloom_;         // 本表过滤器（不可变，可并发查询）
+        std::vector<IndexEntry> index_;         // 块索引（按块首键升序）
+        uint64_t                bloom_off_ = 0;   // Bloom 块文件偏移（字节）
+        uint64_t                bloom_size_ = 0;  // Bloom 块字节数（0=无过滤器）
+        uint64_t                data_end_ = 0;    // 数据区末尾偏移（=bloom_off，块越界校验用）
+        uint64_t                num_entries_ = 0; // 索引项数（=数据块个数，见 NumEntries 注释）
+        FilterTelemetry*        telemetry_ = nullptr;  // 遥测（裸指针，外部持有生命周期）
     };
 
 } // namespace lsm

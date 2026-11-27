@@ -1,3 +1,19 @@
+// ============================================================================
+// 文件: include/lsm/version_edit.h
+// 模块: 版本变更日志记录（VersionEdit）
+// 职责: 描述一次原子版本变更（新增/删除 SST、更新序列号/WAL 号/文件号），
+//   是 MANIFEST 的记录单元：提交时 Encode 追加落盘，重启时 Decode 逐条回放。
+//
+// 设计要点:
+//   - 可选字段用 has_* 标志区分「未设置」与「设置为 0」，回放时只覆盖出现的字段。
+//   - 编码为 tag(u32) + 载荷 的平铺序列：1=LastSequence 2=LogNumber
+//     5=NextFileNumber 3=DeletedFiles 4=AddedFiles（定长小端整数 + 长度前缀串）。
+//   - MANIFEST 回放语义：AddFile 覆盖、DeleteFile 剔除，最终折叠出有效文件集。
+// 性能相关: 记录只在版本提交/恢复时编解码，不在读写热路径上。
+// 注意事项: tag 编号与字段编码是磁盘格式，禁止改动（有逐字节回归守护）；
+//   Decode 遇未知 tag 或截断立即失败（拒绝半写记录）。
+//   本类无内部锁：作为局部对象在提交线程内构建/解码，不跨线程共享。
+// ============================================================================
 #pragma once
 #include <cstdint>
 #include <string>
@@ -6,52 +22,65 @@
 
 namespace lsm {
 
+// 一次版本变更的记录单元；仅提交/恢复线程内单线程使用，无内部锁。
 class VersionEdit {
 public:
+    // 设置已提交最大序列号（并标记字段存在，Encode 时才会写出）。
     void SetLastSequence(uint64_t seq) { last_sequence_ = seq; has_last_sequence_ = true; }
-    bool HasLastSequence() const { return has_last_sequence_; }
-    uint64_t LastSequence() const { return last_sequence_; }
+    bool HasLastSequence() const { return has_last_sequence_; }   // 本记录是否携带该字段
+    uint64_t LastSequence() const { return last_sequence_; }      // 序列号（未设置时为 0）
 
+    // 设置当前 WAL 文件号（rotate 后提交，重启据此定位需回放的 WAL）。
     void SetLogNumber(uint64_t num) { log_number_ = num; has_log_number_ = true; }
     bool HasLogNumber() const { return has_log_number_; }
     uint64_t LogNumber() const { return log_number_; }
 
+    // 设置文件号预留上界（批量预留持久化，防止崩溃后重发已用文件号）。
     void SetNextFileNumber(uint64_t num) { next_file_number_ = num; has_next_file_number_ = true; }
     bool HasNextFileNumber() const { return has_next_file_number_; }
     uint64_t NextFileNumber() const { return next_file_number_; }
 
+    // 新增 SST 的元数据（与 Version::FileMeta 对应，但不含 reader 句柄）。
     struct FileMeta {
-        int level;
-        uint64_t file_number;
-        std::string smallest_ikey;
-        std::string largest_ikey;
-        uint64_t file_size = 0;
+        int level;                    // 目标层号
+        uint64_t file_number;         // 文件号（全库唯一）
+        std::string smallest_ikey;    // 最小内部键（含 tag）
+        std::string largest_ikey;     // 最大内部键
+        uint64_t file_size = 0;       // 文件字节数
     };
 
+    // 功能: 登记一张新增 SST（flush/compaction 产物）。仅构建线程调用。
     void AddFile(int level, uint64_t file_number,
                  const std::string& smallest, const std::string& largest,
                  uint64_t file_size) {
         added_files_.push_back({level, file_number, smallest, largest, file_size});
     }
+    // 功能: 登记一张待删除 SST（compaction 输入）；回放时从有效集合剔除。
     void DeleteFile(int level, uint64_t file_number) {
         deleted_files_.push_back({level, file_number});
     }
 
-    const std::vector<FileMeta>& AddedFiles()   const { return added_files_; }
-    const std::vector<std::pair<int, uint64_t>>& DeletedFiles() const { return deleted_files_; }
+    const std::vector<FileMeta>& AddedFiles()   const { return added_files_; }    // 新增列表（只读）
+    const std::vector<std::pair<int, uint64_t>>& DeletedFiles() const { return deleted_files_; }  // 删除列表 (层,号)
 
+    // 功能: 序列化为 MANIFEST 记录载荷（tag+载荷平铺，仅写已设置字段）。
+    // 返回: 编码字节串。磁盘格式，禁止改动（有逐字节回归守护）。const 可并发。
     std::string Encode() const;
+    // 功能: 从字节流解码并整体替换本对象内容（先清空再填充）。
+    // 参数: data/size 为一条记录的载荷。返回: false=未知 tag/截断/越界（损坏），
+    //   此时对象内容不可用。仅恢复线程调用。
     bool Decode(const char* data, size_t size);
 
 private:
-    uint64_t last_sequence_ = 0;
+    // 以下字段仅构建/解码线程访问；has_* 区分「未设置」与「值为 0」。
+    uint64_t last_sequence_ = 0;       // 已提交最大序列号
     bool     has_last_sequence_ = false;
-    uint64_t log_number_ = 0;
+    uint64_t log_number_ = 0;          // 当前 WAL 文件号
     bool     has_log_number_ = false;
-    uint64_t next_file_number_ = 0;
+    uint64_t next_file_number_ = 0;    // 文件号预留上界
     bool     has_next_file_number_ = false;
-    std::vector<FileMeta> added_files_;
-    std::vector<std::pair<int, uint64_t>> deleted_files_;
+    std::vector<FileMeta> added_files_;    // 本次新增的 SST 元数据列表
+    std::vector<std::pair<int, uint64_t>> deleted_files_;  // 本次删除的 (层号,文件号)
 };
 
 } // namespace lsm

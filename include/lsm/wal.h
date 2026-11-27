@@ -1,3 +1,11 @@
+// ============================================================================
+// 文件：wal.h —— 预写日志（WAL）接口：崩溃恢复保障 + 多线程组提交
+//
+// 职责：所有写入先落 WAL 再进 memtable；进程崩溃后由 Recover() 重放。
+// 核心设计：leader/follower 组提交——多个写者的记录合并成一次 Append/Sync，
+// 把「每条一次 fsync」摊薄成「每批一次 fsync」，是高并发写吞吐的关键。
+// 磁盘格式：v2 记录（常量见 wal.cpp），格式禁改，test_p1 逐字节守护。
+// ============================================================================
 #pragma once
 #include <atomic>
 #include <condition_variable>
@@ -9,83 +17,159 @@
 #include "lsm/internal_key.h"
 #include "lsm/status.h"
 #include "lsm/env.h"
+#include "lsm/write_batch.h"
 
 namespace lsm {
 
-// WAL ��¼��u32 len | u32 crc32c | payload
-// payload��u8 type | u32 klen | u32 vlen | key | value
-//
-// GroupCommit��
-//   - ���д�߰Ѽ�¼���� pending_��ȡƱ��
-//   - �� Leader ʱ��Ϊ Leader��ȡ������һ�� pwrite + ��ѡ fdatasync
-//   - Leader ��ɺ����� flushed_ticket_ = batch_max_ticket
-//   - �ȴ���ͨ�� cv_.wait ֱ�� flushed_ticket_ >= �Լ���Ʊ��
-class WAL {
-public:
-    struct Record {
-        uint64_t    sequence = 0;
-        ValueType   type;
-        std::string key;
-        std::string value;
+    // WAL 记录：u32 len | u32 crc32c | payload
+    // payload：u8 marker | u8 version | u8 type | u64 seq | u32 klen | u32 vlen | key | value
+    //
+    // GroupCommit：
+    //   - 每个写者把记录挂进 pending_，领取票号
+    //   - 第一个到达者成为 Leader，取走整批做一次 Append + 可选 Sync
+    //   - Leader 完成后推进 flushed_ticket_ = batch_max_ticket
+    //   - 等待者直到 flushed_ticket_ >= 自己的票号才返回
+    //
+    // 两条等待路径（由 Tuning::spin_ns 选择，磁盘格式完全一致）：
+    //   spin_ns == 0：传统 condition_variable。等待者必须持有 mu_ 才能睡，
+    //                被唤醒后还要重新抢 mu_ 才能复查票号，与 Leader 和新到
+    //                写者形成护航队列（convoy）。
+    //   spin_ns  > 0：先自旋 spin_ns 纳秒，再落到 C++20 atomic::wait
+    //                （Windows = WaitOnAddress，Linux = futex）。等待者全程
+    //                不持有 mu_，Leader 发布进度也不需要等待者让出锁。
+    class WAL {
+    public:
+        // 恢复重放用的一条逻辑记录（已从磁盘字节解码）。
+        struct Record {
+            uint64_t    sequence = 0;   // 全局序列号：决定同 key 多版本的新旧
+            ValueType   type;           // 值类型（写入/删除墓碑，见 internal_key.h）
+            std::string key;            // 用户键
+            std::string value;          // 值；墓碑时为空
+        };
+
+        // 写路径分段耗时统计（仅 collect_write_path_stats=true 时累计）。
+        // 用途：定位写瓶颈在抢锁、排队、Append 还是 Sync。
+        struct WriteStats {
+            uint64_t mutex_wait_ns = 0;   // 等待组提交锁 mu_ 的累计纳秒
+            uint64_t queue_wait_ns = 0;   // 等待自己票号被发布的累计纳秒
+            uint64_t append_io_ns = 0;    // 文件 Append 系统调用累计纳秒
+            uint64_t sync_ns = 0;         // fsync/FlushFileBuffers 累计纳秒
+            uint64_t batches = 0;         // leader 实际刷盘批次数
+            uint64_t records = 0;         // 累计入队记录条数
+        };
+
+        // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
+        struct Tuning {
+            // > 0 时启用「自旋 + atomic::wait」等待路径，单位纳秒。
+            uint32_t spin_ns = 0;
+            // true 时记录直接就地编码进批缓冲，消除 payload/record/concat
+            // 三次堆分配与三次 memcpy。输出字节与 false 时完全相同。
+            bool     direct_encode = false;
+            // > 0 时用用户态缓冲聚合小批写入，减少系统调用次数。
+            // Sync 前必定排空缓冲，落盘语义与 0 时一致；WAL 字节完全相同。
+            size_t   write_buffer_bytes = 0;
+        };
+
+        // 三个构造重载逐级委托到最全版本。sync=true 时每批 Append 后 fsync。
+        // 打开失败不抛异常：错误记入 open_status_，后续写入直接返回该错误。
+        WAL(std::string path, bool sync, uint64_t initial_sequence = 1);
+        WAL(std::string path, bool sync, uint64_t initial_sequence,
+            bool collect_write_path_stats);
+        WAL(std::string path, bool sync, uint64_t initial_sequence,
+            bool collect_write_path_stats, const Tuning& tuning);
+        ~WAL();
+
+        // 单条写入：内部走与 AppendBatch 相同的组提交协议。
+        // sequence 非空时返回本条分配到的全局序列号。
+        Status Append(const std::string& key, const std::string& value, ValueType type,
+            uint64_t* sequence = nullptr);
+
+        // 整批一次入队、一个票号、一次 I/O。批内序列号连续递增，
+        // first_sequence 返回批内第一条的序列号。
+        Status AppendBatch(const std::vector<WriteBatch::Entry>& entries,
+            uint64_t* first_sequence = nullptr);
+
+        // 崩溃恢复：全量读 WAL，逐条校验 CRC 与格式，解码进 records。
+        // last_sequence 是 SST 中已持久化的最大序列号（legacy 记录据此续号）。
+        // 尾部半写记录：截断文件到最后一个完整记录处并重新打开追加句柄。
+        Status Recover(uint64_t last_sequence, std::vector<Record>* records);
+        // 便捷重载：忽略错误、从 0 续号，仅供测试/工具使用。
+        std::vector<Record> Recover();
+        // 抬高下一序列号（只增不减），恢复后由 DB 对齐 SST 与 WAL 的号段。
+        void SetNextSequence(uint64_t sequence);
+        // 打开文件时的错误（构造不抛异常，调用方须检查）。
+        const Status& OpenStatus() const noexcept { return open_status_; }
+        // 轮转：等组提交排空后 Flush 残留缓冲，再截断重建 WAL 文件。
+        Status Reset();
+
+        // 本轮 WAL 累计写入字节数（Reset 清零），DB 据此触发轮转。
+        uint64_t BytesWritten() const noexcept {
+            return bytes_.load(std::memory_order_relaxed);
+        }
+        // 读取写路径分段统计快照（relaxed 读，允许轻微滞后）。
+        WriteStats GetWriteStats() const noexcept;
+
+    private:
+        // 待刷盘队列元素：一条（或一整批拼接的）编码字节 + 领取的票号。
+        struct PendingWrite {
+            std::string record;   // 仅 legacy 编码路径使用
+            uint64_t    ticket;   // 票号：刷盘进度以「票号 < 水位」判定完成
+        };
+
+        // leader 专用：把整批字节一次 Append + 可选 Sync。在 mu_ 外执行。
+        // direct_buf 非空=就地编码路径（字节已拼好）；否则拼接 batch 各记录。
+        Status FlushBatch(const std::vector<PendingWrite>& batch,
+            const std::string* direct_buf);
+        // 就地把一条 v2 记录编码进 buf 末尾（先占 8 字节头，回填 len/crc）。
+        static void EncodeRecord(std::string* buf, uint64_t sequence, ValueType type,
+            const std::string& key, const std::string& value);
+        // 自旋 + atomic::wait 等待自己的票号被发布。true=已刷盘，false=已失败。
+        bool WaitForTicket(uint64_t my_ticket);
+        // 入队 + 组提交主循环。record 为空表示走就地编码路径。
+        Status AppendInternal(const std::string& key, const std::string& value,
+            ValueType type, uint64_t* sequence);
+        // 在 mu_ 内把刷盘/失败水位发布到原子镜像，并唤醒等待者。
+        void PublishProgress();
+
+        std::string path_;                    // WAL 文件路径
+        std::unique_ptr<WritableFile> file_;  // 追加写句柄（可套缓冲装饰器）
+        mutable std::mutex mu_;               // 组提交锁：保护队列/票号/水位
+        std::condition_variable cv_;          // cv 等待路径 + Reset 排空等待
+        bool        sync_;                    // true=每批 fsync（持久化语义）
+        bool        collect_write_path_stats_;  // 统计开关（关闭时零开销）
+        Tuning      tuning_;                  // 写路径调优（默认全关=旧行为）
+        std::atomic<uint64_t> bytes_{ 0 };    // 本轮累计写入字节（轮转依据）
+        // 以下为分段统计计数器：relaxed 原子累加，仅统计开关打开时更新。
+        std::atomic<uint64_t> mutex_wait_ns_{ 0 };
+        std::atomic<uint64_t> queue_wait_ns_{ 0 };
+        std::atomic<uint64_t> append_io_ns_{ 0 };
+        std::atomic<uint64_t> sync_ns_{ 0 };
+        std::atomic<uint64_t> batches_{ 0 };
+        std::atomic<uint64_t> records_{ 0 };
+
+        // legacy 编码路径的待刷盘队列（mu_ 保护）；就地编码路径不用它。
+        std::vector<PendingWrite> pending_;
+        // 就地编码路径下，本批已入队的记录条数（仅用于统计）。
+        size_t      pending_records_ = 0;
+        // 复用的批容器与 I/O 缓冲：swap 而非 move，保住容量避免每批重新分配。
+        std::vector<PendingWrite> batch_scratch_;
+        std::string active_buf_;   // 就地编码路径：当前批的记录字节累积处
+        std::string io_buf_;       // legacy 路径：leader 拼接整批的复用缓冲
+        bool        leader_active_ = false;  // 是否有 leader 正在 mu_ 外刷盘
+        uint64_t    next_ticket_ = 0;        // 下一个可领取的票号（单调递增）
+        uint64_t    flushed_ticket_ = 0;     // 已成功刷盘水位：票号<它即成功
+        uint64_t    failed_ticket_ = 0;      // 已失败水位：票号<它即失败
+        Status      last_error_;             // 最近一次刷盘错误（失败者返回它）
+        Status      open_status_;            // 打开文件错误
+        uint64_t    next_sequence_ = 1;      // 下一条记录的全局序列号
+
+        // 无锁等待路径的发布镜像。只在 mu_ 内写，等待者在 mu_ 外读。
+        // publish_epoch_ 每完成一批（无论成败）自增，保证失败也能唤醒等待者。
+        std::atomic<uint64_t> published_ticket_{ 0 };
+        std::atomic<uint64_t> failed_ticket_atomic_{ 0 };
+        std::atomic<uint64_t> publish_epoch_{ 0 };
+        // 只有 Reset() 在等 cv_ 时才需要 notify_all，避免无谓的广播开销。
+        std::atomic<int>      reset_waiters_{ 0 };
     };
-
-    struct WriteStats {
-        uint64_t mutex_wait_ns = 0;
-        uint64_t queue_wait_ns = 0;
-        uint64_t append_io_ns = 0;
-        uint64_t sync_ns = 0;
-        uint64_t batches = 0;
-        uint64_t records = 0;
-    };
-
-    WAL(std::string path, bool sync, uint64_t initial_sequence = 1);
-    WAL(std::string path, bool sync, uint64_t initial_sequence,
-        bool collect_write_path_stats);
-    ~WAL();
-
-    Status Append(const std::string& key, const std::string& value, ValueType type,
-        uint64_t* sequence = nullptr);
-    Status Recover(uint64_t last_sequence, std::vector<Record>* records);
-    std::vector<Record> Recover();
-    void SetNextSequence(uint64_t sequence);
-    const Status& OpenStatus() const noexcept { return open_status_; }
-    Status Reset();
-
-    uint64_t BytesWritten() const noexcept {
-        return bytes_.load(std::memory_order_relaxed);
-    }
-    WriteStats GetWriteStats() const noexcept;
-
-private:
-    struct PendingWrite {
-        std::string record;
-        uint64_t    ticket;
-    };
-
-    Status FlushBatch(const std::vector<PendingWrite>& batch);
-
-    std::string path_;
-    std::unique_ptr<WritableFile> file_;           // �� ��Ϊ Env ����
-    mutable std::mutex mu_;
-    std::condition_variable cv_;
-    bool        sync_;
-    bool        collect_write_path_stats_;
-    std::atomic<uint64_t> bytes_{ 0 };
-    std::atomic<uint64_t> mutex_wait_ns_{ 0 };
-    std::atomic<uint64_t> queue_wait_ns_{ 0 };
-    std::atomic<uint64_t> append_io_ns_{ 0 };
-    std::atomic<uint64_t> sync_ns_{ 0 };
-    std::atomic<uint64_t> batches_{ 0 };
-    std::atomic<uint64_t> records_{ 0 };
-
-    std::vector<PendingWrite> pending_;
-    bool        leader_active_ = false;
-    uint64_t    next_ticket_ = 0;
-    uint64_t    flushed_ticket_ = 0;
-    uint64_t    failed_ticket_ = 0;
-    Status      last_error_;
-    Status      open_status_;
-    uint64_t    next_sequence_ = 1;
-};
 
 } // namespace lsm

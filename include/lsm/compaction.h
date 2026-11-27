@@ -1,3 +1,23 @@
+// ============================================================================
+// 文件: include/lsm/compaction.h
+// 模块: Compaction 策略与执行（选文件 / k 路归并 / 流水线 I/O）
+// 职责: CompactionPolicy 决定「哪些文件、从哪层到哪层」归并；CompactionIO
+//   执行归并产出新 SST（VersionEdit::FileMeta），交由 VersionSet 原子提交。
+//
+// 设计要点:
+//   - Leveled: L0 触发后取全部 L0 + L1 重叠文件；Ln 按容量超目标选种子文件，
+//     ExpandToCleanCut 扩到干净切割（unordered_set 判重 + max_rounds 上界防死循环）。
+//   - Tiered: 同层允许重叠，达到 fanout 后整层归并晋升，不拉下一层文件（写放大低）。
+//   - Hybrid: 写密集时年轻层走 tiered，深层/读密集走 leveled 恢复无重叠布局。
+//   - 归并: 默认线性扫描选最小 key；compaction_heap_merge=true 走 min-heap，
+//     每步 O(log k) vs O(k)（4.1，默认关）。同 user_key 只取最新版本；
+//     墓碑仅在 is_bottommost 时丢弃。输出按 max_file_size 在 user key 边界切分。
+//   - Pipelined: 先用 AsyncIOBackend 预取输入数据块再归并，失败降级同步读。
+// 性能相关: compaction 决定写放大与空间放大；预取把随机读转批量顺序读。
+// 注意事项: L0 文件互相重叠，必须全部一起归并，否则破坏新→旧覆盖语义。
+//   文件号通过 allocate_file_number 现取，避免长期占住 VersionSet 锁。
+//   策略/执行对象无内部可变状态，Run 由 compaction 线程调用（默认单线程）。
+// ============================================================================
 #pragma once
 #include <functional>
 #include <memory>
@@ -9,39 +29,59 @@
 
 namespace lsm {
 
+    // 策略接口：只做决策（选文件），不做 I/O。实现无可变状态，可并发调用。
     class CompactionPolicy {
     public:
         virtual ~CompactionPolicy() = default;
 
+        // 一次归并任务的完整输入描述。
         struct Input {
-            int from_level = 0;
-            int to_level = 1;
-            std::vector<uint64_t> input_file_numbers;
-            std::string smallest_ikey;
-            std::string largest_ikey;
+            int from_level = 0;                    // 源层号
+            int to_level = 1;                      // 目标层号（tiered 最底层时可等于源层）
+            std::vector<uint64_t> input_file_numbers;  // 参与归并的全部文件号（含跨层重叠文件）
+            std::string smallest_ikey;             // 输入覆盖的最小内部键
+            std::string largest_ikey;              // 输入覆盖的最大内部键
             bool is_bottommost = false;   // 是否是最底层（决定墓碑能否丢弃）
         };
 
+        // 功能: 依据当前版本与配置挑选归并任务；返回空表示无需 compaction。
+        // 参数: version 已发布的不可变版本（只读）。返回: 任务列表（当前实现至多 1 个）。
+        // 线程安全: const 决策，可并发；由后台调度线程调用。
         virtual std::vector<Input> PickCompaction(const Version& version,
             const Options& opt) = 0;
-        virtual std::string Name() const = 0;
+        virtual std::string Name() const = 0;   // 策略名（日志/诊断用）
     };
 
+    // Leveled 策略：L0 文件数达 level0_trigger 优先归并；否则自 L1 起找
+    // 容量超过 TargetLevelSize 的层，选最老文件为种子向下一层归并。
     class LeveledPolicy : public CompactionPolicy {
     public:
+        // 功能: 挑选一个 leveled 归并任务（L0 优先，其次首个超容量层）。
+        // 线程安全: const 决策，可并发。
         std::vector<Input> PickCompaction(const Version& version,
             const Options& opt) override;
         std::string Name() const override { return "leveled"; }
 
-        friend class HybridPolicy;
+        friend class HybridPolicy;   // Hybrid 复用 BuildL0/BuildLevel 决策
 
     private:
+        // 功能: 构建 L0→L1 任务：L0 文件互相重叠，必须全部纳入，
+        //   再加上 L1 重叠文件并 ExpandToCleanCut；据更下层重叠判定 is_bottommost。
         Input BuildL0Compaction(const Version& v);
+        // 功能: 构建 Ln→Ln+1 任务：取该层文件号最小（最老）者为种子，
+        //   本层与下层都扩到干净切割。
         Input BuildLevelCompaction(const Version& v, int level);
+        // 功能: 把与当前 [smallest,largest] 区间重叠的同层文件不断并入输入，
+        //   直到区间不再增长（干净切割：输出不会与未选文件键区间纠缠）。
+        // 原理: 4.3 unordered_set O(1) 判重；每轮至少新增一个文件才继续，
+        //   max_rounds = 层文件数+1 上界，杜绝异常下死循环。
+        // 参数: smallest/largest/files 既是输入也是输出（就地扩展）。
         void ExpandToCleanCut(const Version& v, int level,
             std::string* smallest, std::string* largest,
             std::vector<uint64_t>* files);
+        // 功能: 层目标容量（字节）= base * multiplier^(level-1)（L1 即 base）。
         static size_t TargetLevelSize(int level, const Options& opt);
+        // 功能: 求一组文件的总字节数。纯函数，可并发。
         static size_t TotalSize(const std::vector<Version::FileMeta>& files);
     };
 
@@ -49,6 +89,9 @@ namespace lsm {
     // 不把下一层已有文件拉进输入（这是 size-tiered 降低写放大的原因）。
     class TieredPolicy : public CompactionPolicy {
     public:
+        // 功能: 自 L0 起找首个文件数达到触发值的层（L0 触发值取
+        //   min(tiered_fanout, level0_trigger) 且 ≥2，其余层为 fanout）。
+        //   最底层晋升目标为自身（原地归并）。线程安全: const 决策，可并发。
         std::vector<Input> PickCompaction(const Version& version,
             const Options& opt) override;
         std::string Name() const override { return "size-tiered"; }
@@ -58,11 +101,16 @@ namespace lsm {
     // 读密集或深层：走 leveled，把重叠文件一并归并，恢复无重叠布局。
     class HybridPolicy : public CompactionPolicy {
     public:
+        // 功能: 按观测读写比（observed_write_read_ratio ≥ hybrid_write_heavy_ratio
+        //   视为写密集）逐层分派 tiered / leveled 决策；最底层也可触发 tiered 原地归并。
+        // 线程安全: const 决策，可并发。
         std::vector<Input> PickCompaction(const Version& version,
             const Options& opt) override;
         std::string Name() const override { return "hybrid"; }
     };
 
+    // 功能: 按配置枚举创建策略（kSizeTiered/kHybrid/其余含未知值→kLeveled）。
+    // 返回: 新分配策略对象。线程安全: 纯工厂，可并发。
     std::unique_ptr<CompactionPolicy> MakeCompactionPolicy(CompactionStyle style);
 
     // Run 通过 allocate_file_number 现取文件号，避免在归并期间长时间占住
@@ -70,17 +118,30 @@ namespace lsm {
     class CompactionIO {
     public:
         virtual ~CompactionIO() = default;
+        // 功能: 执行一次 k 路归并，产出新 SST 并填充 outputs（元数据，待提交）。
+        // 参数: input 策略选定的任务；readers 与 input 文件一一对应的读取器；
+        //   output_dir 输出目录；allocate_file_number 文件号分配回调（内部短持
+        //   VersionSet 锁）；outputs 出参，成功时为新增文件列表。
+        // 返回: OK 或错误；失败时已产出的半成品文件会被清理，outputs 清空。
+        // 线程安全: 由 compaction 线程调用（compaction_threads 默认 1）；
+        //   回调与 block cache 自身线程安全。
         virtual Status Run(const CompactionPolicy::Input& input,
             const std::vector<std::shared_ptr<TableReader>>& readers,
             const std::string& output_dir,
             const std::function<Status(uint64_t*)>& allocate_file_number,
             const Options& opt,
             std::vector<VersionEdit::FileMeta>* outputs) = 0;
-        virtual std::string Name() const = 0;
+        virtual std::string Name() const = 0;   // 执行器名（日志/诊断用）
     };
 
+    // 同步执行器：逐条取最小 internal key 归并。
+    // 原理: 默认线性扫描选 best；compaction_heap_merge=true 时走 min-heap
+    //   （4.1，每步 O(log k)），平局取下标更小者，弹出顺序与线性扫描逐条一致。
+    //   同 user_key 只保留最新版本（4.2 Slice 判重，免 ToString）；
+    //   墓碑仅在 is_bottommost 时丢弃；输出达 max_file_size 在 user key 边界切分。
     class SyncCompactionIO : public CompactionIO {
     public:
+        // 语义见 CompactionIO::Run。线程安全: 由 compaction 线程调用。
         Status Run(const CompactionPolicy::Input& input,
             const std::vector<std::shared_ptr<TableReader>>& readers,
             const std::string& output_dir,
@@ -94,6 +155,11 @@ namespace lsm {
     // 预取失败时降级为同步读，不改变归并结果。
     class PipelinedCompactionIO : public CompactionIO {
     public:
+        // 功能: 对每个输入 reader 调 PrefetchDataBlocks（批量异步读灌缓存，
+        //   惰性 Insert 不构造 Block），随后完全复用 SyncCompactionIO::Run；
+        //   归并读块时命中缓存，随机读转批量顺序读。
+        // 注意: 后端不可用/预取失败仅记日志降级，不影响正确性。
+        // 线程安全: 由 compaction 线程调用。
         Status Run(const CompactionPolicy::Input& input,
             const std::vector<std::shared_ptr<TableReader>>& readers,
             const std::string& output_dir,
@@ -103,7 +169,7 @@ namespace lsm {
         std::string Name() const override { return "pipelined-async"; }
 
     private:
-        SyncCompactionIO sync_;
+        SyncCompactionIO sync_;   // 实际归并执行器（无状态，可安全复用）
     };
 
 } // namespace lsm

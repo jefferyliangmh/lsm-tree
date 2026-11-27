@@ -1,9 +1,41 @@
+// ============================================================================
+// 文件: src/compaction.cpp
+// 模块: Compaction 策略选文件与归并执行
+// 职责: 三种策略（Leveled/Tiered/Hybrid）挑选待归并的输入文件集，
+//   SyncCompactionIO 执行 k 路归并并按 max_file_size 切分输出 SST，
+//   PipelinedCompactionIO 在其前叠加数据块预取（读写流水线）。
+//
+// 设计要点:
+//   - L0 文件由 flush 直接产出、key 区间互相重叠，必须取全部 L0 文件
+//     一起归并（BuildL0Compaction）；Ln 按容量超标选最老文件为种子
+//     （BuildLevelCompaction），ExpandToCleanCut 扩到「干净切割」边界。
+//   - 4.1 min-heap k 路归并：opt.compaction_heap_merge 开关（默认关，
+//     走原线性扫描路径逐字保留作 A/B 对照）。堆路径每步选最小 key 为
+//     O(log k)，线性路径 O(k)，k（输入文件数）大时收益显著；平局规则
+//     取下标更小者，保证两条路径弹出顺序逐条一致。
+//   - 4.2 user key 变化判定直接比 Slice（CompareUserKeys），仅在变化时
+//     assign 复用缓冲，消除每记录一次 ToString 堆分配。
+//   - 4.3 ExpandToCleanCut 用 unordered_set O(1) 判重 + max_rounds
+//     轮数上界（层文件数+1）防死循环。
+//   - 归并丢弃规则：同一 user key 只保留最新一条（seq 降序先到）；
+//     删除标记（kDeletion）仅在非最底层保留（下层可能还有旧值），
+//     最底层（is_bottommost）直接丢弃墓碑回收空间。
+//   - pipelined_compaction_io=true：Run 前先 PrefetchDataBlocks 批量
+//     异步预取输入文件数据块（随机读转顺序读），归并计算与读 I/O 重叠。
+// 性能相关: compaction 是写放大主因；输入选取决定归并量，归并循环是
+//   CPU 热点（堆/线性开关与 Slice 比较均为此）。
+// 注意事项: 本文件只产出 SST 与元数据（outputs），VersionEdit 提交由
+//   调用方（db.cpp）串行执行——MANIFEST 顺序性不在本层保证。
+// ============================================================================
 #include "lsm/compaction.h"
 #include "lsm/async_io.h"
 #include "lsm/internal_key.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <queue>
+#include <unordered_set>
+#include <vector>
 
 namespace lsm {
 
@@ -11,42 +43,77 @@ namespace lsm {
     // LeveledPolicy 辅助
     // ============================================================================
 
+    // 功能: 计算 leveled 策略下某层的目标容量（字节）：
+    //       base * multiplier^(level-1)（L1 即 base，逐层几何放大）。
+    // 原理: 几何级数让每层容量按倍数递增，层数 O(log(总量/base))，
+    //   控制读放大；double 中间量避免整数连乘溢出。
+    // 参数: level 层号（≥1）；opt 提供 base 与 multiplier。返回: 字节数。
+    // 线程安全: 纯函数。
     size_t LeveledPolicy::TargetLevelSize(int level, const Options& opt) {
         double result = static_cast<double>(opt.max_bytes_for_level_base);
+        // 循环: 从 L1 起逐层乘放大系数，共 level-1 次。
         for (int i = 1; i < level; ++i)
             result *= opt.max_bytes_for_level_multiplier;
         return static_cast<size_t>(result);
     }
 
+    // 功能: 汇总一层文件的总字节数（与目标容量比较判断是否超标）。
+    // 线程安全: 只读入参，纯函数。
     size_t LeveledPolicy::TotalSize(const std::vector<Version::FileMeta>& files) {
         size_t sum = 0;
+        // 循环: 累加每个文件的 file_size（字节）。
         for (auto& f : files) sum += f.file_size;
         return sum;
     }
 
+    // 功能: 把输入区间 [smallest, largest] 扩展到「干净切割」：反复吸纳
+    //       指定层中与当前区间重叠的文件，直到区间不再增长。
+    // 原理: 干净切割保证归并后该层不会残留与输出区间重叠的旧文件——
+    //   否则同一 user key 的新旧版本分居层内两处，破坏「不相交层二分
+    //   只查一个文件」的前提，导致读到旧值。区间扩张可能连锁触发新
+    //   重叠，故需迭代到不动点。
+    // 参数: v 当前版本；level 目标层；smallest/largest 就地扩张的区间
+    //   （内部键）；files 就地追加吸纳的文件号。
+    // 线程安全: 只读 v；由 compaction 调度线程在持版本快照时调用。
     void LeveledPolicy::ExpandToCleanCut(const Version& v, int level,
         std::string* smallest, std::string* largest,
         std::vector<uint64_t>* files) {
         if (level >= static_cast<int>(v.levels.size())) return;
-        bool changed = true;
-        while (changed) {
+        // 4.3：用 unordered_set 做 O(1) 成员判重，取代每文件一次 std::find 线性扫描。
+        // 选择结果与原判重完全一致（同一 number 集合），仅加速。
+        std::unordered_set<uint64_t> member(files->begin(), files->end());
+        // 每轮至少新增一个文件才会继续，故轮数上界 = 该层文件数 + 1，杜绝异常下死循环。
+        const size_t max_rounds = v.levels[level].size() + 1;
+        bool changed = true;  // 本轮是否吸纳了新文件（不动点判据）
+        size_t rounds = 0;    // 已执行轮数（受 max_rounds 硬上界保护）
+        // 循环: 迭代扩张直到某轮无新增（changed=false，到达不动点），
+        // 或达 max_rounds 上界（防御性兜底，正常必先到不动点）。
+        while (changed && rounds < max_rounds) {
+            ++rounds;
             changed = false;
+            // 循环: 扫该层全部文件，把与当前区间重叠且未入选者吸纳进来。
             for (auto& f : v.levels[level]) {
-                if (std::find(files->begin(), files->end(), f.number) != files->end())
+                // 分支: 已在输入集合 → 跳过（O(1) 判重）。
+                if (member.count(f.number) != 0)
                     continue;
                 Slice file_smallest = UserKeyOf(Slice(f.smallest_ikey));
                 Slice file_largest = UserKeyOf(Slice(f.largest_ikey));
                 Slice range_smallest = UserKeyOf(Slice(*smallest));
                 Slice range_largest = UserKeyOf(Slice(*largest));
+                // 区间相交判定（user key 直接比 Slice，无 ToString 拷贝）。
                 bool overlaps =
                     CompareUserKeys(file_smallest, range_largest) <= 0 &&
                     CompareUserKeys(file_largest, range_smallest) >= 0;
+                // 分支: 不相交 → 无需吸纳。
                 if (!overlaps) continue;
+                // 关键: 区间边界用 internal key 比较扩张（保留完整 tag），
+                // 重叠判定用 user key——两套语义不可混用。
                 if (CompareInternal(Slice(f.smallest_ikey), Slice(*smallest)) < 0)
                     *smallest = f.smallest_ikey;
                 if (CompareInternal(Slice(f.largest_ikey), Slice(*largest)) > 0)
                     *largest = f.largest_ikey;
                 files->push_back(f.number);
+                member.insert(f.number);
                 changed = true;
             }
         }
@@ -56,8 +123,16 @@ namespace lsm {
     // PickCompaction
     // ============================================================================
 
+    // 功能: 判断 (level, +∞) 各更深层是否存在与 [smallest, largest] 区间
+    //       重叠的文件——决定归并输出是否「最底层」（墓碑能否丢弃）。
+    // 原理: 只要任何更深层还有同 user key 的旧数据，本次输出就不能丢
+    //   删除标记，否则旧值会「复活」；发现一处重叠即短路返回 true。
+    // 参数: level 输出目标层；smallest/largest 内部键区间。
+    // 返回: true 存在下层重叠（非最底层）。线程安全: 只读 version。
     static bool HasOverlappingFilesBelow(const Version& version, int level,
         const std::string& smallest, const std::string& largest) {
+        // 循环: 双层遍历 level 之下的每层每文件；发现重叠立即返回，
+        // 全部扫完无重叠则返回 false。
         for (size_t lower = static_cast<size_t>(level + 1);
             lower < version.levels.size(); ++lower) {
             for (const auto& file : version.levels[lower]) {
@@ -71,16 +146,24 @@ namespace lsm {
         return false;
     }
 
+    // 功能: tiered（size-tiered）策略输入构建：整层全部文件一起归并，
+    //       输出到下一层（已是最后一层则原地归并）。
+    // 原理: tiered 允许层内 key 区间重叠、按文件数触发整层合并，写放大
+    //   低于 leveled（不做 clean-cut 扩张），代价是读放大更高。
+    // 参数: v 版本快照；level 触发层。返回: 输入描述（空层返回空输入）。
+    // 线程安全: 只读 v；compaction 调度线程调用。
     CompactionPolicy::Input BuildTiered(const Version& v, int level) {
         CompactionPolicy::Input in;
         in.from_level = level;
         const int last = static_cast<int>(v.levels.size()) - 1;
+        // 分支: 层号非法或空层 → 返回空输入（调用方据 input_file_numbers 判空）。
         if (last < 0 || level < 0 || level >= static_cast<int>(v.levels.size()) ||
             v.levels[level].empty())
             return in;
         in.to_level = (level < last) ? level + 1 : level;
 
-        bool first = true;
+        bool first = true;  // 首文件用于初始化区间边界
+        // 循环: 收入整层全部文件号，同时用 internal key 比较扩出总区间。
         for (const auto& f : v.levels[level]) {
             in.input_file_numbers.push_back(f.number);
             if (first) {
@@ -95,6 +178,8 @@ namespace lsm {
                 in.largest_ikey = f.largest_ikey;
         }
 
+        // is_bottommost 判定：目标层自身（跨层时）或任何更深层存在区间
+        // 重叠 → 非最底层，归并必须保留删除标记。
         bool foreign = false;
         if (in.to_level != in.from_level &&
             !v.Overlapping(in.to_level, in.smallest_ikey, in.largest_ikey).empty())
@@ -105,13 +190,28 @@ namespace lsm {
         return in;
     }
 
+    // 功能: tiered 策略的层触发文件数：L0 取 min(fanout, level0_trigger)
+    //       （下限 2），其余层为 fanout（下限 2）。
+    // 原理: L0 与 leveled 共用 level0_trigger 口径，避免两套阈值打架；
+    //   fanout≥2 保证至少两文件才归并（单文件归并无意义）。
+    // 线程安全: 纯函数。
     size_t TieredTrigger(int level, const Options& opt) {
         const int fanout = std::max(2, opt.tiered_fanout);
+        // 分支: L0 用两套阈值夹逼；Ln 直接用 fanout。
         if (level == 0)
             return static_cast<size_t>(std::max(2, std::min(fanout, std::max(1, opt.level0_trigger))));
         return static_cast<size_t>(fanout);
     }
 
+    // 功能: L0 归并输入选取（触发条件：L0 文件数 ≥ level0_trigger）：
+    //       全部 L0 文件 + L1 中与总区间重叠的文件，再对 L1 做干净切割扩张。
+    // 原理: 关键: L0 文件由 flush 直接产出，key 区间互相重叠——同一
+    //   user key 的新旧版本可能分散在任意 L0 文件里，漏掉任何一个都可能
+    //   把旧版本留在 L0、新版本被推到 L1，读序颠倒。因此必须全量取 L0，
+    //   不能像 Ln 那样只选一个种子。L1 侧重叠文件必须一起归并，否则
+    //   输出与残留 L1 文件区间相交，破坏 L1 二分查找前提。
+    // 参数: v 版本快照（调用方保证 L0 非空）。返回: 输入描述。
+    // 线程安全: 只读 v；compaction 调度线程调用。
     LeveledPolicy::Input LeveledPolicy::BuildL0Compaction(const Version& v) {
         Input in;
         in.from_level = 0;
@@ -120,6 +220,7 @@ namespace lsm {
         auto& l0 = v.levels[0];
         in.smallest_ikey = l0[0].smallest_ikey;
         in.largest_ikey = l0[0].largest_ikey;
+        // 循环: 收入全部 L0 文件并扩出覆盖总区间（internal key 比较）。
         for (auto& f : l0) {
             in.input_file_numbers.push_back(f.number);
             if (CompareInternal(Slice(f.smallest_ikey), Slice(in.smallest_ikey)) < 0)
@@ -128,8 +229,10 @@ namespace lsm {
                 in.largest_ikey = f.largest_ikey;
         }
 
+        // L1 重叠文件全部纳入输入（4.4：Overlapping 返回指针，零元数据拷贝）。
         auto l1_overlap = v.Overlapping(1, in.smallest_ikey, in.largest_ikey);
-        for (auto& f : l1_overlap) in.input_file_numbers.push_back(f.number);
+        for (const auto* f : l1_overlap) in.input_file_numbers.push_back(f->number);
+        // 分支: 有重叠才需干净切割扩张（扩张可能连锁吸纳更多 L1 文件）。
         if (!l1_overlap.empty())
             ExpandToCleanCut(v, 1, &in.smallest_ikey, &in.largest_ikey,
                 &in.input_file_numbers);
@@ -139,6 +242,14 @@ namespace lsm {
         return in;
     }
 
+    // 功能: Ln（n≥1）归并输入选取（触发条件：层容量超过 TargetLevelSize）：
+    //       选文件号最小（最老）的文件为种子，本层干净切割扩张后，纳入
+    //       n+1 层全部重叠文件并对 n+1 层再做干净切割。
+    // 原理: 最老优先（最小 number）让冷数据先下沉，近似轮转公平，避免
+    //   同一区间反复重写；两层都做 clean-cut 保证输出与两层残留文件
+    //   均不相交。种子只有一个文件起步，归并量可控（对比 L0 全量）。
+    // 参数: v 版本快照；level 源层号。返回: 输入描述（空层返回空输入）。
+    // 线程安全: 只读 v；compaction 调度线程调用。
     LeveledPolicy::Input LeveledPolicy::BuildLevelCompaction(const Version& v,
         int level) {
         Input in;
@@ -146,7 +257,8 @@ namespace lsm {
         in.to_level = level + 1;
 
         auto& src = v.levels[level];
-        const Version::FileMeta* seed = nullptr;
+        const Version::FileMeta* seed = nullptr;  // 种子：该层文件号最小（最老）者
+        // 循环: 线性找最小文件号；层内按 key 排序，number 无序，须全扫。
         for (auto& f : src) {
             if (!seed || f.number < seed->number) seed = &f;
         }
@@ -155,11 +267,13 @@ namespace lsm {
         in.smallest_ikey = seed->smallest_ikey;
         in.largest_ikey = seed->largest_ikey;
         in.input_file_numbers.push_back(seed->number);
+        // 本层扩张：吸纳与种子区间重叠的同层文件（tiered 历史布局可能重叠）。
         ExpandToCleanCut(v, level, &in.smallest_ikey, &in.largest_ikey,
             &in.input_file_numbers);
 
+        // 下一层重叠文件全部纳入，再对下一层做干净切割（区间可能继续扩张）。
         auto next_overlap = v.Overlapping(level + 1, in.smallest_ikey, in.largest_ikey);
-        for (auto& f : next_overlap) in.input_file_numbers.push_back(f.number);
+        for (const auto* f : next_overlap) in.input_file_numbers.push_back(f->number);
         if (!next_overlap.empty())
             ExpandToCleanCut(v, level + 1, &in.smallest_ikey, &in.largest_ikey,
                 &in.input_file_numbers);
@@ -169,16 +283,25 @@ namespace lsm {
         return in;
     }
 
+    // 功能: leveled 策略挑选入口：L0 文件数触发优先，其次自 L1 起找
+    //       第一个容量超标层；每次至多返回一个归并任务。
+    // 原理: L0 积压直接阻塞写入（背压 stop 阈值），必须最优先疏通；
+    //   容量超标层从浅到深选，浅层数据更新、归并收益更高。
+    // 参数: v 版本快照；opt 触发阈值与层容量配置。
+    // 返回: 0 或 1 个输入描述。线程安全: 只读 v；调度线程调用。
     std::vector<CompactionPolicy::Input> LeveledPolicy::PickCompaction(
         const Version& v, const Options& opt) {
         std::vector<Input> result;
         if (v.levels.empty()) return result;
 
+        // 分支: L0 文件数达阈值（默认 level0_trigger=4）→ 全量 L0 归并。
         if (v.levels[0].size() >= static_cast<size_t>(opt.level0_trigger)) {
             result.push_back(BuildL0Compaction(v));
             return result;
         }
 
+        // 循环: 自 L1 起逐层比较实际容量与目标容量，首个超标层即选中；
+        // 终止条件：找到超标层提前返回，或扫到倒数第二层（末层无下家）。
         for (int level = 1; level + 1 < static_cast<int>(v.levels.size()); ++level) {
             size_t size = TotalSize(v.levels[level]);
             size_t target = TargetLevelSize(level, opt);
@@ -190,9 +313,13 @@ namespace lsm {
         return result;
     }
 
+    // 功能: tiered 策略挑选入口：自 L0 起找第一个文件数达 TieredTrigger
+    //       的层，整层归并（含最后一层的原地归并）。
+    // 线程安全: 只读 v；调度线程调用。
     std::vector<CompactionPolicy::Input> TieredPolicy::PickCompaction(
         const Version& v, const Options& opt) {
         std::vector<Input> result;
+        // 循环: 浅层优先扫描；首个文件数达标层即选中返回。
         for (int level = 0; level < static_cast<int>(v.levels.size()); ++level) {
             if (v.levels[level].size() >= TieredTrigger(level, opt)) {
                 result.push_back(BuildTiered(v, level));
@@ -202,16 +329,26 @@ namespace lsm {
         return result;
     }
 
+    // 功能: hybrid 策略挑选入口：按观测读写比分派——写密集
+    //       （observed_write_read_ratio ≥ hybrid_write_heavy_ratio）时
+    //       年轻层（< hybrid_leveled_from）走 tiered（低写放大），
+    //       其余层走 leveled（低读放大）；读密集时全层 leveled。
+    // 原理: 开关分派兼顾两种负载：写多用 tiered 少重写，读多用 leveled
+    //   保二分。注意磁盘既有布局仍由 RefreshLevelLayout 按事实判定，
+    //   与本策略选择无关（读正确性不依赖策略一致性）。
+    // 线程安全: 只读 v；调度线程调用。
     std::vector<CompactionPolicy::Input> HybridPolicy::PickCompaction(
         const Version& v, const Options& opt) {
         std::vector<Input> result;
         if (v.levels.empty()) return result;
         const bool write_heavy =
             opt.observed_write_read_ratio >= opt.hybrid_write_heavy_ratio;
+        // use_tiered: 该层是否走 tiered 路径（写密集且属年轻层）。
         auto use_tiered = [&](int level) {
             return write_heavy && level < opt.hybrid_leveled_from;
         };
 
+        // 分支: L0 触发最优先；按 use_tiered 分派整层归并或全量 L0 归并。
         if (v.levels[0].size() >= static_cast<size_t>(std::max(1, opt.level0_trigger))) {
             if (use_tiered(0)) result.push_back(BuildTiered(v, 0));
             else {
@@ -221,6 +358,8 @@ namespace lsm {
             return result;
         }
 
+        // 循环: 中间层逐层判定——tiered 层看文件数、leveled 层看容量，
+        // 首个达标即选中返回。
         for (int level = 1; level + 1 < static_cast<int>(v.levels.size()); ++level) {
             if (use_tiered(level) &&
                 v.levels[level].size() >= TieredTrigger(level, opt)) {
@@ -236,6 +375,7 @@ namespace lsm {
             }
         }
 
+        // 分支: 最后一层无下家，仅在 tiered 模式下做原地归并（文件数触发）。
         const int last = static_cast<int>(v.levels.size()) - 1;
         if (last > 0 && use_tiered(last) &&
             v.levels[last].size() >= TieredTrigger(last, opt)) {
@@ -244,6 +384,8 @@ namespace lsm {
         return result;
     }
 
+    // 功能: 按配置的策略枚举创建策略对象（工厂）；未知值兜底 leveled。
+    // 线程安全: 无共享状态；DB 打开时调用一次。
     std::unique_ptr<CompactionPolicy> MakeCompactionPolicy(CompactionStyle style) {
         switch (style) {
         case CompactionStyle::kSizeTiered:
@@ -260,6 +402,21 @@ namespace lsm {
     // SyncCompactionIO::Run：按 max_file_size 切分输出
     // ============================================================================
 
+    // 功能: 执行一次 compaction 的 k 路归并：把全部输入 SST 的记录按
+    //       internal key 序归并，同一 user key 只保留最新一条，按
+    //       max_file_size 切分输出多个 SST，元数据写入 outputs。
+    // 原理: 输入迭代器各自有序（SST 内 internal key 升序），每步取全局
+    //   最小 key 即得归并序；同 user key 的记录因 seq 降序排列，最新一条
+    //   最先弹出，后续旧版本直接丢弃。堆开关（4.1）与 Slice 比较（4.2）
+    //   都是归并循环这一 CPU 热点的优化，两条路径输出逐条一致。
+    // 参数: input 输入描述（含目标层与 is_bottommost）；readers 与输入
+    //   文件一一对应的读取器；output_dir 输出目录；allocate_file_number
+    //   全局文件号分配回调（内部走 VersionSet 预留号池）；opt 归并/切分
+    //   配置；outputs 出参，输出 SST 元数据列表（失败时被清空）。
+    // 返回: OK 或首个错误；任何失败都会清理已产出的全部输出文件，
+    //   调用方不会提交半成品 VersionEdit。
+    // 线程安全: 每个 compaction 任务独占调用；文件号分配回调内部自带锁。
+    // 注意: 本函数只产出文件与元数据，MANIFEST 提交由调用方串行执行。
     Status SyncCompactionIO::Run(const CompactionPolicy::Input& input,
         const std::vector<std::shared_ptr<TableReader>>& readers,
         const std::string& output_dir,
@@ -267,13 +424,17 @@ namespace lsm {
         const Options& opt,
         std::vector<VersionEdit::FileMeta>* outputs) {
         outputs->clear();
+        // 分支: 无输入文件 → 空归并直接成功；缺分配回调 → 参数错误。
         if (readers.empty()) return Status::OK();
         if (!allocate_file_number)
             return Status::InvalidArgument("missing file number allocator");
 
+        // Cand: 归并候选——每个输入 SST 一个顺序迭代器（下标即平局裁决序）。
         struct Cand { std::unique_ptr<TableReader::Iterator> it; };
         std::vector<Cand> cands;
         cands.reserve(readers.size());
+        // 循环: 为每个输入 reader 建迭代器并定位到首条记录；任一 reader
+        // 为空或迭代器初始化出错立即失败返回（尚未产出任何输出文件）。
         for (auto& r : readers) {
             if (!r) return Status::InvalidArgument("null compaction input reader");
             cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
@@ -281,29 +442,38 @@ namespace lsm {
                 return cands.back().it->status();
         }
 
-        uint64_t out_number = 0;
-        std::string out_path;
+        // 先为第一个输出 SST 取号建 builder（即使最终为空也会在收尾时清理）。
+        uint64_t out_number = 0;   // 当前输出 SST 的全局文件号
+        std::string out_path;      // 当前输出 SST 的完整路径
         Status alloc_st = allocate_file_number(&out_number);
         if (!alloc_st.ok()) return alloc_st;
         out_path = output_dir + "/" + std::to_string(out_number) + ".sst";
         auto builder = std::make_unique<TableBuilder>(out_path, opt);
+        // cleanup_outputs: 失败兜底——关掉当前 builder 并删除当前半成品与
+        // 全部已定型的输出 SST，清空元数据；保证失败不留孤儿文件、
+        // 调用方不会把半成品提交进 MANIFEST。删除失败忽略（Recover 会清孤儿）。
         auto cleanup_outputs = [&] {
             builder.reset();
             (void)FileSystem::Default()->DeleteFile(out_path);
+            // 循环: 逐个删除已登记进 outputs 的输出文件。
             for (const auto& output : *outputs) {
                 (void)FileSystem::Default()->DeleteFile(output_dir + "/" +
                     std::to_string(output.file_number) + ".sst");
             }
             outputs->clear();
         };
-        std::string out_smallest, out_largest;
-        bool out_has_entry = false;
+        std::string out_smallest, out_largest;  // 当前输出文件的 ikey 区间边界
+        bool out_has_entry = false;             // 当前输出是否已写入过记录
 
-        std::string last_user_key;
-        bool have_last = false;
-        size_t total_written = 0;
+        std::string last_user_key;   // 上一条已处理记录的 user key（去重判据，复用缓冲）
+        bool have_last = false;      // 是否已有上一条记录（首条必视为新 key）
+        size_t total_written = 0;    // 已写出记录条数（统计用）
 
+        // finalize_output: 收尾当前输出 SST——有记录则 Finish（写尾部元数据
+        // + fsync）并登记元数据到 outputs；空文件（记录全被去重/墓碑丢弃）
+        // 则删除，NotFound 容忍（可能根本没落过盘）。
         auto finalize_output = [&]() -> Status {
+            // 分支: 空输出 → 删文件不登记（避免 MANIFEST 出现零记录 SST）。
             if (!out_has_entry) {
                 builder.reset();
                 Status st = FileSystem::Default()->DeleteFile(out_path);
@@ -321,25 +491,78 @@ namespace lsm {
             return Status::OK();
             };
 
-        while (true) {
-            int best = -1;
-            for (size_t i = 0; i < cands.size(); ++i) {
-                if (!cands[i].it->Valid()) continue;
-                if (best < 0) { best = static_cast<int>(i); continue; }
-                if (CompareInternal(cands[i].it->Key(),
-                    cands[best].it->Key()) < 0)
-                    best = static_cast<int>(i);
+        // 4.1：min-heap k 路归并。comparator 返回 true 表示 a 优先级低于 b。
+        // 先比 internal key（升序），相等时取下标更小者，精确复现原线性扫描
+        // 「严格 <0 才更新 best」的平局规则，保证弹出顺序逐条一致。
+        // 比较器读迭代器 live key：被弹出的迭代器已离开堆，Next() 只改动它自己，
+        // 堆内其余成员的 key 在 push/pop 期间稳定，无需快照拷贝。
+        struct HeapCand {
+            TableReader::Iterator* it;
+            int idx;
+        };
+        struct HeapCmp {
+            const std::vector<Cand>* cands;
+            bool operator()(const HeapCand& a, const HeapCand& b) const {
+                int r = CompareInternal((*cands)[a.idx].it->Key(),
+                    (*cands)[b.idx].it->Key());
+                if (r != 0) return r > 0;
+                return a.idx > b.idx;
             }
-            if (best < 0) break;
+        };
+        std::priority_queue<HeapCand, std::vector<HeapCand>, HeapCmp> heap(
+            HeapCmp{ &cands });
+        // use_heap: 4.1 开关分派——true 走 min-heap O(log k)，false（默认）
+        // 走原线性扫描 O(k)，线性路径逐字保留作 A/B 对照与回退保险。
+        const bool use_heap = opt.compaction_heap_merge;
+        // 分支: 堆路径先把所有有效迭代器入堆（空文件迭代器不入堆）。
+        if (use_heap) {
+            // 循环: 逐个候选入堆；仅 Valid（还有记录）者参与归并。
+            for (size_t i = 0; i < cands.size(); ++i)
+                if (cands[i].it->Valid())
+                    heap.push(HeapCand{ cands[i].it.get(), static_cast<int>(i) });
+        }
+
+        // 循环: 归并主循环——每轮弹出全局最小 internal key 的一条记录，
+        // 去重/丢弃判定后写入当前输出；终止条件：堆空（堆路径）或所有
+        // 迭代器耗尽（线性路径 best<0），即全部输入消费完毕。
+        while (true) {
+            int best = -1;  // 本轮胜出候选下标（-1 = 全部耗尽）
+            // 分支: 堆路径 O(log k) 取最小；堆空即归并结束。
+            if (use_heap) {
+                if (heap.empty()) break;
+                best = heap.top().idx;
+                heap.pop();
+            }
+            else {
+                // 分支: 线性路径（默认）——O(k) 扫全部候选找最小 key；
+                // 严格 <0 才更新 best，平局取先见（下标更小）者。
+                // 循环: 遍历候选，跳过耗尽者，逐个比较取最小。
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    if (!cands[i].it->Valid()) continue;
+                    if (best < 0) { best = static_cast<int>(i); continue; }
+                    if (CompareInternal(cands[i].it->Key(),
+                        cands[best].it->Key()) < 0)
+                        best = static_cast<int>(i);
+                }
+                if (best < 0) break;
+            }
 
             auto& c = *cands[best].it;
-            std::string uk = UserKeyOf(c.Key()).ToString();
-            bool new_user_key = (!have_last || uk != last_user_key);
+            // 4.2：用 Slice 比较 user key 是否变化，仅在变化时 assign 复用缓冲，
+            // 消除原每记录一次 UserKeyOf(...).ToString() 的堆分配。
+            Slice uk = UserKeyOf(c.Key());
+            bool new_user_key = (!have_last ||
+                CompareUserKeys(uk, Slice(last_user_key)) != 0);
 
+            // 分支: 新 user key 的第一条（seq 最大 = 最新版本）才更新去重
+            // 基准；同 key 后续旧版本 new_user_key=false，直接跳过写入。
             if (new_user_key) {
                 have_last = true;
-                last_user_key = uk;
+                last_user_key.assign(uk.data(), uk.size());
 
+                // 分支: 当前输出已达 max_file_size → 定型并开新文件。
+                // 关键: 切分只发生在 user key 边界——同一 user key 的记录
+                // 不会被切进两个输出文件，保持输出文件区间语义简单。
                 if (builder->ApproxSize() >= opt.max_file_size) {
                     Status st = finalize_output();
                     if (!st.ok()) {
@@ -347,6 +570,7 @@ namespace lsm {
                         return st;
                     }
 
+                    // 为新输出取号建 builder；失败走统一清理兜底。
                     alloc_st = allocate_file_number(&out_number);
                     if (!alloc_st.ok()) {
                         cleanup_outputs();
@@ -358,7 +582,12 @@ namespace lsm {
                 }
             }
 
+            // 归并丢弃规则: 只有新 user key 的最新一条才可能写出——
+            // 值记录（kValue）总是写；删除标记（kDeletion）仅在非最底层
+            // 保留（更深层可能还有旧值，丢墓碑会让旧值复活）；最底层的
+            // 墓碑与同 key 全部旧版本一律丢弃，回收空间。
             if (new_user_key) {
+                // 分支: 值记录 → 写入并维护输出区间边界。
                 if (c.Type() == ValueType::kValue) {
                     if (!out_has_entry) {
                         out_smallest.assign(c.Key().data(), c.Key().size());
@@ -368,6 +597,7 @@ namespace lsm {
                     builder->Add(c.Key(), c.Value());
                     ++total_written;
                 }
+                // 分支: 删除标记且非最底层 → 保留墓碑继续下传。
                 else if (!input.is_bottommost) {
                     if (!out_has_entry) {
                         out_smallest.assign(c.Key().data(), c.Key().size());
@@ -378,29 +608,52 @@ namespace lsm {
                     ++total_written;
                 }
             }
+            // 推进胜出迭代器；出错立即清理全部输出并返回（不留半成品）。
             c.Next();
             if (!c.status().ok()) {
                 Status st = c.status();
                 cleanup_outputs();
                 return st;
             }
+            // 分支: 堆路径——推进后仍有记录则重新入堆参与下一轮竞争；
+            // 线性路径无需维护堆，下一轮重扫即可。
+            if (use_heap && c.Valid())
+                heap.push(HeapCand{ &c, best });
         }
 
+        // 收尾最后一个输出文件；失败同样清理全部已产出文件。
         Status st = finalize_output();
         if (!st.ok()) cleanup_outputs();
         return st;
     }
 
+    // 功能: 流水线 compaction 入口（pipelined_compaction_io=true 时使用）：
+    //       归并计算前先用异步 I/O 后端批量预取全部输入 SST 的数据块进
+    //       block cache，再委托 SyncCompactionIO::Run 执行同样的归并。
+    // 原理: 预取把归并期间的逐块随机读转成批量异步顺序读，读 I/O 提前
+    //   完成后归并循环从 cache 命中取块，读盘与归并计算在时间上重叠，
+    //   降低 compaction 总时长。归并逻辑与同步路径完全共用，输出一致。
+    // 参数/返回: 与 SyncCompactionIO::Run 完全相同。
+    // 线程安全: 每个 compaction 任务独占调用；预取只写共享 block cache
+    //   （分片 LRU 自带锁）。
+    // 注意: 预取是尽力而为——后端不可用或预取失败仅打 stderr 提示并
+    //   降级为同步读，绝不影响归并正确性（cache 未命中会照常读盘）。
     Status PipelinedCompactionIO::Run(const CompactionPolicy::Input& input,
         const std::vector<std::shared_ptr<TableReader>>& readers,
         const std::string& output_dir,
         const std::function<Status(uint64_t*)>& allocate_file_number,
         const Options& opt,
         std::vector<VersionEdit::FileMeta>* outputs) {
+        // 分支: 有可用异步后端才预取；无后端（平台不支持/未启用）直接
+        // 走同步归并，行为与 SyncCompactionIO 完全一致。
         if (AsyncIOBackend* io = AsyncIOBackend::Default()) {
+            // 循环: 逐个输入文件批量预取数据块；null reader 跳过（Run 内
+            // 会统一报参数错误）。
             for (const auto& reader : readers) {
                 if (!reader) continue;
                 Status st = reader->PrefetchDataBlocks(io);
+                // 分支: 预取失败 → 仅提示降级，不中断归并（后续 ReadBlock
+                // 未命中会走同步读盘，正确性不受影响）。
                 if (!st.ok()) {
                     std::fprintf(stderr,
                         "[pipelined] prefetch degraded to synchronous reads: %s\n",

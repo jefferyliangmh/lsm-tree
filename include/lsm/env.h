@@ -1,14 +1,23 @@
+// ============================================================================
+// 文件: include/lsm/env.h
+// 模块: 平台无关的文件系统与 I/O 抽象
+// 职责: 定义 WritableFile / RandomAccessFile / FileSystem 三个接口，
+//       主框架的所有文件与目录操作都经由它们下发到平台实现。
+//
+// 设计要点:
+//   - 主框架（DB、Compaction、VersionSet、WAL、SSTable）只依赖此接口；
+//     各平台实现文件（env_posix.cpp / env_win.cpp）互不污染。
+//   - 源码中零平台 #ifdef；平台判断只在 port/port.h 和 CMakeLists.txt。
+//   - RenameFile 必须原子（MANIFEST 的 CURRENT 切换依赖此语义）。
+//   - Flush 是"交给内核"语义（两平台均为轻量/无操作）；持久化必须走 Sync。
+//   - 对标 LevelDB port/ 与 RocksDB Env/FileSystem 分离方案。
+// 性能相关: Sync = fdatasync/FlushFileBuffers，是 sync_wal=true 时的吞吐瓶颈；
+//           Windows 读路径可选 OVERLAPPED 无锁并发读（LSM_WIN_LOCKFREE_READ=1，
+//           在 env_win.cpp 内读取；=0 保留旧加锁路径作 A/B 对照与回退保险）。
+// 注意事项: 测量陷阱——WSL /mnt/c 的 fdatasync≈2µs（9p 不落真盘），
+//           性能结论必须在原生文件系统上得出。
+// ============================================================================
 #pragma once
-// ============================================================================
-// 平台无关的文件系统与 I/O 抽象
-//
-// 设计原则：
-//   - 主框架（DB、Compaction、VersionSet、WAL、SSTable）只依赖此接口
-//   - 各平台实现文件（env_posix.cpp / env_win.cpp）互不污染
-//   - 源码中零平台 #ifdef；平台判断只在 port/port.h 和 CMakeLists.txt
-//
-// 对标 LevelDB port/ 与 RocksDB Env/FileSystem 分离方案。
-// ============================================================================
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -28,10 +37,23 @@ namespace lsm {
     class WritableFile {
     public:
         virtual ~WritableFile() = default;
+        // 功能: 追加 data 到当前逻辑末尾并推进内部 offset。
+        // 参数: data 待写字节（Slice 不拷贝，调用期内须有效）。返回: I/O 状态。
+        // 线程安全: Windows 实现内部加锁可并发；POSIX 实现无锁，
+        //           同一对象的并发 Append 由上层（WAL 组提交锁）串行化。
         virtual Status Append(const Slice& data) = 0;
+        // 功能: 在指定 offset 写入（覆盖语义，pwrite/WriteFile 等价）。
+        // 参数: offset 绝对字节偏移。写越过旧末尾时内部 offset 取最大值。
         virtual Status AppendAt(const Slice& data, uint64_t offset) = 0;
+        // 功能: "字节已交给底层文件"语义，不保证落盘。两平台实现均为无操作：
+        // POSIX pwrite 返回即进内核；Windows 同步 WriteFile 返回即满足。
+        // 注意: 不能实现成 Sync()——会把轻量排空放大成 fsync 风暴。
+        // 全库唯一调用点是 WAL Reset 的缓冲排空。持久化必须走 Sync()。
         virtual Status Flush() = 0;
-        virtual Status Sync() = 0;              // fdatasync / FlushFileBuffers
+        // 功能: 强制落盘（fdatasync / FlushFileBuffers），返回即持久。
+        // sync_wal=true 时每批一次，是磁盘受限的吞吐上限来源。
+        virtual Status Sync() = 0;
+        // 功能: 当前逻辑文件长度（字节）。
         virtual uint64_t Size() const = 0;
     };
 
@@ -44,8 +66,15 @@ namespace lsm {
     class RandomAccessFile {
     public:
         virtual ~RandomAccessFile() = default;
+        // 功能: 从 offset 读最多 n 字节到 scratch，result 指向实际读到的区间。
+        // 参数: offset 绝对偏移（字节）；n 期望字节数；result 出参 Slice
+        //       （指向 scratch，无拷贝）；scratch 调用方缓冲（≥ n 字节）。
+        // 返回: OK（含短读/EOF，看 result.size()）或 IOError。
+        // 线程安全: POSIX pread 无共享偏移天然可并发；Windows 默认路径内部
+        //           加锁，LSM_WIN_LOCKFREE_READ=1 时用 OVERLAPPED 去锁并发读。
         virtual Status Read(uint64_t offset, size_t n,
             Slice* result, char* scratch) const = 0;
+        // 功能: 打开时确定的文件长度（字节；只读文件不会变）。
         virtual uint64_t Size() const = 0;
 
         // ★ 返回原生句柄：POSIX 是 fd，Windows 是 HANDLE。
@@ -59,43 +88,81 @@ namespace lsm {
     // RenameFile 必须是原子的（MANIFEST 切换依赖此语义）。
     // SyncDir 在 Linux 上是 fsync(dirfd)，Windows 上是 FlushFileBuffers(dir_handle)。
     // ============================================================================
+    // 实现均为无状态单例（或测试替身），各方法可多线程并发调用。
     class FileSystem {
     public:
         virtual ~FileSystem() = default;
 
+        // 功能: 创建/截断打开可写文件（CREATE_ALWAYS / O_TRUNC）。
+        // 注意: 会清空同名旧文件；WAL/MANIFEST 追加请用 NewAppendableFile。
         virtual Status NewWritableFile(const std::string& path,
             std::unique_ptr<WritableFile>* result) = 0;
+        // 功能: 打开只读随机访问文件，记录打开时长度。不存在返回 IOError。
         virtual Status NewRandomAccessFile(const std::string& path,
             std::unique_ptr<RandomAccessFile>* result) = 0;
 
+        // 功能: 存在性检查。返回 OK=存在 / NotFound=不存在 / IOError=其他错误。
         virtual Status FileExists(const std::string& path) = 0;
+        // 功能: 查询文件长度。参数: size 出参（字节）。
         virtual Status GetFileSize(const std::string& path, uint64_t* size) = 0;
+        // 功能: 删除文件。不存在返回 NotFound（调用方通常容忍）。
         virtual Status DeleteFile(const std::string& path) = 0;
+        // 功能: 截断到 size 字节（WAL 恢复时裁掉尾部残缺记录）。
         virtual Status TruncateFile(const std::string& path, uint64_t size) = 0;
+        // 功能: 原子重命名（同一文件系统内）。MANIFEST 的 CURRENT 原子切换
+        // 依赖此语义；跨文件系统不保证。
         virtual Status RenameFile(const std::string& src,
             const std::string& dst) = 0;
 
+        // 功能: 目录不存在则创建（已存在返回 OK）。不递归建多级。
         virtual Status CreateDirIfMissing(const std::string& path) = 0;
+        // 功能: 列出目录直接子项名（不含 . / ..）。出参 result 覆盖写入。
         virtual Status GetChildren(const std::string& dir,
             std::vector<std::string>* result) = 0;
+        // 功能: 持久化目录项本身（Linux fsync(dirfd) / Windows FlushFileBuffers）。
+        // 新建 WAL/SST、rename 之后必须调用，否则掉电可能丢文件名。
         virtual Status SyncDir(const std::string& dir) = 0;
 
-        // ★ 追加打开：不截断已有内容，用于 WAL 和 MANIFEST 追加
+        // ★ 追加打开：不截断已有内容（OPEN_ALWAYS / O_APPEND），不存在则创建，
+        // 内部 offset 初始化为现有文件长度。用于 WAL 和 MANIFEST 追加。
         virtual Status NewAppendableFile(const std::string& path,
             std::unique_ptr<WritableFile>* result) = 0;
 
-        // 全局单例。平台实现各自提供。
+        // ★ 进程间互斥锁：同一个 db_path 只允许一个 DB 实例持有。
+        // POSIX 用 fcntl(F_SETLK) 写锁，Windows 用 LockFileEx 独占锁。
+        // 成功时 *handle 保存平台句柄（POSIX 是 fd，Windows 是 HANDLE），
+        // 由 UnlockFile 释放。已被他人持有时返回 IOError，不阻塞等待。
+        //
+        // 给出默认实现而非纯虚：测试替身只需覆盖自己关心的接口。
+        virtual Status LockFile(const std::string& path, void** handle) {
+            (void)path; (void)handle;
+            return Status::IOError("LockFile is not implemented by this FileSystem");
+        }
+        // 功能: 释放 LockFile 取得的句柄。参数: handle 平台句柄（fd/HANDLE）。
+        // 默认实现同样返回 IOError；测试替身可不覆盖。
+        virtual Status UnlockFile(void* handle) {
+            (void)handle;
+            return Status::IOError("UnlockFile is not implemented by this FileSystem");
+        }
+
+        // 功能: 全局单例。平台实现各自提供（函数内 static，进程生命周期不变）。
+        // 优先返回测试覆盖指针；无覆盖时返回平台单例。可并发。
         static FileSystem* Default();
 
+        // 功能: 注入测试替身，返回旧指针（nullptr 恢复默认）。
+        // acq_rel exchange：保证替身的构造对后续 Default() 读者可见。
+        // 仅测试在单线程 setup/teardown 阶段调用。
         static FileSystem* SetDefaultForTesting(FileSystem* file_system) noexcept {
             return test_override_.exchange(file_system, std::memory_order_acq_rel);
         }
 
+        // 功能: 读当前测试覆盖指针。acquire 与上面的 release 配对。可并发。
         static FileSystem* DefaultForTesting() noexcept {
             return test_override_.load(std::memory_order_acquire);
         }
 
     private:
+        // 测试覆盖指针；nullptr=用平台单例。atomic：Default() 每次调用都读它。
         static inline std::atomic<FileSystem*> test_override_{ nullptr };
     };
 

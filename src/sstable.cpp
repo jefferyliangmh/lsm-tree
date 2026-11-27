@@ -1,5 +1,32 @@
+// ============================================================================
+// 文件: src/sstable.cpp
+// 模块: SSTable 构建与读取
+// 职责: TableBuilder 顺序写出不可变 SST 文件；TableReader 提供点查（Bloom +
+//       索引二分 + 块内 Seek）、顺序迭代器、批量并行打开与数据块预取。
+//
+// 设计要点（磁盘格式，禁止改动，test_p1 逐字节守护）:
+//   - 文件布局: [DataBlock 0..N-1][Bloom Block][Index Block][Footer 44B]
+//     每个 DataBlock 尾随 kBlockTrailerSize=5 字节 trailer：
+//     1B 压缩类型（恒 0，不支持压缩）+ 4B crc32c（小端）。
+//     Index 每项: u32 klen | u64 block_offset | u64 block_size | ikey。
+//     Footer 44B: u64 index_off | index_size | bloom_off | bloom_size |
+//     u32 kSSTMagic=0x4c534d53（ASCII "LSMS" 小端）| 8B 保留区（写端清零）。
+//   - 构建: BlockBuilder 块缓冲攒到 block_size 才落盘；P1-1 用户态写缓冲
+//     （BufferedWritableFile）把块体+trailer 的小写聚合，减少系统调用。
+//   - 读取: ReadBlock 先查分片 LRU cache，命中免 I/O；未命中读盘校验 CRC 后
+//     Insert(eager=true) 同锁构造句柄。PrefetchDataBlocks 用默认 eager=false
+//     惰性缓存原始字节（预取可能用不上，避免无用 Block 构造），借异步批量
+//     I/O 把顺序扫描的随机读转成批量顺序读。
+//   - Recover 用 OpenBatch 四阶段并行打开全部 SST（stat 预检 → 批量读
+//     footer → 批量读 bloom+index → 内存构造），后端不可用时回退逐个 Open。
+// 性能相关: 块大小决定读放大粒度；Bloom 拦截不存在的 key，避免无效磁盘读；
+//   cache 命中路径无磁盘 I/O，是点查延迟核心。
+// 注意事项: SST 一旦 Finish 即不可变；所有读接口 const 可并发（底层
+//   RandomAccessFile 需支持并发 pread）；损坏一律报 Corruption 不静默。
+// ============================================================================
 #include "lsm/sstable.h"
 #include "lsm/async_io.h"
+#include "lsm/buffered_writable_file.h"
 #include "lsm/crc32c.h"
 #include "lsm/env.h"
 #include "lsm/metrics.h"
@@ -13,11 +40,16 @@
 namespace lsm {
 
     // 防溢出的范围检查
+    // 功能: 判断 [off, off+size) 是否落在 [0, limit] 内。
+    // 原理: 写成减法比较（size <= limit-off）而非 off+size<=limit，
+    //   避免损坏元数据里的大数相加回绕绕过校验。所有磁盘偏移校验共用。
     static inline bool InRange(uint64_t off, uint64_t size, uint64_t limit) {
         return off <= limit && size <= limit - off;
     }
 
     // 从文件名解析 file_number：".../123.sst" → 123
+    // 功能: 取路径最后一段去掉扩展名的数字作为文件号（block cache 键的一部分）。
+    // 返回: 解析失败返回 0（非编号文件），不抛异常。线程安全: 纯函数。
     static uint64_t ParseFileNumberFromPath(const std::string& path) {
         size_t slash = path.find_last_of('/');
         size_t dot = path.find_last_of('.');
@@ -35,30 +67,54 @@ namespace lsm {
     // TableBuilder
     // ============================================================================
 
+    // 功能: 创建目标 SST 文件并初始化块缓冲与 Bloom 构建器。
+    // 参数: path 输出文件路径；opt 块大小/重启间隔/Bloom 位数/写缓冲等配置。
+    // 线程安全: 每个 builder 仅由一个构建线程使用（flush/compaction 可各建各的）。
+    // 注意: 打开失败记录到 error_，后续 Add 变空操作、Finish 返回该错误，
+    //   调用方必须检查 Finish 的返回值而不是假设成功。
     TableBuilder::TableBuilder(const std::string& path, const Options& opt)
         : path_(path), opt_(opt),
         data_block_(opt.block_restart_interval),
         bloom_(opt.bloom_bits_per_key) {
         Status st = FileSystem::Default()->NewWritableFile(path, &file_);
-        if (!st.ok()) error_ = st;
+        if (!st.ok()) { error_ = st; return; }
+        // P1-1：开启写缓冲后，块体 + 5 字节 trailer 等小写入先在用户态聚合，
+        // 一个 2MiB SST 的系统调用次数从约 1500 降到约 32。
+        // 磁盘字节序列不变：缓冲只改变下发时机，不改变内容与顺序。
+        // 分支: write_buffer_bytes=0 时保持原直写路径（A/B 对照与回退保险）。
+        if (opt.write_buffer_bytes > 0)
+            file_ = std::make_unique<BufferedWritableFile>(std::move(file_),
+                opt.write_buffer_bytes);
     }
 
     TableBuilder::~TableBuilder() = default;
 
+    // 功能: 追加一条 internal key/value 到当前数据块缓冲；攒满 block_size 落盘。
+    // 原理: 块缓冲把大量小记录聚合成 ~block_size 的整块写，配合写缓冲进一步
+    //   减少系统调用；key 必须按 internal key 序（user_key 升序、seq 降序）
+    //   递增传入，由调用方（memtable 迭代器 / compaction 归并）保证。
+    // 参数: ikey 完整 internal key（≥8 字节）；value 值或删除标记载荷。
+    // 返回: 无；错误累积到 error_（粘滞），后续 Add 全部空操作。
+    // 线程安全: 仅构建线程单线程调用。
     void TableBuilder::Add(const Slice& ikey, const Slice& value) {
+        // 分支: 文件未开或此前已出错 → 粘滞错误态，不再写任何字节。
         if (!file_ || !error_.ok()) return;
 
+        // 分支: internal key 至少含 8 字节 seq/type tag，非法输入直接报错。
         if (ikey.size() < 8) {
             error_ = Status::InvalidArgument("internal key too short");
             return;
         }
 
+        // 分支: 新块首条记录 → 记住 first key（索引项用块首 key 定位）。
         if (data_block_.Empty()) {
             pending_first_key_.assign(ikey.data(), ikey.size());
         }
         pending_last_key_.assign(ikey.data(), ikey.size());
         data_block_.Add(ikey, value);
 
+        // 分支: 启用 Bloom 时暂存 user key（连续缓冲 + 偏移表），Finish 时
+        // 批量哈希建过滤器；此处不逐条哈希，便于 SIMD 批处理。
         if (opt_.use_bloom) {
             Slice uk = UserKeyOf(ikey);
             bloom_key_offsets_.push_back({ bloom_key_buffer_.size(), uk.size() });
@@ -67,18 +123,26 @@ namespace lsm {
 
         ++entries_;
 
+        // 分支: 估算块大小达到 block_size → 切块落盘（块是读/缓存最小单位）。
         if (data_block_.CurrentSizeEstimate() >= opt_.block_size) {
             Status st = FlushDataBlock();
             if (!st.ok()) error_ = st;
         }
     }
 
+    // 功能: 把当前块缓冲定型为「块体 + 5B trailer」写到文件当前偏移，
+    //       登记索引项后重置缓冲。
+    // 原理: trailer = 1B 压缩类型(恒 0) + 4B crc32c（磁盘格式，禁止改动，
+    //   test_p1 逐字节守护）；读端据此校验块完整性。索引项记录块首 key 与
+    //   BlockHandle{offset,size}，size 不含 trailer。
+    // 返回: OK 或 I/O 错误。线程安全: 仅构建线程调用。
+    // 注意: 空块直接 OK（Finish 末尾调用时可能没有余量）。
     Status TableBuilder::FlushDataBlock() {
         if (data_block_.Empty()) return Status::OK();
         if (!file_) return Status::IOError("table file not open");
 
         Slice raw = data_block_.Finish();
-        BlockHandle h;
+        BlockHandle h;      // 本块句柄：offset 为文件字节偏移，size 为块体字节数
         h.offset = offset_;
         h.size = raw.size();
 
@@ -86,6 +150,8 @@ namespace lsm {
         if (!st.ok()) return st;
         offset_ += raw.size();
 
+        // 关键: trailer 布局固定 1B 类型 + 4B crc32c（kBlockTrailerSize=5，
+        // 磁盘格式，禁止改动，test_p1 逐字节守护）。类型 0 = 未压缩。
         char trailer[kBlockTrailerSize];
         trailer[0] = 0;
         uint32_t crc = CRC32C::Compute(raw.data(), raw.size());
@@ -94,36 +160,52 @@ namespace lsm {
         if (!st.ok()) return st;
         offset_ += kBlockTrailerSize;
 
+        // 索引以块首 key 为分隔键：FindIndexPos 找最后一个首 key <= 目标的块。
         index_.push_back({ pending_first_key_, h });
         data_blocks_.push_back(h);
         data_block_.Reset();
         return Status::OK();
     }
 
+    // 功能: 结束构建：落盘余量块 → 批量建 Bloom 并写 Bloom 块 → 写索引区 →
+    //       写 44B footer → Sync 持久化 → 关闭文件并释放暂存缓冲。
+    // 原理: 元数据（bloom/index/footer）集中在文件尾部，读端只需一次尾读
+    //   即可自举；Bloom 用 HashBatch 批量哈希（可走 AVX2），比逐条哈希快。
+    // 返回: OK 表示 SST 完整落盘且已 fsync；否则文件不可用（调用方负责清理）。
+    // 线程安全: 仅构建线程调用；幂等——重复调用返回首次的 error_ 状态。
+    // 注意: Sync 失败必须上报，不能把未持久化的 SST 登记进 MANIFEST。
     Status TableBuilder::Finish() {
+        // 分支: 幂等保护，二次 Finish 不再写任何字节。
         if (finished_) return error_;
         finished_ = true;
         if (!file_) return Status::IOError("table file not open");
         if (!error_.ok()) return error_;
 
+        // 余量块（不足 block_size 的最后一块）也要落盘。
         Status st = FlushDataBlock();
         if (!st.ok()) return st;
 
         // Bloom
+        // 分支: 启用且有 key 时批量哈希建过滤器；空表跳过（读端 bloom_.Empty()）。
         if (opt_.use_bloom && !bloom_key_offsets_.empty()) {
             size_t n = bloom_key_offsets_.size();
             std::vector<const char*> ptrs(n);
             std::vector<size_t> lens(n);
+            // 循环: 把连续缓冲+偏移表展开成指针/长度数组，供批量哈希。
             for (size_t i = 0; i < n; ++i) {
                 ptrs[i] = bloom_key_buffer_.data() + bloom_key_offsets_[i].first;
                 lens[i] = bloom_key_offsets_[i].second;
             }
+            // 原理: HashBatch 一次哈希全部 key（可走 AVX2 批处理），
+            // 比逐条哈希快；AddRaw 直接按哈希值置位。
             std::vector<uint64_t> h64s(n);
             BloomHash::HashBatch(ptrs.data(), lens.data(), n, h64s.data());
             for (uint64_t h : h64s) bloom_.AddRaw(h);
         }
 
         std::string bloom_data;
+        // 分支: 启用 Bloom 才产出过滤器字节；kLearnedBloom 变体再包一层
+        // 学习式结构（读端按同一格式解析）。
         if (opt_.use_bloom) {
             bloom_data = bloom_.Finish();
             if (opt_.filter_kind == FilterKind::kLearnedBloom) {
@@ -133,6 +215,7 @@ namespace lsm {
         }
         uint64_t bloom_off = offset_;
         uint64_t bloom_size = bloom_data.size();
+        // 分支: 非空才落盘；空 Bloom 时 bloom_size=0，读端跳过加载。
         if (!bloom_data.empty()) {
             st = file_->AppendAt(Slice(bloom_data), offset_);
             if (!st.ok()) return st;
@@ -141,6 +224,8 @@ namespace lsm {
 
         // Index
         uint64_t index_off = offset_;
+        // 循环: 逐项写索引记录：u32 klen | u64 offset | u64 size | ikey
+        // （磁盘格式，禁止改动，test_p1 逐字节守护；本机小端 memcpy）。
         for (const auto& e : index_) {
             uint32_t klen = static_cast<uint32_t>(e.ikey.size());
             std::string buf;
@@ -155,9 +240,14 @@ namespace lsm {
         }
         uint64_t index_size = offset_ - index_off;
 
-        // Footer
+        // Footer（44B，磁盘格式，禁止改动，test_p1 逐字节守护）
+        // kSSTMagic=0x4c534d53：文件身份魔数，读端据此识别/拒损。
         uint32_t magic = kSSTMagic;
-        char footer[44];
+        // ★ footer 共 44 字节，但只写入前 36 字节（4 个 u64 + magic）。
+        // 尾部 8 字节是保留区，必须显式清零：栈上残留值会让同样内容的 SST
+        // 产出不同字节，既破坏可复现性，也让校验/去重/字节比对无法进行。
+        // 读取端只解析前 36 字节，清零不改变磁盘格式的语义。
+        char footer[44] = {};
         std::memcpy(footer, &index_off, 8);
         std::memcpy(footer + 8, &index_size, 8);
         std::memcpy(footer + 16, &bloom_off, 8);
@@ -185,6 +275,13 @@ namespace lsm {
 
     TableReader::~TableReader() = default;
 
+    // 功能: 打开一个 SST 文件：建随机读句柄 → ParseMeta 读 footer 并加载
+    //       bloom/index 常驻内存 → 返回可用的读取器。
+    // 原理: 元数据集中在文件尾部（footer 44B 自举），打开只需尾读一次
+    //   加两次元数据区读；数据块按需经 ReadBlock 走 cache/磁盘。
+    // 参数: path SST 路径；cache 全库共享分片 LRU block cache（可为空，
+    //   为空则每次读盘）。返回: 读取器；打开失败/格式损坏返回 nullptr。
+    // 线程安全: 打开期单线程；返回后所有读接口 const 可并发。
     std::shared_ptr<TableReader> TableReader::Open(
         const std::string& path, std::shared_ptr<ShardedLRUCache> cache) {
         uint64_t file_number = ParseFileNumberFromPath(path);
@@ -201,10 +298,19 @@ namespace lsm {
         return r;
     }
 
+    // 功能: 解析尾部 44B footer，校验 magic 与区间合法性，加载 bloom 与
+    //       index 区到内存（数据块不读）。
+    // 原理: footer 布局固定（磁盘格式，禁止改动，test_p1 逐字节守护）：
+    //   4 个 u64（index/bloom 的 off/size）+ u32 magic + 8B 保留区；
+    //   只解析前 36 字节。所有偏移用 InRange 防回绕校验，损坏即拒绝。
+    // 返回: true 元数据完整；false=截断/magic 不符/越界（文件不可用）。
+    // 线程安全: 仅打开期调用一次。
     bool TableReader::ParseMeta() {
+        // 分支: 文件比 footer 还小或句柄缺失 → 必为损坏。
         if (file_size_ < 44) return false;
         if (!file_) return false;
 
+        // 尾读 44B footer（磁盘格式，禁止改动，test_p1 逐字节守护）。
         char footer[44];
         Slice result;
         Status st = file_->Read(file_size_ - 44, 44, &result, footer);
@@ -217,16 +323,22 @@ namespace lsm {
         std::memcpy(&bloom_off, footer + 16, 8);
         std::memcpy(&bloom_size, footer + 24, 8);
         std::memcpy(&magic, footer + 32, 4);
+        // 关键: magic=kSSTMagic（0x4c534d53，磁盘格式禁改）识别文件身份，
+        // 不符即非本引擎 SST 或已损坏。
         if (magic != kSSTMagic) return false;
 
+        // 分支: 元数据区间必须完整落在文件内（防损坏偏移导致越界读）。
         if (!InRange(index_off, index_size, file_size_)) return false;
         if (!InRange(bloom_off, bloom_size, file_size_)) return false;
 
         bloom_off_ = bloom_off;
         bloom_size_ = bloom_size;
+        // data_end_: 数据区上界 = bloom 区起点（数据块必须在其之前）。
         data_end_ = bloom_off;
         if (data_end_ > file_size_) data_end_ = file_size_;
 
+        // 分支: 有 bloom 区则整块读入常驻内存（点查每 key 都要探测，
+        // 不能走按需读盘）；空区表示写端未启用 Bloom。
         if (bloom_size > 0) {
             std::string bloom_data(bloom_size, '\0');
             st = file_->Read(bloom_off, bloom_size, &result, bloom_data.data());
@@ -234,6 +346,7 @@ namespace lsm {
             bloom_ = BloomFilter(std::move(bloom_data));
         }
 
+        // 分支: 有 index 区则读入并逐项解析成内存索引数组。
         if (index_size > 0) {
             std::string index_data(index_size, '\0');
             st = file_->Read(index_off, index_size, &result, index_data.data());
@@ -241,6 +354,8 @@ namespace lsm {
 
             const char* p = index_data.data();
             const char* lim = p + index_size;
+            // 循环: 逐项消费索引记录（每项 20B 定长头 + klen 字节 ikey，
+            // 磁盘格式禁改）；剩余不足一个定长头即停。
             while (p + 20 <= lim) {
                 uint32_t klen;
                 BlockHandle h;
@@ -249,8 +364,11 @@ namespace lsm {
                 std::memcpy(&h.size, p + 12, 8);
                 p += 20;
 
+                // 分支: klen 超出剩余空间 → 截断，停止解析（容忍尾部零头）。
                 if (static_cast<uint64_t>(klen) > static_cast<uint64_t>(lim - p))
                     break;
+                // 分支: 块体+trailer 加法防溢出 + 必须落在数据区内，
+                // 否则判损坏（拒绝任何越界块句柄）。
                 if (h.size > (std::numeric_limits<uint64_t>::max)() - kBlockTrailerSize ||
                     !InRange(h.offset, h.size + kBlockTrailerSize, data_end_))
                     return false;
@@ -263,14 +381,26 @@ namespace lsm {
         return true;
     }
 
+    // 功能: 按块句柄取一个数据块（点查与跨块补查共用）：先查分片 LRU
+    //       cache，命中直接返回；未命中读盘、校验 trailer 后插入缓存。
+    // 原理: cache 命中路径零磁盘 I/O，是点查延迟核心；分片 LRU 按
+    //   (file_number, offset) 哈希分片，降低多线程读同一 cache 的锁争用。
+    //   未命中一次读「块体+5B trailer」，CRC 校验通过才进缓存，坏块
+    //   绝不污染 cache。
+    // 参数: h 块句柄（offset/size，size 不含 trailer）；block 出参句柄。
+    // 返回: OK / IOError / Corruption（越界、截断、压缩类型、CRC 不符）。
+    // 线程安全: const 可并发；底层 RandomAccessFile 需支持并发 pread，
+    //   cache 自带分片锁。
     Status TableReader::ReadBlock(const BlockHandle& h,
         std::shared_ptr<Block>* block) const {
         block->reset();
         if (!file_) return Status::IOError("SST file is not open: " + path_);
+        // 分支: 句柄防溢出 + 越界校验（损坏元数据在此拦截）。
         if (h.size > SIZE_MAX - kBlockTrailerSize ||
             !InRange(h.offset, h.size + kBlockTrailerSize, file_size_))
             return Status::Corruption("data block is out of range: " + path_);
 
+        // 快路径: 查 cache——键 = (文件号, 块偏移)，命中即返回，免磁盘 I/O。
         ShardedLRUCache::CacheKey ck{ file_number_, h.offset };
         if (cache_) {
             *block = cache_->Lookup(ck);
@@ -280,15 +410,21 @@ namespace lsm {
             }
         }
 
+        // 慢路径: cache 未命中 → 一次读块体+trailer（kBlockTrailerSize=5，
+        // 磁盘格式禁改，test_p1 逐字节守护）。
         std::string data(h.size + kBlockTrailerSize, '\0');
         Slice result;
         Status st = file_->Read(h.offset, data.size(), &result, data.data());
         if (!st.ok()) return st;
+        // 分支: 短读 = 文件截断，判损坏。
         if (result.size() != data.size())
             return Status::Corruption("truncated data block: " + path_);
+        // 分支: trailer 首字节为压缩类型，本引擎恒 0（不支持压缩）。
         if (data[h.size] != 0)
             return Status::Corruption("unsupported data block compression: " + path_);
 
+        // 关键: crc32c 校验块体（trailer 后 4 字节为存盘校验和），
+        // 不符即损坏，绝不把坏块放进 cache。
         uint32_t stored_crc;
         std::memcpy(&stored_crc, data.data() + h.size + 1, 4);
         uint32_t actual_crc = CRC32C::Compute(data.data(), h.size);
@@ -298,18 +434,27 @@ namespace lsm {
         EngineCounters::block_reads.fetch_add(1, std::memory_order_relaxed);
         EngineCounters::block_read_bytes.fetch_add(data.size(), std::memory_order_relaxed);
 
-        data.resize(h.size);
+        data.resize(h.size);  // 剥掉 trailer，只缓存/构造块体
         if (cache_) {
-            cache_->Insert(ck, data);
-            *block = cache_->Lookup(ck);
+            // 5.4：ReadBlock 立即要读该块，eager=true 同锁构造并返回句柄，
+            // 省去二次哈希 + 二次加锁的 Lookup。预取路径则用默认惰性模式。
+            *block = cache_->Insert(ck, data, /*eager=*/true);
         }
+        // 分支: 无 cache 或 Insert 未返回句柄 → 本地构造 Block 兜底。
         if (!*block) *block = std::make_shared<Block>(std::move(data));
         return Status::OK();
     }
 
+    // 功能: 在内存索引里二分定位可能包含 user_key 的数据块下标。
+    // 原理: 索引项以块首 key 为分隔键（升序），lower_bound 找第一个
+    //   首 key >= 目标的块，其前一块即唯一候选（块内 key < 下一块首 key）；
+    //   目标小于全部首 key 时回退第 0 块。O(log n) 次 Slice 比较，无拷贝。
+    // 返回: 候选块下标（空索引返回 0，调用方需自查 index_ 是否为空）。
+    // 线程安全: const 只读，可并发。
     size_t TableReader::FindIndexPos(const Slice& user_key) const {
         if (index_.empty()) return 0;
 
+        // 循环: 标准 lower_bound 二分；终止 lo==hi，每轮折半缩小范围。
         size_t lo = 0, hi = index_.size();
         while (lo < hi) {
             size_t mid = lo + (hi - lo) / 2;
@@ -320,9 +465,21 @@ namespace lsm {
         return lo == 0 ? 0 : lo - 1;
     }
 
+    // 功能: SST 内点查一个 user key：Bloom 拦截 → 索引二分定位块 →
+    //       块内 Seek 找该 key 的最新版本（seq 最大者）。
+    // 原理: Bloom filter 先挡掉绝大多数不存在的 key，避免无效磁盘读
+    //   （读放大控制核心）；命中候选块后按「user_key + seq 上限」构造
+    //   探测键 Seek——internal key 序为 user_key 升序、seq 降序，故
+    //   Seek 落点即该 user key 的最新记录。
+    // 参数: user_key 目标用户键。返回: Result{found,value,type,status}；
+    //   found=false 表示本文件无此 key（含 Bloom 误报情形）。
+    // 线程安全: const 可并发（cache/文件句柄支持并发读）。
+    // 注意: 返回的是本文件内最新版本；跨文件新旧裁决由上层（DB::Get
+    //   按 L0 新→旧 / 层序）完成。
     TableReader::Result TableReader::Get(const Slice& user_key) const {
         Result res;
         if (telemetry_) telemetry_->lookups.fetch_add(1, std::memory_order_relaxed);
+        // 分支: Bloom 明确否定 → 直接返回不存在，零磁盘 I/O（快路径）。
         if (!bloom_.Empty() && !bloom_.MightContain(user_key)) {
             if (telemetry_) telemetry_->bloom_rejects.fetch_add(1, std::memory_order_relaxed);
             return res;
@@ -332,6 +489,8 @@ namespace lsm {
             telemetry_->bloom_hits.fetch_add(1, std::memory_order_relaxed);
 
         size_t idx = FindIndexPos(user_key);
+        // 分支: 索引为空（idx 越界）→ 无数据块可查；Bloom 说有可能却
+        // 无索引，计一次误报。
         if (idx >= index_.size()) {
             if (bloom_said_yes && telemetry_)
                 telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);
@@ -342,6 +501,9 @@ namespace lsm {
         res.status = ReadBlock(index_[idx].handle, &block);
         if (!res.status.ok()) return res;
 
+        // 探测键 = user_key + 8B tag（seq 取 56 位上限、type=0）：
+        // 在 user_key 升序 / seq 降序的块内序里排在该 user key 全部
+        // 记录之前，Seek 落点即最新版本。
         std::string probe;
         probe.reserve(user_key.size() + 8);
         probe.append(user_key.data(), user_key.size());
@@ -354,6 +516,8 @@ namespace lsm {
         Slice found_value;
         bool seek_ok = block->Seek(Slice(probe), &found_key, &found_value);
 
+        // 分支: 候选块内 Seek 落空（目标 key 的记录可能全部落在下一块
+        // 开头，索引以块首 key 分隔存在边界情形）→ 补查下一块。
         if (!seek_ok && idx + 1 < index_.size()) {
             std::shared_ptr<Block> next;
             res.status = ReadBlock(index_[idx + 1].handle, &next);
@@ -363,18 +527,22 @@ namespace lsm {
                 seek_ok = true;
             }
         }
+        // 分支: 两块都落空 → key 不存在（Bloom 误报计数）。
         if (!seek_ok) {
             if (bloom_said_yes && telemetry_)
                 telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
 
+        // 分支: Seek 落点的 user key 不等于目标 → 命中的是相邻更大的
+        // key，本文件无目标 key（Bloom 误报计数）。
         if (UserKeyOf(Slice(found_key)).compare(user_key) != 0) {
             if (bloom_said_yes && telemetry_)
                 telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
 
+        // 命中: 取值并从 internal key 尾部 tag 解出类型（值/删除标记）。
         res.found = true;
         res.value.assign(found_value.data(), found_value.size());
         uint64_t tag = DecodeFixed64BE(found_key.data() + found_key.size() - 8);
@@ -383,15 +551,29 @@ namespace lsm {
         return res;
     }
 
+    // 功能: 把本文件尚未缓存的数据块经异步 I/O 后端批量预取进 block
+    //       cache（顺序扫描/compaction 前调用），随机读转批量顺序读。
+    // 原理: 每批最多 kWindow=32 个块一次 Submit+Wait，摊薄系统调用与
+    //   等待开销；缓存里只放原始字节（Insert 默认 eager=false 惰性模式，
+    //   5.4）——预取的块可能用不上，避免白白构造 Block 浪费 CPU；真正
+    //   读到时 ReadBlock 的 Lookup 再构造。
+    // 参数: backend 异步 I/O 后端（null 时直接 OK，调用方降级同步读）。
+    // 返回: OK（含无块可取）/ 后端 Submit/Wait 错误。单块读失败或校验
+    //   不过仅跳过该块，不报错——后续 ReadBlock 会同步重读并如实报错。
+    // 线程安全: const 可并发；cache 自带分片锁，后端需支持并发提交。
     Status TableReader::PrefetchDataBlocks(AsyncIOBackend* backend) const {
+        // 分支: 无后端/无文件/无数据块 → 无事可做，直接成功。
         if (!backend || !file_ || index_.empty()) return Status::OK();
 
+        // Pending: 一个待预取块的句柄与接收缓冲（块体+trailer）。
         struct Pending {
             BlockHandle handle;
             std::string buf;
         };
         std::vector<Pending> pending;
         pending.reserve(index_.size());
+        // 循环: 筛出需要预取的块——已在 cache 的跳过（避免重复 I/O），
+        // 句柄越界的跳过（损坏块留给 ReadBlock 报错）。
         for (const auto& entry : index_) {
             if (cache_) {
                 ShardedLRUCache::CacheKey ck{ file_number_, entry.handle.offset };
@@ -407,11 +589,15 @@ namespace lsm {
             pending.push_back(std::move(item));
         }
 
+        // kWindow: 单批异步请求数上界（32），限制在途 I/O 与缓冲内存。
         constexpr size_t kWindow = 32;
+        // 循环: 按窗口分批预取；每轮 Submit 一批 → Wait 全部完成 →
+        // 逐块校验入缓存；扫完全部待取块终止。
         for (size_t start = 0; start < pending.size(); start += kWindow) {
             const size_t n = std::min(kWindow, pending.size() - start);
             std::vector<AsyncIOBackend::Request> reqs;
             reqs.reserve(n);
+            // 循环: 组装本批请求；user_data=批内下标，完成时据此对号。
             for (size_t i = 0; i < n; ++i) {
                 auto& item = pending[start + i];
                 AsyncIOBackend::Request req;
@@ -428,15 +614,21 @@ namespace lsm {
             std::vector<Status> statuses;
             st = backend->Wait(static_cast<unsigned>(n), &done, &statuses);
             if (!st.ok()) return st;
+            // 分支: 完成数与请求数不符 → 后端异常，报错（调用方降级）。
             if (done.size() != n || statuses.size() != n)
                 return Status::IOError("prefetch completion count mismatch");
 
+            // order: 批内下标 → 完成序号的映射（完成顺序可能乱序）。
             std::vector<int> order(n, -1);
+            // 循环: 按完成事件里的 user_data 对号；越界 tag 即后端异常。
             for (size_t k = 0; k < n; ++k) {
                 if (done[k] >= n)
                     return Status::IOError("prefetch tag out of range");
                 order[done[k]] = static_cast<int>(k);
             }
+            // 循环: 逐块验收——读失败/长度不符/压缩类型非 0/CRC 不符
+            // 一律跳过（不污染 cache，同步路径会重读并报错）；通过则
+            // 剥 trailer、计数并以惰性模式插入缓存。
             for (size_t i = 0; i < n; ++i) {
                 if (order[i] < 0 || !statuses[static_cast<size_t>(order[i])].ok())
                     continue;
@@ -453,6 +645,7 @@ namespace lsm {
                     std::memory_order_relaxed);
                 if (cache_) {
                     ShardedLRUCache::CacheKey ck{ file_number_, item.handle.offset };
+                    // 5.4：默认 eager=false——只缓存原始字节，不构造 Block。
                     cache_->Insert(ck, std::move(item.buf));
                 }
             }
@@ -464,7 +657,12 @@ namespace lsm {
     // TableReader::Iterator
     // ============================================================================
 
+    // 功能: 构造顺序扫描迭代器并定位到全文件第一条记录。
+    // 注意: 本迭代器只提供顺序遍历（无 Seek 方法）；点查的块内定位由
+    //   Get 里的 Block::Seek 完成。compaction 归并即靠本迭代器逐条取序。
+    // 线程安全: 每个迭代器仅由一个线程使用；底层 reader 可共享。
     TableReader::Iterator::Iterator(const TableReader* r) : r_(r) {
+        // 分支: 文件句柄缺失 → 记录错误态，迭代器立即无效。
         if (!r_->file_) {
             status_ = Status::IOError("SST file is not open: " + r_->path_);
             return;
@@ -474,9 +672,18 @@ namespace lsm {
 
     TableReader::Iterator::~Iterator() = default;
 
+    // 功能: 顺序加载下一个数据块到迭代器私有缓冲：读盘 → trailer/CRC
+    //       校验 → 解析 restart 数组定位记录区边界 → 游标复位到块首。
+    // 原理: 迭代器不走 block cache（compaction 每块只读一次，缓存反而
+    //   挤占点查热块）；私有 buf_ 复用避免每块堆分配。restart 数组在
+    //   块尾（4B 个数 + 每项 4B 偏移），据此算出记录区上界。
+    // 返回: true 加载成功；false 全部块读完或损坏（status_ 记错误）。
+    // 线程安全: 仅本迭代器所属线程调用。
     bool TableReader::Iterator::LoadBlock() {
+        // 分支: 块下标越过索引末尾 → 正常扫描结束（非错误）。
         if (block_idx_ >= r_->index_.size()) return false;
 
+        // 分支: 句柄防溢出/越界/块体连 4B restart 计数都放不下 → 损坏。
         const auto& h = r_->index_[block_idx_].handle;
         if (h.size > SIZE_MAX - kBlockTrailerSize ||
             !InRange(h.offset, h.size + kBlockTrailerSize, r_->file_size_)) {
@@ -488,6 +695,7 @@ namespace lsm {
             return false;
         }
 
+        // 一次读块体+trailer 并逐项校验（与 ReadBlock 同一套格式约束）。
         buf_.resize(h.size + kBlockTrailerSize);
         Slice result;
         Status st = r_->file_->Read(h.offset, buf_.size(), &result, buf_.data());
@@ -509,10 +717,12 @@ namespace lsm {
             status_ = Status::Corruption("data block checksum mismatch: " + r_->path_);
             return false;
         }
-        buf_.resize(h.size);
+        buf_.resize(h.size);  // 剥掉 trailer，buf_ 只留块体
 
+        // 块尾 4B 为 restart 点个数；据此反推记录区上界 restarts_offset_。
         uint32_t num_restarts = 0;
         std::memcpy(&num_restarts, buf_.data() + buf_.size() - 4, 4);
+        // 分支: 个数为 0 或数组放不下 → restart 区损坏。
         if (num_restarts == 0 || num_restarts > (buf_.size() - 4) / 4) {
             status_ = Status::Corruption("invalid restart array: " + r_->path_);
             return false;
@@ -520,18 +730,30 @@ namespace lsm {
         restarts_offset_ = static_cast<uint32_t>(
             buf_.size() - 4 - num_restarts * 4);
 
-        offset_ = 0;
-        prev_key_.clear();
+        offset_ = 0;         // 记录游标复位到新块块首
+        prev_key_.clear();   // 前缀压缩基准清空（新块首条必为全量 key）
         ++block_idx_;
         return true;
     }
 
+    // 功能: 解码当前游标处的一条记录（前缀压缩还原完整 internal key），
+    //       游标越过记录区末尾时自动加载下一块，实现跨块连续顺序遍历。
+    // 原理: 块内记录 = varint32(shared/non_shared/value_len) + key 增量
+    //   + value；完整 key = 上一条 key 的前 shared 字节 + non_shared 增量。
+    //   每步只做一次 key 重建，prev_key_ 保存基准供下一条复用。
+    // 返回: true 定位到一条记录；false 全部块读完（正常结束）或损坏
+    //   （status_ 记错误，调用方须检查）。
+    // 线程安全: 仅本迭代器所属线程调用。
     bool TableReader::Iterator::AdvanceEntry() {
+        // 循环: 跨块推进——当前块记录区耗尽则加载下一块继续；加载失败
+        // （读完或损坏）即退出。正常路径每轮解码一条记录后 return。
         while (true) {
+            // 分支: 游标到达记录区上界 → 当前块消费完，换下一块。
             if (offset_ >= restarts_offset_) {
                 if (!LoadBlock()) return false;
             }
 
+            // 读三个 varint 头；任一截断即块损坏。
             std::string_view input(buf_.data() + offset_,
                 restarts_offset_ - offset_);
             uint32_t shared = 0, non_shared = 0, value_len = 0;
@@ -542,6 +764,7 @@ namespace lsm {
                 return false;
             }
 
+            // 分支: 头+key 增量+value 总长越过记录区 → 损坏长度拦截。
             size_t header_len = static_cast<size_t>(
                 input.data() - (buf_.data() + offset_));
             if (offset_ + header_len + non_shared + value_len > restarts_offset_) {
@@ -549,8 +772,10 @@ namespace lsm {
                 return false;
             }
 
+            // 前缀压缩还原: 共享前缀 + 增量拼出完整 internal key。
             std::string new_key;
             if (shared > 0) {
+                // 分支: 共享长度超过上一条 key → 前缀基准损坏。
                 if (shared > prev_key_.size()) {
                     status_ = Status::Corruption("invalid shared key prefix: " + r_->path_);
                     return false;
@@ -559,6 +784,7 @@ namespace lsm {
             }
             new_key.append(buf_.data() + offset_ + header_len, non_shared);
 
+            // 分支: internal key 至少含 8B seq/type tag，不足即损坏。
             if (new_key.size() < 8) {
                 status_ = Status::Corruption("invalid internal key in data block: " + r_->path_);
                 return false;
@@ -566,10 +792,11 @@ namespace lsm {
 
             val_.assign(buf_.data() + offset_ + header_len + non_shared, value_len);
 
+            // 从 key 尾部 tag 解出记录类型（值/删除标记），供归并丢弃判定。
             uint64_t tag = DecodeFixed64BE(new_key.data() + new_key.size() - 8);
             type_ = static_cast<ValueType>(tag & 0xFF);
 
-            prev_key_ = new_key;
+            prev_key_ = new_key;   // 更新前缀基准供下一条共享
             key_ = std::move(new_key);
 
             offset_ += static_cast<uint32_t>(header_len + non_shared + value_len);
@@ -577,6 +804,7 @@ namespace lsm {
         }
     }
 
+    // 功能: 前进到下一条记录；已无效（读完/出错）则保持无效（空操作）。
     void TableReader::Iterator::Next() {
         if (!valid_) return;
         valid_ = AdvanceEntry();
@@ -585,8 +813,8 @@ namespace lsm {
     // ============================================================================
     // TableReader::OpenBatch
     //
-    // Missing SST references produce null result entries for recovery repair.
-    // I/O failures and corrupt SSTs return a non-OK status to preserve MANIFEST.
+    // 缺失的 SST 引用在结果中置 nullptr，交由恢复流程修复处理；
+    // I/O 失败与损坏 SST 返回非 OK 状态，保留 MANIFEST 不动。
     //
     // 4 阶段并行：
     //   1. 打开所有 RandomAccessFile（缺失的标记 skipped）
@@ -600,9 +828,18 @@ namespace lsm {
     // ============================================================================
 // TableReader::OpenBatch
 //
-// Missing SST references are skipped; I/O failures and corrupt files are errors.
-// Footer and index/bloom data are read in separate overlapped batches.
+// 缺失的 SST 引用跳过；I/O 失败与损坏文件按错误处理。
+// Footer 与 index/bloom 数据分两批重叠并行读取。
 // ============================================================================
+    // 功能: 批量并行打开多个 SST（启动恢复用）：stat 预检 → 批量读
+    //       footer → 批量读 bloom+index → 内存构造读取器。
+    // 原理: 把 N 个文件的串行 open+read 变成阶段化批量异步 I/O，启动
+    //   耗时从 O(N×单次延迟) 降到 O(阶段数×批延迟)；后端不可用时回退
+    //   逐个 Open（fallback），行为等价只是慢。
+    // 参数: paths 待打开路径列表；cache 共享 block cache；results 出参，
+    //   与 paths 一一对应（缺失项为 nullptr）。
+    // 返回: OK（含全部缺失）/ IOError / Corruption。
+    // 线程安全: 启动期单线程调用。
     Status TableReader::OpenBatch(
         const std::vector<std::string>& paths,
         std::shared_ptr<ShardedLRUCache> cache,
@@ -611,6 +848,8 @@ namespace lsm {
         results->assign(paths.size(), nullptr);
         if (paths.empty()) return Status::OK();
 
+        // Ctx: 每个文件的阶段间上下文——句柄、footer 解出的元数据偏移、
+        // 以及阶段 3 的 bloom+index 合并接收缓冲。
         struct Ctx {
             std::unique_ptr<RandomAccessFile> file;
             uint64_t file_number = 0;
@@ -620,8 +859,8 @@ namespace lsm {
             std::string payload_buf;
         };
         std::vector<Ctx> ctxs(paths.size());
-        std::vector<bool> skipped(paths.size(), false);
-        std::vector<uint64_t> missing_numbers;
+        std::vector<bool> skipped(paths.size(), false);  // 缺失文件标记（结果置 nullptr）
+        std::vector<uint64_t> missing_numbers;           // 缺失文件号（汇总日志用）
         auto* fs = FileSystem::Default();
 
         // -------------------------------------------------------------------
@@ -630,10 +869,13 @@ namespace lsm {
         // 缺失的文件只消耗一次 stat 系统调用（~10渭s），
         // 而不是一次 open 系统调用（~1ms）。
         // -------------------------------------------------------------------
-        size_t valid_count = 0;
+        size_t valid_count = 0;  // 成功打开的文件数（0 则无需批量读）
+        // 循环: 逐文件 stat 预检 + 打开；缺失（NotFound）标记 skipped
+        // 继续，其他 I/O 错误立即失败；小于 footer 的文件判损坏。
         for (size_t i = 0; i < paths.size(); ++i) {
             ctxs[i].file_number = ParseFileNumberFromPath(paths[i]);
 
+            // 分支: stat 先探存在性——缺失只花一次 stat，不付出 open 成本。
             Status exists = fs->FileExists(paths[i]);
             if (exists.IsNotFound()) {
                 skipped[i] = true;
@@ -645,6 +887,7 @@ namespace lsm {
                     exists.ToString());
 
             Status st = fs->NewRandomAccessFile(paths[i], &ctxs[i].file);
+            // 分支: stat 与 open 之间文件被删（竞态）同样按缺失处理。
             if (st.IsNotFound()) {
                 skipped[i] = true;
                 missing_numbers.push_back(ctxs[i].file_number);
@@ -671,6 +914,8 @@ namespace lsm {
             std::fprintf(stderr, "]\n");
         }
 
+        // 分支: 全部缺失 → 无可读文件，直接 OK（results 全 nullptr，
+        // 缺失与否的裁决交给 Recover）。
         if (valid_count == 0) {
             std::fprintf(stderr, "[OpenBatch] no valid files (all %zu missing)\n",
                 paths.size());
@@ -679,8 +924,11 @@ namespace lsm {
 
         auto* backend = AsyncIOBackend::Default();
 
+        // fallback: 异步后端不可用时的回退——逐个走单文件 Open（串行
+        // open+read），语义与批量路径一致，仅性能退化。
         auto fallback = [&]() -> Status {
             size_t loaded = 0;
+            // 循环: 跳过缺失项，逐个打开；解析失败即报损坏。
             for (size_t i = 0; i < paths.size(); ++i) {
                 if (skipped[i]) continue;
                 (*results)[i] = Open(paths[i], cache);
@@ -693,6 +941,8 @@ namespace lsm {
             return Status::OK();
         };
 
+        // run_batch: 一批异步请求的公共执行器——Submit → Wait 全部完成
+        // → 校验完成数/文件下标/逐项状态；任一异常带阶段名报错。
         auto run_batch = [&](const std::vector<AsyncIOBackend::Request>& reqs,
             const char* stage) -> Status {
             if (reqs.empty()) return Status::OK();
@@ -708,6 +958,8 @@ namespace lsm {
             if (completed.size() != reqs.size() || statuses.size() != reqs.size())
                 return Status::IOError(std::string(stage) + " returned incomplete results");
 
+            // 循环: 逐项核对完成事件——user_data（文件下标）越界或读
+            // 失败都视为硬错误（批量路径不容忍部分失败）。
             for (size_t i = 0; i < statuses.size(); ++i) {
                 if (completed[i] >= paths.size())
                     return Status::Corruption(std::string(stage) +
@@ -720,6 +972,7 @@ namespace lsm {
             return Status::OK();
         };
 
+        // 分支: 无异步后端 → 走串行回退路径。
         if (!backend) return fallback();
 
         // -------------------------------------------------------------------
@@ -727,8 +980,9 @@ namespace lsm {
         // -------------------------------------------------------------------
         {
             std::vector<AsyncIOBackend::Request> reqs;
-            std::vector<std::string> footers(paths.size());
+            std::vector<std::string> footers(paths.size());  // 每文件 44B footer 接收缓冲
             reqs.reserve(valid_count);
+            // 循环: 为每个有效文件组装尾读 44B 的请求（user_data=文件下标）。
             for (size_t i = 0; i < paths.size(); ++i) {
                 if (skipped[i]) continue;
                 footers[i].resize(44);
@@ -744,6 +998,8 @@ namespace lsm {
             Status read_st = run_batch(reqs, "footer");
             if (!read_st.ok()) return read_st;
 
+            // 循环: 逐文件解析 footer（布局与 ParseMeta 相同，磁盘格式
+            // 禁改）：magic 不符或元数据区间越界即判损坏。
             for (size_t i = 0; i < paths.size(); ++i) {
                 if (skipped[i]) continue;
                 const char* f = footers[i].data();
@@ -766,8 +1022,10 @@ namespace lsm {
         {
             std::vector<AsyncIOBackend::Request> reqs;
             reqs.reserve(valid_count);
-            std::vector<uint64_t> payload_starts(paths.size(), 0);
+            std::vector<uint64_t> payload_starts(paths.size(), 0);  // 各文件合并区起点
 
+            // 循环: 每文件把 bloom 与 index 两个相邻区间合并成一次连续读
+            // （[min(两起点), max(两终点))），减少请求数；区间非法判损坏。
             for (size_t i = 0; i < paths.size(); ++i) {
                 if (skipped[i]) continue;
                 uint64_t start = std::min(ctxs[i].bloom_off, ctxs[i].index_off);
@@ -778,7 +1036,7 @@ namespace lsm {
                 size_t len = static_cast<size_t>(end - start);
                 payload_starts[i] = start;
                 ctxs[i].payload_buf.resize(len);
-                if (len == 0) continue;
+                if (len == 0) continue;  // 空元数据（无 bloom 无 index）不发请求
 
                 AsyncIOBackend::Request req;
                 req.file = ctxs[i].file.get();
@@ -793,6 +1051,8 @@ namespace lsm {
             if (!read_st.ok()) return read_st;
 
             size_t loaded = 0;
+            // 循环: 阶段 4——用已读入的元数据在内存构造 TableReader
+            // （不再发磁盘请求）；InitFromPayload 失败判损坏。
             for (size_t i = 0; i < paths.size(); ++i) {
                 if (skipped[i]) continue;
 
@@ -826,10 +1086,17 @@ namespace lsm {
     // payload_buf 是 [payload_start, payload_start + payload_buf.size())
     // 的内容；bloom 和 index 是其中的子区间，按绝对偏移 - payload_start 定位。
     // ============================================================================
+    // 功能: 从 OpenBatch 已读入的合并缓冲中解析 bloom 与 index（零额外
+    //       磁盘 I/O），校验规则与 ParseMeta 完全一致。
+    // 参数: payload_buf 合并区字节；payload_start 该区在文件中的绝对
+    //   起点；bloom/index 的 off/size 为文件绝对偏移（换算成相对偏移取子区）。
+    // 返回: true 成功；false=子区间越界/索引项损坏。
+    // 线程安全: 仅打开期调用一次。
     bool TableReader::InitFromPayload(const std::string& payload_buf,
         uint64_t payload_start,
         uint64_t bloom_off, uint64_t bloom_size,
         uint64_t index_off, uint64_t index_size) {
+        // 分支: 有 bloom 子区 → 校验相对偏移落在缓冲内后构造过滤器。
         if (bloom_size > 0) {
             if (bloom_off < payload_start) return false;
             uint64_t rel = bloom_off - payload_start;
@@ -838,6 +1105,8 @@ namespace lsm {
             bloom_ = BloomFilter(payload_buf.substr(rel, bloom_size));
         }
 
+        // 分支: 有 index 子区 → 逐项解析（与 ParseMeta 同一套格式与校验，
+        // 磁盘格式禁改，test_p1 逐字节守护）。
         if (index_size > 0) {
             if (index_off < payload_start) return false;
             uint64_t rel = index_off - payload_start;
@@ -846,6 +1115,7 @@ namespace lsm {
 
             const char* p = payload_buf.data() + rel;
             const char* lim = p + index_size;
+            // 循环: 逐项消费 20B 定长头 + klen 字节 ikey；不足一个头即停。
             while (p + 20 <= lim) {
                 uint32_t klen;
                 BlockHandle h;
@@ -854,9 +1124,11 @@ namespace lsm {
                 std::memcpy(&h.size, p + 12, 8);
                 p += 20;
 
+                // 分支: klen 超出剩余 → 截断零头，停止解析。
                 if (static_cast<uint64_t>(klen) >
                     static_cast<uint64_t>(lim - p))
                     break;
+                // 分支: 防溢出 + 块必须落在数据区内，否则判损坏。
                 if (h.size > (std::numeric_limits<uint64_t>::max)() - kBlockTrailerSize ||
                     !InRange(h.offset, h.size + kBlockTrailerSize, data_end_))
                     return false;
