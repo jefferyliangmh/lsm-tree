@@ -1,0 +1,32 @@
+@PACKAGE_INIT@
+
+# ============================================================================
+# lsmConfig.cmake —— find_package(lsm) 的入口（由 lsmConfig.cmake.in 生成）
+#
+# 职责：
+#   1. 先补齐 lsm 静态库的链接依赖（POSIX 线程库），再加载导入目标；
+#   2. include lsmTargets.cmake，向下游提供带命名空间的 lsm::lsm 目标。
+#
+# 下游用法：
+#   find_package(lsm 2.0 REQUIRED)
+#   target_link_libraries(app PRIVATE lsm::lsm)
+#
+# 依赖说明：
+#   - Windows：无额外系统链接依赖（同步原语走 Win32 API，随 CRT 提供）。
+#   - POSIX：lsm 以 PUBLIC 方式链接 Threads::Threads，导入目标里保留的是
+#     目标名而非绝对路径，必须在此 find_dependency(Threads) 重新解析，
+#     否则下游链接时报 "Threads::Threads not found"。
+#   - liburing（若构建时启用）：构建期以 find_library 解析为绝对路径写入
+#     INTERFACE_LINK_LIBRARIES，随导出目标直接可用，无需在此重找；
+#     HAS_LIBURING 宏是 PUBLIC 编译定义，同样随目标自动传播给下游。
+# ============================================================================
+
+include(CMakeFindDependencyMacro)
+
+if(UNIX AND NOT APPLE)
+    find_dependency(Threads)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/lsmTargets.cmake")
+
+check_required_components(lsm)

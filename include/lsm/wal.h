@@ -15,6 +15,7 @@
 #include <vector>
 #include "lsm/crc32c.h"
 #include "lsm/internal_key.h"
+#include "lsm/options.h"
 #include "lsm/status.h"
 #include "lsm/env.h"
 #include "lsm/write_batch.h"
@@ -77,22 +78,40 @@ namespace lsm {
             bool collect_write_path_stats);
         WAL(std::string path, bool sync, uint64_t initial_sequence,
             bool collect_write_path_stats, const Tuning& tuning);
+        // B.6 只读重放构造：read_only=true 时完全不打开写句柄（NewAppendableFile
+        // 是 OPEN_ALWAYS，会在只读场景下创建/改动 WAL 文件），file_ 保持空，
+        // 后续任何写入被既有 "!file_" 守卫拒绝；仅供 DB::OpenReadOnly 重放使用。
+        WAL(std::string path, bool sync, uint64_t initial_sequence,
+            bool collect_write_path_stats, const Tuning& tuning, bool read_only);
         ~WAL();
 
         // 单条写入：内部走与 AppendBatch 相同的组提交协议。
         // sequence 非空时返回本条分配到的全局序列号。
+        // sync=true 时本条强制 fsync（与全局 sync_ 取 OR）；默认 false 跟随全局。
         Status Append(const std::string& key, const std::string& value, ValueType type,
-            uint64_t* sequence = nullptr);
+            uint64_t* sequence = nullptr, bool sync = false);
 
         // 整批一次入队、一个票号、一次 I/O。批内序列号连续递增，
         // first_sequence 返回批内第一条的序列号。
+        // sync=true 时本批强制 fsync（与全局 sync_ 取 OR）；默认 false 跟随全局。
+        // 组提交合并多批时，批内任一批要求 sync 则整批 fsync（pending_sync_ 累积）。
         Status AppendBatch(const std::vector<WriteBatch::Entry>& entries,
-            uint64_t* first_sequence = nullptr);
+            uint64_t* first_sequence = nullptr, bool sync = false);
 
         // 崩溃恢复：全量读 WAL，逐条校验 CRC 与格式，解码进 records。
         // last_sequence 是 SST 中已持久化的最大序列号（legacy 记录据此续号）。
-        // 尾部半写记录：截断文件到最后一个完整记录处并重新打开追加句柄。
-        Status Recover(uint64_t last_sequence, std::vector<Record>* records);
+        // mode 选择恢复策略（默认 kTolerateCorruptedTail，与既有行为逐字节一致）：
+        //   kTolerateCorruptedTail：尾部半写截断后重开追加句柄；中部损坏报 Corruption。
+        //   kAbsoluteConsistency：尾部半写也报 Corruption，不截断、拒绝打开。
+        //   kPointInTime：遇任何损坏停在最后一个完整记录处，截断文件、置 *stopped_early，
+        //     返回 OK（已恢复序列号推进到最大值，供上游据此丢弃更晚代际并续传）。
+        // stopped_early 可为 nullptr；非空时在"因损坏提前停止/截断"时置 true。
+        // B.6 read_only=true：只解析、绝不改动文件——需要截断的情形只置
+        //   *stopped_early 并打审计日志（tolerate 尾部残留视为可忽略，继续返回 OK；
+        //   point_in_time 停在一致点），不执行 TruncateFile/重开追加句柄。
+        Status Recover(uint64_t last_sequence, std::vector<Record>* records,
+            WalRecoveryMode mode = WalRecoveryMode::kTolerateCorruptedTail,
+            bool* stopped_early = nullptr, bool read_only = false);
         // 便捷重载：忽略错误、从 0 续号，仅供测试/工具使用。
         std::vector<Record> Recover();
         // 抬高下一序列号（只增不减），恢复后由 DB 对齐 SST 与 WAL 的号段。
@@ -118,16 +137,18 @@ namespace lsm {
 
         // leader 专用：把整批字节一次 Append + 可选 Sync。在 mu_ 外执行。
         // direct_buf 非空=就地编码路径（字节已拼好）；否则拼接 batch 各记录。
+        // batch_sync=本批是否有写者要求强制 fsync（与全局 sync_ 取 OR 决定是否 Sync）。
         Status FlushBatch(const std::vector<PendingWrite>& batch,
-            const std::string* direct_buf);
+            const std::string* direct_buf, bool batch_sync);
         // 就地把一条 v2 记录编码进 buf 末尾（先占 8 字节头，回填 len/crc）。
         static void EncodeRecord(std::string* buf, uint64_t sequence, ValueType type,
             const std::string& key, const std::string& value);
         // 自旋 + atomic::wait 等待自己的票号被发布。true=已刷盘，false=已失败。
         bool WaitForTicket(uint64_t my_ticket);
         // 入队 + 组提交主循环。record 为空表示走就地编码路径。
+        // sync=本次写入是否要求强制 fsync（入队时 OR 进 pending_sync_）。
         Status AppendInternal(const std::string& key, const std::string& value,
-            ValueType type, uint64_t* sequence);
+            ValueType type, uint64_t* sequence, bool sync);
         // 在 mu_ 内把刷盘/失败水位发布到原子镜像，并唤醒等待者。
         void PublishProgress();
 
@@ -151,6 +172,10 @@ namespace lsm {
         std::vector<PendingWrite> pending_;
         // 就地编码路径下，本批已入队的记录条数（仅用于统计）。
         size_t      pending_records_ = 0;
+        // 当前待刷盘批是否有写者要求强制 fsync（mu_ 保护）。入队时按 OR 累积，
+        // leader 取批时捕获并清零。与全局 sync_ 取 OR 决定 FlushBatch 是否 Sync。
+        // 标志在入队段/取批段维护，与 spin/cv 等待路径无关，两路全覆盖。
+        bool        pending_sync_ = false;
         // 复用的批容器与 I/O 缓冲：swap 而非 move，保住容量避免每批重新分配。
         std::vector<PendingWrite> batch_scratch_;
         std::string active_buf_;   // 就地编码路径：当前批的记录字节累积处

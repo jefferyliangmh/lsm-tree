@@ -1,0 +1,20 @@
+[soak] seconds=60 keys=100000 threads=4 read_pct=20 vmin=64 vmax=1024 sync=0 dir=/root/benchroot/soak60_2
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 5 666499 1845108 94 12 1/4 0/1 153.3 50
+[sample] 10 1058141 2719249 288 16 3/4 0/1 175.3 172
+[sample] 15 1655174 3944500 417 17 0/4 0/1 177.1 202
+[sample] 20 2335359 5315119 520 17 2/4 0/1 199.7 307
+[sample] 25 2808906 5988340 703 18 0/4 0/1 212.8 304
+[sample] 30 3531248 7751583 765 18 3/4 0/1 222.2 368
+[sample] 35 4100155 8893732 915 19 0/4 0/1 232.8 395
+[sample] 40 4491361 9463566 1127 19 1/4 0/1 234.2 609
+[sample] 45 5202331 11252915 1185 20 0/4 0/1 236.4 399
+[sample] 50 5734722 12194649 1356 20 4/4 0/1 236.5 571
+[sample] 55 6156686 12880246 1556 20 0/4 0/1 234.1 771
+[sample] 60 6847575 14636544 1616 20 2/4 0/1 237.2 832
+[soak] load done: writes=6847744 reads=14636544 wall=60.0s write_ops/s=114067 read_ops/s=243809 errors=0
+[soak] live verify: keys=100000 bad=0
+[soak] reopen verify: keys=100000 bad=0
+[soak] rss trend: first_half=216.9MiB second_half=235.7MiB -> OK
+[soak] handle trend: first_half=344 second_half=636 -> LEAKING
+[soak] RESULT: FAIL (errors=0 live_bad=0 reopen_bad=0 rss=OK handles=LEAKING)

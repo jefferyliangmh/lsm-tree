@@ -19,7 +19,9 @@
 //          每批必须真正落盘，析构前未 Flush 的数据靠 WAL 恢复。
 //   case5: 阶段 4.1 堆归并开/关输出 SST 逐字节一致（含元数据），
 //          守护 min-heap 平局取小下标与原线性扫描选择序完全等价。
-// 注意事项: 可传 argv[1]=1..5 单跑某个 case；默认全跑。
+//   case6: B.3 快照改造守护——无活跃快照（缺省/显式空列表）时归并输出
+//          SST 逐字节一致，快照保留判定不得改变无快照行为。
+// 注意事项: 可传 argv[1]=1..6 单跑某个 case；默认全跑。
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/write_batch.h"
@@ -466,6 +468,105 @@ namespace {
         fs::remove_all(root);
     }
 
+    // ------------------------------------------------------------------------
+    // 6. B.3 快照改造守护：无活跃快照时输出 SST 逐字节一致
+    //
+    // 与 case5 同一组输入（多版本 + 墓碑 + 区间重叠），对三种快照列表形态
+    // 各跑一次归并：缺省（不填字段）、显式空列表、两种 is_bottommost。
+    // 三者输出字节与元数据必须与 case5 的线性基线完全一致——守护「快照
+    // 保留判定在无快照时零行为变化」契约（计划 B.3 三步走第①步）。
+    // ------------------------------------------------------------------------
+    void TestNoSnapshotByteIdentical() {
+        const fs::path root = Root() / "b3_nosnap";
+        fs::remove_all(root);
+        const fs::path in_dir = root / "in";
+        fs::create_directories(in_dir);
+
+        lsm::Options build_opt;
+        build_opt.db_path = in_dir.generic_string();
+        build_opt.block_size = 1024;
+        build_opt.max_file_size = 64 * 1024;
+
+        // 输入构造与 case5 完全相同（同键多版本、墓碑、区间重叠）。
+        constexpr int kFiles = 5;
+        constexpr int kKeys = 400;
+        std::vector<std::shared_ptr<lsm::TableReader>> readers;
+        auto cache = std::make_shared<lsm::ShardedLRUCache>(16 * 1024 * 1024, 4);
+        for (int f = 0; f < kFiles; ++f) {
+            const std::string path = (in_dir / ("in_" + std::to_string(f) + ".sst")).generic_string();
+            lsm::TableBuilder builder(path, build_opt);
+            for (int i = f; i < kKeys; i += 2) {
+                const std::string uk = Key(i);
+                const uint64_t seq = static_cast<uint64_t>(1000 + f * 10 + (i % 7));
+                const lsm::ValueType type = (i % 11 == 0)
+                    ? lsm::ValueType::kDeletion : lsm::ValueType::kValue;
+                const std::string ikey = lsm::MakeInternalKey(uk, seq, type);
+                const std::string val = (type == lsm::ValueType::kDeletion)
+                    ? std::string() : Val(i) + "-f" + std::to_string(f);
+                builder.Add(lsm::Slice(ikey), lsm::Slice(val));
+            }
+            auto st = builder.Finish();
+            if (!st.ok()) { Check(false, "no-snapshot input build failed"); return; }
+            auto r = lsm::TableReader::Open(path, cache);
+            if (!r) { Check(false, "no-snapshot input open failed"); return; }
+            readers.push_back(r);
+        }
+
+        // 循环: bottommost × 快照列表形态（0=缺省不填、1=显式空列表）。
+        // 两形态语义等价（无活跃快照），输出必须逐字节一致。
+        for (int bottommost = 0; bottommost < 2; ++bottommost) {
+            std::vector<std::string> bytes_default, bytes_empty;
+            std::vector<lsm::VersionEdit::FileMeta> meta_default, meta_empty;
+            for (int form = 0; form < 2; ++form) {
+                const fs::path out_dir = root / ("out_b" + std::to_string(bottommost) +
+                    "_f" + std::to_string(form));
+                fs::create_directories(out_dir);
+                lsm::Options opt = build_opt;
+                opt.db_path = out_dir.generic_string();
+                opt.compaction_heap_merge = true;   // 默认堆路径
+                opt.max_file_size = 8 * 1024;
+
+                lsm::CompactionPolicy::Input input;
+                input.from_level = 0;
+                input.to_level = 1;
+                input.is_bottommost = (bottommost == 1);
+                if (form == 1) input.active_snapshots = {};   // 显式空列表
+                for (int f = 0; f < kFiles; ++f)
+                    input.input_file_numbers.push_back(static_cast<uint64_t>(f + 1));
+
+                uint64_t next_number = 100;
+                auto alloc = [&next_number](uint64_t* n) {
+                    *n = next_number++;
+                    return lsm::Status::OK();
+                };
+                std::vector<lsm::VersionEdit::FileMeta> outputs;
+                lsm::SyncCompactionIO io;
+                auto st = io.Run(input, readers, out_dir.generic_string(), alloc, opt, &outputs);
+                if (!st.ok()) {
+                    Check(false, "no-snapshot compaction run failed");
+                    return;
+                }
+                auto contents = FileContents(out_dir, ".sst");
+                if (form == 0) { bytes_default = contents; meta_default = outputs; }
+                else { bytes_empty = contents; meta_empty = outputs; }
+            }
+            char label[96];
+            std::snprintf(label, sizeof(label),
+                "B.3 无快照 b=%d：缺省与显式空快照列表输出字节一致", bottommost);
+            Check(!bytes_default.empty() && bytes_default == bytes_empty, label);
+            bool meta_ok = meta_default.size() == meta_empty.size();
+            for (size_t i = 0; meta_ok && i < meta_default.size(); ++i) {
+                meta_ok = meta_default[i].smallest_ikey == meta_empty[i].smallest_ikey &&
+                    meta_default[i].largest_ikey == meta_empty[i].largest_ikey &&
+                    meta_default[i].file_size == meta_empty[i].file_size;
+            }
+            std::snprintf(label, sizeof(label),
+                "B.3 无快照 b=%d：输出文件元数据一致", bottommost);
+            Check(meta_ok, label);
+        }
+        fs::remove_all(root);
+    }
+
 } // namespace
 
 // 功能: 入口。argv[1]=1..5 单跑对应 case，缺省 0=全跑。
@@ -479,6 +580,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 3) { Step("case3 batch+parallel"); TestBatchConcurrentParallelFlush(); }
     if (only == 0 || only == 4) { Step("case4 sync durability"); TestSyncWalStillDurable(); }
     if (only == 0 || only == 5) { Step("case5 heap-merge byte-identical"); TestHeapMergeByteIdentical(); }
+    if (only == 0 || only == 6) { Step("case6 no-snapshot byte-identical"); TestNoSnapshotByteIdentical(); }
     if (g_failures == 0) {
         std::printf("\n[PASS] all P1 tests\n");
         return 0;

@@ -367,8 +367,15 @@ FodyWeavers.xsd
 build-msvc/
 build-wsl/
 build-wsl-native/
+build-dbginfo/
+build-asan/
+build-tsan/
+build-linux/
 out/
 build/
+
+# soak 崩溃转储（取证用，体积大；结论已归档 docs/soak崩溃排查记录.md）
+*.dmp
 
 # 注释工程临时校验目录（工具生成，可重建）
 .annotate-check/

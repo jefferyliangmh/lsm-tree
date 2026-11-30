@@ -157,14 +157,18 @@ namespace lsm {
             ValueType   type = ValueType::kValue;  // 命中记录类型（值/墓碑）
         };
 
-        // 功能: 在本表点查 user_key 的最新版本。
+        // 功能: 在本表点查 user_key 在 snapshot_seq 快照下可见的最新版本。
         // 原理: Bloom 先挡（拒绝则零 I/O 返回）→ FindIndexPos 二分定位块 →
-        //   ReadBlock（缓存命中或读盘+crc 校验）→ 用 seq 取最大值的探测键 Seek，
-        //   命中第一条即最新版本；本块未命中再试下一块（目标键可能跨块边界）。
+        //   ReadBlock（缓存命中或读盘+crc 校验）→ 用 (user_key, snapshot_seq,
+        //   kValue) 探测键 Seek，命中第一条即 seq <= snapshot_seq 的最新版本；
+        //   本块未命中再逐块补查后续块（多版本记录可能跨块切分，B.3）。
         //   命中的 user_key 与目标不等则视为未命中，并记假阳性遥测。
+        // 参数: snapshot_seq 默认 kMaxSequenceNumber（无快照）——探测键与
+        //   原「seq 取 56 位上限」完全一致，行为不变（B.3 守护）。
         // 返回: Result（found/type/value/status）。
         // 线程安全: const，可多线程并发；遥测计数为 relaxed 原子加。
-        Result Get(const Slice& user_key) const;
+        Result Get(const Slice& user_key,
+            uint64_t snapshot_seq = kMaxSequenceNumber) const;
 
         // 把尚未缓存的数据块通过 AsyncIOBackend 读入 block cache。
         // 单个块失败不会使整个预取失败；Submit/Wait 失败则返回错误。

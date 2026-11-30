@@ -1,0 +1,29 @@
+[io_uring] queue_init failed: Operation not permitted, using thread-pool fallback
+[io_uring] thread-pool fallback, 32 reqs
+[io_uring] queue_init failed: Operation not permitted, using thread-pool fallback
+[OpenBatch] loaded 8/8
+[Recover] decoded 221 records, seq=2831631, loaded=8, missing=0
+[Recover]   L1: 8 files
+  P1 tuning: P1-ALL-ON (spin_ns=12000 direct=1 lockfree_bp=1 wbuf=65536 async_rotate=1 par_flush=4 flush_threads=4)
+=== Multi-thread benchmark (8 threads; keys=500000; ops/thread=200000; sync_wal=false; diagnostics=false; latency sample interval=64 ops) ===
+  DB root: /root/benchroot
+--- Write phase ---
+  Put: 0.600s, 833751 ops/s, errors=0
+--- Concurrent write/backpressure phase (8 threads) ---
+  Writes: 1600000 ops in 5.597s => 285850 ops/s
+[MT-WRITE-LAT] sampled=25000 min=0 us p50=6 us p95=73 us p99=278 us max=27420 us
+  Flush: 0.006s, status=OK
+  Stats: puts=2100000 flushes=155 compactions=6 immutable=0 immutable_peak=4 slowdowns=4983 stops=127 levels= 47 5 0 0 0 0 0
+--- Single-thread verify phase ---
+  Verify: 0.615s, 813284 ops/s, missing=0 wrong=0
+--- Multi-thread read phase (8 threads) ---
+[MT-READ] 8 threads × 200000 ops in 1.589s  =>  1007134 ops/s  (hits=1600000 miss=0 wrong=0 hit_rate=100.00%)
+[MT-READ-LAT] sampled=25000 min=1 us p50=3 us p95=5 us p99=9 us max=13248 us
+--- Concurrent mixed read/write phase (8 threads; 50% puts) ---
+[MT-MIXED] 1600000 ops in 3.494s => 457931 ops/s (puts=800000 gets=800000 errors=0)
+[MT-MIXED-LAT] sampled=25000 min=0 us p50=4 us p95=94 us p99=450 us max=21366 us
+[MT-MIXED-FLUSH] 0.012s status=OK
+--- Post-MT verify phase ---
+  Post-MT verify: errors=0
+--- Recovery verification ---
+  Verified 2900000 keys after restart in 3.614s

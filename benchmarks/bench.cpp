@@ -12,7 +12,7 @@
 //     把 N 条记录摊成一次 WAL append（sync=1 时一次 fsync）。
 //   - 延迟采样：每 64 次操作取 1 个样本（1/64 抽样），把时钟调用的测量开销
 //     摊薄到可忽略，报告 min/p50/p95/p99/max（微秒）。
-//   - LSM_HEAP_MERGE=1 可单独开启阶段 4.1 堆归并做 A/B；默认关，保持基线口径。
+//   - LSM_HEAP_MERGE 可覆盖阶段 4.1 堆归并做 A/B（=0 关、非 0 开）；默认随引擎开。
 // 性能相关: 输出 ops/s 与分位延迟，是验收报告（sync=0、Release、多轮取中位）的数据来源。
 // 注意事项: 数据库目录带时间戳唯一命名并在退出时清理；读阶段逐条校验值，
 //           任何不一致立即失败退出（基准同时是正确性回归）。
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
     opt.block_cache_shard_bits = 8;            // 默认 4；2^8=256 个 LRU 分片，降低缓存锁争用
     opt.block_restart_interval = 8;            // 默认 16；更密的重启点加速块内二分（与对比库口径一致）
 
-    // 阶段 4 堆归并开关：LSM_HEAP_MERGE=1 开启（默认关，保持基线口径）。
+    // 阶段 4 堆归并开关：默认随引擎开启；LSM_HEAP_MERGE=0 可显式关做 A/B。
     // 注意本基准不接 ApplyP1Tuning（保持历史基线纯净），只认这一个环境变量。
     if (const char* hm = std::getenv("LSM_HEAP_MERGE"))
         opt.compaction_heap_merge = (std::atoi(hm) != 0);

@@ -42,6 +42,10 @@ endif()
 
 project(lsm_tree_v2 VERSION 2.0.0 LANGUAGES CXX)
 
+# A.6: 标准安装目录变量（include/lib/bin/cmake 等），install() 与
+# INSTALL_INTERFACE 共用，保证下游 find_package 的路径可 relocate。
+include(GNUInstallDirs)
+
 # C++20 硬性要求: atomic::wait/notify（P1-2 自旋+park 等待）、
 # std::span 等；关闭编译器扩展保证跨 MSVC/GCC/Clang 一致。
 set(CMAKE_CXX_STANDARD 20)
@@ -77,10 +81,16 @@ add_library(lsm STATIC
     src/hash_avx2_msvc.cpp
     src/compare_avx2_msvc.cpp
 )
+# A.6: BUILD_INTERFACE/INSTALL_INTERFACE 双界面——源码树内用源目录，
+# 安装后下游 find_package 拿到的是安装前缀下的 include（相对路径，可 relocate）。
 target_include_directories(lsm PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+# A.6: 命名空间别名——源码内嵌（add_subdirectory）与 find_package 导入
+# 两种集成方式统一写 lsm::lsm，下游 CMake 无需区分来源。
+add_library(lsm::lsm ALIAS lsm)
 
 # ============================================================================
 # 平台相关源文件：唯一的平台判断点
@@ -209,6 +219,53 @@ target_link_libraries(lsm_p1_test PRIVATE lsm)
 set_platform_options(lsm_p1_test)
 add_test(NAME p1_write_path COMMAND lsm_p1_test)
 
+# 生产化 B.1: WAL 恢复策略三模式专项（尾部半写/中部损坏/序列乱序/DB 级停点）。
+add_executable(lsm_wal_recovery_test tests/test_wal_recovery.cpp)
+target_link_libraries(lsm_wal_recovery_test PRIVATE lsm)
+set_platform_options(lsm_wal_recovery_test)
+add_test(NAME wal_recovery COMMAND lsm_wal_recovery_test)
+
+# 生产化 B.2: WriteOptions 按批 sync 专项（fsync 故障注入/混合并发/缓冲落盘）。
+add_executable(lsm_write_options_test tests/test_write_options.cpp)
+target_link_libraries(lsm_write_options_test PRIVATE lsm)
+set_platform_options(lsm_write_options_test)
+add_test(NAME write_options COMMAND lsm_write_options_test)
+
+# 生产化 B.5: MANIFEST 恢复策略专项（尾部半写备份+截断/中部损坏拒开/备份失败）。
+add_executable(lsm_manifest_recovery_test tests/test_manifest_recovery.cpp)
+target_link_libraries(lsm_manifest_recovery_test PRIVATE lsm)
+set_platform_options(lsm_manifest_recovery_test)
+add_test(NAME manifest_recovery COMMAND lsm_manifest_recovery_test)
+
+# 生产化 B.6: 只读打开模式专项（零文件改动/写接口拒绝/与读写实例并存）。
+add_executable(lsm_read_only_test tests/test_read_only.cpp)
+target_link_libraries(lsm_read_only_test PRIVATE lsm)
+set_platform_options(lsm_read_only_test)
+add_test(NAME read_only COMMAND lsm_read_only_test)
+
+# 生产化 B.3: 读快照专项（快照读旧值/多快照阶梯/最底层墓碑遮蔽/RAII 防泄漏）。
+add_executable(lsm_snapshot_test tests/test_snapshot.cpp)
+target_link_libraries(lsm_snapshot_test PRIVATE lsm)
+set_platform_options(lsm_snapshot_test)
+add_test(NAME snapshot COMMAND lsm_snapshot_test)
+
+# 生产化 B.4: 检查点专项（独立打开/硬链接共享/归并重启不误删/复制回退/拒绝路径）。
+add_executable(lsm_checkpoint_test tests/test_checkpoint.cpp)
+target_link_libraries(lsm_checkpoint_test PRIVATE lsm)
+set_platform_options(lsm_checkpoint_test)
+add_test(NAME checkpoint COMMAND lsm_checkpoint_test)
+
+# 生产化 A.5: 崩溃注入矩阵。worker 是独立子进程（在注入点 _exit(3) 模拟掉电），
+# 不注册 CTest；驱动 lsm_crash_test 逐模式拉起 worker 并重开校验，注册为 crash。
+add_executable(lsm_crash_worker tests/crash_worker.cpp)
+target_link_libraries(lsm_crash_worker PRIVATE lsm)
+set_platform_options(lsm_crash_worker)
+
+add_executable(lsm_crash_test tests/test_crash.cpp)
+target_link_libraries(lsm_crash_test PRIVATE lsm)
+set_platform_options(lsm_crash_test)
+add_test(NAME crash COMMAND lsm_crash_test $<TARGET_FILE:lsm_crash_worker>)
+
 # ---------------------------------------------------------------------------
 # 基准测试（不注册 CTest: 耗时且输出是性能数据而非通过/失败）
 # ---------------------------------------------------------------------------
@@ -275,6 +332,16 @@ if(MSVC)
     target_compile_definitions(lsm_tune PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
+# A.7 长稳测试框架: 可配时长/键空间/读写比/值分布的持续负载 + 周期采样
+# RSS/句柄 + 全量键校验 + 重启校验。缺省 60s 冒烟档；1h/24h 档由命令行指定。
+# 不注册 ctest（长稳档时长不可控，冒烟走 scripts/ci_local 或手动运行）。
+add_executable(lsm_soak benchmarks/lsm_soak.cpp)
+target_link_libraries(lsm_soak PRIVATE lsm)
+set_platform_options(lsm_soak)
+if(MSVC)
+    target_compile_definitions(lsm_soak PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
 # 可选 RocksDB 对比目标: 系统装有 RocksDB 才构建（Debian: librocksdb-dev）。
 # 同一份 bench_external_compare.cpp 加 COMPARE_ROCKSDB 宏切换适配层。
 find_path(ROCKSDB_INCLUDE_DIR rocksdb/db.h)
@@ -288,4 +355,69 @@ if(ROCKSDB_INCLUDE_DIR AND ROCKSDB_LIBRARY)
     message(STATUS "RocksDB comparison benchmark enabled")
 else()
     message(STATUS "RocksDB not found: lsm_bench_rocksdb will not be built")
+endif()
+
+# ============================================================================
+# A.6: 安装与导出（下游按库集成的唯一入口）
+#
+# 安装布局（GNUInstallDirs）:
+#   <prefix>/include/lsm/*.h        公共头文件
+#   <prefix>/lib/lsm.lib|liblsm.a   静态库（随构建配置）
+#   <prefix>/lib/cmake/lsm/         lsmConfig.cmake / lsmConfigVersion.cmake /
+#                                   lsmTargets.cmake（find_package 入口）
+# 下游用法（见 examples/hello_lsm 与 README）:
+#   find_package(lsm 2.0 REQUIRED)
+#   target_link_libraries(app PRIVATE lsm::lsm)
+# 原理: install(EXPORT) 生成带命名空间的导入目标 lsm::lsm；Config 模板里
+#   先 find_dependency(Threads)（POSIX 链接依赖）再 include Targets；
+#   版本文件按 SameMajorVersion 兼容策略（2.x 互通，跨主版本拒绝）。
+# 注意: 只安装库本体与头文件——测试/基准/调参工具不属于交付物。
+# ============================================================================
+include(CMakePackageConfigHelpers)
+
+install(TARGETS lsm
+    EXPORT lsmTargets
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+)
+install(DIRECTORY include/lsm
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    FILES_MATCHING PATTERN "*.h"
+)
+install(EXPORT lsmTargets
+    FILE lsmTargets.cmake
+    NAMESPACE lsm::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/lsm
+)
+
+# Config 入口模板: find_package(lsm) 时执行——先补齐链接依赖再加载导入目标。
+configure_package_config_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/lsmConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/lsmConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/lsm
+)
+# 版本兼容性: SameMajorVersion——find_package(lsm 2.0) 接受任何 2.x。
+write_basic_package_version_file(
+    ${CMAKE_CURRENT_BINARY_DIR}/lsmConfigVersion.cmake
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion
+)
+install(FILES
+    ${CMAKE_CURRENT_BINARY_DIR}/lsmConfig.cmake
+    ${CMAKE_CURRENT_BINARY_DIR}/lsmConfigVersion.cmake
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/lsm
+)
+
+# ---------------------------------------------------------------------------
+# A.6: 最小集成示例（独立工程，验证 find_package 全链路）
+# 默认不随主构建编译（LSM_BUILD_EXAMPLES=OFF）——它既可在源码树内直接链接
+# lsm::lsm 冒烟，也可在 install 后用 -DCMAKE_PREFIX_PATH=<prefix> 独立配置，
+# 后者才是"下游按库集成"的真实验收路径（见 README 与验收脚本）。
+# ---------------------------------------------------------------------------
+option(LSM_BUILD_EXAMPLES "Build the hello_lsm integration example" OFF)
+if(LSM_BUILD_EXAMPLES)
+    add_executable(hello_lsm examples/hello_lsm.cpp)
+    target_link_libraries(hello_lsm PRIVATE lsm::lsm)
+    set_platform_options(hello_lsm)
 endif()

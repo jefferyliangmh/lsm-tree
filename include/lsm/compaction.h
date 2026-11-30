@@ -9,9 +9,12 @@
 //     ExpandToCleanCut 扩到干净切割（unordered_set 判重 + max_rounds 上界防死循环）。
 //   - Tiered: 同层允许重叠，达到 fanout 后整层归并晋升，不拉下一层文件（写放大低）。
 //   - Hybrid: 写密集时年轻层走 tiered，深层/读密集走 leveled 恢复无重叠布局。
-//   - 归并: 默认线性扫描选最小 key；compaction_heap_merge=true 走 min-heap，
-//     每步 O(log k) vs O(k)（4.1，默认关）。同 user_key 只取最新版本；
-//     墓碑仅在 is_bottommost 时丢弃。输出按 max_file_size 在 user key 边界切分。
+//   - 归并: 默认 min-heap 选最小 key（compaction_heap_merge=true，4.1），
+//     每步 O(log k)；置 false 回退线性扫描 O(k) 作 A/B。同 user_key 恒保留
+//     最新版；B.3 起旧版本若被活跃快照（Input.active_snapshots）覆盖也保留。
+//     墓碑在非最底层保留；最底层默认丢弃，但被快照覆盖、或需遮蔽更早
+//     快照保留旧值的最新墓碑必须保留（否则当前读见旧值复活）。
+//     输出按 max_file_size 在 user key 边界切分。
 //   - Pipelined: 先用 AsyncIOBackend 预取输入数据块再归并，失败降级同步读。
 // 性能相关: compaction 决定写放大与空间放大；预取把随机读转批量顺序读。
 // 注意事项: L0 文件互相重叠，必须全部一起归并，否则破坏新→旧覆盖语义。
@@ -42,6 +45,10 @@ namespace lsm {
             std::string smallest_ikey;             // 输入覆盖的最小内部键
             std::string largest_ikey;              // 输入覆盖的最大内部键
             bool is_bottommost = false;   // 是否是最底层（决定墓碑能否丢弃）
+            // B.3: 活跃读快照序列号（升序，由 DB 在 Run 前从注册表导出）。
+            // 归并对每个快照保留其可见的最新版本（含墓碑）；空列表 = 无快照，
+            // 丢弃判定退化为原逻辑（只留最新版），输出逐字节一致（有守护）。
+            std::vector<uint64_t> active_snapshots;
         };
 
         // 功能: 依据当前版本与配置挑选归并任务；返回空表示无需 compaction。
@@ -135,10 +142,12 @@ namespace lsm {
     };
 
     // 同步执行器：逐条取最小 internal key 归并。
-    // 原理: 默认线性扫描选 best；compaction_heap_merge=true 时走 min-heap
-    //   （4.1，每步 O(log k)），平局取下标更小者，弹出顺序与线性扫描逐条一致。
-    //   同 user_key 只保留最新版本（4.2 Slice 判重，免 ToString）；
-    //   墓碑仅在 is_bottommost 时丢弃；输出达 max_file_size 在 user key 边界切分。
+    // 原理: 默认 min-heap 选 best（compaction_heap_merge=true，4.1，每步
+    //   O(log k)）；置 false 回退线性扫描。平局取下标更小者，弹出顺序与线性扫描逐条一致。
+    //   同 user_key 恒保留最新版（4.2 Slice 判重，免 ToString）；B.3 起被活跃
+    //   快照覆盖的旧版本也保留（游标自最大快照向小推进）；最底层墓碑默认
+    //   丢弃，但被快照覆盖或需遮蔽更早快照旧值时保留；无快照退化为原规则。
+    //   输出达 max_file_size 在 user key 边界切分。
     class SyncCompactionIO : public CompactionIO {
     public:
         // 语义见 CompactionIO::Run。线程安全: 由 compaction 线程调用。

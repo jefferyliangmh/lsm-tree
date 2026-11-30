@@ -386,6 +386,18 @@ public:
         if (closed != 0) return Status::IOError(ErrnoMsg("close lock file"));
         return Status::OK();
     }
+
+    // ★ B.4: 硬链接（检查点 SST 共享底层数据）。link(2) 参数顺序是
+    //   「现有文件在前、新链接在后」。同文件系统内 O(1)；跨设备（EXDEV）、
+    //   文件系统不支持（EPERM/EOPNOTSUPP/ENOSYS）、目标已存在（EEXIST）等
+    //   失败一律 IOError，由 DB::CreateCheckpoint 回退基类 CopyFile 复制。
+    //   unlink 对硬链接只减引用计数，另一链接数据不受影响。
+    //   CopyFile 不覆盖：基类通用读写复制已足够（回退路径非热路径）。
+    Status LinkFile(const std::string& src, const std::string& dst) override {
+        if (::link(src.c_str(), dst.c_str()) != 0)
+            return Status::IOError(ErrnoMsg("link: " + src + " -> " + dst));
+        return Status::OK();
+    }
 };
 
 } // namespace

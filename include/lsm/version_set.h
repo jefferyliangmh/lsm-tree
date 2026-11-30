@@ -61,7 +61,7 @@ namespace lsm {
         //   磁盘上的布局是历史写入策略的结果，而 compaction_style 是本次打开
         //   进程的配置。同一个库先以 size-tiered 写入、再以 leveled 打开时，
         //   年轻层仍然重叠，按配置走二分会漏读 → 静默丢数据。
-        // 标志由 AddFile / RemoveFile 依据真实区间维护，配置无关。
+        // 标志由 AddFile / RemoveFile（及批量登记路径）依据真实区间维护，配置无关。
         std::vector<bool> level_disjoint;
 
         // 功能: 该层是否两两不相交（true=点查可二分）。越界层号保守返回 false。
@@ -81,6 +81,23 @@ namespace lsm {
         // 功能: 从指定层移除文件号匹配的 SST 并 RefreshLevelLayout；层号越界为无操作。
         // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
         void RemoveFile(int level, uint64_t number);
+
+        // --- 批量登记（大提交/恢复专用：避免逐文件排序刷新叠加成 O(n²)）---
+        // 功能: 只把新 SST 追加进指定层容器（必要时扩容 levels），不排序、不刷新
+        //   布局缓存。一批登记完成后必须对每个受影响层调用 SortAndRefreshLayout，
+        //   否则该层顺序/disjoint 标志/降序索引处于中间态，禁止发布或读取。
+        // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
+        void AddFileDeferred(int level, const VersionEdit::FileMeta& f,
+            std::shared_ptr<TableReader> reader);
+        // 功能: 只从指定层容器移除文件号匹配的 SST，不刷新布局缓存；层号越界为
+        //   无操作。与 AddFileDeferred 配套，批末统一 SortAndRefreshLayout。
+        // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
+        void RemoveFileDeferred(int level, uint64_t number);
+        // 功能: 对指定层做一次排序（L0 按文件号降序 / Ln 按 smallest 升序）+
+        //   RefreshLevelLayout。批量登记收尾时逐受影响层调用一次；最终状态与
+        //   逐文件 AddFile/RemoveFile 完全一致（文件号/内部键全库唯一，无平局歧义）。
+        // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
+        void SortAndRefreshLayout(int level);
         // 功能: 找出指定层与 [smallest, largest] user key 区间相交的全部文件。
         // 参数: smallest/largest 为内部键（内部取 UserKeyOf 后按 user key 比较，
         //   直接比 Slice，无 ToString 拷贝）。返回: 相交文件指针列表（可能为空）。
@@ -96,7 +113,7 @@ namespace lsm {
         // L0 按文件号排序，先按键排序再判定（L0 文件数很小）。
         // 同时（5.2）同步重建该层 by-number 降序索引缓存 order_by_number_。
         // 判定依据真实区间：a.largest_user >= b.smallest_user 即相交。
-        // 线程安全: 写侧操作，仅 AddFile/RemoveFile（持 mu_ 的提交线程）调用。
+        // 线程安全: 写侧操作，仅 AddFile/RemoveFile/SortAndRefreshLayout（持 mu_）调用。
         void RefreshLevelLayout(int level);
 
         // 5.2：返回某层文件按文件号降序（新→旧）的索引，供重叠层点查顺序遍历。
@@ -130,8 +147,14 @@ namespace lsm {
         //   清理未被引用的孤儿 SST；无 CURRENT 且无元数据时初始化空库快照。
         // 原理: 回放在 map 上折叠最终状态，被 compaction 删除的文件不会再打开；
         //   MANIFEST 引用的 SST 缺失视为损坏（返回 Corruption）。
+        // B.5: opt.manifest_recovery_mode 控制尾部半写处理——kStrict（默认）任何
+        //   截断都拒开；kTruncateTail 先备份 MANIFEST-<n>.corrupt-bak 再截断到最后
+        //   完整记录继续恢复（备份失败拒绝修复）；中部损坏两模式都报错。
+        // B.6: read_only=true 时零文件改动——无 CURRENT 直接拒开（不初始化
+        //   空库快照）、尾部半写一律拒开（kTruncateTail 退化为 kStrict，只读
+        //   永不修复）、不重开 MANIFEST 追加句柄、不做孤儿 SST 清理。
         // 返回: OK 或 Corruption/IOError。线程安全: 内部持 mu_；应在启动期调用。
-        Status Recover();
+        Status Recover(bool read_only = false);
 
         // 加锁包装：外部调用者使用
         // 功能: 原子提交一次版本变更——先把 edit 追加进 MANIFEST 并 Sync，
@@ -164,6 +187,18 @@ namespace lsm {
         bool CommitStateUncertainFast() const noexcept {
             return commit_state_uncertain_atomic_.load(std::memory_order_acquire);
         }
+        // ★ B.4 功能: 把当前元数据一致性快照复制进检查点目录——MANIFEST 整
+        //   文件字节复制（保持同名）+ CURRENT（tmp→Sync→Rename→SyncDir 原子
+        //   写入），并输出当前版本全部存活 SST 文件号与 WAL 代际号。
+        // 原理: 全程持 mu_，与 LogAndApply 的追加/截断切换串行——绝不会拷到
+        //   半写记录或正被回收的旧 MANIFEST。调用方（DB::CreateCheckpoint）
+        //   须另持 compaction_mu_/flush_mu_ 保证存活 SST 在链接期间不被删除。
+        // 参数: dir 已创建且为空的检查点目录；live_files/log_number 出参。
+        // 返回: OK / IOError / InvalidArgument（出参为空）。
+        // 线程安全: 内部持 mu_，可并发。
+        Status SnapshotForCheckpoint(const std::string& dir,
+            std::vector<uint64_t>* live_files, uint64_t* log_number);
+
         // 功能: 设置过滤器遥测指针（此后新登记的 TableReader 都会挂上它）。
         // 注意: 裸指针，调用方保证 telemetry 生命周期覆盖本对象；应在启动期设置。
         void SetFilterTelemetry(FilterTelemetry* telemetry) noexcept {

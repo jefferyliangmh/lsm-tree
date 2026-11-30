@@ -1,0 +1,28 @@
+=== LSM-Tree end-to-end benchmark ===
+  CRC32C backend: hardware-sse4.2; keys=500000; reads/phase=500000; sync_wal=false; write_batch_size=1; heap_merge=off; latency sample interval=64 ops
+  DB root: /root/benchroot
+[progress] 50000/500000 puts, 0.2s elapsed
+[progress] 100000/500000 puts, 0.3s elapsed
+[progress] 150000/500000 puts, 0.5s elapsed
+[io_uring] queue_init failed: Operation not permitted, using thread-pool fallback
+[io_uring] thread-pool fallback, 32 reqs
+[progress] 200000/500000 puts, 0.7s elapsed
+[progress] 250000/500000 puts, 0.9s elapsed
+[progress] 300000/500000 puts, 1.0s elapsed
+[progress] 350000/500000 puts, 1.1s elapsed
+[progress] 400000/500000 puts, 1.3s elapsed
+[progress] 450000/500000 puts, 1.5s elapsed
+[WRITE]  500000 puts in 1.684s  =>  296826 ops/s  batch=1  (flushes=15, compactions=2, immutable_peak=1, slowdowns=6, stops=0)
+[WRITE-LAT] sampled=7813 min=1 us p50=3 us p95=5 us p99=7 us max=28298 us
+[READ-H] 500000 gets in 1.100s  =>  454449 ops/s  (hits=500000)
+[READ-H-LAT] sampled=7813 min=0 us p50=1 us p95=4 us p99=13 us max=43 us
+[READ-M] 500000 gets in 0.104s  =>  4816235 ops/s
+[READ-M-LAT] sampled=7813 min=0 us p50=0 us p95=0 us p99=0 us max=7 us
+[MIXED] 500000 ops in 1.465s  =>  341340 ops/s (puts=249975 gets=250025)
+[MIXED-LAT] sampled=7813 min=1 us p50=2 us p95=3 us p99=7 us max=45 us
+[io_uring] queue_init failed: Operation not permitted, using thread-pool fallback
+[OpenBatch] loaded 6/6
+[Recover] decoded 30 records, seq=749975, loaded=6, missing=0
+[Recover]   L0: 2 files
+[Recover]   L1: 4 files
+[RECOV] open=0.0024s verify=0.928s; verified 500000 base + 249975 mixed keys

@@ -1,0 +1,34 @@
+[soak] seconds=60 keys=100000 threads=4 read_pct=20 vmin=64 vmax=1024 sync=0 dir=/root/benchroot/soak60d_1
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 5 677182 1876652 91 11 0/4 0/1 157.5 52
+[fd] sst_live=44 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 10 1055725 2670482 288 15 0/4 0/1 180.5 177
+[fd] sst_live=169 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 15 1626678 3779098 416 16 0/4 0/1 204.7 228
+[fd] sst_live=220 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 20 2306165 5160359 515 16 0/4 0/1 207.5 328
+[fd] sst_live=320 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 25 2694188 5868343 721 17 0/4 0/1 221.3 348
+[fd] sst_live=340 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 30 3349581 7119324 839 18 0/4 0/1 224.3 337
+[fd] sst_live=329 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 35 4006972 8432841 952 18 0/4 0/1 233.9 451
+[fd] sst_live=443 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 40 4351775 9021665 1174 19 2/4 0/1 234.6 481
+[fd] sst_live=473 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 45 5015768 10334269 1255 19 0/4 0/1 237.7 562
+[fd] sst_live=554 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 50 5612738 11556021 1382 20 0/4 0/1 239.0 443
+[fd] sst_live=435 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 55 5985554 12124565 1595 20 0/4 0/1 238.8 657
+[fd] sst_live=649 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 60 6690816 13648384 1674 21 0/4 0/1 238.1 411
+[fd] sst_live=403 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[soak] load done: writes=6690816 reads=13648384 wall=60.0s write_ops/s=111458 read_ops/s=227359 errors=0
+[soak] live verify: keys=100000 bad=0
+[soak] post-load handles=15
+[fd-post] sst_live=7 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[soak] reopen verify: keys=100000 bad=0
+[soak] rss trend: first_half=221.7MiB second_half=237.6MiB -> OK
+[soak] handle trend: first_half=366 second_half=511 -> LEAKING
+[soak] RESULT: FAIL (errors=0 live_bad=0 reopen_bad=0 rss=OK handles=LEAKING)

@@ -1,0 +1,188 @@
+// ============================================================================
+// 文件: tests/crash_worker.cpp
+// 模块: 崩溃注入子进程（lsm_crash_worker，生产化 A.5）
+//
+// 职责: 在独立进程里打开既有库、执行少量写入，并在指定 I/O 时点被"杀死"
+//       （std::_Exit(3)，不跑析构/atexit——最接近掉电现场）。由驱动测试
+//       tests/test_crash.cpp 以子进程方式拉起，崩溃后驱动重开库校验。
+//
+// 用法: lsm_crash_worker <db_dir> <mode> <side_file>
+//   mode 取值（8 组合 = 4 时点 × 注入方式）:
+//     wal_partial   : WAL Append 写一半字节后被杀（撕裂写，未 Sync）
+//     wal_after     : WAL Append 全量写入后被杀（未 Sync，字节可能仍在 OS 缓存）
+//                     ★ wal_* 装填先于开库（WAL 句柄开库时创建并长期持有），
+//                       首个 Put 即被杀，无已确认键；其余模式先确认再装填。
+//     sst_partial   : SST 块 AppendAt 写一半后被杀（建表中途，未提交元数据）
+//     sst_after     : SST 块 AppendAt 全量写入后被杀（同上）
+//     manifest_partial : MANIFEST 记录 Append 写一半后被杀（flush 提交中途）
+//     manifest_after   : MANIFEST 记录 Append 全量写入后被杀（未 Sync）
+//     current_before: CURRENT.tmp→CURRENT 重命名前被杀（新 MANIFEST 已完整落盘）
+//     current_after : 重命名完成后被杀（目录项尚未 SyncDir）
+//
+// 确认协议（关键）: 每次 Put 返回 OK 后，立刻把键号追加进 side_file（库目录
+//   之外）并 fflush——side_file 里的键 = "已向用户确认"的键。崩溃后驱动
+//   重开库，要求这些键全部可见（sync_wal=true 时 WAL 已 fsync，0 丢失）。
+//   正在写入、尚未确认的键允许丢失，但绝不允许"半条记录"污染恢复。
+//
+// 确定性布置:
+//   - sync_wal=true：确认即持久化（校验口径的基础）。
+//   - memtable_bytes=64MiB：写入不触发自动轮转，Flush 由本进程显式调用。
+//   - file_number_reservation_size=1：每次取号都追加 MANIFEST 预留记录，
+//     文件号与记录数完全确定（便于 current_* 模式精确装填重命名时点）。
+//   - manifest_compaction_records=3 / bytes=0：第三次 MANIFEST 追加后触发
+//     快照重写（WriteSnapshotLocked → SetCurrentFileLocked → Rename）。
+//   - current_* 模式：先做两次 Flush 预热（各产生一条 flush edit，把记录数
+//     推到 2），装填 kRenameFile 崩溃计划，第三次 Flush 的 edit 追加使记录数
+//     达 3 → 触发快照重写 → 在 CURRENT 重命名前/后被杀。
+// 退出码: 3=按计划在注入点被杀（预期）；0=未命中计划正常跑完（驱动判失败）；
+//         1=参数/写库错误；2=打开库异常。
+// ============================================================================
+#include "lsm/db.h"
+#include "lsm/options.h"
+#include "test_support.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace {
+
+    // 功能: 生成与驱动测试一致的键/值编码（两侧独立实现同一格式）。
+    std::string Key(int i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "key%08d", i);
+        return std::string(buf);
+    }
+    std::string Val(int i) { return "value-" + std::to_string(i) + "-payload"; }
+
+    // 功能: 打开 side_file（追加模式）；失败返回 nullptr。
+    std::FILE* OpenSide(const char* path) {
+        std::FILE* f = std::fopen(path, "a");
+        if (!f) std::fprintf(stderr, "[crash-worker] cannot open side file: %s\n", path);
+        return f;
+    }
+
+    // 功能: 写一条键并在返回 OK 后立刻登记进 side_file（确认协议）。
+    // 返回: Put 的 Status；失败时不登记（未确认）。
+    lsm::Status PutConfirmed(lsm::DB& db, std::FILE* side, int i) {
+        auto st = db.Put(Key(i), Val(i));
+        if (st.ok()) {
+            std::fprintf(side, "%d\n", i);
+            std::fflush(side);   // 确认记录先于后续 I/O 到达 OS
+        }
+        return st;
+    }
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 4) {
+        std::fprintf(stderr,
+            "usage: lsm_crash_worker <db_dir> <mode> <side_file>\n");
+        return 1;
+    }
+    const std::string db_dir = argv[1];
+    const std::string mode = argv[2];
+    const char* side_path = argv[3];
+
+    lsm::Options opt;
+    opt.db_path = db_dir;
+    opt.sync_wal = true;                       // 确认即持久化
+    opt.memtable_bytes = 64ull * 1024 * 1024;  // 不自动轮转
+    opt.file_number_reservation_size = 1;      // 取号即追加预留记录（确定性）
+    opt.manifest_compaction_records = 3;       // 第三条记录后触发快照重写
+    opt.manifest_compaction_bytes = 0;         // 关闭字节维度（只用条数）
+
+    std::FILE* side = OpenSide(side_path);
+    if (!side) return 1;
+
+    try {
+        if (mode == "wal_partial" || mode == "wal_after") {
+            // 时点①: WAL 追加中途。★装填必须先于开库：WAL 写句柄在 DB 构造
+            // 时创建并长期持有，开库后再替换默认文件系统包不到既有句柄。
+            // 空库开库路径对 ".log" 只有 NewAppendableFile/Read（均非 kAppend），
+            // 不会提前消耗注入点；首个 Put 的组提交 Append 即命中。
+            // 本模式无已确认键（首键写到一半被杀）——驱动校验空确认清单下
+            // 库仍可打开、无撕裂值、可续写。
+            auto plan = std::make_shared<test::FaultPlan>();
+            plan->Arm(test::FaultPoint::kAppend, ".log",
+                mode == "wal_partial" ? test::FaultAction::kKillPartial
+                                      : test::FaultAction::kKillAfter);
+            test::ScopedFileSystemOverride override_fs(
+                new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
+            lsm::DB wal_db(opt);          // 句柄在此被注入器包装
+            (void)wal_db.Put(Key(0), Val(0));   // 预期在此被杀，不会返回
+            std::fprintf(stderr, "[crash-worker] wal injection missed\n");
+            return 0;
+        }
+
+        // 其余三组时点：先正常开库（WAL 句柄无需注入），确认若干键后再装填。
+        // SST 句柄在 Flush 建表时新建、MANIFEST/CURRENT 的文件级操作每次
+        // 动态取默认文件系统——装填晚于开库也能命中（与 WAL 的本质差异）。
+        lsm::DB db(opt);
+
+        if (mode == "sst_partial" || mode == "sst_after") {
+            // 时点②: SST 构建中途。确认 3 键后 Flush——建表的首个块
+            // AppendAt 命中崩溃动作；SST 未提交元数据，崩溃后成孤儿。
+            for (int i = 0; i < 3; ++i)
+                if (!PutConfirmed(db, side, i).ok()) return 1;
+            auto plan = std::make_shared<test::FaultPlan>();
+            plan->Arm(test::FaultPoint::kAppendAt, ".sst",
+                mode == "sst_partial" ? test::FaultAction::kKillPartial
+                                      : test::FaultAction::kKillAfter);
+            test::ScopedFileSystemOverride override_fs(
+                new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
+            (void)db.Flush();             // 预期在建表中途被杀
+            std::fprintf(stderr, "[crash-worker] sst injection missed\n");
+            return 0;
+        }
+
+        if (mode == "manifest_partial" || mode == "manifest_after") {
+            // 时点③: MANIFEST 追加中途。确认 3 键后 Flush——flush edit 的
+            // Append 命中崩溃动作；edit 未提交，数据仍在 WAL（重开重放可见）。
+            for (int i = 0; i < 3; ++i)
+                if (!PutConfirmed(db, side, i).ok()) return 1;
+            auto plan = std::make_shared<test::FaultPlan>();
+            plan->Arm(test::FaultPoint::kAppend, "MANIFEST-",
+                mode == "manifest_partial" ? test::FaultAction::kKillPartial
+                                           : test::FaultAction::kKillAfter);
+            test::ScopedFileSystemOverride override_fs(
+                new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
+            (void)db.Flush();             // 预期在元数据追加中途被杀
+            std::fprintf(stderr, "[crash-worker] manifest injection missed\n");
+            return 0;
+        }
+
+        if (mode == "current_before" || mode == "current_after") {
+            // 时点④: CURRENT 原子切换前/后。两次预热 Flush 把 MANIFEST 记录数
+            // 推到 2（各一条 flush edit；reservation=1 的取号已在建库/首次
+            // Flush 时消耗，此处不再触发预留追加）。装填重命名崩溃计划后，
+            // 第三次 Flush 的 edit 使记录数达 3 → 快照重写 → CURRENT 切换。
+            for (int i = 0; i < 6; ++i)
+                if (!PutConfirmed(db, side, i).ok()) return 1;
+            if (!db.Flush().ok()) return 1;   // 预热①（edit → 记录数 1）
+            for (int i = 6; i < 9; ++i)
+                if (!PutConfirmed(db, side, i).ok()) return 1;
+            if (!db.Flush().ok()) return 1;   // 预热②（edit → 记录数 2）
+            for (int i = 9; i < 12; ++i)
+                if (!PutConfirmed(db, side, i).ok()) return 1;
+            auto plan = std::make_shared<test::FaultPlan>();
+            plan->Arm(test::FaultPoint::kRenameFile, "CURRENT",
+                mode == "current_before" ? test::FaultAction::kKillBefore
+                                         : test::FaultAction::kKillAfter);
+            test::ScopedFileSystemOverride override_fs(
+                new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
+            (void)db.Flush();             // 预期在 CURRENT 切换前/后被杀
+            std::fprintf(stderr, "[crash-worker] current injection missed\n");
+            return 0;
+        }
+
+        std::fprintf(stderr, "[crash-worker] unknown mode: %s\n", mode.c_str());
+        return 1;
+    }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "[crash-worker] open/write failed: %s\n", e.what());
+        return 2;
+    }
+}

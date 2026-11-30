@@ -465,18 +465,25 @@ namespace lsm {
         return lo == 0 ? 0 : lo - 1;
     }
 
-    // 功能: SST 内点查一个 user key：Bloom 拦截 → 索引二分定位块 →
-    //       块内 Seek 找该 key 的最新版本（seq 最大者）。
+    // 功能: SST 内点查一个 user key 在 snapshot_seq 快照下可见的最新版本：
+    //       Bloom 拦截 → 索引二分定位块 → 块内 Seek 找 seq <= snapshot_seq
+    //       的第一条记录（B.3）。
     // 原理: Bloom filter 先挡掉绝大多数不存在的 key，避免无效磁盘读
-    //   （读放大控制核心）；命中候选块后按「user_key + seq 上限」构造
-    //   探测键 Seek——internal key 序为 user_key 升序、seq 降序，故
-    //   Seek 落点即该 user key 的最新记录。
-    // 参数: user_key 目标用户键。返回: Result{found,value,type,status}；
-    //   found=false 表示本文件无此 key（含 Bloom 误报情形）。
+    //   （读放大控制核心）；命中候选块后按 (user_key, snapshot_seq, kValue)
+    //   构造探测键 Seek——internal key 序为 user_key 升序、seq 降序，故
+    //   Seek 落点即该 user key 中 seq <= snapshot_seq 的最新记录。
+    //   snapshot_seq 默认 kMaxSequenceNumber（无快照）：探测键与原版
+    //   「seq 取 56 位上限、type=0」完全一致（type 字节不影响落点——同一
+    //   seq 至多一条记录），行为不变（B.3 守护）。
+    // 参数: user_key 目标用户键；snapshot_seq 读快照序列号。
+    // 返回: Result{found,value,type,status}；found=false 表示本文件无此
+    //   key 的可见版本（含 Bloom 误报情形）。
     // 线程安全: const 可并发（cache/文件句柄支持并发读）。
-    // 注意: 返回的是本文件内最新版本；跨文件新旧裁决由上层（DB::Get
-    //   按 L0 新→旧 / 层序）完成。
-    TableReader::Result TableReader::Get(const Slice& user_key) const {
+    // 注意: 返回的是本文件内快照可见的最新版本；跨文件新旧裁决由上层
+    //   （DB::Get 按 L0 新→旧 / 层序）完成。多版本保留（B.3 compaction）
+    //   使同一 user key 的记录可能跨块切分，候选块未命中时逐块补查后续块。
+    TableReader::Result TableReader::Get(const Slice& user_key,
+        uint64_t snapshot_seq) const {
         Result res;
         if (telemetry_) telemetry_->lookups.fetch_add(1, std::memory_order_relaxed);
         // 分支: Bloom 明确否定 → 直接返回不存在，零磁盘 I/O（快路径）。
@@ -501,33 +508,40 @@ namespace lsm {
         res.status = ReadBlock(index_[idx].handle, &block);
         if (!res.status.ok()) return res;
 
-        // 探测键 = user_key + 8B tag（seq 取 56 位上限、type=0）：
+        // 探测键 = user_key + 8B tag（seq=snapshot_seq、type=kValue）：
         // 在 user_key 升序 / seq 降序的块内序里排在该 user key 全部
-        // 记录之前，Seek 落点即最新版本。
+        // seq <= snapshot_seq 记录之前，Seek 落点即快照可见的最新版本。
+        // 无快照（kMaxSequenceNumber）时与原「seq 取 56 位上限」探测一致。
         std::string probe;
         probe.reserve(user_key.size() + 8);
         probe.append(user_key.data(), user_key.size());
         char seq_buf[8];
         EncodeFixed64BE(seq_buf,
-            ((std::numeric_limits<uint64_t>::max)() >> 8) << 8);
+            (snapshot_seq << 8) | static_cast<uint8_t>(ValueType::kValue));
         probe.append(seq_buf, 8);
 
         std::string found_key;
         Slice found_value;
         bool seek_ok = block->Seek(Slice(probe), &found_key, &found_value);
 
-        // 分支: 候选块内 Seek 落空（目标 key 的记录可能全部落在下一块
-        // 开头，索引以块首 key 分隔存在边界情形）→ 补查下一块。
-        if (!seek_ok && idx + 1 < index_.size()) {
+        // 分支: 候选块内 Seek 落空或落点 user key 不符 → 目标键的可见记录
+        // 可能落在后续块（索引以块首 key 分隔存在边界情形；B.3 多版本保留
+        // 后同一 user key 的记录可能跨块切分）→ 逐块补查后续块，直到命中
+        // 或越过该 user key 的区间（块首 user key 更大即终止）。
+        // 无快照时每个 user key 至多一条记录，首块即命中，循环至多一轮。
+        while (!seek_ok || UserKeyOf(Slice(found_key)).compare(user_key) != 0) {
+            if (idx + 1 >= index_.size()) break;   // 无后续块可查
+            ++idx;
+            // 分支: 下一块首键的 user key 已大于目标 → 目标记录不可能在
+            // 更后的块里（块按 internal key 升序），终止补查。
+            if (UserKeyOf(Slice(index_[idx].ikey)).compare(user_key) > 0) break;
             std::shared_ptr<Block> next;
-            res.status = ReadBlock(index_[idx + 1].handle, &next);
+            res.status = ReadBlock(index_[idx].handle, &next);
             if (!res.status.ok()) return res;
-            if (next->Seek(Slice(probe), &found_key, &found_value)) {
-                block = std::move(next);
-                seek_ok = true;
-            }
+            seek_ok = next->Seek(Slice(probe), &found_key, &found_value);
+            if (seek_ok) block = std::move(next);
         }
-        // 分支: 两块都落空 → key 不存在（Bloom 误报计数）。
+        // 分支: 全部候选块落空 → key 无可见版本（Bloom 误报计数）。
         if (!seek_ok) {
             if (bloom_said_yes && telemetry_)
                 telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);
@@ -535,7 +549,7 @@ namespace lsm {
         }
 
         // 分支: Seek 落点的 user key 不等于目标 → 命中的是相邻更大的
-        // key，本文件无目标 key（Bloom 误报计数）。
+        // key，本文件无目标 key 的可见版本（Bloom 误报计数）。
         if (UserKeyOf(Slice(found_key)).compare(user_key) != 0) {
             if (bloom_said_yes && telemetry_)
                 telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);

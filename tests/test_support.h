@@ -18,6 +18,8 @@
 //           Consume）；目录锁 LockFile/UnlockFile 必须透传（见下方注释）。
 // ============================================================================
 
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -38,17 +40,43 @@ enum class FaultPoint {
 	kSyncDir      // 目录同步（新文件目录项持久化）
 };
 
+// A.5 崩溃注入动作：决定命中故障点后的行为。
+// 线程安全: 随 FaultPlan 的 mu_ 保护。
+enum class FaultAction {
+	kError,       // 既有语义：跳过真实 I/O，返回注入 IOError（一次性消耗）
+	kKillBefore,  // 崩溃语义：不执行真实 I/O，直接 std::_Exit(3) 终止进程
+	kKillAfter,   // 崩溃语义：先执行真实 I/O，成功后立即 std::_Exit(3)
+	kKillPartial  // 崩溃语义：Append 只写前一半字节（撕裂写，不 Sync），随后
+	              // std::_Exit(3)——模拟"写一半掉电"。仅对 kAppend 有意义。
+};
+
 // FaultPlan: 一次性故障计划（装填 → 命中消耗 → 失效）。
 // 线程安全: 所有方法持 mu_；前台与后台线程可并发 Consume。
 class FaultPlan {
 public:
 	// 功能: 装填故障。point=目标操作点; path_fragment=路径子串过滤
 	//（空串匹配所有路径），只对包含该子串的文件触发。
-	void Arm(FaultPoint point, std::string path_fragment) {
+	// action 默认 kError（既有语义）；A.5 崩溃动作见 FaultAction 注释。
+	void Arm(FaultPoint point, std::string path_fragment,
+		FaultAction action = FaultAction::kError) {
 		std::lock_guard lock(mu_);
 		point_ = point;
 		path_fragment_ = std::move(path_fragment);
+		action_ = action;
 		armed_ = true;
+	}
+
+	// 功能: A.5 崩溃判定——操作点与路径匹配时解除装填并返回崩溃动作；
+	//       不匹配或动作为 kError 时返回 kError（调用方继续走 Consume 老路径）。
+	// 关键: 与 Consume 一样命中即消耗（一次性）；崩溃动作由调用方在锁外执行
+	//      （_Exit 不返回，持锁终止无碍，但语义上先释放更清晰）。
+	FaultAction ConsumeCrash(FaultPoint point, const std::string& path) {
+		std::lock_guard lock(mu_);
+		if (!armed_ || action_ == FaultAction::kError ||
+			point_ != point || path.find(path_fragment_) == std::string::npos)
+			return FaultAction::kError;
+		armed_ = false;
+		return action_;
 	}
 
 	// 功能: 尝试消耗故障。操作点与路径都匹配时置 *status 为 IOError 并
@@ -75,8 +103,20 @@ private:
 	mutable std::mutex mu_;                    // 保护下列全部字段；const 方法也加锁
 	FaultPoint point_ = FaultPoint::kAppend;   // 目标操作点
 	std::string path_fragment_;                // 路径子串过滤条件
+	FaultAction action_ = FaultAction::kError; // A.5 命中后的动作（默认返回错误）
 	bool armed_ = false;                       // 装填态（消耗后 false）
 };
+
+// 功能: A.5 崩溃动作的执行体——打审计标记后立即终止进程（退出码 3）。
+// 原理: std::_Exit（C++11 <cstdlib>，跨平台）不跑析构/atexit/缓冲刷新，
+//   最接近"掉电/被杀"现场：已写入 OS 的字节保留，用户态缓冲（如
+//   BufferedWritableFile）全部丢失。stderr 无缓冲，标记行在终止前必然可见
+//   （驱动进程据此确认注入点命中）。
+// 注意: 仅用于独立崩溃子进程（crash_worker），绝不在主测试进程调用。
+[[noreturn]] inline void CrashNow(const char* stage, const std::string& path) {
+	std::fprintf(stderr, "[crash-worker] kill at %s path=%s\n", stage, path.c_str());
+	std::_Exit(3);
+}
 
 // FaultInjectingFileSystem: 文件系统装饰器。句柄级操作（Append/Sync/Read）
 // 由内部包装类拦截；文件级操作（Delete/Rename/SyncDir）在本类直接拦截；
@@ -119,8 +159,13 @@ public:
 	// 删除文件：可注入 kDeleteFile（验证清理失败不破坏主流程）。
 	lsm::Status DeleteFile(const std::string& path) override {
 		lsm::Status status;
+		const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kDeleteFile, path);
+		if (crash == FaultAction::kKillBefore) CrashNow("DeleteFile(before)", path);
 		if (plan_->Consume(FaultPoint::kDeleteFile, path, &status)) return status;
-		return base_->DeleteFile(path);
+		status = base_->DeleteFile(path);
+		if (crash == FaultAction::kKillAfter && status.ok())
+			CrashNow("DeleteFile(after)", path);
+		return status;
 	}
 	lsm::Status TruncateFile(const std::string& path, uint64_t size) override {
 		return base_->TruncateFile(path, size);
@@ -129,9 +174,15 @@ public:
 	// Arm 时可用源或目标路径子串命中（如 CURRENT 切换）。
 	lsm::Status RenameFile(const std::string& src, const std::string& dst) override {
 		lsm::Status status;
-		if (plan_->Consume(FaultPoint::kRenameFile, src + " -> " + dst, &status))
+		const std::string match = src + " -> " + dst;
+		const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kRenameFile, match);
+		if (crash == FaultAction::kKillBefore) CrashNow("RenameFile(before)", match);
+		if (plan_->Consume(FaultPoint::kRenameFile, match, &status))
 			return status;
-		return base_->RenameFile(src, dst);
+		status = base_->RenameFile(src, dst);
+		if (crash == FaultAction::kKillAfter && status.ok())
+			CrashNow("RenameFile(after)", match);
+		return status;
 	}
 	lsm::Status CreateDirIfMissing(const std::string& path) override {
 		return base_->CreateDirIfMissing(path);
@@ -143,8 +194,13 @@ public:
 	// 目录同步：可注入 kSyncDir（验证目录项未持久化时的错误处理）。
 	lsm::Status SyncDir(const std::string& dir) override {
 		lsm::Status status;
+		const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kSyncDir, dir);
+		if (crash == FaultAction::kKillBefore) CrashNow("SyncDir(before)", dir);
 		if (plan_->Consume(FaultPoint::kSyncDir, dir, &status)) return status;
-		return base_->SyncDir(dir);
+		status = base_->SyncDir(dir);
+		if (crash == FaultAction::kKillAfter && status.ok())
+			CrashNow("SyncDir(after)", dir);
+		return status;
 	}
 	// 目录锁必须透传给真实文件系统，否则 DB 构造会拿到基类的
 	// "not implemented" 默认实现而直接失败。
@@ -153,6 +209,13 @@ public:
 	}
 	lsm::Status UnlockFile(void* handle) override {
 		return base_->UnlockFile(handle);
+	}
+	// B.4: 硬链接透传给真实文件系统（无故障点）；未覆盖时基类默认
+	// IOError 会让检查点恒走复制回退，无法验证硬链接路径。
+	// CopyFile 故意不透传：基类通用复制经由本替身的读写原语，
+	// 复制路径上的 Append/Sync 故障注入仍然生效。
+	lsm::Status LinkFile(const std::string& src, const std::string& dst) override {
+		return base_->LinkFile(src, dst);
 	}
 
 private:
@@ -165,15 +228,43 @@ private:
 			: file_(std::move(file)), path_(std::move(path)), plan_(std::move(plan)) {}
 
 		lsm::Status Append(const lsm::Slice& data) override {
-			return FailOr(FaultPoint::kAppend, [&] { return file_->Append(data); });
+			// A.5: 崩溃动作先行判定（kKillPartial 只写前一半字节再终止进程，
+			// 模拟撕裂写；kKillBefore 不写直接终止；kKillAfter 全量写完再终止）。
+			const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kAppend, path_);
+			if (crash == FaultAction::kKillBefore) CrashNow("Append(before)", path_);
+			if (crash == FaultAction::kKillPartial) {
+				const size_t half = data.size() / 2;
+				(void)file_->Append(lsm::Slice(data.data(), half));  // 不 Sync
+				CrashNow("Append(partial)", path_);
+			}
+			lsm::Status status = FailOr(FaultPoint::kAppend,
+				[&] { return file_->Append(data); });
+			if (crash == FaultAction::kKillAfter && status.ok())
+				CrashNow("Append(after)", path_);
+			return status;
 		}
 		lsm::Status AppendAt(const lsm::Slice& data, uint64_t offset) override {
-			return FailOr(FaultPoint::kAppendAt,
+			const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kAppendAt, path_);
+			if (crash == FaultAction::kKillBefore) CrashNow("AppendAt(before)", path_);
+			if (crash == FaultAction::kKillPartial) {
+				const size_t half = data.size() / 2;
+				(void)file_->AppendAt(lsm::Slice(data.data(), half), offset);
+				CrashNow("AppendAt(partial)", path_);
+			}
+			lsm::Status status = FailOr(FaultPoint::kAppendAt,
 				[&] { return file_->AppendAt(data, offset); });
+			if (crash == FaultAction::kKillAfter && status.ok())
+				CrashNow("AppendAt(after)", path_);
+			return status;
 		}
 		lsm::Status Flush() override { return file_->Flush(); }
 		lsm::Status Sync() override {
-			return FailOr(FaultPoint::kSync, [&] { return file_->Sync(); });
+			const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kSync, path_);
+			if (crash == FaultAction::kKillBefore) CrashNow("Sync(before)", path_);
+			lsm::Status status = FailOr(FaultPoint::kSync, [&] { return file_->Sync(); });
+			if (crash == FaultAction::kKillAfter && status.ok())
+				CrashNow("Sync(after)", path_);
+			return status;
 		}
 		uint64_t Size() const override { return file_->Size(); }
 
@@ -203,8 +294,13 @@ private:
 		lsm::Status Read(uint64_t offset, size_t n, lsm::Slice* result,
 			char* scratch) const override {
 			lsm::Status status;
+			const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kRead, path_);
+			if (crash == FaultAction::kKillBefore) CrashNow("Read(before)", path_);
 			if (plan_->Consume(FaultPoint::kRead, path_, &status)) return status;
-			return file_->Read(offset, n, result, scratch);
+			status = file_->Read(offset, n, result, scratch);
+			if (crash == FaultAction::kKillAfter && status.ok())
+				CrashNow("Read(after)", path_);
+			return status;
 		}
 		uint64_t Size() const override { return file_->Size(); }
 		void* NativeHandle() const override { return file_->NativeHandle(); }

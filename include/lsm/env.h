@@ -145,6 +145,46 @@ namespace lsm {
             return Status::IOError("UnlockFile is not implemented by this FileSystem");
         }
 
+        // ★ B.4 检查点原语：为 src 在 dst 建一个硬链接（同一底层数据、两个目录项）。
+        // 语义: 任一链接被删除只移除该目录项，另一链接的数据不受影响——主库
+        //   compaction/孤儿清理删除 SST 后，检查点链接仍完整可读。
+        // 失败: 跨卷/文件系统不支持硬链接/目标已存在等一律返回 IOError；
+        //   调用方（DB::CreateCheckpoint）负责回退到 CopyFile 全量复制。
+        // 默认实现返回 IOError（仿 LockFile 先例）：测试替身可不覆盖，
+        //   检查点自动走复制回退路径。
+        virtual Status LinkFile(const std::string& src, const std::string& dst) {
+            (void)src; (void)dst;
+            return Status::IOError("LinkFile is not implemented by this FileSystem");
+        }
+        // ★ B.4 检查点原语：把 src 全量复制为 dst（目标已存在则覆盖）。
+        // 默认实现: 走本接口的读写原语分块拷贝（1MiB 缓冲）+ Sync，任何
+        //   FileSystem（含测试替身）天然可用，且读写故障注入对复制生效。
+        //   平台可覆盖为更高效的系统调用（如 Win32 CopyFileW）。
+        virtual Status CopyFile(const std::string& src, const std::string& dst) {
+            std::unique_ptr<RandomAccessFile> in;
+            Status st = NewRandomAccessFile(src, &in);
+            if (!st.ok()) return st;
+            std::unique_ptr<WritableFile> out;
+            st = NewWritableFile(dst, &out);
+            if (!st.ok()) return st;
+            const uint64_t total = in->Size();
+            constexpr size_t kChunk = 1u << 20;  // 1MiB：兼顾系统调用次数与栈外缓冲
+            std::vector<char> buf(kChunk);
+            // 循环: 从偏移 0 顺序读到文件末尾；短读按 EOF 处理（size 恒定）。
+            for (uint64_t offset = 0; offset < total;) {
+                const size_t want = static_cast<size_t>(
+                    (total - offset) < kChunk ? (total - offset) : kChunk);
+                Slice piece;
+                st = in->Read(offset, want, &piece, buf.data());
+                if (!st.ok()) return st;
+                if (piece.size() == 0) break;  // EOF（正常不会早于 total）
+                st = out->Append(piece);
+                if (!st.ok()) return st;
+                offset += piece.size();
+            }
+            return out->Sync();
+        }
+
         // 功能: 全局单例。平台实现各自提供（函数内 static，进程生命周期不变）。
         // 优先返回测试覆盖指针；无覆盖时返回平台单例。可并发。
         static FileSystem* Default();

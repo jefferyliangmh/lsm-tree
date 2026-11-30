@@ -37,6 +37,11 @@
 #ifdef DeleteFile
 #undef DeleteFile
 #endif
+// CopyFile 同理（→ CopyFileA/W）；B.4 新增的 FileSystem::CopyFile 方法名
+// 会被宏展开破坏，实现里调用 Win32 API 一律用显式 ::CopyFileW。
+#ifdef CopyFile
+#undef CopyFile
+#endif
 
 #include "port/port.h"
 
@@ -683,6 +688,30 @@ namespace lsm {
                     return Status::IOError(WinErrorMsg("UnlockFileEx"));
                 }
                 if (!closed) return Status::IOError(WinErrorMsg("CloseHandle(lock)"));
+                return Status::OK();
+            }
+
+            // ★ B.4: 硬链接（检查点 SST 共享底层数据）。CreateHardLinkW 参数
+            //   顺序是「新链接在前、现有文件在后」（与 POSIX link 相反）。
+            //   NTFS 同卷内 O(1)；跨卷（ERROR_NOT_SAME_DEVICE）、FAT/exFAT
+            //   不支持等失败一律 IOError，由 DB::CreateCheckpoint 回退复制。
+            //   DeleteFileW 对硬链接只删该目录项，另一链接数据不受影响。
+            Status LinkFile(const std::string& src, const std::string& dst) override {
+                std::wstring wsrc = port::Utf8ToWide(src);
+                std::wstring wdst = port::Utf8ToWide(dst);
+                if (!::CreateHardLinkW(wdst.c_str(), wsrc.c_str(), nullptr))
+                    return Status::IOError(WinErrorMsg("CreateHardLinkW: " + src + " -> " + dst));
+                return Status::OK();
+            }
+
+            // ★ B.4: 全量复制（硬链接不可用时的回退路径）。CopyFileW 第三参
+            //   bFailIfExists=FALSE 即覆盖已存在目标；系统调用内部走缓存 I/O，
+            //   优于基类逐块读写。失败语义与 LinkFile 一致（IOError 上报）。
+            Status CopyFile(const std::string& src, const std::string& dst) override {
+                std::wstring wsrc = port::Utf8ToWide(src);
+                std::wstring wdst = port::Utf8ToWide(dst);
+                if (!::CopyFileW(wsrc.c_str(), wdst.c_str(), FALSE))
+                    return Status::IOError(WinErrorMsg("CopyFileW: " + src + " -> " + dst));
                 return Status::OK();
             }
 

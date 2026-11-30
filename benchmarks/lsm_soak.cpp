@@ -1,0 +1,560 @@
+// ============================================================================
+// 文件: benchmarks/lsm_soak.cpp
+// 模块: A.7 长稳测试框架（soak）
+// 职责: 可配时长/键空间/读写比/值大小分布的持续负载；周期采样 GetStats +
+//       进程 RSS/句柄数；结束后全量键校验 + 关库重开再校验；输出趋势判定
+//       （内存无持续增长、句柄无泄漏、校验 0 错）。
+//
+// 负载模型（确定性，保证结束校验可逐键断言精确值）:
+//   - 键 k<id>，id ∈ [0, keys)。写者线程 t 只碰 id % threads == t 的键，
+//     跨线程无同键覆盖 → 每键最终值 = 该键最后一次写入的 (seq, 长度, 填充)。
+//   - 值 = 8 字节小端 seq + 填充字符 'a' + (seq % 26)，长度按四档分布
+//     {vmin, 2×vmin, 4×vmin, vmax} 由 seq % 4 选档（可配上下界）。
+//   - 每键写次数 seq = 1 + 访问次数；op 序号 n 映射 id = (n×threads + t)，
+//     故 seq = n / keys + 1，校验时由 keys/threads/总写数纯算术重建。
+//   - 读线程只读不写：随机 id 点查，NotFound（尚未写入）与命中都合法；
+//     命中时按同键写者的确定性规则无法预知 seq → 只校验值格式自洽
+//     （长度 ≥ 8、首 8 字节 seq ≥ 1、填充字符与 seq % 26 一致），
+//     精确值校验统一放在结束后的静止态全量校验里做。
+//
+// 判定口径（报告尾部打印，任一 FAIL 则退出码 1）:
+//   - 错误数: 运行期 Put/Get 非 OK（Get NotFound 除外）必须为 0。
+//   - RSS 趋势: 预热段之后的采样做首尾 halves 均值对比，
+//     后半均值 > 前半 × 1.20 且绝对增量 > 64MiB → FAIL（持续增长）。
+//     64MiB 底噪豁免覆盖 block cache（默认 64MiB）预热与分配器缓存。
+//   - 句柄趋势: 同法，后半均值 > 前半 × 1.20 且绝对增量 > 64 → FAIL。
+//   - 全量校验: 静止态逐键比对精确值，0 错。
+//   - 重启校验: 析构后重开同目录，再逐键比对，0 错（走 MANIFEST/WAL 恢复）。
+//
+// 用法: lsm_soak [--seconds N] [--keys N] [--threads N] [--read-pct N]
+//                [--vmin N] [--vmax N] [--sample-secs N] [--dir PATH]
+//                [--report PATH] [--sync] [--keep]
+//   缺省: 60s 冒烟档 / 100000 键 / 4 写线程 / 读 20% / 值 64..1024B /
+//         每 5s 采样 / 临时目录 lsm_soak_db / 不保留数据。
+//   1 小时基线档: --seconds 3600 --keys 1000000 --report soak_1h.txt
+//   平台采样分支仅限本工具（库业务代码的平台判断只在 port/port.h 与
+//   CMakeLists.txt，此处沿用 bench_write_contention.cpp 的辅助代码惯例）。
+// ============================================================================
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "lsm/db.h"
+#include "lsm/options.h"
+#include "lsm/status.h"
+
+#ifdef _WIN32
+// GetProcessHandleCount 声明受 _WIN32_WINNT 版本宏门控，先抬到 Win10 再包含系统头。
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#endif
+#include <windows.h>
+#include <psapi.h>      // GetProcessMemoryInfo（RSS 采样）
+#include <dbghelp.h>    // MiniDumpWriteDump（崩溃现场转储，排查偶发段错误）
+#pragma comment(lib, "psapi.lib")
+#pragma comment(lib, "dbghelp.lib")
+#else
+#include <unistd.h>
+#include <dirent.h>
+#include <fstream>
+#endif
+
+namespace {
+
+#ifdef _WIN32
+    // ---------------- 崩溃现场转储（排查偶发段错误用） ----------------
+    // 功能: 未处理异常过滤器——把崩溃线程上下文与全进程内存写成 minidump
+    //   （lsm_soak_crash.dmp，当前工作目录），再放行默认处置（进程终止）。
+    // 注意: 过滤器内只做最小 Win32 调用，不碰 CRT 锁/堆，避免二次崩溃。
+    LONG WINAPI CrashDumpFilter(EXCEPTION_POINTERS* ep) {
+        HANDLE f = ::CreateFileA("lsm_soak_crash.dmp", GENERIC_WRITE, 0, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            MINIDUMP_EXCEPTION_INFORMATION mei{};
+            mei.ThreadId = ::GetCurrentThreadId();
+            mei.ExceptionPointers = ep;
+            mei.ClientPointers = FALSE;
+            ::MiniDumpWriteDump(::GetCurrentProcess(), ::GetCurrentProcessId(), f,
+                                MiniDumpWithFullMemory, &mei, nullptr, nullptr);
+            ::CloseHandle(f);
+        }
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+#endif
+
+    // ---------------- 配置 ----------------
+    struct Config {
+        int      seconds = 60;          // 负载时长（秒）
+        uint64_t keys = 100000;         // 键空间大小（个）
+        int      threads = 4;           // 写者线程数（个）
+        int      read_pct = 20;         // 读操作占比（%），0 = 纯写
+        size_t   vmin = 64;             // 值长度下界（字节，含 8 字节 seq 头）
+        size_t   vmax = 1024;           // 值长度上界（字节）
+        int      sample_secs = 5;       // 采样周期（秒）
+        bool     sync = false;          // 每批 WAL fsync（默认关，吞吐口径）
+        bool     keep = false;          // 结束后保留库目录（默认清理）
+        std::string dir;                // 库目录（缺省临时目录下 lsm_soak_db）
+        std::string report;             // 报告输出文件（缺省只打 stdout）
+    };
+
+    // 一次周期采样的全部观测值。纯值类型。
+    struct Sample {
+        double   elapsed_s = 0;         // 距负载开始（秒）
+        uint64_t puts = 0, gets = 0;    // 引擎累计写入/读次数
+        uint64_t flushes = 0, compactions = 0;
+        size_t   imm = 0, imm_peak = 0; // immutable 队列长度/历史峰值
+        size_t   flush_q = 0, compact_q = 0;   // 后台队列深度
+        uint64_t slowdowns = 0, stops = 0;     // 背压触发次数
+        size_t   arena = 0;             // 活跃 memtable arena 字节
+        uint64_t level_bytes_total = 0; // 各层 SST 总字节
+        size_t   rss_bytes = 0;         // 进程 RSS（字节）
+        uint64_t handles = 0;           // 进程句柄/fd 数
+    };
+
+    // ---------------- 平台采样 ----------------
+    // 功能: 取当前进程 RSS（字节）。失败返回 0（趋势判定自动跳过）。
+    size_t ProcessRSS() {
+#ifdef _WIN32
+        PROCESS_MEMORY_COUNTERS pmc{};
+        if (::GetProcessMemoryInfo(::GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            return static_cast<size_t>(pmc.WorkingSetSize);
+        }
+        return 0;
+#else
+        // Linux: /proc/self/statm 第二个字段 = resident 页数。
+        std::ifstream f("/proc/self/statm");
+        uint64_t size_pages = 0, rss_pages = 0;
+        if (f >> size_pages >> rss_pages) {
+            return static_cast<size_t>(rss_pages) * static_cast<size_t>(sysconf(_SC_PAGESIZE));
+        }
+        return 0;
+#endif
+    }
+
+    // 功能: 取当前进程句柄数（Windows GetProcessHandleCount / Linux /proc/self/fd 计数）。
+    uint64_t ProcessHandles() {
+#ifdef _WIN32
+        DWORD n = 0;
+        if (::GetProcessHandleCount(::GetCurrentProcess(), &n)) return n;
+        return 0;
+#else
+        uint64_t n = 0;
+        if (DIR* d = ::opendir("/proc/self/fd")) {
+            while (::readdir(d)) ++n;
+            ::closedir(d);
+            n = (n >= 2) ? n - 2 : 0;   // 扣除 "." 与 ".."
+        }
+        return n;
+#endif
+    }
+
+    // ---------------- 句柄分类诊断（Linux） ----------------
+    // 背景: 60s 冒烟档三轮均报 handles=LEAKING，但采样曲线振荡（有升有降），
+    //   说明释放确实在发生，需区分「已删除文件仍被持有的在途句柄」与
+    //   「存活文件真实堆积（compaction 跟不上 flush）」两种成因。
+    // 做法: 逐 fd readlink，按目标文件名分类计数；"(deleted)" 后缀表示
+    //   文件已 unlink 但 fd 未关（POSIX 合法，fd 关闭前 inode 不释放）。
+    // 仅诊断输出，不参与 PASS/FAIL 判定；Windows 分支无此采样。
+#ifndef _WIN32
+    struct FdBreakdown {
+        uint64_t sst_live = 0;      // 存活 SST 的读句柄
+        uint64_t sst_deleted = 0;   // 已删除 SST 仍持有的句柄（在途释放）
+        uint64_t wal_live = 0;      // 存活 WAL 句柄
+        uint64_t wal_deleted = 0;   // 已删除 WAL 仍持有的句柄
+        uint64_t other = 0;         // MANIFEST/LOCK/报告/采样 DIR 等
+    };
+    // 功能: 遍历 /proc/self/fd 并 readlink 分类。失败时各项为 0。
+    FdBreakdown SampleFdBreakdown() {
+        FdBreakdown b;
+        DIR* d = ::opendir("/proc/self/fd");
+        if (!d) return b;
+        struct dirent* ent;
+        char link[512];
+        while ((ent = ::readdir(d)) != nullptr) {
+            if (ent->d_name[0] == '.') continue;   // 跳过 "." 与 ".."
+            std::string p = std::string("/proc/self/fd/") + ent->d_name;
+            ssize_t n = ::readlink(p.c_str(), link, sizeof(link) - 1);
+            if (n <= 0) continue;
+            link[n] = '\0';
+            const bool deleted = std::strstr(link, "(deleted)") != nullptr;
+            if (std::strstr(link, ".sst")) {
+                if (deleted) ++b.sst_deleted; else ++b.sst_live;
+            } else if (std::strstr(link, "WAL-") || std::strstr(link, "wal.log")) {
+                if (deleted) ++b.wal_deleted; else ++b.wal_live;
+            } else {
+                ++b.other;
+            }
+        }
+        ::closedir(d);
+        return b;
+    }
+#endif
+
+    // ---------------- 确定性负载 ----------------
+    // 功能: 由 (id, seq) 重建精确值：8 字节小端 seq + 'a'+(seq%26) 填充。
+    // 长度按 seq%4 在 {vmin,2vmin,4vmin,vmax} 四档中选（不足 8 字节时钳到 8）。
+    std::string MakeValue(uint64_t seq, const Config& cfg) {
+        size_t tiers[4] = { cfg.vmin, cfg.vmin * 2, cfg.vmin * 4, cfg.vmax };
+        size_t len = tiers[seq % 4];
+        if (len < 8) len = 8;
+        std::string v(len, static_cast<char>('a' + (seq % 26)));
+        for (int i = 0; i < 8; ++i) v[i] = static_cast<char>((seq >> (8 * i)) & 0xFF);
+        return v;
+    }
+
+    // 功能: 校验读到的值格式自洽（运行期读线程用；精确比对在静止态做）。
+    bool ValueWellFormed(const std::string& v) {
+        if (v.size() < 8) return false;
+        uint64_t seq = 0;
+        for (int i = 0; i < 8; ++i) seq |= static_cast<uint64_t>(static_cast<unsigned char>(v[i])) << (8 * i);
+        if (seq == 0) return false;
+        char pad = static_cast<char>('a' + (seq % 26));
+        for (size_t i = 8; i < v.size(); ++i) if (v[i] != pad) return false;
+        return true;
+    }
+
+    std::string MakeKey(uint64_t id) { return "k" + std::to_string(id); }
+
+    // 写者线程体：op 序号 n → id = n*threads + t（模键空间回绕），
+    // seq = n/keys + 1。跑满时长为止；Put 失败计错并继续（错误数判定兜底）。
+    void WriterBody(lsm::DB* db, const Config& cfg, int t,
+                    std::chrono::steady_clock::time_point deadline,
+                    std::atomic<uint64_t>* ops, std::atomic<uint64_t>* errors) {
+        uint64_t n = 0;
+        while (std::chrono::steady_clock::now() < deadline) {
+            // 每 256 次操作查一次时钟，摊薄 steady_clock 开销。
+            for (int batch = 0; batch < 256; ++batch, ++n) {
+                uint64_t id = (n * static_cast<uint64_t>(cfg.threads) + static_cast<uint64_t>(t)) % cfg.keys;
+                uint64_t seq = n / cfg.keys + 1;
+                lsm::Status s = db->Put(MakeKey(id), MakeValue(seq, cfg));
+                if (!s.ok()) errors->fetch_add(1, std::memory_order_relaxed);
+                ops->fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // 读者线程体：xorshift 随机 id 点查。NotFound 合法（键尚未写入）；
+    // 命中则校验值格式自洽。只读不写，不干扰写者的确定性终值。
+    void ReaderBody(lsm::DB* db, const Config& cfg,
+                    std::chrono::steady_clock::time_point deadline,
+                    std::atomic<uint64_t>* ops, std::atomic<uint64_t>* errors) {
+        uint64_t rng = 0x9E3779B97F4A7C15ull;
+        std::string v;
+        while (std::chrono::steady_clock::now() < deadline) {
+            for (int batch = 0; batch < 256; ++batch) {
+                rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                uint64_t id = rng % cfg.keys;
+                lsm::Status s = db->Get(MakeKey(id), &v);
+                if (s.ok()) {
+                    if (!ValueWellFormed(v)) errors->fetch_add(1, std::memory_order_relaxed);
+                } else if (!s.IsNotFound()) {
+                    errors->fetch_add(1, std::memory_order_relaxed);
+                }
+                ops->fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    // ---------------- 校验 ----------------
+    // 功能: 静止态全量键校验。每键终值由纯算术重建：
+    //   写者 t 对 id（id%threads==t）的访问次数 = floor((N_t-1-l)/keys)+1，
+    //   其中 l = id/threads 是该键在写者本地序中的下标，N_t 是写者 t 的总
+    //   操作数。本工具所有写者跑同一时长但操作数不同 → 用每线程实际计数。
+    // 参数: per_thread_ops 各写者实际完成的操作数（运行期精确计数）。
+    // 返回: 校验失败的键数（0 = 全对）。
+    uint64_t VerifyAll(lsm::DB* db, const Config& cfg,
+                       const std::vector<uint64_t>& per_thread_ops) {
+        uint64_t bad = 0, checked = 0;
+        std::string got;
+        for (uint64_t id = 0; id < cfg.keys; ++id) {
+            int t = static_cast<int>(id % cfg.threads);
+            uint64_t l = id / cfg.threads;             // 键在写者 t 本地序中的下标
+            uint64_t nt = per_thread_ops[t];
+            lsm::Status s = db->Get(MakeKey(id), &got);
+            if (nt <= l) {
+                // 该写者还没轮到过这个键：必须 NotFound。
+                if (!s.IsNotFound()) ++bad;
+            } else {
+                uint64_t seq = (nt - 1 - l) / cfg.keys + 1;   // 最后一次访问的本地 n = nt-1-l*? 见下注
+                // 注: 写者 t 的第 m 次访问该键发生在本地 n = l + m*keys；
+                // 最大 m 满足 l + m*keys ≤ nt-1 → seq = m+1 = (nt-1-l)/keys + 1。
+                std::string want = MakeValue(seq, cfg);
+                if (!s.ok() || got != want) ++bad;
+            }
+            ++checked;
+            if (checked % 200000 == 0) {
+                std::printf("[verify] %llu/%llu keys, bad=%llu\n",
+                            static_cast<unsigned long long>(checked),
+                            static_cast<unsigned long long>(cfg.keys),
+                            static_cast<unsigned long long>(bad));
+            }
+        }
+        return bad;
+    }
+
+    // ---------------- 趋势判定 ----------------
+    // 功能: 预热豁免后的 halves 均值对比。返回 true = 无持续增长。
+    // 口径: 丢弃前 1/4 采样（预热），余下按时间对半分；
+    //   后半均值 > 前半 × 1.20 且绝对增量 > floor → 判增长。
+    bool TrendOK(const std::vector<Sample>& samples, bool rss_mode,
+                 double ratio, uint64_t floor_bytes_or_handles,
+                 double* first_avg, double* second_avg) {
+        *first_avg = *second_avg = 0;
+        size_t n = samples.size();
+        if (n < 8) {
+            // 采样太少（短档）不做趋势判定；均值仍按全样本给出供观察。
+            double sum = 0;
+            for (const auto& s : samples) sum += rss_mode ? static_cast<double>(s.rss_bytes) : static_cast<double>(s.handles);
+            if (n > 0) *first_avg = *second_avg = sum / static_cast<double>(n);
+            return true;
+        }
+        size_t warm = n / 4, mid = warm + (n - warm) / 2;
+        double a = 0, b = 0;
+        for (size_t i = warm; i < mid; ++i) a += rss_mode ? static_cast<double>(samples[i].rss_bytes) : static_cast<double>(samples[i].handles);
+        for (size_t i = mid; i < n; ++i)   b += rss_mode ? static_cast<double>(samples[i].rss_bytes) : static_cast<double>(samples[i].handles);
+        a /= static_cast<double>(mid - warm);
+        b /= static_cast<double>(n - mid);
+        *first_avg = a; *second_avg = b;
+        if (b > a * ratio && b - a > static_cast<double>(floor_bytes_or_handles)) return false;
+        return true;
+    }
+
+    void PrintUsage() {
+        std::printf("usage: lsm_soak [--seconds N] [--keys N] [--threads N] [--read-pct N]\n"
+                    "                [--vmin N] [--vmax N] [--sample-secs N] [--dir PATH]\n"
+                    "                [--report PATH] [--sync] [--keep]\n");
+    }
+
+} // namespace
+
+int main(int argc, char** argv) {
+#ifdef _WIN32
+    // 偶发段错误排查: 崩溃时落 minidump（见 CrashDumpFilter 注释）。
+    ::SetUnhandledExceptionFilter(CrashDumpFilter);
+#endif
+    Config cfg;
+    // ---------------- 参数解析 ----------------
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", name); std::exit(2); }
+            return argv[++i];
+        };
+        if      (a == "--seconds")     cfg.seconds = std::atoi(next("--seconds"));
+        else if (a == "--keys")        cfg.keys = std::strtoull(next("--keys"), nullptr, 10);
+        else if (a == "--threads")     cfg.threads = std::atoi(next("--threads"));
+        else if (a == "--read-pct")    cfg.read_pct = std::atoi(next("--read-pct"));
+        else if (a == "--vmin")        cfg.vmin = static_cast<size_t>(std::strtoull(next("--vmin"), nullptr, 10));
+        else if (a == "--vmax")        cfg.vmax = static_cast<size_t>(std::strtoull(next("--vmax"), nullptr, 10));
+        else if (a == "--sample-secs") cfg.sample_secs = std::atoi(next("--sample-secs"));
+        else if (a == "--dir")         cfg.dir = next("--dir");
+        else if (a == "--report")      cfg.report = next("--report");
+        else if (a == "--sync")        cfg.sync = true;
+        else if (a == "--keep")        cfg.keep = true;
+        else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); PrintUsage(); return 2; }
+    }
+    if (cfg.seconds <= 0 || cfg.keys == 0 || cfg.threads <= 0 ||
+        cfg.read_pct < 0 || cfg.read_pct > 100 || cfg.sample_secs <= 0 ||
+        cfg.vmin < 8 || cfg.vmax < cfg.vmin) {
+        std::fprintf(stderr, "invalid config\n"); PrintUsage(); return 2;
+    }
+    if (cfg.dir.empty()) {
+#ifdef _WIN32
+        char tmp[MAX_PATH] = {};
+        ::GetTempPathA(MAX_PATH, tmp);
+        cfg.dir = (std::filesystem::path(tmp) / "lsm_soak_db").string();
+#else
+        cfg.dir = "/tmp/lsm_soak_db";
+#endif
+    }
+    // 从空库开始（残留目录先清掉；--keep 只影响结束后的清理）。
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(cfg.dir, ec);
+    }
+
+    // 报告双写：stdout + 可选文件。
+    FILE* report = nullptr;
+    if (!cfg.report.empty()) {
+        report = std::fopen(cfg.report.c_str(), "w");
+        if (!report) { std::fprintf(stderr, "cannot open report %s\n", cfg.report.c_str()); return 2; }
+    }
+    auto log = [&](const char* fmt, auto... args) {
+        std::printf(fmt, args...);
+        if (report) std::fprintf(report, fmt, args...);
+    };
+
+    log("[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d dir=%s\n",
+        cfg.seconds, static_cast<unsigned long long>(cfg.keys), cfg.threads,
+        cfg.read_pct, cfg.vmin, cfg.vmax, cfg.sync ? 1 : 0, cfg.dir.c_str());
+
+    // ---------------- 开库 ----------------
+    lsm::Options opt;
+    opt.db_path = cfg.dir;
+    opt.sync_wal = cfg.sync;
+    // 长稳档用默认引擎参数（生产口径），不注入 P1 环境变量调参——
+    // soak 的目的是暴露默认配置在长时间运行下的资源行为。
+    std::unique_ptr<lsm::DB> db;
+    try {
+        db = std::make_unique<lsm::DB>(opt);
+    } catch (const std::exception& e) {
+        log("[soak] open failed: %s\n", e.what());
+        return 1;
+    }
+
+    // ---------------- 负载 ----------------
+    // 读线程数 = 写线程数 × read_pct / (100 - read_pct)（read_pct=100 时
+    // 特殊处理为纯读 4 线程）；至少 0 个。读写线程各自独立计时跑满时长。
+    int readers = (cfg.read_pct == 0) ? 0
+                : (cfg.read_pct == 100) ? cfg.threads
+                : std::max(1, cfg.threads * cfg.read_pct / std::max(1, 100 - cfg.read_pct));
+    auto t_start = std::chrono::steady_clock::now();
+    auto deadline = t_start + std::chrono::seconds(cfg.seconds);
+
+    std::atomic<uint64_t> errors{ 0 };
+    std::vector<std::atomic<uint64_t>> writer_ops(cfg.threads);
+    for (auto& w : writer_ops) w.store(0);
+    std::atomic<uint64_t> reader_ops{ 0 };
+
+    std::vector<std::thread> workers;
+    if (cfg.read_pct < 100) {
+        for (int t = 0; t < cfg.threads; ++t) {
+            workers.emplace_back([&, t] {
+                // 每线程独立计数：WriterBody 内部 ops 即本线程操作数。
+                WriterBody(db.get(), cfg, t, deadline, &writer_ops[t], &errors);
+            });
+        }
+    }
+    for (int r = 0; r < readers; ++r) {
+        workers.emplace_back([&] { ReaderBody(db.get(), cfg, deadline, &reader_ops, &errors); });
+    }
+
+    // ---------------- 周期采样（主线程） ----------------
+    std::vector<Sample> samples;
+    log("[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles\n");
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::seconds(cfg.sample_secs));
+        lsm::Stats st = db->GetStats();
+        Sample s;
+        s.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+        s.puts = st.puts; s.gets = st.gets;
+        s.flushes = st.flushes; s.compactions = st.compactions;
+        s.imm = st.immutable_memtables; s.imm_peak = st.immutable_memtables_peak;
+        s.flush_q = st.flush_queue_depth; s.compact_q = st.compaction_queue_depth;
+        s.slowdowns = st.write_slowdowns; s.stops = st.write_stops;
+        s.arena = st.memtable_arena_bytes;
+        for (uint64_t b : st.level_bytes) s.level_bytes_total += b;
+        s.rss_bytes = ProcessRSS();
+        s.handles = ProcessHandles();
+        samples.push_back(s);
+        log("[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
+            s.elapsed_s,
+            static_cast<unsigned long long>(s.puts), static_cast<unsigned long long>(s.gets),
+            static_cast<unsigned long long>(s.flushes), static_cast<unsigned long long>(s.compactions),
+            s.imm, s.imm_peak, s.flush_q, s.compact_q,
+            static_cast<double>(s.rss_bytes) / (1024.0 * 1024.0),
+            static_cast<unsigned long long>(s.handles));
+#ifndef _WIN32
+        // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。
+        {
+            FdBreakdown fb = SampleFdBreakdown();
+            log("[fd] sst_live=%llu sst_deleted=%llu wal_live=%llu wal_deleted=%llu other=%llu\n",
+                static_cast<unsigned long long>(fb.sst_live),
+                static_cast<unsigned long long>(fb.sst_deleted),
+                static_cast<unsigned long long>(fb.wal_live),
+                static_cast<unsigned long long>(fb.wal_deleted),
+                static_cast<unsigned long long>(fb.other));
+        }
+#endif
+        if (report) std::fflush(report);
+    }
+    for (auto& w : workers) w.join();
+
+    uint64_t total_writes = 0;
+    std::vector<uint64_t> per_thread(cfg.threads);
+    for (int t = 0; t < cfg.threads; ++t) {
+        per_thread[t] = writer_ops[t].load();
+        total_writes += per_thread[t];
+    }
+    uint64_t total_reads = reader_ops.load();
+    double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    log("[soak] load done: writes=%llu reads=%llu wall=%.1fs write_ops/s=%.0f read_ops/s=%.0f errors=%llu\n",
+        static_cast<unsigned long long>(total_writes), static_cast<unsigned long long>(total_reads),
+        wall, static_cast<double>(total_writes) / wall, static_cast<double>(total_reads) / wall,
+        static_cast<unsigned long long>(errors.load()));
+
+    // ---------------- 静止态全量校验 ----------------
+    // Flush 把尾部数据落盘（校验本身 memtable/SST 都能读，这里顺带走完整
+    // flush 链路）；Compact 收敛层布局，让重启校验覆盖深层 SST。
+    lsm::Status fs = db->Flush();
+    lsm::Status cs = db->Compact();
+    if (!fs.ok() || !cs.ok()) {
+        log("[soak] final flush/compact failed: %s / %s\n", fs.ToString().c_str(), cs.ToString().c_str());
+        errors.fetch_add(1);
+    }
+    uint64_t bad_live = VerifyAll(db.get(), cfg, per_thread);
+    log("[soak] live verify: keys=%llu bad=%llu\n",
+        static_cast<unsigned long long>(cfg.keys), static_cast<unsigned long long>(bad_live));
+
+    // ---------------- 静止态句柄观测（诊断） ----------------
+    // 负载结束 + Flush/Compact 收敛后，句柄应回落至「存活 SST + 少量固定
+    // 句柄」量级（几十）；若仍挂数百且 deleted 分量大 → 释放在途滞留；
+    // 若存活 SST 分量本身就数百 → 文件真实堆积。仅供判读，不参与判定。
+    log("[soak] post-load handles=%llu\n",
+        static_cast<unsigned long long>(ProcessHandles()));
+#ifndef _WIN32
+    {
+        FdBreakdown fb = SampleFdBreakdown();
+        log("[fd-post] sst_live=%llu sst_deleted=%llu wal_live=%llu wal_deleted=%llu other=%llu\n",
+            static_cast<unsigned long long>(fb.sst_live),
+            static_cast<unsigned long long>(fb.sst_deleted),
+            static_cast<unsigned long long>(fb.wal_live),
+            static_cast<unsigned long long>(fb.wal_deleted),
+            static_cast<unsigned long long>(fb.other));
+    }
+#endif
+
+    // ---------------- 重启校验 ----------------
+    db.reset();   // 析构：关后台线程、释放目录锁
+    uint64_t bad_reopen = ~0ull;
+    try {
+        lsm::DB db2(opt);
+        bad_reopen = VerifyAll(&db2, cfg, per_thread);
+        log("[soak] reopen verify: keys=%llu bad=%llu\n",
+            static_cast<unsigned long long>(cfg.keys), static_cast<unsigned long long>(bad_reopen));
+    } catch (const std::exception& e) {
+        log("[soak] reopen failed: %s\n", e.what());
+    }
+
+    // ---------------- 趋势判定与总结 ----------------
+    double rss_a = 0, rss_b = 0, h_a = 0, h_b = 0;
+    bool rss_ok = TrendOK(samples, true, 1.20, 64ull * 1024 * 1024, &rss_a, &rss_b);
+    bool h_ok = TrendOK(samples, false, 1.20, 64, &h_a, &h_b);
+    bool pass = errors.load() == 0 && bad_live == 0 && bad_reopen == 0 && rss_ok && h_ok;
+
+    log("[soak] rss trend: first_half=%.1fMiB second_half=%.1fMiB -> %s\n",
+        rss_a / (1024.0 * 1024.0), rss_b / (1024.0 * 1024.0), rss_ok ? "OK" : "GROWING");
+    log("[soak] handle trend: first_half=%.0f second_half=%.0f -> %s\n",
+        h_a, h_b, h_ok ? "OK" : "LEAKING");
+    log("[soak] RESULT: %s (errors=%llu live_bad=%llu reopen_bad=%llu rss=%s handles=%s)\n",
+        pass ? "PASS" : "FAIL",
+        static_cast<unsigned long long>(errors.load()),
+        static_cast<unsigned long long>(bad_live),
+        static_cast<unsigned long long>(bad_reopen),
+        rss_ok ? "OK" : "GROWING", h_ok ? "OK" : "LEAKING");
+
+    if (report) std::fclose(report);
+    if (!cfg.keep) {
+        std::error_code ec;
+        std::filesystem::remove_all(cfg.dir, ec);
+    }
+    return pass ? 0 : 1;
+}

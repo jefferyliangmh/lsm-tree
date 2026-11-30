@@ -8,7 +8,7 @@
 // 设计要点:
 //   - Version 发布后不可变：LogAndApplyLocked 拷贝 current_ 应用 edit 后
 //     整体替换发布，读者持 shared_ptr 无锁共享（配合 SuperVersion）。
-//   - RefreshLevelLayout（仅 AddFile/RemoveFile 调用）按真实 key 区间
+//   - RefreshLevelLayout（AddFile/RemoveFile 及批量登记收尾调用）按真实 key 区间
 //     判定各层是否两两不相交（level_disjoint），并同步重建 by-number
 //     降序索引 order_by_number_（5.2），供重叠层点查新→旧顺序遍历。
 //   - Overlapping 返回 vector<const FileMeta*>（4.4 指针化），避免按值
@@ -147,13 +147,32 @@ namespace lsm {
     // 线程安全: 仅构建期由持 VersionSet::mu_ 的提交线程调用；发布后不可变。
     void Version::AddFile(int level, const VersionEdit::FileMeta& f,
         std::shared_ptr<TableReader> reader) {
+        AddFileDeferred(level, f, std::move(reader));
+        SortAndRefreshLayout(level);
+    }
+
+    // 功能: 批量登记第一步——只把新 SST 追加进层容器（必要时扩容 levels），
+    //       不排序、不刷新布局缓存。批末必须逐受影响层 SortAndRefreshLayout。
+    // 原理: 大提交（compaction 一轮删/增数千文件）若逐文件排序+刷新，
+    //   每次 O(n log n) 叠加成 O(k·n log n)，soak 实证与线性归并叠加致停摆；
+    //   拆成「容器变更」与「排序刷新」两步后整批只做一次 O(n log n)。
+    // 线程安全: 仅构建期由持 VersionSet::mu_ 的提交线程调用。
+    void Version::AddFileDeferred(int level, const VersionEdit::FileMeta& f,
+        std::shared_ptr<TableReader> reader) {
         if (level >= static_cast<int>(levels.size())) levels.resize(level + 1);
 
         FileMeta m{ f.file_number, f.smallest_ikey, f.largest_ikey, f.file_size,
                    std::move(reader) };
         levels[level].push_back(std::move(m));
+    }
 
-        // 分支: L0 与 Ln 的排序键不同（文件号新→旧 vs key 升序），见函数头原理。
+    // 功能: 批量登记收尾——对指定层做一次排序（L0 按文件号降序 / Ln 按
+    //       smallest 升序）+ RefreshLevelLayout。最终状态与逐文件 AddFile
+    //       完全一致：文件号与内部键全库唯一，排序无平局歧义，与登记顺序无关。
+    // 线程安全: 仅构建期由持 mu_ 的提交线程调用；层号越界为无操作。
+    void Version::SortAndRefreshLayout(int level) {
+        if (level < 0 || level >= static_cast<int>(levels.size())) return;
+        // 分支: L0 与 Ln 的排序键不同（文件号新→旧 vs key 升序），见 AddFile 头原理。
         if (level == 0) {
             std::sort(levels[level].begin(), levels[level].end(),
                 [](const FileMeta& a, const FileMeta& b) {
@@ -176,6 +195,16 @@ namespace lsm {
     // 原理: erase-remove 惯用法一次线性扫完成删除，保持其余文件相对顺序。
     // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
     void Version::RemoveFile(int level, uint64_t number) {
+        RemoveFileDeferred(level, number);
+        RefreshLevelLayout(level);
+    }
+
+    // 功能: 批量登记第一步——只从层容器移除文件号匹配的 SST，不刷新布局
+    //       缓存；批末必须逐受影响层 SortAndRefreshLayout。层号越界为无操作。
+    // 原理: erase-remove 惯用法一次线性扫完成删除，保持其余文件相对顺序
+    //   （删除不破坏既有序，批末排序只是幂等重排）。
+    // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
+    void Version::RemoveFileDeferred(int level, uint64_t number) {
         if (level >= static_cast<int>(levels.size())) return;
         auto& v = levels[level];
         v.erase(std::remove_if(v.begin(), v.end(),
@@ -183,7 +212,6 @@ namespace lsm {
                 return f.number == number;
             }),
             v.end());
-        RefreshLevelLayout(level);
     }
 
     // ============================================================================
@@ -197,8 +225,8 @@ namespace lsm {
     // 原理: 排序区间的不相交性只需相邻判定——按键升序后若所有相邻区间
     //   都不相交，则整层两两不相交（O(n) 而非 O(n²)）。降序索引在写侧
     //   一次排好，重叠层点查（DB::Get）直接按下标新→旧遍历，消除每次
-    //   Get 的 vector 分配 + sort。仅 AddFile/RemoveFile（持 mu_ 的写侧）
-    //   调用，发布后 Version 不可变，读者无锁共享两份缓存。
+    //   Get 的 vector 分配 + sort。仅 AddFile/RemoveFile/SortAndRefreshLayout
+    //   （持 mu_ 的写侧）调用，发布后 Version 不可变，读者无锁共享两份缓存。
     // 参数: level 层号（越界为无操作）。
     // 线程安全: 写侧操作，调用者已持 VersionSet::mu_。
     // 注意: 判定按 user key（同 user key 不同 seq 也算重叠），因为点查
@@ -209,7 +237,7 @@ namespace lsm {
             level_disjoint.resize(levels.size(), false);
 
         // 5.2：同步重建该层 by-number 降序索引，供重叠层点查顺序遍历。
-        // 在写侧（AddFile/RemoveFile）调用，发布后读者无锁共享。
+        // 在写侧（AddFile/RemoveFile/SortAndRefreshLayout）调用，发布后读者无锁共享。
         if (order_by_number_.size() < levels.size())
             order_by_number_.resize(levels.size());
         {
@@ -343,7 +371,8 @@ namespace lsm {
     // 线程安全: 内部持 mu_；应在 DB 启动期单线程调用。
     // 注意: 无 CURRENT 且目录无编号文件 → 初始化空库快照；有编号文件却
     //   无 CURRENT → 判损坏（不能凭空猜元数据）。
-    Status VersionSet::Recover() {
+    // B.6 read_only=true：只读打开，恢复全程零文件改动（见头文件声明注释）。
+    Status VersionSet::Recover(bool read_only) {
         std::lock_guard lk(mu_);
         auto fs = FileSystem::Default();
 
@@ -352,6 +381,11 @@ namespace lsm {
         Status current_exists = fs->FileExists(current_path);
         // 分支: CURRENT 不存在——空目录则初始化新库；已有编号文件则损坏。
         if (current_exists.IsNotFound()) {
+            // B.6: 只读打开必须基于既有库；初始化空库快照要写 CURRENT/MANIFEST，
+            // 违反零改动契约，直接拒开（目录不存在时 GetChildren 也会报错）。
+            if (read_only)
+                return Status::Corruption(
+                    "read-only open requires an existing database (no CURRENT)");
             std::vector<std::string> children;
             Status children_st = fs->GetChildren(db_path_, &children);
             if (!children_st.ok()) return children_st;
@@ -426,12 +460,23 @@ namespace lsm {
 
         size_t p = 0;       // MANIFEST 字节游标（记录边界推进）
         size_t decoded = 0; // 已成功回放的记录条数（0 条视为损坏）
+        // B.5: kTruncateTail 允许对尾部半写做「备份+截断」修复；kStrict（默认）
+        //   任何截断立即报 Corruption（现行为，逐字节一致）。
+        // B.6: 只读打开永不修复文件——即使配置 kTruncateTail 也退化为 kStrict。
+        const bool allow_tail_repair = !read_only &&
+            opt_.manifest_recovery_mode == ManifestRecoveryMode::kTruncateTail;
+        bool tail_truncated = false;  // 命中尾部半写且模式允许修复（出循环后截断）
+        size_t record_start = 0;      // 当前记录起始偏移 = 最后完整记录末尾（截断点）
         // 循环: 逐条消费记录直到文件末尾。每轮：解析长度头（判 v1/v2）→
-        // v2 读 CRC 并校验 → 解码 edit → 折叠进最终状态。任何截断/校验
-        // 失败立即报 Corruption（MANIFEST 尾部半写记录不可容忍）。
+        // v2 读 CRC 并校验 → 解码 edit → 折叠进最终状态。中部损坏（CRC 不符/
+        // 解码失败）两模式都报 Corruption；尾部半写按模式分流（见上）。
         while (p < data.size()) {
-            if (data.size() - p < sizeof(uint32_t))
+            record_start = p;
+            if (data.size() - p < sizeof(uint32_t)) {
+                // 分支: 尾部长度头残缺。修复模式出循环截断；严格模式拒开。
+                if (allow_tail_repair) { tail_truncated = true; break; }
                 return Status::Corruption("truncated MANIFEST record header");
+            }
             uint32_t header;
             std::memcpy(&header, data.data() + p, sizeof(header));
             p += sizeof(header);
@@ -441,13 +486,19 @@ namespace lsm {
             uint32_t expected_crc = 0;
             // 分支: v2 记录多一个 u32 CRC 头；v1 无 CRC（历史兼容只读）。
             if (versioned) {
-                if (data.size() - p < sizeof(expected_crc))
+                if (data.size() - p < sizeof(expected_crc)) {
+                    // 分支: v2 CRC 头半写。同上按模式分流。
+                    if (allow_tail_repair) { tail_truncated = true; break; }
                     return Status::Corruption("truncated MANIFEST checksum");
+                }
                 std::memcpy(&expected_crc, data.data() + p, sizeof(expected_crc));
                 p += sizeof(expected_crc);
             }
-            if (len > data.size() - p)
+            if (len > data.size() - p) {
+                // 分支: 载荷半写（长度头承诺的字节超出文件剩余）。按模式分流。
+                if (allow_tail_repair) { tail_truncated = true; break; }
                 return Status::Corruption("truncated MANIFEST record");
+            }
             // 关键: 先验 CRC 再解码，位翻转/半写记录在解析前被拦截。
             if (versioned && CRC32C::Compute(data.data() + p, len) != expected_crc)
                 return Status::Corruption("MANIFEST checksum mismatch");
@@ -471,6 +522,27 @@ namespace lsm {
             for (auto& af : edit.AddedFiles())
                 final_files[af.file_number] = af;
         }
+        // B.5: 尾部半写修复（仅 kTruncateTail 且至少回放过一条完整记录）。
+        //   顺序不可颠倒：先把原始字节全量备份并 Sync，成功后才动原文件——
+        //   备份失败拒绝修复、原文件保持原样（宁可拒开也不丢取证材料）。
+        if (tail_truncated && decoded > 0) {
+            const std::string backup_path = manifest_path + ".corrupt-bak";
+            std::unique_ptr<WritableFile> backup;
+            st = fs->NewWritableFile(backup_path, &backup);
+            if (st.ok()) st = backup->Append(Slice(data));
+            if (st.ok()) st = backup->Sync();
+            backup.reset();  // 显式关闭备份句柄（析构亦自动关闭）
+            if (!st.ok())
+                return Status::IOError(
+                    "cannot back up MANIFEST before tail repair: " + st.ToString());
+            st = fs->TruncateFile(manifest_path, record_start);
+            if (!st.ok()) return st;
+            // 审计: 修复动作必须留痕（原始字节在备份文件中，可人工回退）。
+            std::fprintf(stderr,
+                "[Recover] MANIFEST tail repair: truncated %llu -> %llu bytes, backup: %s\n",
+                (unsigned long long)manifest_size, (unsigned long long)record_start,
+                backup_path.c_str());
+        }
         // 分支: 一条有效记录都没有 → MANIFEST 损坏（正常库至少有初始快照）。
         if (decoded == 0)
             return Status::Corruption("MANIFEST contains no valid records");
@@ -483,7 +555,8 @@ namespace lsm {
         if (!st.ok()) return st;
         reserved_file_number_end_ = next_file_number_;  // 目录扫描后视为已持久化上界
         manifest_records_ = decoded;      // 记录数（触发截断阈值用）
-        manifest_bytes_ = manifest_size;  // 字节数（触发截断阈值用）
+        // 字节数（触发截断阈值用）；尾部修复后按截断后的实际长度计。
+        manifest_bytes_ = tail_truncated ? record_start : manifest_size;
 
         // ========================================================================
         // 从 final_files 构建最终待打开列表
@@ -515,16 +588,29 @@ namespace lsm {
             }
 
             // 循环: 逐个装入打开成功的 reader；null 项 = 文件缺失，先收集
-            // 后统一报错（软失败与硬失败分开处理）。
+            // 后统一报错（软失败与硬失败分开处理）。批量登记：deferred 只改
+            // 容器，批末逐层一次排序+刷新——数万文件重开库时避免逐文件
+            // O(n log n) 叠加成 O(n² log n) 的启动停摆。
+            std::vector<bool> touched;
             for (size_t i = 0; i < pending_metas.size(); ++i) {
                 if (!readers[i]) {
                     missing_metas.push_back(pending_metas[i]);
                     continue;
                 }
                 readers[i]->SetFilterTelemetry(filter_telemetry_);
-                current_->AddFile(pending_metas[i].level, pending_metas[i],
+                const int lv = pending_metas[i].level;
+                current_->AddFileDeferred(lv, pending_metas[i],
                     std::move(readers[i]));
+                if (lv >= 0) {
+                    if (static_cast<size_t>(lv) >= touched.size())
+                        touched.resize(lv + 1, false);
+                    touched[lv] = true;
+                }
             }
+            // 循环: 批末逐受影响层一次排序+刷新，最终布局与逐文件 AddFile 一致。
+            for (size_t lv = 0; lv < touched.size(); ++lv)
+                if (touched[lv])
+                    current_->SortAndRefreshLayout(static_cast<int>(lv));
         }
 
         // 分支: MANIFEST 引用了不存在的 SST → 数据不完整，判损坏拒开库。
@@ -544,6 +630,11 @@ namespace lsm {
                 std::fprintf(stderr, "[Recover]   L%zu: %zu files\n",
                     i, current_->levels[i].size());
         }
+
+        // B.6: 只读打开到此为止——不重开追加句柄（NewAppendableFile 会改动
+        // 目录项/创建缺失文件）、不做孤儿清理（DeleteFile 违反零改动契约）。
+        // 孤儿 SST 留给下次读写打开时回收；只读实例只是快照读者。
+        if (read_only) return Status::OK();
 
         // ========================================================================
         // 打开 MANIFEST 用于后续追加（Recover 用只读句柄，提交需追加句柄）
@@ -623,16 +714,34 @@ namespace lsm {
         // copy-on-write：在私有副本上应用变更，完成后才发布。
         auto new_version = std::make_shared<Version>(*current_);
 
-        // 循环: 先删旧文件（compaction 输入），再加新文件（产物）；
-        // 与 Recover 回放的折叠顺序一致。
-        for (auto& df : edit->DeletedFiles())
-            new_version->RemoveFile(df.first, df.second);
-        // 循环: 逐个登记新增文件（AddFile 内部排序 + 刷新布局缓存）。
+        // 批量登记: 先删旧文件（compaction 输入），再加新文件（产物），
+        // 与 Recover 回放的折叠顺序一致。deferred 只改容器；批末对每个
+        // 受影响层做一次排序+布局刷新，避免逐文件 O(n log n) 叠加成
+        // O(k·n log n)（大轮次提交停摆根因之一）。最终布局与逐文件路径
+        // 完全一致（排序键全库唯一，与登记顺序无关）。
+        std::vector<bool> touched;  // 受影响层标记（随 AddFileDeferred 扩容）
+        const auto touch = [&touched](int level) {
+            if (level < 0) return;
+            if (static_cast<size_t>(level) >= touched.size())
+                touched.resize(level + 1, false);
+            touched[level] = true;
+        };
+        // 循环: 逐个移除被删文件（只改容器，不刷新）。
+        for (auto& df : edit->DeletedFiles()) {
+            new_version->RemoveFileDeferred(df.first, df.second);
+            touch(df.first);
+        }
+        // 循环: 逐个登记新增文件（只改容器，不刷新）。
         for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
             auto& af = edit->AddedFiles()[i];
             if (readers[i]) readers[i]->SetFilterTelemetry(filter_telemetry_);
-            new_version->AddFile(af.level, af, readers[i]);
+            new_version->AddFileDeferred(af.level, af, readers[i]);
+            touch(af.level);
         }
+        // 循环: 批末逐受影响层一次排序+刷新（越界层 SortAndRefreshLayout 无操作）。
+        for (size_t lv = 0; lv < touched.size(); ++lv)
+            if (touched[lv])
+                new_version->SortAndRefreshLayout(static_cast<int>(lv));
 
         // 元数据字段仅在 edit 携带时覆盖；预留上界只增不减。
         if (edit->HasLastSequence()) last_sequence_ = edit->LastSequence();
@@ -857,5 +966,72 @@ namespace lsm {
     // 已提交最大序列号 / 当前 WAL 文件号（持 mu_ 读，简单 getter）。
     uint64_t VersionSet::LastSequence() const { std::lock_guard lk(mu_); return last_sequence_; }
     uint64_t VersionSet::LogNumber() const { std::lock_guard lk(mu_); return log_number_; }
+
+    // ============================================================================
+    // SnapshotForCheckpoint：B.4 检查点元数据一致性复制
+    // ============================================================================
+    // 功能: 把 MANIFEST 整文件字节复制进检查点目录（保持同名），原子写入
+    //   CURRENT，并输出存活 SST 文件号清单与 WAL 代际号。
+    // 原理: 全程持 mu_——与 LogAndApply 的追加、MaybeCompactManifest 的
+    //   截断切换（WriteSnapshotLocked 删旧 MANIFEST）串行，复制窗口内
+    //   manifest_number_ 与文件内容恒定，不会拷到半写记录或已回收文件。
+    //   整文件复制保留全部历史记录：检查点重开走与主库完全相同的 Recover
+    //   路径（含 CRC 校验与折叠回放），磁盘格式零变化。
+    // 注意: 只复制元数据；SST 硬链接/复制与空 WAL 占位由 DB::CreateCheckpoint
+    //   完成（调用方持 compaction_mu_/flush_mu_ 保护 SST 生存期）。
+    Status VersionSet::SnapshotForCheckpoint(const std::string& dir,
+        std::vector<uint64_t>* live_files, uint64_t* log_number) {
+        if (!live_files || !log_number)
+            return Status::InvalidArgument("null checkpoint output");
+        std::lock_guard lk(mu_);
+        auto fs = FileSystem::Default();
+
+        // 1) 收集当前版本全部存活 SST 文件号（双层遍历所有层）。
+        live_files->clear();
+        for (const auto& level : current_->levels)
+            for (const auto& f : level)
+                live_files->push_back(f.number);
+        *log_number = log_number_;
+
+        // 2) 整文件读 MANIFEST（长度上界防 32 位截断，与 Recover 同口径）。
+        const std::string manifest_name = "MANIFEST-" + std::to_string(manifest_number_);
+        std::unique_ptr<RandomAccessFile> mrf;
+        Status st = fs->NewRandomAccessFile(db_path_ + "/" + manifest_name, &mrf);
+        if (!st.ok()) return st;
+        const uint64_t manifest_size = mrf->Size();
+        if (manifest_size == 0 || manifest_size > (std::numeric_limits<size_t>::max)())
+            return Status::Corruption("invalid MANIFEST size for checkpoint");
+        std::string data(static_cast<size_t>(manifest_size), '\0');
+        Slice result;
+        st = mrf->Read(0, manifest_size, &result, data.data());
+        if (!st.ok()) return st;
+        if (result.size() != manifest_size)
+            return Status::IOError("short read from MANIFEST for checkpoint");
+
+        // 3) 写检查点 MANIFEST（同名同字节）→ Sync → SyncDir。
+        std::unique_ptr<WritableFile> mf;
+        st = fs->NewWritableFile(dir + "/" + manifest_name, &mf);
+        if (!st.ok()) return st;
+        st = mf->Append(Slice(data));
+        if (!st.ok()) return st;
+        st = mf->Sync();
+        if (!st.ok()) return st;
+        st = fs->SyncDir(dir);
+        if (!st.ok()) return st;
+
+        // 4) CURRENT 原子写入（仿 SetCurrentFileLocked）：tmp → Sync → 关句柄
+        //    → Rename → SyncDir。Windows 上打开中的文件无法改名，必须先 reset。
+        std::unique_ptr<WritableFile> cf;
+        st = fs->NewWritableFile(dir + "/CURRENT.tmp", &cf);
+        if (!st.ok()) return st;
+        st = cf->Append(Slice(manifest_name));
+        if (!st.ok()) return st;
+        st = cf->Sync();
+        if (!st.ok()) return st;
+        cf.reset();
+        st = fs->RenameFile(dir + "/CURRENT.tmp", dir + "/CURRENT");
+        if (!st.ok()) return st;
+        return fs->SyncDir(dir);
+    }
 
 } // namespace lsm

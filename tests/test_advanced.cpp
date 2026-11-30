@@ -264,6 +264,76 @@ static void TestPolicies() {
     CHECK(light_has_l1);
 }
 
+// 验证意图: C0.2 最底层原地归并守卫——估算输出文件数（Σ字节/max_file_size
+// 上取整）不小于输入文件数时拒绝归并（否则每轮重写同样多的文件，文件数
+// 永不下降，后台无限重写 + 前台永久 backlog 减速）；严格下降才放行。
+// 非底层（跨层晋升）不受守卫影响；hybrid 写密集分支同样被拦。
+static void TestTieredBottommostGuard() {
+    lsm::Options opt;
+    opt.level0_trigger = 2;
+    opt.tiered_fanout = 3;
+    opt.max_file_size = 100;
+    opt.hybrid_write_heavy_ratio = 4.0;
+    opt.hybrid_leveled_from = 2;
+    opt.observed_write_read_ratio = 20;   // 写密集: 年轻层走 tiered
+
+    auto IK = [](const char* k) {
+        return lsm::MakeInternalKey(k, 1, lsm::ValueType::kValue);
+    };
+    // 构造 4 层版本，仅最底层 level3 放 3 个重叠文件（达 fanout 触发）。
+    auto MakeVersion = [&](size_t file_size) {
+        lsm::Version v;
+        v.levels.resize(4);
+        lsm::VersionEdit::FileMeta a{ 3, 20, IK("a"), IK("m"), file_size };
+        lsm::VersionEdit::FileMeta b{ 3, 21, IK("b"), IK("n"), file_size };
+        lsm::VersionEdit::FileMeta c{ 3, 22, IK("c"), IK("z"), file_size };
+        v.AddFile(3, a, nullptr);
+        v.AddFile(3, b, nullptr);
+        v.AddFile(3, c, nullptr);
+        return v;
+    };
+
+    lsm::TieredPolicy tiered;
+    lsm::HybridPolicy hybrid;
+    // hybrid 断言专用: 全层走 tiered（leveled_from=4 > 最底层 3），
+    // 否则 level3 按 leveled 分派本就不做原地归并，测不到守卫。
+    lsm::Options hybrid_opt = opt;
+    hybrid_opt.hybrid_leveled_from = 4;
+
+    // 每文件恰满 max_file_size: 估算输出 3 >= 输入 3 → 守卫拦截，无任务。
+    auto full = MakeVersion(100);
+    CHECK(tiered.PickCompaction(full, opt).empty());
+    CHECK(hybrid.PickCompaction(full, hybrid_opt).empty());
+
+    // 每文件 1/4 目标大小: 估算输出 ceil(75/100)=1 < 3 → 放行原地归并。
+    auto small = MakeVersion(25);
+    auto in = tiered.PickCompaction(small, opt);
+    CHECK(in.size() == 1);
+    if (!in.empty()) {
+        CHECK(in[0].from_level == 3);
+        CHECK(in[0].to_level == 3);
+        CHECK(in[0].input_file_numbers.size() == 3);
+        CHECK(in[0].is_bottommost);
+    }
+    auto hin = hybrid.PickCompaction(small, hybrid_opt);
+    CHECK(hin.size() == 1);
+    if (!hin.empty()) CHECK(hin[0].to_level == 3);
+
+    // 非底层不受守卫: level1 三文件各 100 字节（估算 3>=3），仍晋升 level2。
+    lsm::Version mid;
+    mid.levels.resize(4);
+    lsm::VersionEdit::FileMeta m1{ 1, 30, IK("a"), IK("m"), 100 };
+    lsm::VersionEdit::FileMeta m2{ 1, 31, IK("b"), IK("n"), 100 };
+    lsm::VersionEdit::FileMeta m3{ 1, 32, IK("c"), IK("z"), 100 };
+    mid.AddFile(1, m1, nullptr);
+    mid.AddFile(1, m2, nullptr);
+    mid.AddFile(1, m3, nullptr);
+    auto mid_in = tiered.PickCompaction(mid, opt);
+    CHECK(mid_in.size() == 1);
+    CHECK(mid_in[0].from_level == 1);
+    CHECK(mid_in[0].to_level == 2);
+}
+
 // 验证意图: size-tiered 多轮合并后删除键不"复活"（tombstone 压制旧值），
 // 再写新值又能正常读到；重启后语义不变。顺带断言流水线 compaction
 // I/O 口径（pipelined-async）确实生效。
@@ -688,10 +758,81 @@ static void TestFlatLargeInsert() {
     CHECK(count == static_cast<size_t>(kOps));
 }
 
+// ============================================================================
+// 批量登记等价性：deferred + SortAndRefreshLayout 必须与逐文件 AddFile/RemoveFile
+// 产生完全一致的最终布局（compaction 停摆修复的守护测试）
+// ============================================================================
+// 验证意图: 大提交/恢复改走批量登记后，各层文件顺序、disjoint 标志、
+// by-number 降序索引必须与旧逐文件路径逐项相同——排序键（文件号/内部键）
+// 全库唯一，最终布局与登记顺序无关。守护批量路径不引入布局漂移（漏读级缺陷）。
+static void TestBatchRegistrationEquivalence() {
+    auto ik = [](const std::string& user, uint64_t seq) {
+        return lsm::MakeInternalKey(user, seq, lsm::ValueType::kValue);
+    };
+    // 参照版本：逐文件 AddFile/RemoveFile（旧提交路径的语义基准）。
+    lsm::Version ref;
+    ref.levels.resize(3);
+    ref.level_disjoint.assign(3, true);
+    // 批量版本：deferred 登记 + 批末逐层 SortAndRefreshLayout（新提交路径）。
+    lsm::Version batch;
+    batch.levels.resize(3);
+    batch.level_disjoint.assign(3, true);
+
+    // 乱序登记 L1 不相交三文件 + 一个横跨文件（先制造重叠），L0 乱序文件号。
+    const std::vector<std::pair<int, lsm::VersionEdit::FileMeta>> adds = {
+        {1, {1, 12, ik("g", 1), ik("z", 1), 100}},
+        {0, {0, 40, ik("b", 5), ik("z", 5), 100}},
+        {1, {1, 10, ik("a", 1), ik("c", 1), 100}},
+        {0, {0, 20, ik("a", 4), ik("b", 4), 100}},
+        {1, {1, 13, ik("b", 2), ik("e", 2), 100}},
+        {1, {1, 11, ik("d", 1), ik("f", 1), 100}},
+        {0, {0, 30, ik("m", 3), ik("n", 3), 100}},
+        {2, {2, 50, ik("a", 6), ik("b", 6), 100}},
+    };
+    for (const auto& [lv, f] : adds) {
+        ref.AddFile(lv, f, nullptr);
+        batch.AddFileDeferred(lv, f, nullptr);
+    }
+    // 批末统一排序刷新（模拟 LogAndApplyLocked 收尾）。
+    for (int lv = 0; lv < 3; ++lv) batch.SortAndRefreshLayout(lv);
+    // 删横跨文件与部分 L0：ref 逐文件删；batch deferred 删 + 批末刷新。
+    ref.RemoveFile(1, 13);
+    batch.RemoveFileDeferred(1, 13);
+    ref.RemoveFile(0, 40);
+    batch.RemoveFileDeferred(0, 40);
+    batch.SortAndRefreshLayout(1);
+    batch.SortAndRefreshLayout(0);
+    // 追加登记（不预扩容 levels）：验证 deferred 自动扩容与刷新一致。
+    ref.AddFile(4, {4, 60, ik("q", 7), ik("r", 7), 100}, nullptr);
+    batch.AddFileDeferred(4, {4, 60, ik("q", 7), ik("r", 7), 100}, nullptr);
+    batch.SortAndRefreshLayout(4);
+
+    // 逐项比对：层数、每层文件号序列、disjoint 标志、by-number 降序索引。
+    CHECK(ref.levels.size() == batch.levels.size());
+    for (size_t lv = 0; lv < ref.levels.size(); ++lv) {
+        CHECK(ref.levels[lv].size() == batch.levels[lv].size());
+        for (size_t i = 0; i < ref.levels[lv].size(); ++i)
+            CHECK(ref.levels[lv][i].number == batch.levels[lv][i].number);
+        CHECK(ref.IsLevelDisjoint(static_cast<int>(lv)) ==
+              batch.IsLevelDisjoint(static_cast<int>(lv)));
+        const auto& ro = ref.OrderByNumberDesc(static_cast<int>(lv));
+        const auto& bo = batch.OrderByNumberDesc(static_cast<int>(lv));
+        CHECK(ro.size() == bo.size());
+        for (size_t i = 0; i < ro.size(); ++i)
+            CHECK(ref.levels[lv][ro[i]].number == batch.levels[lv][bo[i]].number);
+    }
+    // 语义抽查：删横跨文件后 L1 恢复不相交；L0 删掉 b..z 后剩 a..b 与 m..n
+    // 两段互不相交（与参照路径逐项比对已守护一致性）；越界保守 false。
+    CHECK(batch.IsLevelDisjoint(1));
+    CHECK(batch.IsLevelDisjoint(0));
+    CHECK(!batch.IsLevelDisjoint(99));
+}
+
 // 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。
 int main() {
     TestBranchlessLowerBound();
     TestLevelLayoutFlag();
+    TestBatchRegistrationEquivalence();
     TestCrossStyleReopen();
     TestDbLockExclusive();
     TestManifestCompaction();
@@ -699,6 +840,7 @@ int main() {
     TestFlatMatchesSkipList();
     TestAppendOnlyDatabase();
     TestPolicies();
+    TestTieredBottommostGuard();
     TestTieredNoResurrection();
     TestHybridAndAdaptiveAndLearned();
     TestLearnedWrapperUnit();

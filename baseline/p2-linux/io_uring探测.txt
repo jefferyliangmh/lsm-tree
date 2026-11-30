@@ -1,0 +1,42 @@
+- 内核: 5.14.0-687.66.2.el9_8.x86_64
+- liburing: 存在（CMake HAS_LIBURING 探测结果见构建日志）
+//Enable/Disable color output during build.
+//Flags used by the CXX compiler during all build types.
+//Flags used by the CXX compiler during DEBUG builds.
+//Flags used by the CXX compiler during MINSIZEREL builds.
+//Flags used by the CXX compiler during RELEASE builds.
+//Flags used by the CXX compiler during RELWITHDEBINFO builds.
+//Flags used by the linker during all build types.
+//Flags used by the linker during DEBUG builds.
+//Flags used by the linker during MINSIZEREL builds.
+//Flags used by the linker during RELEASE builds.
+//Flags used by the linker during RELWITHDEBINFO builds.
+//Enable/Disable output of compile commands during generation.
+//Flags used by the linker during the creation of modules during
+//Flags used by the linker during the creation of modules during
+//Flags used by the linker during the creation of modules during
+//Flags used by the linker during the creation of modules during
+//Flags used by the linker during the creation of modules during
+//Flags used by the linker during the creation of shared libraries
+// during all build types.
+//Flags used by the linker during the creation of shared libraries
+// during DEBUG builds.
+//Flags used by the linker during the creation of shared libraries
+// during MINSIZEREL builds.
+//Flags used by the linker during the creation of shared libraries
+// during RELEASE builds.
+//Flags used by the linker during the creation of shared libraries
+// during RELWITHDEBINFO builds.
+//Flags used by the linker during the creation of static libraries
+// during all build types.
+//Flags used by the linker during the creation of static libraries
+// during DEBUG builds.
+//Flags used by the linker during the creation of static libraries
+// during MINSIZEREL builds.
+//Flags used by the linker during the creation of static libraries
+// during RELEASE builds.
+//Flags used by the linker during the creation of static libraries
+// during RELWITHDEBINFO builds.
+// during the make.  This is useful for debugging only. With Visual
+URING_LIB:FILEPATH=/usr/lib64/liburing.so
+//CMAKE_INSTALL_PREFIX during last run

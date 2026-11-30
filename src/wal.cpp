@@ -86,10 +86,23 @@ namespace lsm {
 
     WAL::WAL(std::string path, bool sync, uint64_t initial_sequence,
         bool collect_write_path_stats, const Tuning& tuning)
+        : WAL(std::move(path), sync, initial_sequence, collect_write_path_stats,
+            tuning, false) {
+    }
+
+    // B.6 只读重放构造：read_only=true 时跳过 NewAppendableFile——该调用是
+    // OPEN_ALWAYS，会创建缺失文件或改动目录项，违反只读打开"零文件改动"契约。
+    // file_ 保持 nullptr，Append/AppendBatch 的既有 "!file_" 守卫直接拒写。
+    WAL::WAL(std::string path, bool sync, uint64_t initial_sequence,
+        bool collect_write_path_stats, const Tuning& tuning, bool read_only)
         : path_(std::move(path)), sync_(sync),
         collect_write_path_stats_(collect_write_path_stats),
         tuning_(tuning),
         next_sequence_(initial_sequence) {
+        if (read_only) {
+            // 只读重放只需要 Recover（内部自开随机读句柄），无需任何写侧状态。
+            return;
+        }
         open_status_ = FileSystem::Default()->NewAppendableFile(path_, &file_);
         if (!open_status_.ok()) last_error_ = open_status_;
         // 缓冲装饰器：聚合小批写入减少系统调用；Sync 前必排空，落盘语义不变。
@@ -142,15 +155,15 @@ namespace lsm {
 
     // 单条写入：直接委托 AppendInternal（与整批共用组提交协议）。
     Status WAL::Append(const std::string& key, const std::string& value,
-        ValueType type, uint64_t* sequence) {
-        return AppendInternal(key, value, type, sequence);
+        ValueType type, uint64_t* sequence, bool sync) {
+        return AppendInternal(key, value, type, sequence, sync);
     }
 
     // 整批写入：一次入队、一个票号、一次 I/O。批内序列号连续递增。
     // 流程：尺寸校验 → 持锁入队领票号 → 组提交主循环（leader 刷盘 /
     // follower 等票号），与 AppendInternal 的循环结构完全一致。
     Status WAL::AppendBatch(const std::vector<WriteBatch::Entry>& entries,
-        uint64_t* first_sequence) {
+        uint64_t* first_sequence, bool sync) {
         if (first_sequence) *first_sequence = 0;
         if (entries.empty()) return Status::OK();
 
@@ -175,6 +188,8 @@ namespace lsm {
         if (first_sequence) *first_sequence = first;
         next_sequence_ += entries.size();
         const uint64_t my_ticket = next_ticket_++;
+        // 按批 sync：本批要求强制 fsync 则 OR 进待刷盘标志（mu_ 内，线程安全）。
+        pending_sync_ |= sync;
 
         // 整批只占一个票号：批内所有记录要么全部刷盘、要么全部失败。
         if (tuning_.direct_encode) {
@@ -242,6 +257,9 @@ namespace lsm {
                 leader_active_ = true;
                 const size_t record_count = pending_records_;
                 pending_records_ = 0;
+                // 捕获本批 sync 要求并清零：I/O 期间新入队的 sync 归下一批。
+                const bool batch_sync = pending_sync_;
+                pending_sync_ = false;
                 std::string direct;
                 uint64_t batch_end;
                 if (tuning_.direct_encode) {
@@ -261,7 +279,7 @@ namespace lsm {
 
                 lk.unlock();
                 Status st = FlushBatch(batch_scratch_,
-                    tuning_.direct_encode ? &direct : nullptr);
+                    tuning_.direct_encode ? &direct : nullptr, batch_sync);
                 if (tuning_.direct_encode) {
                     lk.lock();
                     // ★ I/O 期间 follower 可能已把新记录编码进 active_buf_。
@@ -327,7 +345,7 @@ namespace lsm {
     }
 
     Status WAL::AppendInternal(const std::string& key, const std::string& value,
-        ValueType type, uint64_t* sequence) {
+        ValueType type, uint64_t* sequence, bool sync) {
         if (sequence) *sequence = 0;
         if (key.size() > (std::numeric_limits<uint32_t>::max)() ||
             value.size() > (std::numeric_limits<uint32_t>::max)())
@@ -347,6 +365,8 @@ namespace lsm {
         if (sequence) *sequence = assigned_sequence;
 
         const uint64_t my_ticket = next_ticket_++;
+        // 按批 sync：本次要求强制 fsync 则 OR 进待刷盘标志（mu_ 内，线程安全）。
+        pending_sync_ |= sync;
         if (tuning_.direct_encode) {
             EncodeRecord(&active_buf_, assigned_sequence, type, key, value);
         }
@@ -396,6 +416,9 @@ namespace lsm {
                 leader_active_ = true;
                 const size_t record_count = pending_records_;
                 pending_records_ = 0;
+                // 捕获本批 sync 要求并清零：I/O 期间新入队的 sync 归下一批。
+                const bool batch_sync = pending_sync_;
+                pending_sync_ = false;
 
                 std::string direct;
                 uint64_t batch_end;
@@ -417,7 +440,7 @@ namespace lsm {
 
                 lk.unlock();
                 Status st = FlushBatch(batch_scratch_,
-                    tuning_.direct_encode ? &direct : nullptr);
+                    tuning_.direct_encode ? &direct : nullptr, batch_sync);
                 if (tuning_.direct_encode) {
                     lk.lock();
                     // ★ 与 AppendBatch 相同：I/O 期间挂进来的新记录不能被
@@ -551,8 +574,9 @@ namespace lsm {
     // leader 专用：整批一次 Append + 可选 Sync（在 mu_ 外执行）。
     // direct_buf 非空=就地编码路径（字节已拼好，零拷贝直接写）；
     // 否则把 batch 各记录拼进成员 io_buf_（容量跨批复用）。
+    // batch_sync=本批有写者要求强制 fsync；与全局 sync_ 取 OR 决定是否 Sync。
     Status WAL::FlushBatch(const std::vector<PendingWrite>& batch,
-        const std::string* direct_buf) {
+        const std::string* direct_buf, bool batch_sync) {
         const std::string* payload_buf = direct_buf;
         if (!direct_buf) {
             size_t total = 0;
@@ -575,9 +599,10 @@ namespace lsm {
 
         bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
 
-        // sync=true：每批 fsync 保证持久化；BufferedWritableFile 的 Sync
-        // 会先排空用户态缓冲再落盘，语义与无缓冲时一致。
-        if (sync_) {
+        // 全局 sync_=true 或本批 batch_sync=true：fsync 保证持久化。
+        // BufferedWritableFile 的 Sync 会先排空用户态缓冲再落盘，语义与无缓冲一致。
+        // 按批 sync（B.2）：组提交合并批内任一写者要求 sync 即整批 fsync。
+        if (sync_ || batch_sync) {
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Sync();
@@ -602,11 +627,21 @@ namespace lsm {
 
     // 崩溃恢复：全量读 WAL → 逐条校验 CRC/格式 → 解码进 records。
     // last_sequence：SST 已持久化的最大序列号，legacy 记录从它续号；
-    // v2 记录自带序列号，只校验严格递增。尾部半写记录截断后重新打开。
-    Status WAL::Recover(uint64_t last_sequence, std::vector<Record>* records) {
+    // v2 记录自带序列号，只校验严格递增。
+    // mode 分派三种恢复策略（默认 kTolerateCorruptedTail，与既有行为逐字节一致）：
+    //   tolerate：尾部半写截断后重开追加句柄；中部损坏报 Corruption 拒绝打开。
+    //   absolute：任何残缺（含尾部半写）都报 Corruption，不截断、不改文件。
+    //   point_in_time：遇任何损坏停在最后一个完整记录处，截断文件、置 *stopped_early，
+    //     返回 OK；调用方（DB）据停点丢弃更晚的 WAL 代际，实现"恢复到一致点"。
+    // 截断/停点事件打 stderr 审计日志（后续 D.1 统一日志接口时替换）。
+    // B.6 read_only=true：只解析不改文件——need_truncate 情形仅置 stopped_early
+    //   并打审计日志，跳过 TruncateFile 与重开追加句柄（完整记录已收进 records）。
+    Status WAL::Recover(uint64_t last_sequence, std::vector<Record>* records,
+        WalRecoveryMode mode, bool* stopped_early, bool read_only) {
         if (!records) return Status::InvalidArgument("null WAL recovery output");
         std::lock_guard lk(mu_);
         records->clear();
+        if (stopped_early) *stopped_early = false;
 
         std::unique_ptr<RandomAccessFile> rf;
         Status st = FileSystem::Default()->NewRandomAccessFile(path_, &rf);
@@ -628,79 +663,148 @@ namespace lsm {
         size_t p = 0;                              // 解析游标（字节偏移）
         uint64_t sequence_cursor = last_sequence;  // legacy 续号游标
         uint64_t last_record_sequence = 0;         // v2 递增性校验用
+        Status parse_error;                        // 解析期遇到的首个损坏/错误
         // 逐条解析：外层头 8 字节 → CRC 校验 → 按 v2/legacy 分支解码。
+        // 出错时按 mode 分派：tolerate/absolute 记错待循环后统一处理；
+        // point_in_time 立即跳出，停在最后一个完整记录处。
         while (p < buf.size()) {
             const size_t remaining = buf.size() - p;
-            if (remaining < 8) break;   // 不足一个外层头：尾部半写，留待截断
+            if (remaining < 8) {
+                // 不足一个外层头：尾部半写。tolerate 留待截断；absolute 报错；
+                // point_in_time 停在已恢复的一致点。
+                if (mode == WalRecoveryMode::kAbsoluteConsistency)
+                    parse_error = Status::Corruption("WAL tail is incomplete (absolute consistency)");
+                else if (mode == WalRecoveryMode::kPointInTime)
+                    parse_error = Status::Corruption("WAL tail is incomplete (point-in-time stop)");
+                break;
+            }
             uint32_t header = 0, crc = 0;
             std::memcpy(&header, buf.data() + p, sizeof(header));
             std::memcpy(&crc, buf.data() + p + sizeof(header), sizeof(crc));
             p += 8;
             const bool versioned = (header & kWalV2Flag) != 0;
             const uint32_t length = versioned ? (header & ~kWalV2Flag) : header;
-            if (length == 0) return Status::Corruption("empty WAL record");
-            // payload 不完整：回退游标到本条头之前，按尾部半写截断。
-            if (length > buf.size() - p) { p -= 8; break; }
+            if (length == 0) { parse_error = Status::Corruption("empty WAL record"); break; }
+            // payload 不完整：回退游标到本条头之前，按尾部半写处理。
+            if (length > buf.size() - p) {
+                p -= 8;
+                if (mode == WalRecoveryMode::kAbsoluteConsistency)
+                    parse_error = Status::Corruption("WAL tail is incomplete (absolute consistency)");
+                else if (mode == WalRecoveryMode::kPointInTime)
+                    parse_error = Status::Corruption("WAL tail is incomplete (point-in-time stop)");
+                break;
+            }
             const char* payload = buf.data() + p;
-            // CRC 不符=文件中部损坏（非尾部半写），不可静默跳过，直接报错。
-            if (CRC32C::Compute(payload, length) != crc)
-                return Status::Corruption("WAL checksum mismatch");
+            // CRC 不符=文件中部损坏（非尾部半写）。tolerate/absolute 报错拒绝打开；
+            // point_in_time 回退到本条头之前，停在最后一个完整记录处。
+            if (CRC32C::Compute(payload, length) != crc) {
+                parse_error = Status::Corruption("WAL checksum mismatch");
+                if (mode == WalRecoveryMode::kPointInTime) p -= 8;
+                break;
+            }
 
             Record record;
+            bool record_ok = false;
             if (versioned) {
                 // v2：校验魔数/版本/类型/长度自洽，序列号必须严格递增。
                 if (length < kV2HeaderSize ||
                     static_cast<uint8_t>(payload[0]) != kWalV2Marker ||
-                    static_cast<uint8_t>(payload[1]) != kWalV2Version)
-                    return Status::Corruption("invalid WAL v2 record header");
-                const uint8_t type = static_cast<uint8_t>(payload[2]);
-                if (type > static_cast<uint8_t>(ValueType::kValue))
-                    return Status::Corruption("invalid WAL value type");
-                record.type = static_cast<ValueType>(type);
-                record.sequence = GetU64LE(payload + 3);
-                const uint32_t key_length = GetU32LE(payload + 11);
-                const uint32_t value_length = GetU32LE(payload + 15);
-                if (static_cast<uint64_t>(kV2HeaderSize) + key_length + value_length != length)
-                    return Status::Corruption("invalid WAL key/value lengths");
-                if (last_record_sequence != 0 && record.sequence <= last_record_sequence)
-                    return Status::Corruption("WAL sequence is not increasing");
-                last_record_sequence = record.sequence;
-                sequence_cursor = std::max(sequence_cursor, record.sequence);
-                record.key.assign(payload + kV2HeaderSize, key_length);
-                record.value.assign(payload + kV2HeaderSize + key_length, value_length);
+                    static_cast<uint8_t>(payload[1]) != kWalV2Version) {
+                    parse_error = Status::Corruption("invalid WAL v2 record header");
+                } else {
+                    const uint8_t type = static_cast<uint8_t>(payload[2]);
+                    if (type > static_cast<uint8_t>(ValueType::kValue)) {
+                        parse_error = Status::Corruption("invalid WAL value type");
+                    } else {
+                        record.type = static_cast<ValueType>(type);
+                        record.sequence = GetU64LE(payload + 3);
+                        const uint32_t key_length = GetU32LE(payload + 11);
+                        const uint32_t value_length = GetU32LE(payload + 15);
+                        if (static_cast<uint64_t>(kV2HeaderSize) + key_length + value_length != length) {
+                            parse_error = Status::Corruption("invalid WAL key/value lengths");
+                        } else if (last_record_sequence != 0 && record.sequence <= last_record_sequence) {
+                            parse_error = Status::Corruption("WAL sequence is not increasing");
+                        } else {
+                            last_record_sequence = record.sequence;
+                            sequence_cursor = std::max(sequence_cursor, record.sequence);
+                            record.key.assign(payload + kV2HeaderSize, key_length);
+                            record.value.assign(payload + kV2HeaderSize + key_length, value_length);
+                            record_ok = true;
+                        }
+                    }
+                }
             } else {
                 // legacy：无序列号字段，从 sequence_cursor 续号（兼容旧文件）。
-                if (length < 9) return Status::Corruption("invalid legacy WAL record");
-                const uint8_t type = static_cast<uint8_t>(payload[0]);
-                if (type > static_cast<uint8_t>(ValueType::kValue))
-                    return Status::Corruption("invalid legacy WAL value type");
-                uint32_t key_length = 0, value_length = 0;
-                std::memcpy(&key_length, payload + 1, sizeof(key_length));
-                std::memcpy(&value_length, payload + 5, sizeof(value_length));
-                if (9ull + key_length + value_length != length)
-                    return Status::Corruption("invalid legacy WAL key/value lengths");
-                if (sequence_cursor == (std::numeric_limits<uint64_t>::max)())
-                    return Status::Corruption("WAL sequence space exhausted");
-                record.sequence = ++sequence_cursor;
-                last_record_sequence = record.sequence;
-                record.type = static_cast<ValueType>(type);
-                record.key.assign(payload + 9, key_length);
-                record.value.assign(payload + 9 + key_length, value_length);
+                if (length < 9) {
+                    parse_error = Status::Corruption("invalid legacy WAL record");
+                } else {
+                    const uint8_t type = static_cast<uint8_t>(payload[0]);
+                    if (type > static_cast<uint8_t>(ValueType::kValue)) {
+                        parse_error = Status::Corruption("invalid legacy WAL value type");
+                    } else {
+                        uint32_t key_length = 0, value_length = 0;
+                        std::memcpy(&key_length, payload + 1, sizeof(key_length));
+                        std::memcpy(&value_length, payload + 5, sizeof(value_length));
+                        if (9ull + key_length + value_length != length) {
+                            parse_error = Status::Corruption("invalid legacy WAL key/value lengths");
+                        } else if (sequence_cursor == (std::numeric_limits<uint64_t>::max)()) {
+                            parse_error = Status::Corruption("WAL sequence space exhausted");
+                        } else {
+                            record.sequence = ++sequence_cursor;
+                            last_record_sequence = record.sequence;
+                            record.type = static_cast<ValueType>(type);
+                            record.key.assign(payload + 9, key_length);
+                            record.value.assign(payload + 9 + key_length, value_length);
+                            record_ok = true;
+                        }
+                    }
+                }
+            }
+            if (!record_ok) {
+                // point_in_time：本条格式损坏，回退到本条头之前作为一致点。
+                if (mode == WalRecoveryMode::kPointInTime) p -= 8;
+                break;
             }
             records->push_back(std::move(record));
             p += length;
         }
 
-        // 尾部半写：截断到最后一个完整记录处，重开追加句柄继续服务。
-        if (p < buf.size()) {
-            rf.reset();
-            file_.reset();
-            st = FileSystem::Default()->TruncateFile(path_, p);
-            if (!st.ok()) return st;
-            open_status_ = FileSystem::Default()->NewAppendableFile(path_, &file_);
-            if (!open_status_.ok()) {
-                last_error_ = open_status_;
-                return open_status_;
+        // 解析期出错的分派：
+        //   point_in_time：不报错，落到下方截断路径，停在一致点并标记 stopped_early。
+        //   tolerate：仅当"无解析错误且确有尾部残留"才截断（中部损坏已在上面报错）。
+        //   absolute：任何错误都直接返回，绝不截断、绝不改动文件。
+        if (!parse_error.ok() && mode != WalRecoveryMode::kPointInTime)
+            return parse_error;
+
+        // 需要截断的两种情形：tolerate 的尾部半写（无解析错误）；point_in_time 的停点。
+        const bool need_truncate = (p < buf.size()) &&
+            (parse_error.ok() || mode == WalRecoveryMode::kPointInTime);
+        if (need_truncate) {
+            if (stopped_early) *stopped_early = true;
+            // B.6: 只读打开绝不改动文件——尾部残留/停点只记日志，完整前缀已收齐。
+            if (read_only) {
+                std::fprintf(stderr,
+                    "[lsm] WAL recovery (read-only): ignored trailing bytes in %s "
+                    "at byte %llu (mode=%s, records=%llu); file left untouched\n",
+                    path_.c_str(), static_cast<unsigned long long>(p),
+                    WalRecoveryModeName(mode),
+                    static_cast<unsigned long long>(records->size()));
+            }
+            else {
+                std::fprintf(stderr,
+                    "[lsm] WAL recovery: truncated %s at byte %llu (mode=%s, records=%llu)\n",
+                    path_.c_str(), static_cast<unsigned long long>(p),
+                    WalRecoveryModeName(mode),
+                    static_cast<unsigned long long>(records->size()));
+                rf.reset();
+                file_.reset();
+                st = FileSystem::Default()->TruncateFile(path_, p);
+                if (!st.ok()) return st;
+                open_status_ = FileSystem::Default()->NewAppendableFile(path_, &file_);
+                if (!open_status_.ok()) {
+                    last_error_ = open_status_;
+                    return open_status_;
+                }
             }
         }
         if (sequence_cursor == (std::numeric_limits<uint64_t>::max)())

@@ -41,7 +41,10 @@ namespace lsm {
     //   高度生成，属于独立的可证伪实验，不在当前实现范围内。
     //
     // 节点内存布局（单次 Arena 分配，连续）：
-    //   [Node 头: height, key_size, value_size]        (12 字节，对齐到 16)
+    //   [Node 头: height, key_size, value_size, padding] (16 字节，16 字节对齐)
+    //   ★ 头必须是 16 字节且节点按 16 对齐：next 数组是 8 字节 atomic 指针，
+    //     若只有 4 字节对齐，指针可能跨缓存行，x64 普通 mov 读写跨行不保证
+    //     原子，release/acquire 会撕裂出半新半旧的野指针（soak 实测段错误）。
     //   [std::atomic<Node*> next[0]]                    (8 字节)
     //   [std::atomic<Node*> next[1]]                    (8 字节)
     //   ...
@@ -85,6 +88,9 @@ namespace lsm {
             int      height;      // 本节点层高（1..kMaxHeight），决定 next 数组长度
             uint32_t key_size;    // key 字节数（internal key，含 8 字节 seq/type 尾部）
             uint32_t value_size;  // value 字节数
+            uint32_t padding_;    // 填充：把头补齐到 16 字节，使 next 数组 8 字节
+                                  // 对齐（配合 NewNode 的 16 字节分配对齐，杜绝
+                                  // 跨缓存行撕裂读）；NewNode 中显式初始化为 0。
 
             // next 数组紧跟 Node 头之后（同一块 Arena 内存），按实际 height 变长。
             // 两个重载返回可写/只读的 atomic 指针数组首地址；合法性依赖
@@ -226,11 +232,19 @@ namespace lsm {
         Node* NewNode(const Slice& key, const Slice& value, int height) {
             size_t next_arr_size = sizeof(std::atomic<Node*>) * height;
             size_t total = sizeof(Node) + next_arr_size + key.size() + value.size();
-            char* buf = arena_->AllocateAligned(total, alignof(Node));
+            // ★ 必须按 16 字节对齐（不是 alignof(Node)=4）：头已补齐到 16 字节，
+            //   16 对齐的节点基址 + 16 字节头 ⇒ next 数组天然 8 字节对齐，
+            //   8 字节 atomic 指针读写不跨缓存行，release/acquire 不会撕裂。
+            //   历史教训：4 字节对齐时 next 槽可落在缓存行边界（addr%64==60），
+            //   无锁读者拼出半新半旧指针导致段错误（lsm_soak 60s 档实测捕获）。
+            char* buf = arena_->AllocateAligned(total, 16);
 
+            // padding_ 显式置 0：聚合初始化本就会值初始化补齐字段，但 GCC
+            // -Wmissing-field-initializers 会告警；显式写出消除告警且语义不变。
             Node* node = new (buf) Node{ height,
                                         static_cast<uint32_t>(key.size()),
-                                        static_cast<uint32_t>(value.size()) };
+                                        static_cast<uint32_t>(value.size()),
+                                        0u };
 
             // atomic 不能靠 reinterpret_cast 凭空存在：逐个 placement new
             // 初始化为 nullptr，保证对象生命周期合法。

@@ -1,0 +1,19 @@
+#!/bin/sh
+# ============================================================================
+# 文件: .githooks/pre-commit
+# 用途: A.2 本地提交门禁——每次 git commit 前自动跑本地 CI 流水线
+#       （编译 → 全部回归含磁盘格式守护 → lsm_tune quick 冒烟），任一失败阻断提交。
+# 启用: git config core.hooksPath .githooks   （仓库级配置，一次性）
+# 跳过: 仅限确知无关的提交（如纯文档）可 git commit --no-verify；代码提交禁用。
+# 平台: 本钩子调用 Windows 批处理流水线；Linux 侧由 CI 工作流覆盖。
+# ============================================================================
+root="$(git rev-parse --show-toplevel)" || exit 1
+echo "[pre-commit] 运行本地 CI 流水线（scripts/ci_local.bat）..."
+cmd //d //s //c "$(cygpath -w "$root/scripts/ci_local.bat")"
+status=$?
+if [ $status -ne 0 ]; then
+    echo "[pre-commit] CI 失败，提交已阻断。修复后重试，或纯文档提交用 --no-verify。"
+    exit 1
+fi
+echo "[pre-commit] CI 全绿，放行提交。"
+exit 0

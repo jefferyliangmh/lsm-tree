@@ -69,6 +69,11 @@ namespace lsm {
     // （有逐字节回归守护）。
     enum class ValueType : uint8_t { kDeletion = 0, kValue = 1 };
 
+    // 序列号上限（tag 高 56 位全 1）。B.3：SST 点查的「无快照」默认探测值；
+    // 实际写入的 seq 恒小于此值，故以它构造的探测键排在该 user key 全部
+    // 记录之前，Seek 落点即最新版本（与原 (max>>8)<<8 探测完全一致）。
+    inline constexpr uint64_t kMaxSequenceNumber = (uint64_t{ 1 } << 56) - 1;
+
     // 功能: 把 64 位整数按大端写入 buf（8 字节）。
     // 原理: bswap + memcpy，避免逐字节移位；memcpy 消除对齐/别名问题。
     // 参数: buf 至少 8 字节可写。线程安全: 纯函数，可并发。

@@ -14,7 +14,19 @@
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
       },
-      "vendor": { "microsoft.com/VisualStudioRemoteSettings/CMake/2.0": { "remoteSourceRootDir": "$env{HOME}/.vs/$ms{projectDirName}" } }
+      "vendor": {
+        "microsoft.com/VisualStudioRemoteSettings/CMake/2.0": {
+          "remoteSourceRootDir": "$env{HOME}/.vs/$ms{projectDirName}",
+          "copySourcesOptions": {
+            "exclusionList": [
+              ".vs", ".git", "out",
+              "build-msvc", "build-dbginfo", "build-wsl", "build-wsl-native",
+              ".annotate-check",
+              "lsm_soak_crash.dmp", "sync_loop.obj", "sync_loop2.obj", "sync_loop3.obj", "log.txt"
+            ]
+          }
+        }
+      }
     },
     {
       "name": "debug",
@@ -29,7 +41,19 @@
         "lhs": "${hostSystemName}",
         "rhs": "Linux"
       },
-      "vendor": { "microsoft.com/VisualStudioRemoteSettings/CMake/2.0": { "remoteSourceRootDir": "$env{HOME}/.vs/$ms{projectDirName}" } }
+      "vendor": {
+        "microsoft.com/VisualStudioRemoteSettings/CMake/2.0": {
+          "remoteSourceRootDir": "$env{HOME}/.vs/$ms{projectDirName}",
+          "copySourcesOptions": {
+            "exclusionList": [
+              ".vs", ".git", "out",
+              "build-msvc", "build-dbginfo", "build-wsl", "build-wsl-native",
+              ".annotate-check",
+              "lsm_soak_crash.dmp", "sync_loop.obj", "sync_loop2.obj", "sync_loop3.obj", "log.txt"
+            ]
+          }
+        }
+      }
     },
     {
       "name": "macos-debug",

@@ -7,8 +7,8 @@
 //   - 所有性能优化开关默认关闭，关闭时行为与改造前逐字节一致（可 A/B 对照）。
 //   - 库本身不读环境变量；环境变量注入只发生在 benchmarks/p1_tuning.h：
 //     LSM_P1=1 一键全开；单项覆盖见各开关注释（LSM_WAL_SPIN_NS 等）。
-//   - Options 按值拷贝进 DB（DB::opt_），构造后对用户不可变；
-//     唯一例外 observed_write_read_ratio 由 DB 在挑 compaction 前回填。
+//   - Options 按值拷贝进 DB（DB::opt_），构造后严格只读（库内也不改写）；
+//     observed_write_read_ratio 由 DB 在挑 compaction 前算到局部副本上传给策略。
 // 性能相关: memtable/背压/线程数决定写吞吐；block cache/bloom 决定读放大。
 // 注意事项: 部分选项在 DB 构造时校验（阈值关系、2 的幂等），非法值抛
 //           std::invalid_argument。字段单位见逐项注释。
@@ -46,8 +46,28 @@ namespace lsm {
         kLearnedBloom = 2     // 自适应位宽 + 精确前缀模型包装（前缀命中无假阴性）
     };
 
+    // WAL 恢复策略：决定打开数据库时如何处理 WAL 尾部半写记录与中部损坏。
+    // 默认 kTolerateCorruptedTail，与既有行为逐字节一致（可 A/B 对照）。
+    enum class WalRecoveryMode : uint8_t {
+        kTolerateCorruptedTail = 0,  // 尾部半写截断后继续；中部 CRC/格式损坏报 Corruption（默认）
+        kAbsoluteConsistency = 1,    // 绝对一致：尾部半写也报 Corruption，不截断、拒绝打开
+        kPointInTime = 2             // 时间点恢复：遇任何损坏停在最后一个完整记录处，
+                                     // 截断文件并丢弃更晚的 WAL 代际，返回已恢复序列号供上游续传
+    };
+
+    // MANIFEST 恢复策略：决定打开数据库时如何处理 MANIFEST 尾部半写记录。
+    // 默认 kStrict，与既有行为逐字节一致（任何截断都拒开，可 A/B 对照）。
+    // 与 WAL 不同：MANIFEST 是元数据命脉，修复动作必须先备份原始字节再动文件。
+    enum class ManifestRecoveryMode : uint8_t {
+        kStrict = 0,        // 任何尾部半写报 Corruption，拒绝打开，绝不改文件（默认=现行为）
+        kTruncateTail = 1   // 尾部半写：先全量备份原始字节到 MANIFEST-<n>.corrupt-bak
+                            //（备份失败拒绝修复），再截断到最后完整记录继续恢复；
+                            // 中部损坏（CRC 不符/解码失败）仍报错，绝不静默丢弃
+    };
+
     // 全部字段为普通值类型：构造 DB 时整体拷贝，之后用户侧只读。
-    // 库内除 observed_write_read_ratio 外不改写任何字段。
+    // 库内不改写 DB 持有的副本任何字段（observed_write_read_ratio 只在
+    // CompactLocked 的局部副本上刷新，见该字段注释）。
     struct Options {
         // 数据库目录。默认 "./lsm_db"。LOCK/WAL/SST/MANIFEST 都放这里。
         std::string db_path = "./lsm_db";
@@ -72,6 +92,15 @@ namespace lsm {
         // true 每批 FlushFileBuffers/fdatasync，吞吐从数十万跌到数百（磁盘物理上限）。
         // 注意 true 时 write_buffer_bytes 被强制置 0（先落盘再确认，不能攒缓冲）。
         bool        sync_wal = false;
+        // WAL 恢复策略。默认 kTolerateCorruptedTail（既有行为：尾部半写截断、
+        // 中部损坏报错）。kAbsoluteConsistency 适合绝不容忍任何尾部残缺的严格场景；
+        // kPointInTime 适合"恢复到某个一致点、丢弃其后数据"的运维抢救场景。
+        // 语义详见 WalRecoveryMode 枚举注释与 wal.cpp Recover 实现。
+        WalRecoveryMode wal_recovery_mode = WalRecoveryMode::kTolerateCorruptedTail;
+        // MANIFEST 恢复策略。默认 kStrict（既有行为：任何尾部半写都拒绝打开）。
+        // kTruncateTail 适合运维抢救：崩溃留下 MANIFEST 尾部半写时，备份后截断恢复服务。
+        // 语义详见 ManifestRecoveryMode 枚举注释与 version_set.cpp Recover 实现。
+        ManifestRecoveryMode manifest_recovery_mode = ManifestRecoveryMode::kStrict;
         // 是否为 SST 构建 Bloom filter。默认 true；关闭省建表 CPU 与内存，
         // 但点查需真读数据块，读放大显著上升。
         bool        use_bloom = true;
@@ -127,7 +156,9 @@ namespace lsm {
         // 层号 >= 该值时 hybrid 始终 leveled，保证深层无重叠。默认 2，须 ≥ 1（构造校验）。
         int         hybrid_leveled_from = 2;
         // 由 DB 在挑选 compaction 前写入（puts/gets，gets 为 0 时按 1 算），
-        // 用户无需设置。是 Options 中唯一被库内改写的字段，仅在 compaction_mu_ 下写。
+        // 用户无需设置。库内只在 CompactLocked 的栈上局部副本上刷新后传给
+        // PickCompaction，绝不写 DB::opt_ 本体——flush 线程会在另一把锁下
+        // 整拷 opt_，回填共享副本会构成数据竞争（Linux TSan 实测后改为局部副本）。
         double      observed_write_read_ratio = 0.0;
 
         // --- 后台调度 ---
@@ -147,14 +178,17 @@ namespace lsm {
         // 默认 true（PipelinedCompactionIO）；false 走 SyncCompactionIO 逐块同步读。
         bool        pipelined_compaction_io = true;
 
-        // --- 阶段 4：compaction 归并效率（默认关闭，关闭时与改造前逐字节一致） ---
+        // --- 阶段 4：compaction 归并效率（默认开启；关闭时与改造前逐字节一致） ---
         // 开启后归并主循环用 min-heap 做 k 路选择（O(log k) 取代 O(k) 线性扫描），
         // 并用 Slice 比较 user key 变化、复用 last_user_key 缓冲，消除每记录一次
         // ToString() 堆分配。堆的平局取小下标，与原线性扫描严格 <0 的选择顺序完全
-        // 一致，故输出 SST 逐字节相同。比较器直接读迭代器 live key（被弹出的迭代器
-        // 已离开堆，Next() 不会改动堆内成员的 key），无需快照拷贝。
-        // 默认 false（线性扫描）。开关：LSM_HEAP_MERGE=1 单开；LSM_P1=1 全开。
-        bool        compaction_heap_merge = false;
+        // 一致，故输出 SST 逐字节相同（tests/test_p1 有 false/true 字节一致守护）。
+        // 比较器直接读迭代器 live key（被弹出的迭代器已离开堆，Next() 不会改动
+        // 堆内成员的 key），无需快照拷贝。
+        // 默认 true：1h/600s soak 实证线性路径在 L0 堆积（k 达数千）时每记录
+        // O(k) 扫描使单轮归并近乎跑不完，compaction 停摆、文件数线性失控；
+        // 堆路径输出逐字节一致，故转默认开。LSM_HEAP_MERGE=0 可显式关做 A/B 回退。
+        bool        compaction_heap_merge = true;
 
         // --- memtable / filter ---
         // memtable 实现类型。默认 kSkipList（分片写无锁竞争，实测 memtable_lock 恒 0）。
@@ -255,6 +289,25 @@ namespace lsm {
         case FilterKind::kLearnedBloom: return "learned-bloom";
         case FilterKind::kStandardBloom:
         default: return "standard-bloom";
+        }
+    }
+
+    // 功能: 枚举 → 展示名。未知值回落 "tolerate-tail"。无状态，可并发。
+    inline const char* WalRecoveryModeName(WalRecoveryMode mode) noexcept {
+        switch (mode) {
+        case WalRecoveryMode::kAbsoluteConsistency: return "absolute-consistency";
+        case WalRecoveryMode::kPointInTime: return "point-in-time";
+        case WalRecoveryMode::kTolerateCorruptedTail:
+        default: return "tolerate-tail";
+        }
+    }
+
+    // 功能: 枚举 → 展示名。未知值回落 "strict"。无状态，可并发。
+    inline const char* ManifestRecoveryModeName(ManifestRecoveryMode mode) noexcept {
+        switch (mode) {
+        case ManifestRecoveryMode::kTruncateTail: return "truncate-tail";
+        case ManifestRecoveryMode::kStrict:
+        default: return "strict";
         }
     }
 

@@ -1,0 +1,240 @@
+[soak] seconds=600 keys=100000 threads=4 read_pct=20 vmin=64 vmax=1024 sync=0 dir=/root/benchroot/soak600k
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 5 687353 1899536 94 11 0/4 0/1 149.8 49
+[fd] sst_live=41 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 10 1059362 2740076 287 15 3/4 0/1 180.6 163
+[fd] sst_live=155 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 15 1628871 3983256 417 16 0/4 0/1 193.0 210
+[fd] sst_live=202 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 20 2336221 5238137 517 16 1/4 0/1 206.3 312
+[fd] sst_live=304 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 25 2704242 5850003 726 17 2/4 0/1 218.5 332
+[fd] sst_live=324 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 30 3419813 7189894 818 18 0/4 0/1 223.2 306
+[fd] sst_live=298 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 35 4063478 8402885 954 18 0/4 0/1 225.5 443
+[fd] sst_live=435 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 40 4427394 8936031 1165 19 0/4 0/1 225.3 427
+[fd] sst_live=419 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 45 5198243 10513702 1236 19 0/4 0/1 226.9 498
+[fd] sst_live=490 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 50 5716696 11591034 1368 19 2/4 0/1 244.9 632
+[fd] sst_live=624 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 55 6125621 12148376 1569 20 0/4 0/1 241.6 594
+[fd] sst_live=586 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 60 6888690 13759684 1641 20 0/4 0/1 241.7 666
+[fd] sst_live=658 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 65 7405884 14746374 1800 20 1/4 0/1 244.5 827
+[fd] sst_live=819 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 70 7924940 15866609 1935 20 3/4 0/1 251.4 962
+[fd] sst_live=954 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 75 8599934 17535533 2007 20 3/4 0/1 267.1 1034
+[fd] sst_live=1026 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 80 9011764 18327138 2199 21 0/4 0/1 276.1 848
+[fd] sst_live=840 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 85 9657206 19453845 2317 21 0/4 0/1 276.6 966
+[fd] sst_live=958 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 90 10343624 20747551 2423 21 3/4 0/1 275.2 1073
+[fd] sst_live=1065 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 95 10693091 21354884 2642 21 4/4 0/1 281.6 1292
+[fd] sst_live=1284 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 100 11282426 22800644 2736 21 0/4 0/1 283.9 1386
+[fd] sst_live=1378 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 105 11902493 24265667 2823 21 0/4 0/1 286.7 1473
+[fd] sst_live=1465 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 110 12370299 25023328 2979 21 1/4 0/1 295.9 1630
+[fd] sst_live=1622 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 115 13044872 26450621 3054 21 0/4 0/1 293.7 1704
+[fd] sst_live=1696 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 120 13622947 27714725 3172 22 3/4 0/1 294.7 1154
+[fd] sst_live=1146 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 125 13962710 28214794 3393 22 3/4 0/1 295.2 1375
+[fd] sst_live=1367 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 130 14657346 29615698 3482 22 0/4 0/1 295.7 1463
+[fd] sst_live=1455 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 135 15249288 30795608 3612 22 1/4 0/1 297.4 1594
+[fd] sst_live=1586 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 140 15612722 31298417 3825 22 0/4 0/1 296.9 1806
+[fd] sst_live=1798 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 145 16324279 32870502 3904 22 3/4 0/1 299.9 1886
+[fd] sst_live=1878 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 150 16874647 33985112 4047 22 3/4 0/1 302.9 2029
+[fd] sst_live=2021 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 155 17328639 34744103 4209 22 0/4 0/1 303.9 2191
+[fd] sst_live=2184 sst_deleted=0 wal_live=0 wal_deleted=0 other=7
+[sample] 160 18027404 36365347 4269 22 1/4 0/1 307.5 2252
+[fd] sst_live=2244 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 165 18558735 37479344 4394 22 1/4 0/1 313.3 2377
+[fd] sst_live=2369 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 170 19096272 38395560 4487 22 3/4 0/1 317.6 2470
+[fd] sst_live=2462 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 175 19773188 40103519 4560 22 0/4 0/1 318.2 2542
+[fd] sst_live=2534 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 180 20280754 41017632 4691 22 2/4 0/1 328.4 2675
+[fd] sst_live=2667 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 185 20869068 42337419 4781 22 0/4 0/1 326.7 2763
+[fd] sst_live=2756 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 190 21500340 43969959 4867 22 0/4 0/1 329.4 2849
+[fd] sst_live=2841 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 195 21892491 44835048 5022 22 1/4 0/1 343.2 3005
+[fd] sst_live=2997 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 200 22512832 46133268 5098 22 0/4 0/1 337.8 3080
+[fd] sst_live=3072 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 205 23156072 47446335 5184 22 1/4 0/1 340.6 3167
+[fd] sst_live=3159 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 210 23497515 48086974 5363 23 3/4 0/1 340.0 2278
+[fd] sst_live=2270 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 215 24125575 49386433 5471 23 0/4 0/1 343.8 2385
+[fd] sst_live=2377 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 220 24768638 50655306 5590 23 0/4 0/1 343.8 2504
+[fd] sst_live=2496 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 225 25093210 51222210 5800 23 3/4 0/1 343.1 2715
+[fd] sst_live=2707 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 230 25724694 52310021 5913 23 0/4 0/1 344.2 2827
+[fd] sst_live=2820 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 235 26357547 53603190 6029 23 3/4 0/1 345.0 2944
+[fd] sst_live=2936 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 240 26714454 54146372 6227 23 0/4 0/1 350.7 3141
+[fd] sst_live=3133 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 246 27366481 55382512 6335 23 1/4 0/1 347.5 3250
+[fd] sst_live=3242 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 251 27975092 56575838 6457 23 3/4 0/1 344.7 3372
+[fd] sst_live=3364 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 256 28309427 57143055 6655 23 3/4 0/1 352.9 3570
+[fd] sst_live=3562 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 261 28924868 58331869 6763 23 0/4 0/1 356.7 3677
+[fd] sst_live=3669 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 266 29550441 59624774 6871 23 1/4 0/1 357.3 3786
+[fd] sst_live=3778 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 271 29886031 60236251 7065 23 2/4 0/1 360.0 3981
+[fd] sst_live=3973 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 276 30505646 61422085 7178 23 0/4 0/1 363.2 4093
+[fd] sst_live=4085 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 281 31117659 62877579 7266 23 1/4 0/1 366.3 4182
+[fd] sst_live=4174 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 286 31511121 63718684 7427 23 2/4 0/1 373.2 4344
+[fd] sst_live=4336 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 291 32074830 65060641 7522 23 1/4 0/1 373.4 4438
+[fd] sst_live=4430 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 296 32699100 66554380 7601 23 3/4 0/1 376.6 4517
+[fd] sst_live=4510 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 301 33132377 67426310 7748 23 3/4 0/1 380.0 4664
+[fd] sst_live=4656 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 306 33689675 68832797 7843 23 1/4 0/1 382.4 4761
+[fd] sst_live=4751 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 311 34294018 70206215 7936 23 0/4 0/1 383.6 4851
+[fd] sst_live=4844 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 316 34705581 71098848 8087 23 1/4 0/1 389.6 5003
+[fd] sst_live=4996 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 321 35247937 72360679 8187 23 0/4 0/1 392.4 5102
+[fd] sst_live=5095 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 326 35832357 73955955 8269 23 3/4 0/1 394.0 5185
+[fd] sst_live=5179 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 331 36210668 74950054 8427 23 1/4 0/1 398.2 5343
+[fd] sst_live=5336 sst_deleted=0 wal_live=0 wal_deleted=0 other=7
+[sample] 336 36663957 75966931 8560 23 3/4 0/1 399.6 5476
+[fd] sst_live=5468 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 341 37298663 77687147 8623 23 1/4 0/1 401.1 5539
+[fd] sst_live=5531 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 346 37737619 78892171 8761 23 1/4 0/1 403.5 5677
+[fd] sst_live=5669 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 351 38069887 79693195 8912 23 1/4 0/1 408.9 5828
+[fd] sst_live=5821 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 356 38657796 81301982 8984 23 0/4 0/1 412.7 5899
+[fd] sst_live=5891 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 361 39183314 82646092 9097 23 1/4 0/1 415.9 6013
+[fd] sst_live=6005 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 366 39547997 83539060 9249 23 2/4 0/1 415.6 6165
+[fd] sst_live=6158 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 371 40084423 84723733 9355 23 0/4 0/1 419.4 6270
+[fd] sst_live=6262 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 376 40685244 86234134 9446 23 0/4 0/1 421.4 6362
+[fd] sst_live=6354 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 381 41065527 87142626 9588 23 3/4 0/1 427.2 6505
+[fd] sst_live=6498 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 387 41571376 88257495 9696 23 0/4 0/1 432.8 6611
+[fd] sst_live=6604 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 392 42184611 89884411 9772 23 1/4 0/1 433.8 6688
+[fd] sst_live=6681 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 397 42576346 90952808 9917 23 0/4 0/1 432.6 6832
+[fd] sst_live=6825 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 402 43000497 91987450 10042 23 3/4 0/1 437.0 6958
+[fd] sst_live=6952 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 407 43628850 93925246 10105 23 1/4 0/1 438.8 7021
+[fd] sst_live=7013 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 412 44083418 95138665 10226 23 1/4 0/1 445.1 7142
+[fd] sst_live=7135 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 417 44417060 95913137 10377 23 2/4 0/1 449.9 7294
+[fd] sst_live=7286 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 422 44997559 97477686 10456 23 2/4 0/1 449.9 7372
+[fd] sst_live=7365 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 427 45527239 98865267 10556 23 1/4 0/1 452.2 7473
+[fd] sst_live=7465 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 432 45935334 99813818 10689 23 1/4 0/1 458.0 7607
+[fd] sst_live=7598 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 437 46462607 101233279 10782 23 3/4 0/1 458.5 7698
+[fd] sst_live=7691 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 442 47018145 102728544 10866 23 1/4 0/1 460.2 7782
+[fd] sst_live=7774 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 447 47412580 103894527 10999 23 3/4 0/1 466.3 7915
+[fd] sst_live=7908 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 452 47743764 104807273 11137 23 1/4 0/1 467.4 8053
+[fd] sst_live=8046 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 457 48354975 106561545 11204 23 0/4 0/1 468.5 8119
+[fd] sst_live=8112 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 462 48820209 107795610 11316 23 0/4 0/1 474.5 8231
+[fd] sst_live=8224 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 467 49154901 108783184 11454 23 1/4 0/1 478.8 8370
+[fd] sst_live=8363 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 472 49689858 109994516 11538 23 0/4 0/1 477.1 8453
+[fd] sst_live=8446 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 478 50266104 111373574 11622 23 3/4 0/1 478.6 8538
+[fd] sst_live=8531 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 483 50646793 112487420 11749 23 3/4 0/1 484.6 8665
+[fd] sst_live=8658 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 488 51030053 113534060 11873 23 1/4 0/1 489.4 8789
+[fd] sst_live=8781 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 493 51631617 115098324 11929 23 3/4 0/1 488.3 8845
+[fd] sst_live=8837 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 498 52072455 116267632 12039 23 3/4 0/1 495.5 8955
+[fd] sst_live=8948 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 503 52445492 117293580 12167 23 0/4 0/1 494.4 9083
+[fd] sst_live=9075 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 508 52947430 118653773 12249 23 1/4 0/1 498.1 9165
+[fd] sst_live=9157 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 513 53484355 120044175 12332 23 3/4 0/1 503.2 9248
+[fd] sst_live=9241 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 518 53867483 121219881 12452 23 1/4 0/1 502.2 9368
+[fd] sst_live=9361 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 523 54408910 122539999 12552 23 0/4 0/1 512.1 9467
+[fd] sst_live=9460 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 528 55001367 124070394 12627 23 0/4 0/1 510.8 9542
+[fd] sst_live=9535 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 533 55430423 125112032 12739 23 4/4 0/1 512.6 9655
+[fd] sst_live=9649 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 538 55856635 126243084 12855 23 2/4 0/1 518.2 9772
+[fd] sst_live=9764 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 543 56426068 127723319 12931 23 0/4 0/1 519.1 9846
+[fd] sst_live=9838 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 548 56856066 128938070 13045 23 0/4 0/1 525.4 9960
+[fd] sst_live=9955 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 553 57229296 129948376 13169 23 2/4 0/1 525.0 10087
+[fd] sst_live=10078 sst_deleted=0 wal_live=1 wal_deleted=0 other=8
+[sample] 558 57755675 131350655 13251 23 0/4 0/1 531.3 10167
+[fd] sst_live=10159 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 564 58230776 132779977 13338 23 1/4 0/1 532.1 10254
+[fd] sst_live=10247 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 573 58598210 134029358 13449 23 2/4 0/1 536.3 10401
+[fd] sst_live=10350 sst_deleted=44 wal_live=1 wal_deleted=0 other=7
+[sample] 578 58988737 136208760 13590 24 0/4 0/1 533.1 8403
+[fd] sst_live=8395 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 583 59597006 137568923 13680 24 3/4 0/1 533.0 8494
+[fd] sst_live=8486 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 588 60021037 138609417 13812 24 1/4 0/1 533.0 8626
+[fd] sst_live=8618 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 593 60356928 139371912 13953 24 1/4 0/1 533.0 8767
+[fd] sst_live=8759 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 598 60850349 140484721 14062 24 0/4 0/1 533.7 8875
+[fd] sst_live=8867 sst_deleted=0 wal_live=1 wal_deleted=0 other=7
+[sample] 603 61134848 141097728 14096 24 0/4 0/1 559.1 8909
+[fd] sst_live=8901 sst_deleted=0 wal_live=1 wal_deleted=0 other=7

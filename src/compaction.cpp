@@ -9,17 +9,23 @@
 //   - L0 文件由 flush 直接产出、key 区间互相重叠，必须取全部 L0 文件
 //     一起归并（BuildL0Compaction）；Ln 按容量超标选最老文件为种子
 //     （BuildLevelCompaction），ExpandToCleanCut 扩到「干净切割」边界。
-//   - 4.1 min-heap k 路归并：opt.compaction_heap_merge 开关（默认关，
-//     走原线性扫描路径逐字保留作 A/B 对照）。堆路径每步选最小 key 为
-//     O(log k)，线性路径 O(k)，k（输入文件数）大时收益显著；平局规则
-//     取下标更小者，保证两条路径弹出顺序逐条一致。
+//   - 4.1 min-heap k 路归并：opt.compaction_heap_merge 开关（默认开；
+//     原线性扫描路径逐字保留，置 false 可回退作 A/B 对照）。堆路径每步
+//     选最小 key 为 O(log k)，线性路径 O(k)——soak 实证 k 达数千时线性
+//     路径致 compaction 停摆，故默认开；平局规则取下标更小者，保证两条
+//     路径弹出顺序逐条一致（输出 SST 逐字节相同）。
 //   - 4.2 user key 变化判定直接比 Slice（CompareUserKeys），仅在变化时
 //     assign 复用缓冲，消除每记录一次 ToString 堆分配。
 //   - 4.3 ExpandToCleanCut 用 unordered_set O(1) 判重 + max_rounds
 //     轮数上界（层文件数+1）防死循环。
-//   - 归并丢弃规则：同一 user key 只保留最新一条（seq 降序先到）；
-//     删除标记（kDeletion）仅在非最底层保留（下层可能还有旧值），
-//     最底层（is_bottommost）直接丢弃墓碑回收空间。
+//   - 归并丢弃规则（B.3 快照感知）：同一 user key 恒保留最新一条；
+//     旧版本仅当它是某个活跃快照（Input.active_snapshots，升序）可见的
+//     最新版时才保留（游标自最大快照向小推进；无快照时零开销退化为原规则）。
+//     删除标记（kDeletion）在非最底层保留（下层可能还有旧值）；最底层
+//     （is_bottommost）默认丢弃墓碑回收空间，但两种情形必须保留：
+//     ① 墓碑本身被活跃快照覆盖（快照要看到「当时已删除」）；
+//     ② 最新墓碑之下存在更早快照——其可见旧值被保留在输出中，丢墓碑
+//        会让当前读越过删除看到旧值复活（遮蔽保留）。
 //   - pipelined_compaction_io=true：Run 前先 PrefetchDataBlocks 批量
 //     异步预取输入文件数据块（随机读转顺序读），归并计算与读 I/O 重叠。
 // 性能相关: compaction 是写放大主因；输入选取决定归并量，归并循环是
@@ -150,9 +156,14 @@ namespace lsm {
     //       输出到下一层（已是最后一层则原地归并）。
     // 原理: tiered 允许层内 key 区间重叠、按文件数触发整层合并，写放大
     //   低于 leveled（不做 clean-cut 扩张），代价是读放大更高。
-    // 参数: v 版本快照；level 触发层。返回: 输入描述（空层返回空输入）。
+    // C0.2 守卫: 最底层原地归并（to_level==from_level）仅当按字节估算的
+    //   输出文件数严格小于输入文件数才执行——否则每轮重写同样多的文件，
+    //   文件数永不下降，后台会无限重写并让前台永久处于 backlog 减速。
+    //   估算用 Σfile_size / max_file_size 上取整（不假设去重收益，保守）。
+    // 参数: v 版本快照；level 触发层；opt 输出切分配置。
+    // 返回: 输入描述（空层/守卫拦截返回空输入）。
     // 线程安全: 只读 v；compaction 调度线程调用。
-    CompactionPolicy::Input BuildTiered(const Version& v, int level) {
+    CompactionPolicy::Input BuildTiered(const Version& v, int level, const Options& opt) {
         CompactionPolicy::Input in;
         in.from_level = level;
         const int last = static_cast<int>(v.levels.size()) - 1;
@@ -161,6 +172,14 @@ namespace lsm {
             v.levels[level].empty())
             return in;
         in.to_level = (level < last) ? level + 1 : level;
+        // C0.2: 最底层原地归并守卫——估算输出文件数不降则拒绝（空输入）。
+        if (in.to_level == in.from_level) {
+            const size_t chunk = opt.max_file_size > 0 ? opt.max_file_size : 1;
+            size_t total = 0;
+            for (const auto& f : v.levels[level]) total += f.file_size;
+            const size_t est_files = (total + chunk - 1) / chunk;
+            if (est_files >= v.levels[level].size()) return in;
+        }
 
         bool first = true;  // 首文件用于初始化区间边界
         // 循环: 收入整层全部文件号，同时用 internal key 比较扩出总区间。
@@ -320,9 +339,13 @@ namespace lsm {
         const Version& v, const Options& opt) {
         std::vector<Input> result;
         // 循环: 浅层优先扫描；首个文件数达标层即选中返回。
+        // C0.2: 最底层可能被重写守卫拦截（返回空输入）——跳过继续扫，
+        // 不得把空任务返回给调度方（空任务会白跑一轮且掩盖其他层需求）。
         for (int level = 0; level < static_cast<int>(v.levels.size()); ++level) {
             if (v.levels[level].size() >= TieredTrigger(level, opt)) {
-                result.push_back(BuildTiered(v, level));
+                Input in = BuildTiered(v, level, opt);
+                if (in.input_file_numbers.empty()) continue;
+                result.push_back(std::move(in));
                 return result;
             }
         }
@@ -350,7 +373,7 @@ namespace lsm {
 
         // 分支: L0 触发最优先；按 use_tiered 分派整层归并或全量 L0 归并。
         if (v.levels[0].size() >= static_cast<size_t>(std::max(1, opt.level0_trigger))) {
-            if (use_tiered(0)) result.push_back(BuildTiered(v, 0));
+            if (use_tiered(0)) result.push_back(BuildTiered(v, 0, opt));
             else {
                 LeveledPolicy leveled;
                 result.push_back(leveled.BuildL0Compaction(v));
@@ -363,8 +386,12 @@ namespace lsm {
         for (int level = 1; level + 1 < static_cast<int>(v.levels.size()); ++level) {
             if (use_tiered(level) &&
                 v.levels[level].size() >= TieredTrigger(level, opt)) {
-                result.push_back(BuildTiered(v, level));
-                return result;
+                Input in = BuildTiered(v, level, opt);
+                if (!in.input_file_numbers.empty()) {
+                    result.push_back(std::move(in));
+                    return result;
+                }
+                // C0.2: 被重写守卫拦截 → 落到下方容量判定继续扫描。
             }
             const size_t size = LeveledPolicy::TotalSize(v.levels[level]);
             const size_t target = LeveledPolicy::TargetLevelSize(level, opt);
@@ -376,10 +403,12 @@ namespace lsm {
         }
 
         // 分支: 最后一层无下家，仅在 tiered 模式下做原地归并（文件数触发）。
+        // C0.2: 重写守卫拦截时返回空输入，不入结果。
         const int last = static_cast<int>(v.levels.size()) - 1;
         if (last > 0 && use_tiered(last) &&
             v.levels[last].size() >= TieredTrigger(last, opt)) {
-            result.push_back(BuildTiered(v, last));
+            Input in = BuildTiered(v, last, opt);
+            if (!in.input_file_numbers.empty()) result.push_back(std::move(in));
         }
         return result;
     }
@@ -469,6 +498,16 @@ namespace lsm {
         bool have_last = false;      // 是否已有上一条记录（首条必视为新 key）
         size_t total_written = 0;    // 已写出记录条数（统计用）
 
+        // B.3: 快照保留游标——active_snapshots 升序；snap_idx 指向「尚未被
+        // 任何已保留记录覆盖」的最大快照下标+1（初始 = snaps.size()）。
+        // 弹出记录 seq 递减：snaps[snap_idx-1] >= seq 时该快照可见本条
+        // （seq <= 快照值的最新记录），必须保留，游标随后前移（向小）；
+        // 一条记录可覆盖多个快照（while 连续推进）。snaps[snap_idx-1] < seq
+        // 时更小的快照也都 < seq（升序），本组剩余记录不再被任何快照需要。
+        // 无快照时列表为空，下方判定整体短路，行为与原逻辑逐字节一致。
+        const std::vector<uint64_t>& snaps = input.active_snapshots;
+        size_t snap_idx = snaps.size();
+
         // finalize_output: 收尾当前输出 SST——有记录则 Finish（写尾部元数据
         // + fsync）并登记元数据到 outputs；空文件（记录全被去重/墓碑丢弃）
         // 则删除，NotFound 容忍（可能根本没落过盘）。
@@ -511,7 +550,7 @@ namespace lsm {
         };
         std::priority_queue<HeapCand, std::vector<HeapCand>, HeapCmp> heap(
             HeapCmp{ &cands });
-        // use_heap: 4.1 开关分派——true 走 min-heap O(log k)，false（默认）
+        // use_heap: 4.1 开关分派——true（默认）走 min-heap O(log k)，false
         // 走原线性扫描 O(k)，线性路径逐字保留作 A/B 对照与回退保险。
         const bool use_heap = opt.compaction_heap_merge;
         // 分支: 堆路径先把所有有效迭代器入堆（空文件迭代器不入堆）。
@@ -559,6 +598,8 @@ namespace lsm {
             if (new_user_key) {
                 have_last = true;
                 last_user_key.assign(uk.data(), uk.size());
+                // B.3: 组切换重置快照游标（每个 user key 独立判定保留）。
+                snap_idx = snaps.size();
 
                 // 分支: 当前输出已达 max_file_size → 定型并开新文件。
                 // 关键: 切分只发生在 user key 边界——同一 user key 的记录
@@ -582,11 +623,27 @@ namespace lsm {
                 }
             }
 
-            // 归并丢弃规则: 只有新 user key 的最新一条才可能写出——
-            // 值记录（kValue）总是写；删除标记（kDeletion）仅在非最底层
-            // 保留（更深层可能还有旧值，丢墓碑会让旧值复活）；最底层的
-            // 墓碑与同 key 全部旧版本一律丢弃，回收空间。
-            if (new_user_key) {
+            // 归并丢弃规则（B.3 快照感知）:
+            //   ① 新 user key 的最新一条（new_user_key）恒保留候选——值总写；
+            //      墓碑在非最底层恒写（更深层可能还有旧值，丢墓碑会让旧值复活）。
+            //   ② 旧版本仅当它是某个活跃快照可见的最新版本时才保留：弹出序
+            //      seq 递减，从最大快照向小推进，snaps[snap_idx-1] >= seq 即
+            //      该快照看本条，保留后游标前移（一条记录可覆盖多个快照）。
+            //   ③ 最底层「最新墓碑」保守保留：只要存在任何活跃快照就保留。
+            //      精确判据需组内最旧记录 seq（流式归并到组尾才知，而墓碑在
+            //      组首须先写出，无法延迟裁决）；多保留墓碑不破坏读正确性
+            //      （newest-wins，快照与当前读都只会见到本就正确的 NotFound），
+            //      仅暂占空间，待全部快照释放后的归并回收（case5C 验证）。
+            //      非最新墓碑仍由 ② 的游标精确判定，不受本条影响。
+            //   ④ 无活跃快照（snaps 空）时 ②③ 整体短路，退化为原规则：只留
+            //      最新版、最底层丢墓碑——输出逐字节一致（test_p1 case6 守护）。
+            const uint64_t cur_seq = SeqOf(c.Key());
+            bool snapshot_kept = false;   // 本条是否被某活跃快照要求保留（旧版本判据）
+            while (snap_idx > 0 && snaps[snap_idx - 1] >= cur_seq) {
+                snapshot_kept = true;
+                --snap_idx;
+            }
+            if (new_user_key || snapshot_kept) {
                 // 分支: 值记录 → 写入并维护输出区间边界。
                 if (c.Type() == ValueType::kValue) {
                     if (!out_has_entry) {
@@ -597,15 +654,18 @@ namespace lsm {
                     builder->Add(c.Key(), c.Value());
                     ++total_written;
                 }
-                // 分支: 删除标记且非最底层 → 保留墓碑继续下传。
-                else if (!input.is_bottommost) {
-                    if (!out_has_entry) {
-                        out_smallest.assign(c.Key().data(), c.Key().size());
-                        out_has_entry = true;
+                // 分支: 删除标记——非最底层保留继续下传；最底层存在任何活跃
+                // 快照即保守保留（见上方规则 ③），无快照时丢弃（原逻辑）。
+                else {
+                    if (!input.is_bottommost || !snaps.empty()) {
+                        if (!out_has_entry) {
+                            out_smallest.assign(c.Key().data(), c.Key().size());
+                            out_has_entry = true;
+                        }
+                        out_largest.assign(c.Key().data(), c.Key().size());
+                        builder->Add(c.Key(), c.Value());
+                        ++total_written;
                     }
-                    out_largest.assign(c.Key().data(), c.Key().size());
-                    builder->Add(c.Key(), c.Value());
-                    ++total_written;
                 }
             }
             // 推进胜出迭代器；出错立即清理全部输出并返回（不留半成品）。

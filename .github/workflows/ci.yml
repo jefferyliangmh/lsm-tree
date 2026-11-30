@@ -1,0 +1,45 @@
+# ============================================================================
+# 文件: .github/workflows/ci.yml
+# 用途: A.2 CI 流水线定义（Windows MSVC + Linux GCC 双矩阵）。
+#       本机无远端仓库，此文件为「接入即生效」的预置件：推送到 GitHub 后自动启用；
+#       当前本地门禁由 .githooks/pre-commit + scripts/ci_local.bat 承担。
+# 门禁: 编译 → 全部回归（含 test_p1 磁盘格式逐字节守护）→ lsm_tune quick 冒烟；
+#       任一失败阻断合入。MinGW/wine64 为可选第三矩阵，暂不启用。
+# ============================================================================
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (MSVC x64)
+        run: cmake -S . -B build-msvc -A x64
+      - name: Build (Release, all targets)
+        run: cmake --build build-msvc --config Release --parallel
+      - name: Regressions (含磁盘格式守护)
+        run: ctest --test-dir build-msvc -C Release --output-on-failure
+      - name: lsm_tune quick smoke
+        run: |
+          mkdir out/ci -Force
+          build-msvc/Release/lsm_tune.exe --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
+
+  linux-gcc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (GCC, Release)
+        run: cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+      - name: Build (all targets)
+        run: cmake --build build-linux --parallel
+      - name: Regressions (含磁盘格式守护)
+        run: ctest --test-dir build-linux --output-on-failure
+      - name: lsm_tune quick smoke
+        run: |
+          mkdir -p out/ci
+          ./build-linux/lsm_tune --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
+      # io_uring 可用性由 CMake 探测（HAS_LIBURING）；基线补测见 scripts/linux_baseline.sh

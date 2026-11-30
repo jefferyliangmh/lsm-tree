@@ -1,0 +1,505 @@
+// ============================================================================
+// 文件: tests/test_wal_recovery.cpp
+// 模块: WAL 恢复策略专项验证（lsm_wal_recovery_test，生产化 B.1）
+//
+// 覆盖三种恢复策略在各类损坏形态下的行为契约：
+//   kTolerateCorruptedTail（默认）: 尾部半写截断后继续；中部损坏报 Corruption。
+//   kAbsoluteConsistency: 任何残缺（含尾部半写）都报 Corruption，绝不改文件。
+//   kPointInTime: 遇任何损坏停在最后一个完整记录处，截断并标记 stopped_early。
+//
+// 各 case 守护点:
+//   case1: 干净 WAL 三模式均完整恢复，默认模式与旧签名逐字节一致。
+//   case2: 尾部半写——tolerate 截断恢复 / absolute 报错且不改文件 / pit 停点截断。
+//   case3: 中部 CRC 损坏——tolerate/absolute 报错 / pit 停在损坏前。
+//   case4: 序列号乱序——三模式均视为损坏（pit 停在乱序前）。
+//   case5: DB 级 kPointInTime——活动 WAL 尾部损坏后重开，前缀可读、后续可续写。
+//   case6: DB 级 kAbsoluteConsistency——尾部损坏拒绝打开；默认模式可恢复。
+//          兼守护"失败构造善后"：absolute 中途抛异常须释放目录锁，重开方能成功。
+//   case7: 隔离对照——同 case6 写入与损坏但无失败构造在前，默认重开正常。
+// 注意事项: 可传 argv[1]=1..7 单跑某个 case；默认全跑。磁盘格式常量与
+//           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
+// ============================================================================
+#include "lsm/db.h"
+#include "lsm/wal.h"
+#include "lsm/crc32c.h"
+#include "lsm/internal_key.h"
+#include "lsm/options.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+    int g_failures = 0;   // 失败检查计数（决定退出码）
+
+    // 功能: 打印单项检查结果并计数；fflush 保证崩溃时输出不丢。
+    void Check(bool ok, const char* what) {
+        if (ok) {
+            std::printf("[  OK  ] %s\n", what);
+        } else {
+            std::printf("[ FAIL ] %s\n", what);
+            ++g_failures;
+        }
+        std::fflush(stdout);
+    }
+
+    // 功能: 打印阶段进度标记。
+    void Step(const char* what) {
+        std::printf("[ .... ] %s\n", what);
+        std::fflush(stdout);
+    }
+
+    // 功能: 测试数据根目录；LSM_TEST_DB_ROOT 优先（原生文件系统）。
+    fs::path Root() {
+        const char* configured = std::getenv("LSM_TEST_DB_ROOT");
+        fs::path root = configured ? fs::path(configured)
+            : fs::temp_directory_path() / "lsm_wal_recovery_tests";
+        fs::create_directories(root);
+        return root;
+    }
+
+    std::string Key(int i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "key%08d", i);
+        return std::string(buf);
+    }
+    std::string Val(int i) { return "value-" + std::to_string(i) + "-payload"; }
+
+    // ------------------------------------------------------------------------
+    // WAL v2 字节编码（测试侧独立实现，常量与 wal.cpp 一致）。
+    // 外层头 8B: u32 len(最高位=v2 标志) | u32 crc32c(payload)
+    // payload: marker(0xFF) | version(2) | type | u64 seq | u32 klen | u32 vlen | key | value
+    // ------------------------------------------------------------------------
+    constexpr uint32_t kFlag = 0x80000000u;
+    constexpr uint8_t kMarker = 0xFF;
+    constexpr uint8_t kVersion = 2;
+
+    void PutU32LE(std::string* out, uint32_t v) {
+        for (unsigned s = 0; s < 32; s += 8)
+            out->push_back(static_cast<char>((v >> s) & 0xFF));
+    }
+    void PutU64LE(std::string* out, uint64_t v) {
+        for (unsigned s = 0; s < 64; s += 8)
+            out->push_back(static_cast<char>((v >> s) & 0xFF));
+    }
+
+    // 编码一条 v2 记录（含外层头）追加到 out。
+    void EncodeV2(std::string* out, uint64_t seq, lsm::ValueType type,
+        const std::string& key, const std::string& value) {
+        std::string payload;
+        payload.push_back(static_cast<char>(kMarker));
+        payload.push_back(static_cast<char>(kVersion));
+        payload.push_back(static_cast<char>(type));
+        PutU64LE(&payload, seq);
+        PutU32LE(&payload, static_cast<uint32_t>(key.size()));
+        PutU32LE(&payload, static_cast<uint32_t>(value.size()));
+        payload.append(key);
+        payload.append(value);
+        const uint32_t len = static_cast<uint32_t>(payload.size());
+        PutU32LE(out, len | kFlag);
+        PutU32LE(out, lsm::CRC32C::Compute(payload.data(), payload.size()));
+        out->append(payload);
+    }
+
+    // 编码一条 legacy 记录（无 v2 标志、无序列号字段）。
+    void EncodeLegacy(std::string* out, lsm::ValueType type,
+        const std::string& key, const std::string& value) {
+        std::string payload;
+        payload.push_back(static_cast<char>(type));
+        PutU32LE(&payload, static_cast<uint32_t>(key.size()));
+        PutU32LE(&payload, static_cast<uint32_t>(value.size()));
+        payload.append(key);
+        payload.append(value);
+        PutU32LE(out, static_cast<uint32_t>(payload.size()));
+        PutU32LE(out, lsm::CRC32C::Compute(payload.data(), payload.size()));
+        out->append(payload);
+    }
+
+    // 功能: 把字节写入文件（截断重建）。
+    void WriteBytes(const fs::path& path, const std::string& bytes) {
+        fs::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    // 功能: 读回文件全部字节。
+    std::string ReadBytes(const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in),
+            std::istreambuf_iterator<char>());
+    }
+
+    // 功能: 校验恢复出的记录序列与期望 (key,value) 列表一致。
+    bool RecordsMatch(const std::vector<lsm::WAL::Record>& recs,
+        const std::vector<std::pair<std::string, std::string>>& expect) {
+        if (recs.size() != expect.size()) return false;
+        for (size_t i = 0; i < recs.size(); ++i) {
+            if (recs[i].key != expect[i].first || recs[i].value != expect[i].second)
+                return false;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------------
+    // case1: 干净 WAL——三模式均完整恢复；默认模式与旧签名逐字节一致。
+    // ------------------------------------------------------------------------
+    void TestCleanAllModes() {
+        const fs::path dir = Root() / "clean";
+        fs::remove_all(dir);
+        const fs::path wal = dir / "wal.log";
+        std::string bytes;
+        std::vector<std::pair<std::string, std::string>> expect;
+        for (int i = 0; i < 5; ++i) {
+            EncodeV2(&bytes, static_cast<uint64_t>(i + 1), lsm::ValueType::kValue,
+                Key(i), Val(i));
+            expect.emplace_back(Key(i), Val(i));
+        }
+        WriteBytes(wal, bytes);
+
+        const lsm::WalRecoveryMode modes[] = {
+            lsm::WalRecoveryMode::kTolerateCorruptedTail,
+            lsm::WalRecoveryMode::kAbsoluteConsistency,
+            lsm::WalRecoveryMode::kPointInTime };
+        bool all_ok = true;
+        for (auto mode : modes) {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            bool stopped = true;
+            auto st = w.Recover(0, &recs, mode, &stopped);
+            if (!st.ok() || stopped || !RecordsMatch(recs, expect)) all_ok = false;
+        }
+        Check(all_ok, "case1 干净 WAL 三模式均完整恢复且未触发停点");
+
+        // 默认模式（新签名缺省参数）与旧两参签名恢复结果一致，文件字节不变。
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> a, b;
+            auto sa = w.Recover(0, &a);
+            auto sb = w.Recover(0, &b, lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr);
+            Check(sa.ok() && sb.ok() && RecordsMatch(a, expect) && RecordsMatch(b, expect)
+                && ReadBytes(wal) == bytes,
+                "case1 默认模式与旧签名一致且文件逐字节不变");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case2: 尾部半写——在完整记录后追加残缺字节。
+    //   tolerate: 截断恢复前缀；absolute: 报错且文件不变；pit: 停点截断。
+    // ------------------------------------------------------------------------
+    void TestTailIncomplete() {
+        const fs::path dir = Root() / "tail";
+        fs::remove_all(dir);
+        const fs::path wal = dir / "wal.log";
+        std::string good;
+        std::vector<std::pair<std::string, std::string>> expect;
+        for (int i = 0; i < 3; ++i) {
+            EncodeV2(&good, static_cast<uint64_t>(i + 1), lsm::ValueType::kValue,
+                Key(i), Val(i));
+            expect.emplace_back(Key(i), Val(i));
+        }
+        // 尾部追加 5 个字节（不足一个外层头），模拟崩溃时的半写。
+        const std::string torn = good + std::string("\x01\x02\x03\x04\x05", 5);
+        WriteBytes(wal, torn);
+
+        // tolerate: 恢复前缀、截断文件到 good 长度。
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            bool stopped = false;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kTolerateCorruptedTail, &stopped);
+            Check(st.ok() && stopped && RecordsMatch(recs, expect) && ReadBytes(wal) == good,
+                "case2 tolerate 尾部半写截断恢复前缀");
+        }
+        // absolute: 报错，且绝不改动文件（重新写入 torn 后验证）。
+        WriteBytes(wal, torn);
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            bool stopped = false;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kAbsoluteConsistency, &stopped);
+            Check(st.IsCorruption() && ReadBytes(wal) == torn,
+                "case2 absolute 尾部半写报错且文件不变");
+        }
+        // point_in_time: 停点截断，恢复前缀。
+        WriteBytes(wal, torn);
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            bool stopped = false;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kPointInTime, &stopped);
+            Check(st.ok() && stopped && RecordsMatch(recs, expect) && ReadBytes(wal) == good,
+                "case2 point-in-time 尾部半写停点截断");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case3: 中部 CRC 损坏——翻转第二条记录 payload 的一个字节。
+    //   tolerate/absolute: 报错；pit: 停在第一条（损坏前）。
+    // ------------------------------------------------------------------------
+    void TestMidCorruption() {
+        const fs::path dir = Root() / "mid";
+        fs::remove_all(dir);
+        const fs::path wal = dir / "wal.log";
+        // 先单独编码第一条，得到其字节长度，用于定位第二条 payload。
+        std::string first;
+        EncodeV2(&first, 1, lsm::ValueType::kValue, Key(0), Val(0));
+        std::string bytes = first;
+        EncodeV2(&bytes, 2, lsm::ValueType::kValue, Key(1), Val(1));
+        EncodeV2(&bytes, 3, lsm::ValueType::kValue, Key(2), Val(2));
+        // 第二条 payload 起点 = first.size() + 8（外层头）；翻转魔数字节使 CRC 不符。
+        const size_t corrupt_at = first.size() + 8;
+        bytes[corrupt_at] = static_cast<char>(bytes[corrupt_at] ^ 0xFF);
+        WriteBytes(wal, bytes);
+
+        std::vector<std::pair<std::string, std::string>> prefix;
+        prefix.emplace_back(Key(0), Val(0));
+
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr);
+            Check(st.IsCorruption(), "case3 tolerate 中部损坏报 Corruption");
+        }
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr);
+            Check(st.IsCorruption(), "case3 absolute 中部损坏报 Corruption");
+        }
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            bool stopped = false;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kPointInTime, &stopped);
+            Check(st.ok() && stopped && RecordsMatch(recs, prefix)
+                && ReadBytes(wal) == first,
+                "case3 point-in-time 中部损坏停在损坏前并截断");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case4: 序列号乱序——第二条 seq 不大于第一条，三模式均视为损坏。
+    // ------------------------------------------------------------------------
+    void TestSequenceDisorder() {
+        const fs::path dir = Root() / "disorder";
+        fs::remove_all(dir);
+        const fs::path wal = dir / "wal.log";
+        std::string first;
+        EncodeV2(&first, 5, lsm::ValueType::kValue, Key(0), Val(0));
+        std::string bytes = first;
+        EncodeV2(&bytes, 5, lsm::ValueType::kValue, Key(1), Val(1));  // seq 未递增
+        WriteBytes(wal, bytes);
+
+        std::vector<std::pair<std::string, std::string>> prefix;
+        prefix.emplace_back(Key(0), Val(0));
+
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr);
+            Check(st.IsCorruption(), "case4 tolerate 序列乱序报 Corruption");
+        }
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr);
+            Check(st.IsCorruption(), "case4 absolute 序列乱序报 Corruption");
+        }
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> recs;
+            bool stopped = false;
+            auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kPointInTime, &stopped);
+            Check(st.ok() && stopped && RecordsMatch(recs, prefix),
+                "case4 point-in-time 序列乱序停在乱序前");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case5: DB 级 kPointInTime——活动 WAL 尾部损坏后重开，前缀可读、可续写。
+    // ------------------------------------------------------------------------
+    void TestDbPointInTime() {
+        const fs::path dir = Root() / "db_pit";
+        fs::remove_all(dir);
+        constexpr int N = 6;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.sync_wal = true;                 // 每条落盘，便于精确构造尾部损坏
+            opt.memtable_bytes = 64ull * 1024 * 1024;  // 大表，避免轮转/flush
+            lsm::DB db(opt);
+            for (int i = 0; i < N; ++i) db.Put(Key(i), Val(i));
+            // 不 Flush 直接析构：数据全在活动 WAL。
+        }
+        // 找到活动 WAL（wal.log 或 WAL-*.log），追加尾部半写字节。
+        fs::path wal_path;
+        for (const auto& e : fs::directory_iterator(dir)) {
+            const auto name = e.path().filename().generic_string();
+            if (name == "wal.log" || (name.rfind("WAL-", 0) == 0 &&
+                e.path().extension() == ".log")) {
+                wal_path = e.path();
+            }
+        }
+        Check(!wal_path.empty(), "case5 找到活动 WAL 文件");
+        {
+            std::ofstream app(wal_path, std::ios::binary | std::ios::app);
+            const char junk[] = "\x01\x02\x03\x04\x05";
+            app.write(junk, 5);
+        }
+        // kPointInTime 重开：截断尾部、恢复全部前缀。
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.wal_recovery_mode = lsm::WalRecoveryMode::kPointInTime;
+            lsm::DB db(opt);
+            std::string got;
+            bool ok = true;
+            for (int i = 0; i < N; ++i) {
+                auto st = db.Get(Key(i), &got);
+                if (!st.ok() || got != Val(i)) { ok = false; break; }
+            }
+            Check(ok, "case5 point-in-time 重开后前缀数据全部可读");
+            // 续写新键，验证恢复后序列号衔接正确、可正常服务。
+            auto st = db.Put(Key(N), Val(N));
+            Check(st.ok(), "case5 point-in-time 恢复后可继续写入");
+        }
+        // 再次重开（默认模式），新键应已持久化。
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::DB db(opt);
+            std::string got;
+            auto st = db.Get(Key(N), &got);
+            Check(st.ok() && got == Val(N), "case5 续写数据再次重启后可读");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case6: DB 级 kAbsoluteConsistency——尾部损坏拒绝打开；默认模式可恢复。
+    // ------------------------------------------------------------------------
+    void TestDbAbsolute() {
+        const fs::path dir = Root() / "db_abs";
+        fs::remove_all(dir);
+        constexpr int N = 4;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.sync_wal = true;
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            lsm::DB db(opt);
+            for (int i = 0; i < N; ++i) db.Put(Key(i), Val(i));
+        }
+        fs::path wal_path;
+        for (const auto& e : fs::directory_iterator(dir)) {
+            const auto name = e.path().filename().generic_string();
+            if (name == "wal.log" || (name.rfind("WAL-", 0) == 0 &&
+                e.path().extension() == ".log")) {
+                wal_path = e.path();
+            }
+        }
+        {
+            std::ofstream app(wal_path, std::ios::binary | std::ios::app);
+            const char junk[] = "\x01\x02\x03\x04\x05";
+            app.write(junk, 5);
+        }
+        // absolute: 构造必须抛异常（拒绝打开）。
+        bool threw = false;
+        try {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.wal_recovery_mode = lsm::WalRecoveryMode::kAbsoluteConsistency;
+            lsm::DB db(opt);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        Check(threw, "case6 absolute 尾部损坏拒绝打开");
+        // 默认 tolerate: 截断后正常恢复。★ 本步同时守护"失败构造善后"：
+        // absolute 构造中途抛异常必须释放目录锁（CtorLockGuard），否则此处
+        // 重开会因 LOCK 仍被泄漏句柄持有而加锁失败/崩溃。
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::DB db(opt);
+            std::string got;
+            bool ok = true;
+            for (int i = 0; i < N; ++i) {
+                auto st = db.Get(Key(i), &got);
+                if (!st.ok() || got != Val(i)) { ok = false; break; }
+            }
+            Check(ok, "case6 默认模式截断尾部后正常恢复（失败构造已释放锁）");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case7: 隔离对照——与 case6 相同的 N=4+sync 写入与尾部损坏，但跳过
+    //   absolute 失败构造，直接默认重开。用于判定崩溃是否由"构造中途抛异常"
+    //   的清理路径触发（若本例通过而 case6 崩溃，则问题在失败构造的善后）。
+    // ------------------------------------------------------------------------
+    void TestDbDefaultOnly() {
+        const fs::path dir = Root() / "db_default_only";
+        fs::remove_all(dir);
+        constexpr int N = 4;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.sync_wal = true;
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            lsm::DB db(opt);
+            for (int i = 0; i < N; ++i) db.Put(Key(i), Val(i));
+        }
+        fs::path wal_path;
+        for (const auto& e : fs::directory_iterator(dir)) {
+            const auto name = e.path().filename().generic_string();
+            if (name == "wal.log" || (name.rfind("WAL-", 0) == 0 &&
+                e.path().extension() == ".log")) {
+                wal_path = e.path();
+            }
+        }
+        {
+            std::ofstream app(wal_path, std::ios::binary | std::ios::app);
+            const char junk[] = "\x01\x02\x03\x04\x05";
+            app.write(junk, 5);
+        }
+        // 直接默认 tolerate 重开（无 absolute 失败构造在前）。
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::DB db(opt);
+            std::string got;
+            bool ok = true;
+            for (int i = 0; i < N; ++i) {
+                auto st = db.Get(Key(i), &got);
+                if (!st.ok() || got != Val(i)) { ok = false; break; }
+            }
+            Check(ok, "case7 无失败构造在前时默认重开正常恢复");
+        }
+        fs::remove_all(dir);
+    }
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
+    if (only == 0 || only == 1) { Step("case1 clean all modes"); TestCleanAllModes(); }
+    if (only == 0 || only == 2) { Step("case2 tail incomplete"); TestTailIncomplete(); }
+    if (only == 0 || only == 3) { Step("case3 mid corruption"); TestMidCorruption(); }
+    if (only == 0 || only == 4) { Step("case4 sequence disorder"); TestSequenceDisorder(); }
+    if (only == 0 || only == 5) { Step("case5 db point-in-time"); TestDbPointInTime(); }
+    if (only == 0 || only == 6) { Step("case6 db absolute"); TestDbAbsolute(); }
+    if (only == 0 || only == 7) { Step("case7 db default only"); TestDbDefaultOnly(); }
+    std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

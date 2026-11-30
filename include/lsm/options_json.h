@@ -298,6 +298,8 @@ namespace lsm {
             num("level0_trigger", opt.level0_trigger);
             num("max_levels", opt.max_levels);
             boolean("sync_wal", opt.sync_wal);
+            str("wal_recovery_mode", WalRecoveryModeName(opt.wal_recovery_mode));
+            str("manifest_recovery_mode", ManifestRecoveryModeName(opt.manifest_recovery_mode));
             boolean("use_bloom", opt.use_bloom);
             num("bg_interval_ms", opt.bg_interval_ms);
             num("block_restart_interval", static_cast<double>(opt.block_restart_interval));
@@ -388,6 +390,17 @@ namespace lsm {
             set_int("level0_trigger", &opt->level0_trigger);
             set_int("max_levels", &opt->max_levels);
             set_bool("sync_wal", &opt->sync_wal);
+            if (detail::GetString(m, "wal_recovery_mode", &str)) {
+                if (str == "tolerate-tail") opt->wal_recovery_mode = WalRecoveryMode::kTolerateCorruptedTail;
+                else if (str == "absolute-consistency") opt->wal_recovery_mode = WalRecoveryMode::kAbsoluteConsistency;
+                else if (str == "point-in-time") opt->wal_recovery_mode = WalRecoveryMode::kPointInTime;
+                else { if (error) *error = "unknown wal_recovery_mode: " + str; return false; }
+            }
+            if (detail::GetString(m, "manifest_recovery_mode", &str)) {
+                if (str == "strict") opt->manifest_recovery_mode = ManifestRecoveryMode::kStrict;
+                else if (str == "truncate-tail") opt->manifest_recovery_mode = ManifestRecoveryMode::kTruncateTail;
+                else { if (error) *error = "unknown manifest_recovery_mode: " + str; return false; }
+            }
             set_bool("use_bloom", &opt->use_bloom);
             set_int("bg_interval_ms", &opt->bg_interval_ms);
             set_size("block_restart_interval", &opt->block_restart_interval);

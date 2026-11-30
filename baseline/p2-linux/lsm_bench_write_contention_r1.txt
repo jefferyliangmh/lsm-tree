@@ -1,0 +1,34 @@
+=== sync_wal=false ===
+threads=1 sync=0 ops=20000 elapsed_us=17952 ops/s=1114082
+  write_lock_wait=3.6% memtable_lock_wait=0.0% memtable_add=35.4%
+  wal_append=30.9% wal_mutex_wait=3.7% wal_queue_wait=0.0% wal_sync=0.0%
+  wal_batches=20000 wal_records=20000 avg_batch=1.0
+threads=2 sync=0 ops=40000 elapsed_us=67173 ops/s=595477
+  write_lock_wait=3.5% memtable_lock_wait=0.0% memtable_add=64.2%
+  wal_append=97.1% wal_mutex_wait=14.1% wal_queue_wait=13.5% wal_sync=0.0%
+  wal_batches=40000 wal_records=40000 avg_batch=1.0
+threads=4 sync=0 ops=80000 elapsed_us=150032 ops/s=533220
+  write_lock_wait=3.9% memtable_lock_wait=0.0% memtable_add=102.3%
+  wal_append=250.7% wal_mutex_wait=44.5% wal_queue_wait=75.3% wal_sync=0.0%
+  wal_batches=66640 wal_records=80000 avg_batch=1.2
+threads=8 sync=0 ops=160000 elapsed_us=481559 ops/s=332254
+  write_lock_wait=2.4% memtable_lock_wait=0.0% memtable_add=106.0%
+  wal_append=659.6% wal_mutex_wait=127.4% wal_queue_wait=233.1% wal_sync=0.0%
+  wal_batches=120985 wal_records=160000 avg_batch=1.3
+=== sync_wal=true (ops scaled down to bound Windows fsync cost; per-thread ops shown in ops= field) ===
+threads=1 sync=1 ops=5000 elapsed_us=6164886 ops/s=811
+  write_lock_wait=0.0% memtable_lock_wait=0.0% memtable_add=0.1%
+  wal_append=99.8% wal_mutex_wait=0.0% wal_queue_wait=0.0% wal_sync=99.3%
+  wal_batches=5000 wal_records=5000 avg_batch=1.0
+threads=2 sync=1 ops=10000 elapsed_us=12396628 ops/s=807
+  write_lock_wait=0.0% memtable_lock_wait=0.0% memtable_add=0.1%
+  wal_append=199.8% wal_mutex_wait=0.0% wal_queue_wait=99.8% wal_sync=99.1%
+  wal_batches=10000 wal_records=10000 avg_batch=1.0
+threads=4 sync=1 ops=12000 elapsed_us=7504192 ops/s=1599
+  write_lock_wait=0.0% memtable_lock_wait=0.0% memtable_add=0.3%
+  wal_append=399.4% wal_mutex_wait=0.2% wal_queue_wait=299.1% wal_sync=98.6%
+  wal_batches=6000 wal_records=12000 avg_batch=2.0
+threads=8 sync=1 ops=12000 elapsed_us=3766767 ops/s=3186
+  write_lock_wait=0.0% memtable_lock_wait=0.0% memtable_add=0.8%
+  wal_append=798.8% wal_mutex_wait=0.3% wal_queue_wait=696.5% wal_sync=97.9%
+  wal_batches=3000 wal_records=12000 avg_batch=4.0

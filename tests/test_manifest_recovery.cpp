@@ -1,0 +1,379 @@
+// ============================================================================
+// 文件: tests/test_manifest_recovery.cpp
+// 模块: MANIFEST 恢复策略专项验证（lsm_manifest_recovery_test，生产化 B.5）
+//
+// 覆盖两种恢复策略在各类损坏形态下的行为契约：
+//   kStrict（默认=现行为）: 任何尾部半写报 Corruption，拒绝打开，绝不改文件。
+//   kTruncateTail: 尾部半写先全量备份 MANIFEST-<n>.corrupt-bak（备份失败拒绝
+//     修复），再截断到最后完整记录继续恢复；中部损坏仍报错，绝不静默丢弃。
+//
+// 各 case 守护点:
+//   case1: 干净库两模式均可开；Options JSON 序列化/解析新字段往返与未知值报错。
+//   case2: 尾部半写——strict 拒开且不改文件 / truncate-tail 备份+截断+数据可读，
+//          备份字节=修复前原始字节，修复后 strict 可开、可续写、再重启可读。
+//   case3: 中部 CRC 损坏——两模式都拒开且文件字节不变。
+//   case4: 备份写失败注入（kAppend ".corrupt-bak"）——拒绝修复、原文件不变；
+//          故障消耗后重试修复成功。
+//   case5: 尾部半写三变体（头不足 4B / v2 头缺 CRC / 头+CRC 缺载荷）均可修复。
+//   case6: 全垃圾 MANIFEST（零完整记录）——两模式都拒开，不做修复不建备份。
+// 注意事项: 可传 argv[1]=1..6 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
+// ============================================================================
+#include "lsm/db.h"
+#include "lsm/options.h"
+#include "lsm/options_json.h"
+#include "lsm/version_edit.h"
+#include "lsm/crc32c.h"
+#include "test_support.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace {
+
+    int g_failures = 0;   // 失败检查计数（决定退出码）
+
+    // 功能: 打印单项检查结果并计数；fflush 保证崩溃时输出不丢。
+    void Check(bool ok, const char* what) {
+        if (ok) {
+            std::printf("[  OK  ] %s\n", what);
+        } else {
+            std::printf("[ FAIL ] %s\n", what);
+            ++g_failures;
+        }
+        std::fflush(stdout);
+    }
+
+    // 功能: 打印阶段进度标记。
+    void Step(const char* what) {
+        std::printf("[ .... ] %s\n", what);
+        std::fflush(stdout);
+    }
+
+    // 功能: 测试数据根目录；LSM_TEST_DB_ROOT 优先（原生文件系统）。
+    fs::path Root() {
+        const char* configured = std::getenv("LSM_TEST_DB_ROOT");
+        fs::path root = configured ? fs::path(configured)
+            : fs::temp_directory_path() / "lsm_manifest_recovery_tests";
+        fs::create_directories(root);
+        return root;
+    }
+
+    std::string Key(int i) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "key%08d", i);
+        return std::string(buf);
+    }
+    std::string Val(int i) { return "value-" + std::to_string(i) + "-payload"; }
+
+    // 功能: 整文件读入字节串（不存在返回空串；测试文件都很小）。
+    std::string ReadBytes(const fs::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in),
+            std::istreambuf_iterator<char>());
+    }
+
+    // 功能: 向文件末尾追加原始字节（构造尾部半写/损坏用）。
+    void AppendBytes(const fs::path& path, const std::string& bytes) {
+        std::ofstream app(path, std::ios::binary | std::ios::app);
+        app.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    // 功能: 读 CURRENT 定位当前 MANIFEST 路径（内容一行 "MANIFEST-<号>"）。
+    fs::path ManifestPath(const fs::path& dir) {
+        std::string name = ReadBytes(dir / "CURRENT");
+        while (!name.empty() && (name.back() == '\n' || name.back() == '\r'))
+            name.pop_back();
+        return dir / name;
+    }
+
+    // 功能: 建一个已 Flush 的干净库（N 个键进 SST，MANIFEST 含快照+flush 记录）。
+    void MakeFlushedDb(const fs::path& dir, int n) {
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_bytes = 64ull * 1024 * 1024;  // 大表，避免自动轮转干扰
+        lsm::DB db(opt);
+        for (int i = 0; i < n; ++i) db.Put(Key(i), Val(i));
+        auto st = db.Flush();
+        Check(st.ok(), "建库 Flush 成功");
+    }
+
+    // 功能: 校验 dir 库中前 n 个键全部可读且值正确。
+    void CheckKeys(lsm::DB& db, int n, const char* what) {
+        std::string got;
+        bool ok = true;
+        for (int i = 0; i < n; ++i) {
+            auto st = db.Get(Key(i), &got);
+            if (!st.ok() || got != Val(i)) { ok = false; break; }
+        }
+        Check(ok, what);
+    }
+
+    // 功能: 以指定 MANIFEST 恢复模式尝试开库；返回是否构造成功（拒开=抛异常）。
+    bool TryOpen(const fs::path& dir, lsm::ManifestRecoveryMode mode) {
+        try {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            opt.manifest_recovery_mode = mode;
+            lsm::DB db(opt);
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // MANIFEST v2 记录编码（测试侧独立实现，常量与 version_set.cpp 一致）：
+    //   [u32 长度|0x80000000][u32 crc32c(payload)][1B 版本=2][edit 载荷]
+    // ------------------------------------------------------------------------
+    constexpr uint32_t kManifestFlag = 0x80000000u;
+
+    void PutU32LE(std::string* out, uint32_t v) {
+        for (unsigned s = 0; s < 32; s += 8)
+            out->push_back(static_cast<char>((v >> s) & 0xFF));
+    }
+
+    // 编码一条完整 v2 记录（edit 载荷来自 VersionEdit::Encode）。
+    std::string EncodeRecord(const lsm::VersionEdit& edit) {
+        std::string payload(1, static_cast<char>(2));
+        payload.append(edit.Encode());
+        std::string record;
+        PutU32LE(&record, static_cast<uint32_t>(payload.size()) | kManifestFlag);
+        PutU32LE(&record, lsm::CRC32C::Compute(payload.data(), payload.size()));
+        record.append(payload);
+        return record;
+    }
+
+    // ------------------------------------------------------------------------
+    // case1: 干净库两模式均可开；JSON 新字段往返与未知值报错。
+    // ------------------------------------------------------------------------
+    void TestCleanAndJson() {
+        const fs::path dir = Root() / "clean";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 5);
+        Check(TryOpen(dir, lsm::ManifestRecoveryMode::kStrict), "case1 干净库 strict 可开");
+        Check(TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail), "case1 干净库 truncate-tail 可开");
+
+        // JSON: 默认序列化含 strict；替换后解析回 truncate-tail；未知值报错。
+        // 定位用「键名+strict」组合串，避免误命中其他字段的同名字面量。
+        lsm::Options opt;
+        const std::string text = lsm::options_json::Serialize(opt);
+        // Serialize 输出格式为「键: 值」（冒号后带空格），定位串须一致。
+        const std::string from = "\"manifest_recovery_mode\": \"strict\"";
+        const size_t pos = text.find(from);
+        Check(pos != std::string::npos, "case1 JSON 序列化含 manifest_recovery_mode=strict");
+        lsm::Options parsed;
+        std::string err;
+        if (pos != std::string::npos) {
+            std::string replaced = text;
+            replaced.replace(pos, from.size(), "\"manifest_recovery_mode\": \"truncate-tail\"");
+            Check(lsm::options_json::Deserialize(replaced, &parsed, &err) &&
+                  parsed.manifest_recovery_mode == lsm::ManifestRecoveryMode::kTruncateTail,
+                  "case1 JSON 解析 truncate-tail 往返一致");
+            std::string bad = text;
+            bad.replace(pos, from.size(), "\"manifest_recovery_mode\": \"bogus\"");
+            Check(!lsm::options_json::Deserialize(bad, &parsed, &err) &&
+                  err.find("manifest_recovery_mode") != std::string::npos,
+                  "case1 JSON 未知模式报错");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case2: 尾部半写全流程——strict 拒开不改文件；truncate-tail 备份+截断+
+    //        数据可读；修复后 strict 可开、可续写、再重启可读。
+    // ------------------------------------------------------------------------
+    void TestTailRepair() {
+        const fs::path dir = Root() / "tail";
+        fs::remove_all(dir);
+        constexpr int N = 5;
+        MakeFlushedDb(dir, N);
+        const fs::path manifest = ManifestPath(dir);
+        // 追加 2 字节垃圾：长度头不足 4B，构成尾部半写。
+        AppendBytes(manifest, std::string("\x01\x02", 2));
+        const std::string original = ReadBytes(manifest);
+
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict), "case2 strict 尾部半写拒开");
+        Check(ReadBytes(manifest) == original, "case2 strict 拒开后文件字节不变");
+        Check(!fs::exists(manifest.generic_string() + ".corrupt-bak"), "case2 strict 不建备份");
+
+        Check(TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail), "case2 truncate-tail 修复后可开");
+        const std::string backup = ReadBytes(fs::path(manifest.generic_string() + ".corrupt-bak"));
+        Check(backup == original, "case2 备份字节=修复前原始字节");
+        const std::string repaired = ReadBytes(manifest);
+        Check(repaired.size() == original.size() - 2, "case2 MANIFEST 截断到最后完整记录");
+        Check(repaired == original.substr(0, original.size() - 2), "case2 截断保留前缀逐字节一致");
+
+        // 修复后的库用 strict 也能开（文件已干净），且数据完整。
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            opt.manifest_recovery_mode = lsm::ManifestRecoveryMode::kStrict;
+            lsm::DB db(opt);
+            CheckKeys(db, N, "case2 修复后 strict 重开数据全部可读");
+            auto st = db.Put(Key(N), Val(N));
+            Check(st.ok(), "case2 修复后可继续写入");
+            st = db.Flush();
+            Check(st.ok(), "case2 续写后 Flush 成功");
+        }
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::DB db(opt);
+            std::string got;
+            auto st = db.Get(Key(N), &got);
+            Check(st.ok() && got == Val(N), "case2 续写数据再次重启后可读");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case3: 中部 CRC 损坏——两模式都拒开且文件字节不变（绝不静默丢弃）。
+    // ------------------------------------------------------------------------
+    void TestMiddleCorruption() {
+        const fs::path dir = Root() / "middle";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 4);
+        const fs::path manifest = ManifestPath(dir);
+        std::string data = ReadBytes(manifest);
+        // 首条记录: [u32 len|flag][u32 crc][1B 版本][edit...]。翻转载荷中部一字节
+        //（偏移 10，越过版本字节），CRC 必不符；其后还有 flush 记录，属中部损坏。
+        Check(data.size() > 16, "case3 MANIFEST 足够长");
+        data[10] = static_cast<char>(data[10] ^ 0xFF);
+        { std::ofstream out(manifest, std::ios::binary | std::ios::trunc); out.write(data.data(), static_cast<std::streamsize>(data.size())); }
+
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict), "case3 strict 中部损坏拒开");
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail), "case3 truncate-tail 中部损坏也拒开");
+        Check(ReadBytes(manifest) == data, "case3 两模式拒开后文件字节不变");
+        Check(!fs::exists(manifest.generic_string() + ".corrupt-bak"), "case3 中部损坏不建备份");
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case4: 备份写失败注入——拒绝修复、原文件不变；故障消耗后重试成功。
+    // ------------------------------------------------------------------------
+    void TestBackupFailure() {
+        const fs::path dir = Root() / "bakfail";
+        fs::remove_all(dir);
+        constexpr int N = 3;
+        MakeFlushedDb(dir, N);
+        const fs::path manifest = ManifestPath(dir);
+        AppendBytes(manifest, std::string("\x01\x02", 2));
+        const std::string original = ReadBytes(manifest);
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        {
+            test::ScopedFileSystemOverride override_fs(&injected);
+            // 只对备份文件的 Append 注入一次失败（".corrupt-bak" 子串精确命中）。
+            plan->Arm(test::FaultPoint::kAppend, ".corrupt-bak");
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail),
+                  "case4 备份写失败拒绝修复（拒开）");
+            Check(!plan->IsArmed(), "case4 故障确已触发消耗");
+        }
+        Check(ReadBytes(manifest) == original, "case4 拒绝修复后原文件字节不变");
+
+        // 故障已消耗（一次性），重试修复应成功且数据可读。
+        Check(TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail), "case4 重试修复成功");
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::DB db(opt);
+            CheckKeys(db, N, "case4 重试修复后数据全部可读");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case5: 尾部半写三变体均可修复——头不足 4B / v2 头缺 CRC / 头+CRC 缺载荷。
+    // ------------------------------------------------------------------------
+    void TestTailVariants() {
+        // 变体构造器: 返回要追加的残缺字节。
+        struct Variant { const char* name; std::string junk; };
+        std::string header_only;
+        PutU32LE(&header_only, 100u | kManifestFlag);           // 完整长度头，缺 CRC
+        std::string header_crc = header_only;
+        PutU32LE(&header_crc, 0xDEADBEEFu);                     // 头+CRC，缺载荷
+        const Variant variants[] = {
+            { "头不足4B", std::string("\xAA\xBB\xCC", 3) },
+            { "v2头缺CRC", header_only },
+            { "头CRC缺载荷", header_crc },
+        };
+        int idx = 0;
+        for (const auto& v : variants) {
+            const fs::path dir = Root() / ("variant" + std::to_string(idx++));
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 3);
+            const fs::path manifest = ManifestPath(dir);
+            AppendBytes(manifest, v.junk);
+            const std::string original = ReadBytes(manifest);
+            char label[128];
+            std::snprintf(label, sizeof(label), "case5 [%s] strict 拒开", v.name);
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict), label);
+            std::snprintf(label, sizeof(label), "case5 [%s] truncate-tail 修复后可开", v.name);
+            Check(TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail), label);
+            std::snprintf(label, sizeof(label), "case5 [%s] 截断长度正确", v.name);
+            Check(ReadBytes(manifest).size() == original.size() - v.junk.size(), label);
+            {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                lsm::DB db(opt);
+                std::snprintf(label, sizeof(label), "case5 [%s] 数据全部可读", v.name);
+                CheckKeys(db, 3, label);
+            }
+            fs::remove_all(dir);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // case6: 全垃圾 MANIFEST（零完整记录）——两模式都拒开，不修复不建备份。
+    // ------------------------------------------------------------------------
+    void TestNoValidRecords() {
+        const fs::path dir = Root() / "garbage";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 2);
+        const fs::path manifest = ManifestPath(dir);
+        const std::string junk("\x01\x02\x03", 3);
+        { std::ofstream out(manifest, std::ios::binary | std::ios::trunc); out.write(junk.data(), 3); }
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict), "case6 strict 零记录拒开");
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail), "case6 truncate-tail 零记录也拒开");
+        Check(ReadBytes(manifest) == junk, "case6 拒开后文件字节不变");
+        Check(!fs::exists(manifest.generic_string() + ".corrupt-bak"), "case6 零记录不建备份");
+        fs::remove_all(dir);
+    }
+
+} // namespace
+
+int main(int argc, char** argv) {
+    // 可传 argv[1]=1..6 单跑某个 case；默认全跑。
+    const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
+    struct Entry { int id; const char* name; void (*fn)(); };
+    const Entry entries[] = {
+        { 1, "case1 干净库与 JSON 往返", TestCleanAndJson },
+        { 2, "case2 尾部半写修复全流程", TestTailRepair },
+        { 3, "case3 中部损坏两模式拒开", TestMiddleCorruption },
+        { 4, "case4 备份失败拒绝修复", TestBackupFailure },
+        { 5, "case5 尾部半写三变体", TestTailVariants },
+        { 6, "case6 零完整记录拒开", TestNoValidRecords },
+    };
+    for (const auto& e : entries) {
+        if (only != 0 && only != e.id) continue;
+        Step(e.name);
+        e.fn();
+    }
+    if (g_failures == 0) {
+        std::printf("ALL MANIFEST RECOVERY TESTS PASSED\n");
+        return 0;
+    }
+    std::printf("%d CHECK(S) FAILED\n", g_failures);
+    return 1;
+}

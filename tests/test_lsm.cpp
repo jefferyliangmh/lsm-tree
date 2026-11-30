@@ -467,8 +467,12 @@ static void TestConcurrentStress() {
                 db.Put("k" + std::to_string(rng() % 300), "v" + std::to_string(i));
                 });
         // 循环: 读线程随机读同一键域（可能 NotFound，不作值断言）。
+        // t 必须按值捕获（与写线程同款 [&, t]）：它是 for 循环体内的局部变量，
+        // 每轮迭代结束即出作用域；按引用捕获会让线程体读到已失效的栈槽——
+        // Linux ASan 实测 stack-use-after-scope（test_lsm.cpp:472），
+        // 且即使栈未被毒化也可能读到被复用的脏值导致 rng 种子不确定。
         for (int t = 0; t < R; ++t)
-            ts.emplace_back([&] {
+            ts.emplace_back([&, t] {
             std::mt19937 rng(100 + t);
             std::string v;
             for (int i = 0; i < OPS; ++i)
