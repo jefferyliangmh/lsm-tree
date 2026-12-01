@@ -237,6 +237,12 @@ target_link_libraries(lsm_sync_budget_test PRIVATE lsm)
 set_platform_options(lsm_sync_budget_test)
 add_test(NAME sync_budget COMMAND lsm_sync_budget_test)
 
+# L0 文件过多时先合并最新的一批，仍留在 L0。守护覆盖写/删除不被旧值盖住。
+add_executable(lsm_intra_l0_test tests/test_intra_l0.cpp)
+target_link_libraries(lsm_intra_l0_test PRIVATE lsm)
+set_platform_options(lsm_intra_l0_test)
+add_test(NAME intra_l0 COMMAND lsm_intra_l0_test)
+
 # 生产化 B.5: MANIFEST 恢复策略专项（尾部半写备份+截断/中部损坏拒开/备份失败）。
 add_executable(lsm_manifest_recovery_test tests/test_manifest_recovery.cpp)
 target_link_libraries(lsm_manifest_recovery_test PRIVATE lsm)

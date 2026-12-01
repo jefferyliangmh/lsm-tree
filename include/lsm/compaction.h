@@ -75,6 +75,10 @@ namespace lsm {
         // 功能: 构建 L0→L1 任务：L0 文件互相重叠，必须全部纳入，
         //   再加上 L1 重叠文件并 ExpandToCleanCut；据更下层重叠判定 is_bottommost。
         Input BuildL0Compaction(const Version& v);
+        // 功能: L0 文件数已经远高于触发线时，只把最新的一批 L0 文件合成一个
+        //   仍留在 L0 的新文件。新文件号更大，读序仍是新→旧，不会把旧值抬到
+        //   更新的文件前面。不能改成合并最老的几个：输出文件号会变成最新。
+        Input BuildIntraL0Compaction(const Version& v, int batch);
         // 功能: 构建 Ln→Ln+1 任务：取该层文件号最小（最老）者为种子，
         //   本层与下层都扩到干净切割。
         Input BuildLevelCompaction(const Version& v, int level);

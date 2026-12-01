@@ -261,6 +261,31 @@ namespace lsm {
         return in;
     }
 
+    // L0 按文件号降序存放（下标 0 是最新）。只取最新的 batch 个，并至少留下
+    // 一个更老的文件。输出拿到更新的文件号，读序仍是新→旧。不能合并最老的
+    // 几个：那样输出会变成最新文件，旧值会盖住尚未参与合并的新值。
+    LeveledPolicy::Input LeveledPolicy::BuildIntraL0Compaction(const Version& v, int batch) {
+        Input in;
+        in.from_level = 0;
+        in.to_level = 0;
+        in.is_bottommost = false;
+        if (v.levels.empty() || v.levels[0].size() < 3 || batch < 2) return in;
+        const auto& l0 = v.levels[0];
+        const int n = std::min(batch, static_cast<int>(l0.size()) - 1);
+        if (n < 2) return in;
+        in.smallest_ikey = l0[0].smallest_ikey;
+        in.largest_ikey = l0[0].largest_ikey;
+        for (int i = 0; i < n; ++i) {
+            const auto& f = l0[static_cast<size_t>(i)];
+            in.input_file_numbers.push_back(f.number);
+            if (CompareInternal(Slice(f.smallest_ikey), Slice(in.smallest_ikey)) < 0)
+                in.smallest_ikey = f.smallest_ikey;
+            if (CompareInternal(Slice(f.largest_ikey), Slice(in.largest_ikey)) > 0)
+                in.largest_ikey = f.largest_ikey;
+        }
+        return in;
+    }
+
     // 功能: Ln（n≥1）归并输入选取（触发条件：层容量超过 TargetLevelSize）：
     //       选文件号最小（最老）的文件为种子，本层干净切割扩张后，纳入
     //       n+1 层全部重叠文件并对 n+1 层再做干净切割。
@@ -313,8 +338,19 @@ namespace lsm {
         std::vector<Input> result;
         if (v.levels.empty()) return result;
 
-        // 分支: L0 文件数达阈值（默认 level0_trigger=4）→ 全量 L0 归并。
+        // 分支: L0 堆得明显高于触发线时，先把最新的一批合成一个仍留在 L0 的文件，
+        // 避免一次 L0→L1 吞进几十个文件。降到触发线附近再做全量 L0→L1。
+        // 全量下推不能改成「只拿最老的几个」：随机键下 L0 互相重叠，漏掉较新的
+        // 文件会让旧值进入 L1、新值留在 L0，读序颠倒。
         if (v.levels[0].size() >= static_cast<size_t>(opt.level0_trigger)) {
+            const size_t intra_at = static_cast<size_t>(std::max(opt.level0_trigger * 2, 4));
+            if (v.levels[0].size() >= intra_at) {
+                Input intra = BuildIntraL0Compaction(v, std::max(2, opt.level0_trigger));
+                if (!intra.input_file_numbers.empty()) {
+                    result.push_back(std::move(intra));
+                    return result;
+                }
+            }
             result.push_back(BuildL0Compaction(v));
             return result;
         }
@@ -376,6 +412,14 @@ namespace lsm {
             if (use_tiered(0)) result.push_back(BuildTiered(v, 0, opt));
             else {
                 LeveledPolicy leveled;
+                const size_t intra_at = static_cast<size_t>(std::max(opt.level0_trigger * 2, 4));
+                if (v.levels[0].size() >= intra_at) {
+                    auto intra = leveled.BuildIntraL0Compaction(v, std::max(2, opt.level0_trigger));
+                    if (!intra.input_file_numbers.empty()) {
+                        result.push_back(std::move(intra));
+                        return result;
+                    }
+                }
                 result.push_back(leveled.BuildL0Compaction(v));
             }
             return result;
