@@ -1,0 +1,164 @@
+// 预算刷盘与组提交：严格 fsync 语义不变；预算模式少刷盘且关闭后数据仍在。
+#include "lsm/db.h"
+#include "lsm/wal.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_fails = 0;
+
+void Check(bool ok, const char* msg) {
+    if (ok) {
+        std::printf("[ PASS ] %s\n", msg);
+    } else {
+        std::printf("[ FAIL ] %s\n", msg);
+        ++g_fails;
+    }
+    std::fflush(stdout);
+}
+
+double MsSince(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+}
+
+}  // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lsm_sync_budget_test";
+    fs::remove_all(root);
+    fs::create_directories(root);
+
+    double budget_ms = 0;
+    double strict_ms = 0;
+    {
+        const std::string path = (root / "budget.wal").string();
+        lsm::WAL::Tuning tuning;
+        tuning.sync_interval_us = 60u * 1000u * 1000u;
+        tuning.group_commit_us = 0;
+        tuning.preallocate_bytes = 0;
+        const auto start = std::chrono::steady_clock::now();
+        {
+            lsm::WAL wal(path, true, 1, true, tuning);
+            Check(wal.OpenStatus().ok(), "budget wal opens");
+            for (int i = 0; i < 2000; ++i) {
+                const lsm::Status st = wal.Append(
+                    "k" + std::to_string(i), "v", lsm::ValueType::kValue);
+                if (!st.ok()) {
+                    Check(false, st.ToString().c_str());
+                    break;
+                }
+            }
+        }
+        budget_ms = MsSince(start);
+        std::printf("budget 2000 appends %.1f ms\n", budget_ms);
+
+        lsm::WAL reader(path, false, 1, false, {}, true);
+        const std::vector<lsm::WAL::Record> records = reader.Recover();
+        Check(records.size() == 2000, "budget close recovers 2000 records");
+    }
+    {
+        const std::string path = (root / "strict.wal").string();
+        lsm::WAL::Tuning tuning;
+        tuning.group_commit_us = 0;
+        tuning.preallocate_bytes = 0;
+        const auto start = std::chrono::steady_clock::now();
+        {
+            lsm::WAL wal(path, true, 1, true, tuning);
+            for (int i = 0; i < 2000; ++i) {
+                const lsm::Status st = wal.Append(
+                    "k" + std::to_string(i), "v", lsm::ValueType::kValue);
+                if (!st.ok()) {
+                    Check(false, "strict append");
+                    break;
+                }
+            }
+        }
+        strict_ms = MsSince(start);
+        std::printf("strict 2000 appends %.1f ms\n", strict_ms);
+        if (strict_ms > 80.0) {
+            Check(budget_ms < strict_ms * 0.5, "budget is at least 2x faster than per-batch fsync");
+        } else {
+            std::printf("[ SKIP ] per-batch fsync is only %.1f ms on this disk\n", strict_ms);
+        }
+    }
+
+    {
+        lsm::Options opt;
+        opt.db_path = (root / "db").string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 60u * 1000u * 1000u;
+        opt.wal_group_commit_us = 0;
+        opt.wal_preallocate_bytes = 0;
+        opt.memtable_entries = 100;
+        opt.memtable_bytes = 1u << 20;
+        fs::create_directories(opt.db_path);
+        {
+            lsm::DB db(opt);
+            for (int i = 0; i < 500; ++i) {
+                const lsm::Status st = db.Put("key_" + std::to_string(i), "value");
+                if (!st.ok()) {
+                    Check(false, "db put");
+                    break;
+                }
+            }
+        }
+        lsm::DB db(opt);
+        int found = 0;
+        for (int i = 0; i < 500; ++i) {
+            std::string value;
+            if (db.Get("key_" + std::to_string(i), &value).ok() && value == "value") ++found;
+        }
+        Check(found == 500, "budget db reopen after rotation");
+    }
+
+    {
+        const std::string path = (root / "group.wal").string();
+        lsm::WAL::Tuning tuning;
+        tuning.group_commit_us = 1000;
+        tuning.preallocate_bytes = 0;
+        lsm::WAL wal(path, true, 1, true, tuning);
+        constexpr int kThreads = 4;
+        constexpr int kEach = 40;
+        std::atomic<int> ready{ 0 };
+        std::atomic<bool> go{ false };
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int index = 0; index < kThreads; ++index) {
+            threads.emplace_back([&wal, &ready, &go, index] {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int i = 0; i < kEach; ++i) {
+                    const lsm::Status st = wal.Append(
+                        "t" + std::to_string(index) + "_" + std::to_string(i),
+                        "v", lsm::ValueType::kValue);
+                    if (!st.ok())
+                        std::fprintf(stderr, "group append: %s\n", st.ToString().c_str());
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < kThreads)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (std::thread& thread : threads) thread.join();
+        const lsm::WAL::WriteStats stats = wal.GetWriteStats();
+        std::printf("group batches=%llu records=%llu\n",
+            static_cast<unsigned long long>(stats.batches),
+            static_cast<unsigned long long>(stats.records));
+        Check(stats.records == static_cast<uint64_t>(kThreads * kEach), "group commit counted every record");
+        Check(stats.batches > 0 && stats.batches * 2 < stats.records,
+            "group commit merged concurrent fsyncs");
+    }
+
+    fs::remove_all(root);
+    return g_fails == 0 ? 0 : 1;
+}

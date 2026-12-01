@@ -26,6 +26,9 @@
 #include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <linux/falloc.h>
+#endif
 
 #include "port/port.h"
 
@@ -133,12 +136,39 @@ public:
         return Status::OK();
     }
 
+    void SetPreallocation(size_t bytes) override { preallocate_chunk_ = bytes; }
+
+    // 用 FALLOC_FL_KEEP_SIZE 预留盘区，st_size 仍由实际 pwrite 推进。
+    // 失败（文件系统不支持）只记一次，不让写路径失败。
+    Status PrepareWrite(uint64_t offset, size_t len) override {
+        if (preallocate_chunk_ == 0 || len == 0) return Status::OK();
+        const uint64_t end = offset + static_cast<uint64_t>(len);
+        if (end <= allocated_) return Status::OK();
+        uint64_t next = allocated_ == 0 ? preallocate_chunk_ : allocated_;
+        while (next < end) {
+            if (next > (std::numeric_limits<uint64_t>::max)() - preallocate_chunk_) break;
+            next += preallocate_chunk_;
+        }
+#if defined(__linux__)
+        if (::fallocate(fd_, FALLOC_FL_KEEP_SIZE, 0, static_cast<off_t>(next)) != 0) {
+            // 不支持或临时失败：放弃后续重试，写入仍走普通分配。
+            preallocate_chunk_ = 0;
+        }
+#else
+        (void)next;
+#endif
+        allocated_ = next;
+        return Status::OK();
+    }
+
     // 当前逻辑文件大小（字节）；与并发写的可见性由上层串行化保证。
     uint64_t Size() const override { return offset_; }
 
 private:
     int      fd_;          // 文件描述符；所有权在本对象，析构 close
     uint64_t offset_ = 0;  // 逻辑追加位置/文件大小（字节）；并发 Append 需上层串行化
+    size_t   preallocate_chunk_ = 0;
+    uint64_t allocated_ = 0;
 };
 
 // ============================================================================

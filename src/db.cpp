@@ -51,6 +51,22 @@ namespace lsm {
         // 注意: 前缀 "WAL-" 与后缀 ".log" 各 4 字节（与命名格式约定一致）；
         //       from_chars 要求 parsed.ptr == end，拒绝 "WAL-12x.log" 之类
         //       带多余字符的文件，避免把垃圾文件误当 WAL 重放。
+        // 三处打开 WAL 必须用同一份调优，否则轮转后预算刷盘或预分配会丢掉。
+        WAL::Tuning MakeWalTuning(const Options& opt) {
+            WAL::Tuning tuning;
+            tuning.spin_ns = opt.wal_spin_ns;
+            tuning.direct_encode = opt.wal_direct_encode;
+            const bool budget = opt.wal_sync_interval_us > 0 || opt.wal_bytes_per_sync > 0;
+            // 严格每批 fsync 不叠用户态缓冲（多一次拷贝，对 1ms 级落盘没有帮助）。
+            // 预算模式必须保留缓冲，并在返回前 Flush 进内核。
+            tuning.write_buffer_bytes = (opt.sync_wal && !budget) ? 0 : opt.write_buffer_bytes;
+            tuning.sync_interval_us = opt.wal_sync_interval_us;
+            tuning.bytes_per_sync = opt.wal_bytes_per_sync;
+            tuning.group_commit_us = opt.wal_group_commit_us;
+            tuning.preallocate_bytes = opt.wal_preallocate_bytes;
+            return tuning;
+        }
+
         bool ParseWalGeneration(const std::string& name, uint64_t* generation) {
             constexpr const char* prefix = "WAL-";
             constexpr const char* suffix = ".log";
@@ -380,15 +396,13 @@ namespace lsm {
                 wal_ = std::make_unique<WAL>(opt_.db_path + "/" +
                     wal_generations.back().second, opt_.sync_wal, recovered_sequence + 1,
                     opt_.collect_write_path_stats,
-                    WAL::Tuning{ opt_.wal_spin_ns, opt_.wal_direct_encode,
-                        opt_.sync_wal ? 0 : opt_.write_buffer_bytes });
+                    MakeWalTuning(opt_));
             }
             else {
                 current_wal_number_ = 0;
                 wal_ = std::make_unique<WAL>(opt_.db_path + "/wal.log", opt_.sync_wal,
                     recovered_sequence + 1, opt_.collect_write_path_stats,
-                    WAL::Tuning{ opt_.wal_spin_ns, opt_.wal_direct_encode,
-                        opt_.sync_wal ? 0 : opt_.write_buffer_bytes });
+                    MakeWalTuning(opt_));
             }
             if (!wal_->OpenStatus().ok())
                 throw std::runtime_error("open active WAL: " + wal_->OpenStatus().ToString());
@@ -1113,16 +1127,13 @@ namespace lsm {
         }
         if (!st.ok()) return st;
 
-        // 关键: 创建新 WAL 是纯 I/O，异步模式下此刻不持 write_mu_，写者
-        // 继续向旧 WAL/旧表写入。Tuning 第三参数 write_buffer_bytes 必须
-        // 传递（历史漏传缺陷已修，P1-1 缓冲曾在此路径失效）；sync_wal=true
-        // 时置 0（每批 fsync，缓冲无意义）。
+        // 关键: 创建新 WAL 是纯 I/O。调优与打开时同一份（含预算刷盘与预分配）。
+        // 严格每批 fsync 仍关闭用户态缓冲；预算模式保留缓冲。
         const std::string new_wal_path = opt_.db_path + "/WAL-" +
             std::to_string(new_log_number) + ".log";
         auto new_wal = std::make_unique<WAL>(new_wal_path, opt_.sync_wal,
             last_sequence + 1, opt_.collect_write_path_stats,
-            WAL::Tuning{ opt_.wal_spin_ns, opt_.wal_direct_encode,
-                opt_.sync_wal ? 0 : opt_.write_buffer_bytes });
+            MakeWalTuning(opt_));
         // 错误分支: WAL 打开失败——删掉半成品文件后返回，旧表/旧 WAL 原样
         // 保留，写入不受影响（调用方推迟轮转）。
         if (!new_wal->OpenStatus().ok()) {

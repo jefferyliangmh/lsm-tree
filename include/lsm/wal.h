@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "lsm/crc32c.h"
 #include "lsm/internal_key.h"
@@ -69,6 +70,15 @@ namespace lsm {
             // > 0 时用用户态缓冲聚合小批写入，减少系统调用次数。
             // Sync 前必定排空缓冲，落盘语义与 0 时一致；WAL 字节完全相同。
             size_t   write_buffer_bytes = 0;
+            // > 0 时不在每次提交里 fsync，改由后台线程至少每隔这么多微秒刷一次。
+            // 0 且 bytes_per_sync = 0：sync=true 仍是返回前刷盘（旧语义）。
+            uint32_t sync_interval_us = 0;
+            // > 0 时未刷盘字节达到该值，后台线程立即刷盘。
+            size_t   bytes_per_sync = 0;
+            // > 0 且确有第二个写者在路上时，leader 刷盘前最多等待这么多微秒。
+            uint32_t group_commit_us = 0;
+            // > 0 时按该粒度预分配 WAL 盘区（不改变逻辑长度）。
+            size_t   preallocate_bytes = 0;
         };
 
         // 三个构造重载逐级委托到最全版本。sync=true 时每批 Append 后 fsync。
@@ -140,6 +150,10 @@ namespace lsm {
         // batch_sync=本批是否有写者要求强制 fsync（与全局 sync_ 取 OR 决定是否 Sync）。
         Status FlushBatch(const std::vector<PendingWrite>& batch,
             const std::string* direct_buf, bool batch_sync);
+        // 多写者且本批真要 fsync 时，短暂放开锁让跟随者入队，再合并成一次刷盘。
+        void MaybeGather(std::unique_lock<std::mutex>& lk, uint64_t my_ticket);
+        void SyncLoop();
+        void DurableSync();
         // 就地把一条 v2 记录编码进 buf 末尾（先占 8 字节头，回填 len/crc）。
         static void EncodeRecord(std::string* buf, uint64_t sequence, ValueType type,
             const std::string& key, const std::string& value);
@@ -156,7 +170,8 @@ namespace lsm {
         std::unique_ptr<WritableFile> file_;  // 追加写句柄（可套缓冲装饰器）
         mutable std::mutex mu_;               // 组提交锁：保护队列/票号/水位
         std::condition_variable cv_;          // cv 等待路径 + Reset 排空等待
-        bool        sync_;                    // true=每批 fsync（持久化语义）
+        bool        sync_;                    // true=调用方要求持久化（严格或预算）
+        bool        budget_mode_ = false;     // true=后台按时间/字节刷盘，写者不等 fsync
         bool        collect_write_path_stats_;  // 统计开关（关闭时零开销）
         Tuning      tuning_;                  // 写路径调优（默认全关=旧行为）
         std::atomic<uint64_t> bytes_{ 0 };    // 本轮累计写入字节（轮转依据）
@@ -181,6 +196,8 @@ namespace lsm {
         std::string active_buf_;   // 就地编码路径：当前批的记录字节累积处
         std::string io_buf_;       // legacy 路径：leader 拼接整批的复用缓冲
         bool        leader_active_ = false;  // 是否有 leader 正在 mu_ 外刷盘
+        bool        gathering_ = false;      // leader 已放开锁，正在等跟随者入队
+        std::atomic<int> writers_in_{ 0 };   // 正停在 Append/AppendBatch 里的写者数
         uint64_t    next_ticket_ = 0;        // 下一个可领取的票号（单调递增）
         uint64_t    flushed_ticket_ = 0;     // 已成功刷盘水位：票号<它即成功
         uint64_t    failed_ticket_ = 0;      // 已失败水位：票号<它即失败
@@ -195,6 +212,14 @@ namespace lsm {
         std::atomic<uint64_t> publish_epoch_{ 0 };
         // 只有 Reset() 在等 cv_ 时才需要 notify_all，避免无谓的广播开销。
         std::atomic<int>      reset_waiters_{ 0 };
+
+        // 预算刷盘：与组提交锁分开，避免 fsync 期间堵住入队。
+        std::mutex              io_mu_;
+        std::mutex              sync_mu_;
+        std::condition_variable sync_cv_;
+        std::atomic<bool>       stop_sync_{ false };
+        std::thread             sync_thread_;
+        std::atomic<uint64_t>   unsynced_bytes_{ 0 };
     };
 
 } // namespace lsm

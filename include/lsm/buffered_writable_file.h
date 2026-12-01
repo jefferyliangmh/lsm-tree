@@ -132,6 +132,16 @@ namespace lsm {
             return st;
         }
 
+        void SetPreallocation(size_t bytes) override {
+            if (target_) target_->SetPreallocation(bytes);
+        }
+
+        // 预分配按逻辑末尾计算，缓冲里尚未下发的字节也算进长度。
+        Status PrepareWrite(uint64_t offset, size_t len) override {
+            if (!target_) return Status::IOError("file not open");
+            return target_->PrepareWrite(offset, len);
+        }
+
         // 逻辑大小（字节）：已下发的字节 + 仍在缓冲里的字节。
         // 对调用方而言写入即生效，无需关心是否已下发。
         uint64_t Size() const override { return logical_end_; }

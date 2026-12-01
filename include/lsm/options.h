@@ -88,10 +88,24 @@ namespace lsm {
         int         level0_trigger = 4;
         // 最大层数（层）。默认 7（L0..L6）。决定 Version 的层数组大小。
         int         max_levels = 7;
-        // 每批 WAL 是否 fsync。默认 false（基准口径，靠 OS 缓存，掉电可能丢尾批）；
-        // true 每批 FlushFileBuffers/fdatasync，吞吐从数十万跌到数百（磁盘物理上限）。
-        // 注意 true 时 write_buffer_bytes 被强制置 0（先落盘再确认，不能攒缓冲）。
+        // 每批 WAL 是否要求持久化。默认 false（基准口径，靠 OS 页缓存，掉电可能丢尾批）。
+        // true 且下面两个预算都为 0：每批返回前 fdatasync/FlushFileBuffers。
+        // 单线程吞吐约为 batch_size / 一次落盘延迟（云盘约 1.2ms，batch=4 时约 3200 ops/s）。
+        // true 且 wal_sync_interval_us 或 wal_bytes_per_sync 非 0：写入在进入内核后即可返回，
+        // 后台线程按时间或字节预算刷盘。进程崩溃不丢已返回的写（页缓存还在）；
+        // 掉电最多丢掉一个预算窗口。关闭和轮转前会强制刷完。
         bool        sync_wal = false;
+        // 后台 WAL 刷盘间隔（微秒）。0 = 关闭。与 sync_wal 配合使用，见上。
+        // 落盘约 1ms 的盘上建议 10000：写者大部分时间不被 fsync 堵住，掉电窗口约 10ms。
+        uint32_t    wal_sync_interval_us = 0;
+        // 未刷盘字节达到该值时后台立即刷盘。0 = 不按字节触发。
+        size_t      wal_bytes_per_sync = 0;
+        // 多个写者同时要求落盘时，leader 在刷盘前最多再等这么多微秒，把并发写并进同一次 fsync。
+        // 队列里已经有别的写者，或当前只有一个写者时，不等待。0 = 关闭。默认 200。
+        uint32_t    wal_group_commit_us = 200;
+        // WAL 预分配粒度（字节），不改变逻辑文件长度。降低每次 fsync 的盘区分配成本。
+        // 0 = 关闭。默认 1MiB。
+        size_t      wal_preallocate_bytes = 1u << 20;
         // WAL 恢复策略。默认 kTolerateCorruptedTail（既有行为：尾部半写截断、
         // 中部损坏报错）。kAbsoluteConsistency 适合绝不容忍任何尾部残缺的严格场景；
         // kPointInTime 适合"恢复到某个一致点、丢弃其后数据"的运维抢救场景。
@@ -244,9 +258,9 @@ namespace lsm {
         bool        lock_free_backpressure = false;
 
         // P1-1。SST/WAL 用户态写缓冲字节数。0 = 关闭（每次 Append 直接下发系统调用，默认）。
-        // 开启后小写入先在用户态聚合，攒满或 Sync/Finish 时一次下发，
-        // 显著减少 SetFilePointerEx+WriteFile / pwrite 的次数。
-        // sync_wal=true 时 DB 强制按 0 传给 WAL（每批必须真落盘）。
+        // 开启后小写入先在用户态聚合，攒满或 Sync/Finish 时一次下发。
+        // 严格每批 fsync（sync_wal 且两个预算都为 0）时 DB 仍把本值传 0，避免多一次拷贝。
+        // 预算刷盘模式下保留缓冲，每次提交先排空到内核再返回。
         // 开关：LSM_WRITE_BUF=<字节>；LSM_P1=1 置 65536（64KiB）。
         size_t      write_buffer_bytes = 0;
 

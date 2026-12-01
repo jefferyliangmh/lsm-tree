@@ -231,6 +231,12 @@ target_link_libraries(lsm_write_options_test PRIVATE lsm)
 set_platform_options(lsm_write_options_test)
 add_test(NAME write_options COMMAND lsm_write_options_test)
 
+# sync_wal 预算刷盘与多写者组提交。严格每批 fsync 仍由既有用例覆盖。
+add_executable(lsm_sync_budget_test tests/test_sync_budget.cpp)
+target_link_libraries(lsm_sync_budget_test PRIVATE lsm)
+set_platform_options(lsm_sync_budget_test)
+add_test(NAME sync_budget COMMAND lsm_sync_budget_test)
+
 # 生产化 B.5: MANIFEST 恢复策略专项（尾部半写备份+截断/中部损坏拒开/备份失败）。
 add_executable(lsm_manifest_recovery_test tests/test_manifest_recovery.cpp)
 target_link_libraries(lsm_manifest_recovery_test PRIVATE lsm)

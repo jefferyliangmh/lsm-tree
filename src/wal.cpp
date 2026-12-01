@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <thread>
 #include <utility>
 
 namespace lsm {
@@ -32,6 +33,14 @@ namespace lsm {
         constexpr uint8_t kWalV2Version = 2;          // 格式版本号
         // v2 payload 固定头：marker(1) + version(1) + type(1) + seq(8) + klen(4) + vlen(4)
         constexpr size_t kV2HeaderSize = 19;
+
+        struct WriterCount {
+            std::atomic<int>& n;
+            explicit WriterCount(std::atomic<int>& counter) : n(counter) {
+                n.fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~WriterCount() { n.fetch_sub(1, std::memory_order_acq_rel); }
+        };
 
         // 小端序追加 u32（逐字节移位，跨平台字节序一致）。
         void PutU32LE(std::string* out, uint32_t value) {
@@ -109,12 +118,23 @@ namespace lsm {
         else if (tuning_.write_buffer_bytes > 0)
             file_ = std::make_unique<BufferedWritableFile>(std::move(file_),
                 tuning_.write_buffer_bytes);
+        if (file_ && tuning_.preallocate_bytes > 0)
+            file_->SetPreallocation(tuning_.preallocate_bytes);
+        budget_mode_ = tuning_.sync_interval_us > 0 || tuning_.bytes_per_sync > 0;
+        if (budget_mode_)
+            sync_thread_ = std::thread([this] { SyncLoop(); });
         // 预留批容量，避免前几批反复扩容。
         pending_.reserve(64);
         batch_scratch_.reserve(64);
     }
 
-    WAL::~WAL() = default;
+    WAL::~WAL() {
+        if (sync_thread_.joinable()) {
+            stop_sync_.store(true, std::memory_order_release);
+            sync_cv_.notify_all();
+            sync_thread_.join();
+        }
+    }
 
     // ============================================================================
     // 就地编码：直接把 v2 记录写进目标缓冲末尾。
@@ -176,6 +196,7 @@ namespace lsm {
                 return Status::InvalidArgument("WAL record is too large");
         }
 
+        WriterCount writer_count(writers_in_);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
@@ -237,6 +258,7 @@ namespace lsm {
         // 被唤醒的跟随者回到循环顶重新竞争 leader 位带走新记录——票号发布即可
         // 安全返回。若对 cv 路径也强制排空，会让单个 leader 串行独揽刷盘，
         // 剥夺跟随者接手机会，批聚合崩溃、写吞吐显著下降（实测 ~15%）。
+        MaybeGather(lk, my_ticket);
         const bool spin_path = tuning_.spin_ns > 0;
         while (true) {
             const bool queue_nonempty = tuning_.direct_encode
@@ -249,7 +271,7 @@ namespace lsm {
             }
 
             // 无 leader：自己接任，取走当前整批去刷盘。
-            if (!leader_active_) {
+            if (!leader_active_ && !gathering_) {
                 if (!tuning_.direct_encode && pending_.empty()) {
                     cv_.notify_all();
                     return Status::IOError("WAL group commit queue is unexpectedly empty");
@@ -354,6 +376,7 @@ namespace lsm {
         if (payload_size >= kWalV2Flag)
             return Status::InvalidArgument("WAL record is too large");
 
+        WriterCount writer_count(writers_in_);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
@@ -396,6 +419,7 @@ namespace lsm {
         // ★ 与 AppendBatch 相同：滞留防护仅对 spin 路径（spin_ns>0）生效。
         // cv 路径（默认）下 PublishProgress 必 notify_all，跟随者醒来抢 leader
         // 位带走新记录，票号发布即可返回；强制排空会让 leader 串行独揽刷盘。
+        MaybeGather(lk, my_ticket);
         const bool spin_path = tuning_.spin_ns > 0;
         while (true) {
             const bool queue_nonempty = tuning_.direct_encode
@@ -408,7 +432,7 @@ namespace lsm {
             }
 
             // 无 leader：自己接任，取走当前整批去刷盘。
-            if (!leader_active_) {
+            if (!leader_active_ && !gathering_) {
                 if (!tuning_.direct_encode && pending_.empty()) {
                     cv_.notify_all();
                     return Status::IOError("WAL group commit queue is unexpectedly empty");
@@ -571,6 +595,58 @@ namespace lsm {
         }
     }
 
+    // 仅在「这次刷盘真的会 fsync」且还有别的写者正要入队时等待。
+    // 单线程或队列里已经有跟随者时立即返回，避免白等。
+    void WAL::MaybeGather(std::unique_lock<std::mutex>& lk, uint64_t my_ticket) {
+        if (budget_mode_ || tuning_.group_commit_us == 0) return;
+        if (gathering_ || leader_active_) return;
+        if (!sync_ && !pending_sync_) return;
+        if (writers_in_.load(std::memory_order_acquire) < 2) return;
+        if (next_ticket_ > my_ticket + 1) return;
+        gathering_ = true;
+        const auto delay = std::chrono::microseconds(tuning_.group_commit_us);
+        lk.unlock();
+        std::this_thread::sleep_for(delay);
+        lk.lock();
+        gathering_ = false;
+    }
+
+    void WAL::DurableSync() {
+        Status st;
+        {
+            std::lock_guard<std::mutex> io(io_mu_);
+            if (!file_) return;
+            st = file_->Sync();
+            if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
+        }
+        if (!st.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_error_ = st;
+        }
+    }
+
+    void WAL::SyncLoop() {
+        while (!stop_sync_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lk(sync_mu_);
+            const auto slice = tuning_.sync_interval_us > 0
+                ? std::chrono::microseconds(tuning_.sync_interval_us)
+                : std::chrono::milliseconds(20);
+            sync_cv_.wait_for(lk, slice, [this] {
+                return stop_sync_.load(std::memory_order_acquire) ||
+                    (tuning_.bytes_per_sync > 0 &&
+                        unsynced_bytes_.load(std::memory_order_relaxed) >= tuning_.bytes_per_sync);
+                });
+            if (stop_sync_.load(std::memory_order_acquire)) break;
+            const bool due = unsynced_bytes_.load(std::memory_order_relaxed) > 0 &&
+                (tuning_.sync_interval_us > 0 ||
+                    (tuning_.bytes_per_sync > 0 &&
+                        unsynced_bytes_.load(std::memory_order_relaxed) >= tuning_.bytes_per_sync));
+            lk.unlock();
+            if (due) DurableSync();
+        }
+        DurableSync();
+    }
+
     // leader 专用：整批一次 Append + 可选 Sync（在 mu_ 外执行）。
     // direct_buf 非空=就地编码路径（字节已拼好，零拷贝直接写）；
     // 否则把 batch 各记录拼进成员 io_buf_（容量跨批复用）。
@@ -590,26 +666,42 @@ namespace lsm {
         const size_t written_bytes = payload_buf->size();
         if (written_bytes == 0) return Status::OK();
 
-        const auto append_started = collect_write_path_stats_
-            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        Status st = file_->Append(Slice(*payload_buf));
-        if (collect_write_path_stats_)
-            append_io_ns_.fetch_add(NanosSince(append_started), std::memory_order_relaxed);
-        if (!st.ok()) return st;
-
-        bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
-
-        // 全局 sync_=true 或本批 batch_sync=true：fsync 保证持久化。
-        // BufferedWritableFile 的 Sync 会先排空用户态缓冲再落盘，语义与无缓冲一致。
-        // 按批 sync（B.2）：组提交合并批内任一写者要求 sync 即整批 fsync。
-        if (sync_ || batch_sync) {
-            const auto sync_started = collect_write_path_stats_
+        bool kick_sync = false;
+        Status st;
+        {
+            std::lock_guard<std::mutex> io(io_mu_);
+            if (!file_) return Status::IOError("WAL not open");
+            if (tuning_.preallocate_bytes > 0) {
+                Status prep = file_->PrepareWrite(file_->Size(), written_bytes);
+                if (!prep.ok()) return prep;
+            }
+            const auto append_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            st = file_->Sync();
+            st = file_->Append(Slice(*payload_buf));
             if (collect_write_path_stats_)
-                sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
+                append_io_ns_.fetch_add(NanosSince(append_started), std::memory_order_relaxed);
             if (!st.ok()) return st;
+
+            bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
+
+            // 严格模式：返回前 fsync。预算模式：只把用户态缓冲排空进内核，
+            // 真正的 fsync 交给后台线程，写者不被每次落盘堵住。
+            if ((sync_ || batch_sync) && !budget_mode_) {
+                const auto sync_started = collect_write_path_stats_
+                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                st = file_->Sync();
+                if (collect_write_path_stats_)
+                    sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
+                if (!st.ok()) return st;
+            }
+            else if (budget_mode_) {
+                st = file_->Flush();
+                if (!st.ok()) return st;
+                unsynced_bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
+                kick_sync = true;
+            }
         }
+        if (kick_sync) sync_cv_.notify_one();
         return Status::OK();
     }
 
@@ -797,13 +889,18 @@ namespace lsm {
                     WalRecoveryModeName(mode),
                     static_cast<unsigned long long>(records->size()));
                 rf.reset();
-                file_.reset();
-                st = FileSystem::Default()->TruncateFile(path_, p);
-                if (!st.ok()) return st;
-                open_status_ = FileSystem::Default()->NewAppendableFile(path_, &file_);
-                if (!open_status_.ok()) {
-                    last_error_ = open_status_;
-                    return open_status_;
+                {
+                    std::lock_guard<std::mutex> io(io_mu_);
+                    file_.reset();
+                    st = FileSystem::Default()->TruncateFile(path_, p);
+                    if (!st.ok()) return st;
+                    open_status_ = FileSystem::Default()->NewAppendableFile(path_, &file_);
+                    if (!open_status_.ok()) {
+                        last_error_ = open_status_;
+                        return open_status_;
+                    }
+                    if (file_ && tuning_.preallocate_bytes > 0)
+                        file_->SetPreallocation(tuning_.preallocate_bytes);
                 }
             }
         }
@@ -837,13 +934,22 @@ namespace lsm {
             });
         --reset_waiters_;
 
-        // 换文件前必须把用户态缓冲里的残留字节写进旧文件，
-        // 否则 Reset 之后这段数据既不在旧文件也不在新文件里。
+        std::lock_guard<std::mutex> io(io_mu_);
+        // 换文件前必须把用户态缓冲排空，预算模式下还要 fsync，
+        // 否则截断会丢掉已经返回给调用方、但还只在页缓存里的记录。
         if (file_) {
             Status drain = file_->Flush();
             if (!drain.ok()) {
                 last_error_ = drain;
                 return drain;
+            }
+            if (budget_mode_) {
+                Status synced = file_->Sync();
+                if (!synced.ok()) {
+                    last_error_ = synced;
+                    return synced;
+                }
+                unsynced_bytes_.store(0, std::memory_order_relaxed);
             }
         }
         file_.reset();
@@ -856,6 +962,8 @@ namespace lsm {
         if (tuning_.write_buffer_bytes > 0)
             replacement = std::make_unique<BufferedWritableFile>(std::move(replacement),
                 tuning_.write_buffer_bytes);
+        if (tuning_.preallocate_bytes > 0)
+            replacement->SetPreallocation(tuning_.preallocate_bytes);
 
         file_ = std::move(replacement);
         bytes_.store(0, std::memory_order_relaxed);

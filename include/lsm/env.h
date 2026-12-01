@@ -53,6 +53,14 @@ namespace lsm {
         // 功能: 强制落盘（fdatasync / FlushFileBuffers），返回即持久。
         // sync_wal=true 时每批一次，是磁盘受限的吞吐上限来源。
         virtual Status Sync() = 0;
+        // 功能: 告知后续追加的预分配粒度（字节）。0 = 不预分配。默认忽略。
+        // 不改变逻辑长度，只让文件系统提前留出盘区，缩短 fsync 的元数据成本。
+        virtual void SetPreallocation(size_t bytes) { (void)bytes; }
+        // 功能: 保证 [offset, offset+len) 的盘区尽量已经留出。失败不致命，调用方可继续写。
+        virtual Status PrepareWrite(uint64_t offset, size_t len) {
+            (void)offset; (void)len;
+            return Status::OK();
+        }
         // 功能: 当前逻辑文件长度（字节）。
         virtual uint64_t Size() const = 0;
     };

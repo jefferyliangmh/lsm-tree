@@ -6,8 +6,12 @@
 //
 // 设计要点:
 //   - 命令行: lsm_bench [键数=500000] [读次数=键数] [sync_wal:0|1=0] [db-root=临时目录] [batch-size=1]
-//   - sync_wal=false（默认，基准口径）：WAL 每批不 fsync，测软件路径吞吐；
-//     =true 时每批落盘，吞吐受磁盘 fsync 物理上限约束（数百 ops/s 量级）。
+//   - sync_wal=false：不逐批 fsync。
+//   - sync_wal=true 且未设置 LSM_WAL_SYNC_INTERVAL_US：每批返回前落盘。
+//     单线程上限约为 batch_size / 一次 fsync 延迟。
+//   - LSM_WAL_SYNC_INTERVAL_US=10000：后台大约每 10ms 刷一次盘，写者不等待。
+//     进程崩溃不丢已返回的写；掉电最多丢掉这 10ms。关闭时会强制刷完。
+//   - LSM_WAL_BYTES_PER_SYNC 可按未刷字节数再触发一次后台刷盘。
 //   - batch_size=1 走逐条 Put（与历史基线一致）；>1 走 WriteBatch 批量提交（P1-8），
 //     把 N 条记录摊成一次 WAL append（sync=1 时一次 fsync）。
 //   - 延迟采样：每 64 次操作取 1 个样本（1/64 抽样），把时钟调用的测量开销
@@ -152,6 +156,10 @@ int main(int argc, char** argv) {
     lsm::Options opt;
     opt.db_path = path.string();
     opt.sync_wal = sync_wal_arg != 0;
+    if (const char* interval = std::getenv("LSM_WAL_SYNC_INTERVAL_US"))
+        opt.wal_sync_interval_us = static_cast<uint32_t>(std::strtoul(interval, nullptr, 10));
+    if (const char* bytes = std::getenv("LSM_WAL_BYTES_PER_SYNC"))
+        opt.wal_bytes_per_sync = static_cast<size_t>(std::strtoull(bytes, nullptr, 10));
     opt.level0_trigger = 4;                    // 与默认一致：L0 达 4 个文件触发 compaction
 
     // ★ 关键：500K puts / 35000 ≈ 15 次 Flush → 15+ 个 SST
@@ -176,10 +184,11 @@ int main(int argc, char** argv) {
     std::vector<std::string> mixed_keys;       // 记录混合阶段写入的键，供重启后校验
     std::printf("=== LSM-Tree end-to-end benchmark ===\n");
     std::printf("  CRC32C backend: %s; keys=%d; reads/phase=%d; sync_wal=%s; "
-        "write_batch_size=%d; heap_merge=%s; latency sample interval=64 ops\n  DB root: %s\n",
+        "wal_sync_interval_us=%u; wal_bytes_per_sync=%zu; write_batch_size=%d; heap_merge=%s; "
+        "latency sample interval=64 ops\n  DB root: %s\n",
         lsm::CRC32C::EffectiveBackendName().c_str(), kNumKeys, kReads,
-        opt.sync_wal ? "true" : "false", batch_size,
-        opt.compaction_heap_merge ? "on" : "off", db_root.string().c_str());
+        opt.sync_wal ? "true" : "false", opt.wal_sync_interval_us, opt.wal_bytes_per_sync,
+        batch_size, opt.compaction_heap_merge ? "on" : "off", db_root.string().c_str());
 
     {
         // 作用域 1：写入与读写各阶段。离开作用域时 ~DB 落盘收尾，
@@ -324,30 +333,50 @@ int main(int argc, char** argv) {
                     kReads, mt, kReads / mt);
         PrintLatency("READ-M", std::move(miss_latency_us));
 
-        // 混合阶段：重播种为 7（与命中读阶段区分序列），按最低位约 50/50
-        // 决定写新键 mixed_i 还是随机读旧键，模拟读写并发的真实负载。
+        // 混合阶段：写仍按 write_batch_size 成批提交。
+        // sync_wal=true 且未开预算时，逐条 Put 约 25 万次 fsync，数分钟且无输出。
+        std::fprintf(stderr, "[progress] mixed phase start, batch=%d\n", batch_size);
         rng.seed(7);
         std::vector<uint64_t> mixed_latency_us;
         mixed_latency_us.reserve(static_cast<size_t>(kReads / 64 + 1));
         int mixed_puts = 0, mixed_gets = 0;
+        lsm::WriteBatch mixed_batch;
+        mixed_batch.entries.reserve(static_cast<size_t>(std::max(1, batch_size)));
+        std::vector<std::string> mixed_pending;
+        mixed_pending.reserve(static_cast<size_t>(std::max(1, batch_size)));
+        auto submit_mixed = [&](int op_index) -> bool {
+            if (mixed_batch.Count() == 0) return true;
+            const bool sample = (mixed_puts / std::max(1, batch_size)) % 64 == 0;
+            const auto operation_start = sample ? Clock::now() : Clock::time_point{};
+            auto status = db.Write(mixed_batch);
+            if (!status.ok()) {
+                std::fprintf(stderr, "mixed Write failed at %d: %s\n",
+                    op_index, status.ToString().c_str());
+                return false;
+            }
+            if (sample)
+                mixed_latency_us.push_back(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        Clock::now() - operation_start).count()));
+            mixed_keys.insert(mixed_keys.end(), mixed_pending.begin(), mixed_pending.end());
+            mixed_puts += static_cast<int>(mixed_pending.size());
+            mixed_batch.Clear();
+            mixed_pending.clear();
+            return true;
+        };
         t0 = Clock::now();
-        // 循环: kReads 次操作，写读交织；写入会触发轮转/flush，读同时走
-        // SuperVersion 无锁视图，检验读写互不阻塞。
         for (int i = 0; i < kReads; ++i) {
-            const auto operation_start = (i % 64 == 0) ? Clock::now() : Clock::time_point{};
-            // 分支: 随机数最低位为 1 → 写；为 0 → 读（近似均匀 50/50）。
+            if (i > 0 && i % 50000 == 0)
+                std::fprintf(stderr, "[progress] mixed %d/%d, %.1fs elapsed\n",
+                    i, kReads, SecsSince(t0));
             if (rng() & 1) {
                 std::string key = "mixed_" + std::to_string(i);
-                auto status = db.Put(key, "mixed-value");
-                if (!status.ok()) {
-                    std::fprintf(stderr, "mixed Put failed: %s\n", status.ToString().c_str());
+                mixed_batch.Put(key, "mixed-value");
+                mixed_pending.push_back(std::move(key));
+                if (mixed_batch.Count() >= static_cast<size_t>(batch_size) &&
+                    !submit_mixed(i))
                     return 1;
-                }
-                // 记下键名供重启校验（值统一为 "mixed-value"）。
-                mixed_keys.push_back(std::move(key));
-                ++mixed_puts;
             } else {
-                // 读分支：随机读基线键，值必须仍为 base_value（写入新键不得污染旧键）。
                 const std::string key = "key_" + std::to_string(rng() % kNumKeys);
                 auto status = db.Get(key, &v);
                 if (!status.ok() || v != base_value) {
@@ -357,11 +386,8 @@ int main(int argc, char** argv) {
                 }
                 ++mixed_gets;
             }
-            if (i % 64 == 0)
-                mixed_latency_us.push_back(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        Clock::now() - operation_start).count()));
         }
+        if (!submit_mixed(kReads)) return 1;
         double xt = SecsSince(t0);
         std::printf("[MIXED] %d ops in %.3fs  =>  %.0f ops/s (puts=%d gets=%d)\n",
                     kReads, xt, kReads / xt, mixed_puts, mixed_gets);

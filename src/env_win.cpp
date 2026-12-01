@@ -187,6 +187,31 @@ namespace lsm {
                 return Status::OK();
             }
 
+            void SetPreallocation(size_t bytes) override { preallocate_chunk_ = bytes; }
+
+            // FileAllocationInfo 只增加分配大小，不改 EOF，恢复路径看不到空洞尾。
+            Status PrepareWrite(uint64_t offset, size_t len) override {
+                if (preallocate_chunk_ == 0 || len == 0) return Status::OK();
+                std::lock_guard lk(mu_);
+                const uint64_t end = offset + static_cast<uint64_t>(len);
+                if (end <= allocated_) return Status::OK();
+                constexpr uint64_t kAlign = 4096;
+                uint64_t next = allocated_ == 0 ? preallocate_chunk_ : allocated_;
+                while (next < end) {
+                    if (next > (std::numeric_limits<uint64_t>::max)() - preallocate_chunk_) break;
+                    next += preallocate_chunk_;
+                }
+                next = (next + kAlign - 1) & ~(kAlign - 1);
+                FILE_ALLOCATION_INFO info{};
+                info.AllocationSize.QuadPart = static_cast<LONGLONG>(next);
+                if (!::SetFileInformationByHandle(handle_, FileAllocationInfo,
+                        &info, sizeof(info))) {
+                    preallocate_chunk_ = 0;
+                }
+                allocated_ = next;
+                return Status::OK();
+            }
+
             // 当前逻辑文件大小（字节）；持锁读，保证与并发 Append 一致。
             uint64_t Size() const override {
                 std::lock_guard lk(mu_);
@@ -237,6 +262,8 @@ namespace lsm {
             HANDLE handle_;             // 同步写句柄；所有权在本对象，析构关闭
             mutable std::mutex mu_;     // 串行化「定位+写」与 Sync/Size；mutable 供 const Size 加锁
             uint64_t offset_ = 0;       // 逻辑追加位置/文件大小（字节）；受 mu_ 保护
+            size_t   preallocate_chunk_ = 0;
+            uint64_t allocated_ = 0;
         };
 
         // ============================================================================

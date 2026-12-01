@@ -298,6 +298,10 @@ namespace lsm {
             num("level0_trigger", opt.level0_trigger);
             num("max_levels", opt.max_levels);
             boolean("sync_wal", opt.sync_wal);
+            num("wal_sync_interval_us", opt.wal_sync_interval_us);
+            num("wal_bytes_per_sync", static_cast<double>(opt.wal_bytes_per_sync));
+            num("wal_group_commit_us", opt.wal_group_commit_us);
+            num("wal_preallocate_bytes", static_cast<double>(opt.wal_preallocate_bytes));
             str("wal_recovery_mode", WalRecoveryModeName(opt.wal_recovery_mode));
             str("manifest_recovery_mode", ManifestRecoveryModeName(opt.manifest_recovery_mode));
             boolean("use_bloom", opt.use_bloom);
@@ -390,6 +394,10 @@ namespace lsm {
             set_int("level0_trigger", &opt->level0_trigger);
             set_int("max_levels", &opt->max_levels);
             set_bool("sync_wal", &opt->sync_wal);
+            set_u32("wal_sync_interval_us", &opt->wal_sync_interval_us);
+            set_size("wal_bytes_per_sync", &opt->wal_bytes_per_sync);
+            set_u32("wal_group_commit_us", &opt->wal_group_commit_us);
+            set_size("wal_preallocate_bytes", &opt->wal_preallocate_bytes);
             if (detail::GetString(m, "wal_recovery_mode", &str)) {
                 if (str == "tolerate-tail") opt->wal_recovery_mode = WalRecoveryMode::kTolerateCorruptedTail;
                 else if (str == "absolute-consistency") opt->wal_recovery_mode = WalRecoveryMode::kAbsoluteConsistency;
