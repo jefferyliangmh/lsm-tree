@@ -58,6 +58,7 @@ namespace lsm {
             uint64_t sync_ns = 0;         // fsync/FlushFileBuffers 累计纳秒
             uint64_t batches = 0;         // leader 实际刷盘批次数
             uint64_t records = 0;         // 累计入队记录条数
+            uint64_t segment_dirs = 0;    // 预算换段时的目录同步次数（不是每段一次）
         };
 
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
@@ -236,6 +237,17 @@ namespace lsm {
         std::unique_ptr<WritableFile> next_;
         std::string             next_path_;
         uint32_t                next_index_ = 0;
+        // 提前建好、目录项已经同步过的后续段。封口只换句柄，不再每次建文件、同步目录。
+        // 段里一旦写过数据就不能覆盖：这些记录要留到 memtable 刷进 SST 之后才删。
+        struct ReadySegment {
+            std::unique_ptr<WritableFile> file;
+            std::string path;
+            uint32_t index = 0;
+        };
+        std::vector<ReadySegment> segment_pool_;
+        std::atomic<uint64_t>   segment_dirs_{ 0 };
+
+        void DiscardReadySegments();
     };
 
 } // namespace lsm

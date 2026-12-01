@@ -673,32 +673,89 @@ namespace lsm {
         return Status::OK();
     }
 
+    void WAL::DiscardReadySegments() {
+        if (next_) {
+            const std::string orphan = next_path_;
+            next_.reset();
+            next_path_.clear();
+            if (!orphan.empty()) FileSystem::Default()->DeleteFile(orphan);
+        }
+        for (auto& seg : segment_pool_) {
+            const std::string path = seg.path;
+            seg.file.reset();
+            if (!path.empty()) FileSystem::Default()->DeleteFile(path);
+        }
+        segment_pool_.clear();
+    }
+
+    // 一次预建最多 8 个空段，目录只同步一次。封口时从池里取，不再每个
+    // 10ms 窗口都建文件并 SyncDir。已经写入的段不覆盖、不删除，恢复还要读。
     Status WAL::PrepareNextSegment() {
         if (!segment_switch_) return Status::OK();
-        uint32_t index = 0;
+        constexpr int kPool = 8;
+        uint32_t begin = 0;
+        int need = 0;
         {
             std::lock_guard<std::mutex> io(io_mu_);
-            if (next_) return Status::OK();
-            index = segment_index_ + 1;
+            const int have = (next_ ? 1 : 0) + static_cast<int>(segment_pool_.size());
+            if (have >= kPool) return Status::OK();
+            need = kPool - have;
+            begin = segment_index_ + static_cast<uint32_t>(have) + 1;
         }
-        const std::string path = SegmentPath(index);
-        std::unique_ptr<WritableFile> raw;
-        Status st = FileSystem::Default()->NewWritableFile(path, &raw);
-        if (!st.ok()) return st;
+        std::vector<ReadySegment> made;
+        made.reserve(static_cast<size_t>(need));
+        for (int i = 0; i < need; ++i) {
+            ReadySegment seg;
+            seg.index = begin + static_cast<uint32_t>(i);
+            seg.path = SegmentPath(seg.index);
+            std::unique_ptr<WritableFile> raw;
+            Status st = FileSystem::Default()->NewWritableFile(seg.path, &raw);
+            if (!st.ok()) {
+                for (auto& item : made) {
+                    item.file.reset();
+                    FileSystem::Default()->DeleteFile(item.path);
+                }
+                return st;
+            }
+            st = AdoptWritable(&seg.file, std::move(raw));
+            if (!st.ok()) {
+                for (auto& item : made) {
+                    item.file.reset();
+                    FileSystem::Default()->DeleteFile(item.path);
+                }
+                FileSystem::Default()->DeleteFile(seg.path);
+                return st;
+            }
+            made.push_back(std::move(seg));
+        }
+        const Status dir = FileSystem::Default()->SyncDir(ParentDir(segment_stem_));
+        if (!dir.ok()) {
+            for (auto& item : made) {
+                item.file.reset();
+                FileSystem::Default()->DeleteFile(item.path);
+            }
+            return dir;
+        }
+        segment_dirs_.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> io(io_mu_);
-        if (next_ || segment_index_ + 1 != index) {
-            raw.reset();
-            FileSystem::Default()->DeleteFile(path);
+        const int have = (next_ ? 1 : 0) + static_cast<int>(segment_pool_.size());
+        if (segment_index_ + static_cast<uint32_t>(have) + 1 != begin) {
+            for (auto& item : made) {
+                item.file.reset();
+                FileSystem::Default()->DeleteFile(item.path);
+            }
             return Status::OK();
         }
-        st = AdoptWritable(&next_, std::move(raw));
-        if (!st.ok()) {
-            next_.reset();
-            FileSystem::Default()->DeleteFile(path);
-            return st;
+        for (auto& seg : made) {
+            if (!next_) {
+                next_ = std::move(seg.file);
+                next_path_ = std::move(seg.path);
+                next_index_ = seg.index;
+            }
+            else {
+                segment_pool_.push_back(std::move(seg));
+            }
         }
-        next_path_ = path;
-        next_index_ = index;
         return Status::OK();
     }
 
@@ -723,16 +780,8 @@ namespace lsm {
 
     void WAL::FinalSync() {
         SyncFileInPlace();
-        std::string orphan;
-        {
-            std::lock_guard<std::mutex> io(io_mu_);
-            if (next_) {
-                orphan = next_path_;
-                next_.reset();
-                next_path_.clear();
-            }
-        }
-        if (!orphan.empty()) FileSystem::Default()->DeleteFile(orphan);
+        std::lock_guard<std::mutex> io(io_mu_);
+        DiscardReadySegments();
     }
 
     // 把当前文件封口并在锁外刷盘，写者改往下一段追加。
@@ -777,6 +826,16 @@ namespace lsm {
                 segment_index_ = next_index_;
                 next_path_.clear();
                 unsynced_bytes_.store(0, std::memory_order_relaxed);
+                if (!segment_pool_.empty()) {
+                    next_ = std::move(segment_pool_.front().file);
+                    next_path_ = std::move(segment_pool_.front().path);
+                    next_index_ = segment_pool_.front().index;
+                    segment_pool_.erase(segment_pool_.begin());
+                }
+                else {
+                    next_.reset();
+                    next_index_ = 0;
+                }
             }
         }
         if (!failed.ok()) {
@@ -789,11 +848,8 @@ namespace lsm {
             return;
         }
         if (!sealed) return;
-        const Status dir_status = FileSystem::Default()->SyncDir(ParentDir(segment_stem_));
-        if (!dir_status.ok())
-            std::fprintf(stderr, "[lsm] WAL segment SyncDir failed: %s\n",
-                dir_status.ToString().c_str());
-        if (!sealed) return;
+        // 目录项在预建这一批空段时已经同步过。这里只刷封口文件的数据，
+        // 避免每个 10ms 窗口都对目录做一次 FlushFileBuffers。
         const auto sync_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         Status st = sealed->Sync();
@@ -896,6 +952,7 @@ namespace lsm {
         stats.sync_ns = sync_ns_.load(std::memory_order_relaxed);
         stats.batches = batches_.load(std::memory_order_relaxed);
         stats.records = records_.load(std::memory_order_relaxed);
+        stats.segment_dirs = segment_dirs_.load(std::memory_order_relaxed);
         return stats;
     }
 
@@ -1135,12 +1192,7 @@ namespace lsm {
             }
         }
         file_.reset();
-        if (next_) {
-            const std::string orphan = next_path_;
-            next_.reset();
-            next_path_.clear();
-            if (!orphan.empty()) FileSystem::Default()->DeleteFile(orphan);
-        }
+        DiscardReadySegments();
         if (segment_switch_) {
             const uint32_t last = std::max(segment_index_, opened_index_);
             for (uint32_t i = 0; i <= last; ++i) {

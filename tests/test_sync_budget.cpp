@@ -181,6 +181,11 @@ int main() {
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            const auto stats = wal.GetWriteStats();
+            std::printf("segment dir syncs=%llu\n",
+                static_cast<unsigned long long>(stats.segment_dirs));
+            Check(stats.segment_dirs >= 1, "segment directory sync happened");
+            Check(stats.segment_dirs <= 4, "directory sync is batched, not once per seal");
         }
         int files = 0;
         int records = 0;
