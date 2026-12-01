@@ -9,8 +9,10 @@
 //     WAL 组提交（leader/follower）→ memtable Add → 阈值触发轮转。
 //   - 读路径：Get 走 SuperVersion 无锁读视图（mem/imm/version 引用组合），
 //     快照序列号 acquire 读（5.5），全程不拿写锁，是读吞吐核心。
-//   - 背压三档：immutable ≥ slowdown 短睡 / ≥ stop 阻塞等 flush /
-//     compaction backlog 超限再短睡；P1-5 用原子镜像走无锁快路径。
+//   - 背压三档：immutable ≥ stop 阻塞等 flush；immutable ≥ slowdown 且 L0
+//     文件数达到 max(level0_trigger*2, 4) 才短睡（L0 健康时不因队列到 2
+//     就每个 Put 睡 1ms）；compaction backlog 超限再短睡。P1-5 用原子镜像
+//     走无锁快路径。
 //   - 后台：flush 池 + compaction 池分离（scheduler_）；P1-4 并行构建 SST、
 //     串行按序提交 VersionEdit（MANIFEST 顺序性不可乱）。
 //   - P1-6 轮转：WAL 创建 + SyncDir 移出 write_mu_ 独占区，rotate_mu_
@@ -237,7 +239,8 @@ namespace lsm {
         };
 
         // 功能: 背压闸门。原理: 三档判定——immutable ≥ stop 阻塞等 flush
-        //（memtable_cv_ 50ms 周期）；≥ slowdown 短睡 write_slowdown_delay_ms；
+        //（memtable_cv_ 50ms 周期）；≥ slowdown 且 L0 达到
+        // ShouldApplyWriteSlowdown 的门槛才短睡 WriteSlowdownDelayMs；
         // compaction backlog（排队+在途）≥ max_compaction_backlog 再短睡。
         // P1-5 开启时先走原子镜像快路径，无压力零锁直接放行。
         // 返回: OK 可写 / IOError（shutdown 或 commit 状态不确定）。
@@ -360,6 +363,34 @@ namespace lsm {
         // 列表做版本保留判定；GetStats 经 Count() 暴露活跃快照数。
         std::shared_ptr<SnapshotRegistry> snapshots_ = std::make_shared<SnapshotRegistry>();
 
+    public:
+        // 功能: immutable 已达 slowdown 阈值时，是否还要短睡。
+        // 原理: 只看队列会在 flush 正常（队列常停在 2）时给每个 Put 加 1ms。
+        // 与 intra-L0 同一门槛：L0 文件数 >= max(level0_trigger*2, 4) 才睡。
+        // slowdown 阈值为 0 表示关闭。stop 档不走这里。
+        static bool ShouldApplyWriteSlowdown(size_t immutable_count, size_t l0_files,
+            size_t immutable_slowdown_threshold, int level0_trigger) noexcept {
+            if (immutable_slowdown_threshold == 0) return false;
+            if (immutable_count < immutable_slowdown_threshold) return false;
+            const int trigger = level0_trigger > 0 ? level0_trigger : 1;
+            long long gate = static_cast<long long>(trigger) * 2;
+            if (gate < 4) gate = 4;
+            return l0_files >= static_cast<size_t>(gate);
+        }
+        // 功能: slowdown 短睡毫秒。L0 越深越长，按 l0/trigger 计算，封顶 5，
+        // 且不低于 write_slowdown_delay_ms（配置被调大时不被这里改短）。
+        static uint32_t WriteSlowdownDelayMs(size_t l0_files, int level0_trigger,
+            uint32_t configured_delay_ms) noexcept {
+            const int trigger = level0_trigger > 0 ? level0_trigger : 1;
+            size_t units = l0_files / static_cast<size_t>(trigger);
+            if (units < 1) units = 1;
+            if (units > 5) units = 5;
+            uint32_t delay = static_cast<uint32_t>(units);
+            if (delay < configured_delay_ms) delay = configured_delay_ms;
+            return delay;
+        }
+
+    private:
         mutable std::mutex memtable_mu_;          // 保护 mutable_mem_/immutable_mems_/log number；★ mutable：GetStats() const 需要
         std::shared_ptr<MemTable> mutable_mem_;   // 活跃 memtable；指针替换受 memtable_mu_ + write_mu_ 独占双重保护
         std::vector<ImmutableMemTable> immutable_mems_;  // 冻结表 FIFO 队列（旧→新）；受 memtable_mu_ 保护，只从队首弹出
@@ -367,6 +398,10 @@ namespace lsm {
         // 只在 memtable_mu_ 内随队列增删同步更新。
         // 写 release / 读 acquire：确保读者看到计数时队列内容已可见。
         std::atomic<size_t> immutable_count_{ 0 };
+        // Version L0 文件数的原子镜像，供背压快路径无锁读。
+        // 只在 PublishSuperVersionLocked 里随新版本发布（release），
+        // 写路径 acquire 读。避免每个 Put 调用 VersionSet::Current()（那会拿版本锁）。
+        std::atomic<size_t> l0_file_count_{ 0 };
         uint64_t mutable_log_number_ = 0;         // 活跃 memtable 对应的最低 WAL 代际；受 memtable_mu_ 保护
         uint64_t current_wal_number_ = 0;         // 当前 WAL 文件代际号；受 memtable_mu_ 保护
 

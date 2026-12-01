@@ -8,8 +8,9 @@
 //   - 写路径总调度: Put/Delete/Write 统一进 WriteInternal（P1-7 合并单条路径，
 //     P1-8 支持 WriteBatch 批量）；顺序固定为 背压等待 → WAL 追加 → memtable
 //     插入 → 轮转判断。WAL 先行（先日志后数据）保证崩溃可恢复。
-//   - 背压: immutable 队列长度达到 slowdown(默认2)/stop(默认4) 阈值分别
-//     短睡/停等；compaction 积压达 max_compaction_backlog 再短睡；
+//   - 背压: immutable 达到 stop(默认4) 停等 flush；达到 slowdown(默认2)
+//     且 L0 文件数 >= max(level0_trigger*2, 4) 才短睡（健康 L0 不因队列到 2
+//     就每个 Put 睡 1ms）；compaction 积压达 max_compaction_backlog 再短睡；
 //     P1-5 lock_free_backpressure 用原子镜像做无锁快路径，避免拿全局锁。
 //   - 轮转（P1-6）: WAL 创建 + SyncDir 移出 write_mu_ 独占区，rotate_mu_
 //     串行化轮转 I/O；memtable/WAL 指针替换段仍持 write_mu_ 独占（正确性关键）。
@@ -571,7 +572,8 @@ namespace lsm {
     // 线程安全: 必须持 memtable_mu_（函数名 Locked 即此约定）；Install 内部
     //       另有 VersionManager 自己的短临界区。
     // 注意: 每次轮转/flush 弹出/compaction 安装后都要调用，否则读者停留在
-    //       旧视图上看不到新数据布局。
+    //       旧视图上看不到新数据布局。同时发布 l0_file_count_，写路径背压
+    //       只读这个原子，不在每个 Put 上调用 VersionSet::Current()。
     void DB::PublishSuperVersionLocked() {
         auto* sv = new SuperVersion();
         sv->mutable_mem = mutable_mem_;
@@ -579,6 +581,10 @@ namespace lsm {
         for (const auto& immutable : immutable_mems_)
             sv->immutable_mems.push_back(immutable.memtable);
         sv->version = versions_.Current();
+        size_t l0_files = 0;
+        if (sv->version && !sv->version->levels.empty())
+            l0_files = sv->version->levels[0].size();
+        l0_file_count_.store(l0_files, std::memory_order_release);
         version_mgr_.Install(sv);
     }
 
@@ -1026,14 +1032,17 @@ namespace lsm {
     // 功能: 写前背压闸门，三级压力判定：
     //       ① stop: immutable 数 >= immutable_stop_threshold（默认 4）→ 停等
     //          flush 腾位；② slowdown: >= immutable_slowdown_threshold（默认 2，
-    //          0 表示禁用）→ 短睡 write_slowdown_delay_ms（默认 1ms）；
+    //          0 表示禁用）且 L0 文件数 >= max(level0_trigger*2, 4) → 短睡，
+    //          时长至少 write_slowdown_delay_ms，随 L0/trigger 加到最多 5ms；
+    //          L0 未到该门槛时不睡（队列停在 2 是 flush 常态，不是写放大失控）；
     //       ③ compaction backlog: 在途 + 排队 >= max_compaction_backlog（默认 2）
-    //          → 再短睡。另有 level0_trigger（默认 4）控制 L0 文件数触发
-    //          compaction，与本函数队列背压联动构成完整流控。
+    //          → 再短睡。单在途调度下 backlog 很少到 2。
     // 原理: P1-5 lock_free_backpressure 开启时先走无锁快路径——只读原子镜像
-    //       （immutable_count_ / queued_ / inflight 标志），无压力时一把互斥锁
-    //       都不拿；读计数拿全局锁会与 flush/轮转的队列增删互相争抢，是原写
-    //       路径的固定开销。确有压力才回落加锁慢路径做条件变量等待。
+    //       （immutable_count_ / l0_file_count_ / queued_ / inflight 标志），无压力时
+    //       一把互斥锁都不拿；读计数拿全局锁会与 flush/轮转的队列增删互相争抢。
+    //       确有压力才回落加锁慢路径做条件变量等待。L0 文件数不在这里调用
+    //       VersionSet::Current()：那会拿版本集的锁，发布 SuperVersion 时已经
+    //       把 levels[0].size() 写进 l0_file_count_。
     // 返回: OK 可写；IOError 表示关闭中或提交状态不确定。
     // 线程安全: 可并发；慢路径持 memtable_mu_ + memtable_cv_ 等待。
     // 注意: 快慢路径阈值判断必须一致；等待谓词都带 shutdown/uncertain 逃生口，
@@ -1048,9 +1057,10 @@ namespace lsm {
                 return Status::IOError("database is shutting down");
             // acquire 与队列增删处的 release 配对：读到计数即读到对应队列状态。
             const size_t imm = immutable_count_.load(std::memory_order_acquire);
+            const size_t l0_files = l0_file_count_.load(std::memory_order_acquire);
             const bool stop = imm >= opt_.immutable_stop_threshold;
-            const bool slowdown = opt_.immutable_slowdown_threshold != 0 &&
-                imm >= opt_.immutable_slowdown_threshold;
+            const bool slowdown = ShouldApplyWriteSlowdown(imm, l0_files,
+                opt_.immutable_slowdown_threshold, opt_.level0_trigger);
             bool backlog_pressure = false;
             if (scheduler_ && opt_.max_compaction_backlog > 0) {
                 // backlog = 在途(0/1，compaction_mu_ 保证同时至多一个) + 排队数；
@@ -1083,17 +1093,21 @@ namespace lsm {
             return Status::IOError("database is shutting down");
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
-        // slowdown 分支: 未达 stop 但已过 slowdown 阈值——短睡降速而非停等，
-        // 给 flush 追赶时间；期间队列降回阈值以下或关闭则提前醒。
-        if (opt_.immutable_slowdown_threshold != 0 &&
-            immutable_mems_.size() >= opt_.immutable_slowdown_threshold) {
+        // slowdown 分支: 队列过了 slowdown，但 L0 还健康就直接放行。
+        // L0 也堆过门槛才短睡；期间队列降下来、L0 被归并掉、或关闭则提前醒。
+        const size_t l0_files = l0_file_count_.load(std::memory_order_acquire);
+        if (ShouldApplyWriteSlowdown(immutable_mems_.size(), l0_files,
+                opt_.immutable_slowdown_threshold, opt_.level0_trigger)) {
             stats_.write_slowdowns.fetch_add(1, std::memory_order_relaxed);
-            memtable_cv_.wait_for(lk,
-                std::chrono::milliseconds(opt_.write_slowdown_delay_ms), [this] {
-                    return immutable_mems_.size() < opt_.immutable_slowdown_threshold ||
-                        shutdown_.load(std::memory_order_acquire) ||
-                        versions_.CommitStateUncertain();
-                });
+            const uint32_t delay_ms = WriteSlowdownDelayMs(l0_files, opt_.level0_trigger,
+                opt_.write_slowdown_delay_ms);
+            memtable_cv_.wait_for(lk, std::chrono::milliseconds(delay_ms), [this] {
+                const size_t l0_now = l0_file_count_.load(std::memory_order_acquire);
+                return !ShouldApplyWriteSlowdown(immutable_mems_.size(), l0_now,
+                        opt_.immutable_slowdown_threshold, opt_.level0_trigger) ||
+                    shutdown_.load(std::memory_order_acquire) ||
+                    versions_.CommitStateUncertain();
+            });
             if (shutdown_.load(std::memory_order_acquire))
                 return Status::IOError("database is shutting down");
             if (versions_.CommitStateUncertain())
@@ -1809,9 +1823,11 @@ namespace lsm {
             }
             {
                 // 本轮版本已变，发布新读视图让读者看到归并后的布局。
+                // L0 文件数一并写进 l0_file_count_，唤醒可能正在等 L0 降下来的写者。
                 std::lock_guard lk(memtable_mu_);
                 PublishSuperVersionLocked();
             }
+            memtable_cv_.notify_all();
             if (!drain) break;   // C0.2: 后台单轮模式——一轮即返回
         }
         return Status::OK();

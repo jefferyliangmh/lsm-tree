@@ -243,6 +243,12 @@ target_link_libraries(lsm_intra_l0_test PRIVATE lsm)
 set_platform_options(lsm_intra_l0_test)
 add_test(NAME intra_l0 COMMAND lsm_intra_l0_test)
 
+# L0 健康时不为 immutable 队列到 2 的每个 Put 睡 1ms。
+add_executable(lsm_l0_slowdown_test tests/test_l0_slowdown.cpp)
+target_link_libraries(lsm_l0_slowdown_test PRIVATE lsm)
+set_platform_options(lsm_l0_slowdown_test)
+add_test(NAME l0_slowdown COMMAND lsm_l0_slowdown_test)
+
 # 生产化 B.5: MANIFEST 恢复策略专项（尾部半写备份+截断/中部损坏拒开/备份失败）。
 add_executable(lsm_manifest_recovery_test tests/test_manifest_recovery.cpp)
 target_link_libraries(lsm_manifest_recovery_test PRIVATE lsm)

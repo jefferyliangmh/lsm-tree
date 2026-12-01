@@ -40,7 +40,8 @@ namespace lsm {
     // 前台 Put 只受 immutable 队列和 compaction backlog 背压，不跟归并共用一把大锁。
     //
     // 背压：
-    //   - immutable_mems >= immutable_slowdown_threshold：写路径短睡
+    //   - immutable_mems >= immutable_slowdown_threshold 且 L0 文件数
+    //     >= max(level0_trigger*2, 4)：写路径短睡；L0 健康时不睡
     //   - immutable_mems >= immutable_stop_threshold：写路径等待 flush
     //   - compaction 排队 + 在途 >= max_compaction_backlog：写路径再短睡
     //

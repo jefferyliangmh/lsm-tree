@@ -146,8 +146,11 @@ namespace lsm {
         // 越大层数越少、写放大越高、读放大越低。
         double      max_bytes_for_level_multiplier = 10.0;
 
-        // 背压 slowdown 阈值（个 immutable）。默认 2：队列长度 ≥ 该值时每次写入
-        // 短睡 write_slowdown_delay_ms，给 flush 追赶时间。0 = 关闭 slowdown 档。
+        // 背压 slowdown 阈值（个 immutable）。默认 2：队列长度 ≥ 该值，且 L0
+        // 文件数也达到 max(level0_trigger*2, 4) 时，写入短睡一段时间（至少
+        // write_slowdown_delay_ms，随 L0 加深加到最多 5ms）。L0 还健康时不睡，
+        // 避免 flush 正常、队列只是停在 2 时每个 Put 都付 1ms。0 = 关闭 slowdown 档。
+        // stop 档不受 L0 影响。
         size_t      immutable_slowdown_threshold = 2;
         // 背压 stop 阈值（个 immutable）。默认 4：队列长度 ≥ 该值时写者阻塞等待
         // flush 腾位（memtable_cv_，50ms 周期复查）。必须 ≥ slowdown 且 > 0（构造校验）。
