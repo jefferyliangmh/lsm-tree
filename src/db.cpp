@@ -1770,6 +1770,8 @@ namespace lsm {
         const uint64_t gets = stats_.gets.load(std::memory_order_relaxed);
         pick_opt.observed_write_read_ratio = static_cast<double>(puts) /
             static_cast<double>(gets == 0 ? 1 : gets);
+        pick_opt.disable_intra_l0 =
+            intra_l0_unproductive_.load(std::memory_order_relaxed);
         if (!policy_->PickCompaction(*versions_.Current(), pick_opt).empty())
             compaction_pending_.store(true, std::memory_order_release);
     }
@@ -1809,17 +1811,35 @@ namespace lsm {
             Options pick_opt = opt_;
             pick_opt.observed_write_read_ratio = static_cast<double>(puts) /
                 static_cast<double>(gets == 0 ? 1 : gets);
+            // 上一轮 L0 内部合并没把文件数降下来时，这次直接整层下推。
+            pick_opt.disable_intra_l0 =
+                intra_l0_unproductive_.load(std::memory_order_relaxed);
 
             auto current = versions_.Current();
+            const size_t l0_before = (current && !current->levels.empty())
+                ? current->levels[0].size() : 0;
             auto inputs = policy_->PickCompaction(*current, pick_opt);
             if (inputs.empty()) break;
 
             // 循环意图: 本轮选出的每个归并任务依次执行（L0 任务必须取全部
             // 重叠文件一起归并，由策略保证）；失败即停。
+            bool intra_l0 = false;
             for (auto& in : inputs) {
+                if (in.from_level == 0 && in.to_level == 0) intra_l0 = true;
                 auto st = DoCompaction(in);
                 if (!st.ok()) return st;
                 stats_.compactions.fetch_add(1, std::memory_order_relaxed);
+            }
+            {
+                auto after = versions_.Current();
+                const size_t l0_after = (after && !after->levels.empty())
+                    ? after->levels[0].size() : 0;
+                // 原地合并没有少文件：记住，下一轮禁止再选 intra-L0。
+                // 其它任务（含整层 L0→L1）成功后允许以后再试内部合并。
+                if (intra_l0 && l0_after >= l0_before)
+                    intra_l0_unproductive_.store(true, std::memory_order_relaxed);
+                else if (!intra_l0)
+                    intra_l0_unproductive_.store(false, std::memory_order_relaxed);
             }
             {
                 // 本轮版本已变，发布新读视图让读者看到归并后的布局。

@@ -178,6 +178,9 @@ namespace lsm {
         // PickCompaction，绝不写 DB::opt_ 本体——flush 线程会在另一把锁下
         // 整拷 opt_，回填共享副本会构成数据竞争（Linux TSan 实测后改为局部副本）。
         double      observed_write_read_ratio = 0.0;
+        // 由 DB 在栈上副本里置位，用户保持 false。上一轮 intra-L0 没有减少
+        // L0 文件数时置 true，本轮改走全量 L0→L1，避免原地重写同样多的文件。
+        bool        disable_intra_l0 = false;
 
         // --- 后台调度 ---
         // flush 必须按 immutable 队列顺序执行，因此 flush 池默认 1。

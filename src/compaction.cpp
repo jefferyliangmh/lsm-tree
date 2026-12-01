@@ -327,6 +327,27 @@ namespace lsm {
         return in;
     }
 
+    // 按已落盘字节估算 intra-L0 会切出几个 SST。不小于输入个数就不做：
+    // 输出文件数不下降时，下一轮还会选中同一批，Compact 永不返回。
+    // 估算不假设去重收益。file_size 为 0 时拒绝（没有尺寸就不当作能变少）。
+    bool IntraL0ReducesFiles(const Version& v, const CompactionPolicy::Input& in,
+        const Options& opt) {
+        if (in.input_file_numbers.empty() || v.levels.empty()) return false;
+        const size_t chunk = opt.max_file_size == 0 ? size_t{1} : opt.max_file_size;
+        size_t total = 0;
+        for (uint64_t number : in.input_file_numbers) {
+            for (const auto& f : v.levels[0]) {
+                if (f.number == number) {
+                    total += f.file_size;
+                    break;
+                }
+            }
+        }
+        if (total == 0) return false;
+        const size_t estimated = (total + chunk - 1) / chunk;
+        return estimated < in.input_file_numbers.size();
+    }
+
     // 功能: leveled 策略挑选入口：L0 文件数触发优先，其次自 L1 起找
     //       第一个容量超标层；每次至多返回一个归并任务。
     // 原理: L0 积压直接阻塞写入（背压 stop 阈值），必须最优先疏通；
@@ -344,9 +365,9 @@ namespace lsm {
         // 文件会让旧值进入 L1、新值留在 L0，读序颠倒。
         if (v.levels[0].size() >= static_cast<size_t>(opt.level0_trigger)) {
             const size_t intra_at = static_cast<size_t>(std::max(opt.level0_trigger * 2, 4));
-            if (v.levels[0].size() >= intra_at) {
+            if (!opt.disable_intra_l0 && v.levels[0].size() >= intra_at) {
                 Input intra = BuildIntraL0Compaction(v, std::max(2, opt.level0_trigger));
-                if (!intra.input_file_numbers.empty()) {
+                if (IntraL0ReducesFiles(v, intra, opt)) {
                     result.push_back(std::move(intra));
                     return result;
                 }
@@ -413,9 +434,9 @@ namespace lsm {
             else {
                 LeveledPolicy leveled;
                 const size_t intra_at = static_cast<size_t>(std::max(opt.level0_trigger * 2, 4));
-                if (v.levels[0].size() >= intra_at) {
+                if (!opt.disable_intra_l0 && v.levels[0].size() >= intra_at) {
                     auto intra = leveled.BuildIntraL0Compaction(v, std::max(2, opt.level0_trigger));
-                    if (!intra.input_file_numbers.empty()) {
+                    if (IntraL0ReducesFiles(v, intra, opt)) {
                         result.push_back(std::move(intra));
                         return result;
                     }

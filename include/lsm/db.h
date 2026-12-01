@@ -437,6 +437,9 @@ namespace lsm {
         std::atomic<bool> flush_pending_{ false };        // flush 待办标志；后台循环每轮清位
         std::atomic<bool> flush_inflight_{ false };       // flush 任务单在途闸门；CAS acq_rel 抢占，完成 release 复位
         std::atomic<bool> compaction_inflight_{ false };  // compaction 任务单在途闸门；同上；背压快路径读它计在途数
+        // 上一轮 L0 内部合并没有减少文件数。下一轮改走全量 L0→L1，
+        // 否则 max_file_size 切出来的输出不少于输入时会永远重写。
+        std::atomic<bool> intra_l0_unproductive_{ false };
         std::atomic<int64_t> flush_retry_not_before_ms_{ 0 };  // flush 失败重试冷却截止（steady_clock 毫秒）；release 写 / acquire 读
         std::atomic<int> flush_running_{ 0 };             // 正在执行的 flush 数（个）；acq_rel 增减，用于统计 I/O 重叠
         std::atomic<int> compaction_running_{ 0 };        // 正在执行的 compaction 数（个）；同上

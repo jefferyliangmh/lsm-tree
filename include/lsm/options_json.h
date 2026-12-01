@@ -9,8 +9,8 @@
 //     形状；不引入通用 JSON 库，保持零依赖、可审计。
 //   - 解析宽容: 未知键忽略（向前兼容新版工具产出的文件）；缺失键保持
 //     传入 base 的值（向后兼容旧文件）。语法错误返回 false 并给出原因。
-//   - 序列化字段与 options.h 一一对应（observed_write_read_ratio 是库内
-//     回填的运行时观测量，不属于用户配置，不导出）。
+//   - 序列化字段与 options.h 一一对应（observed_write_read_ratio 与
+//     disable_intra_l0 是库内回填的运行时量，不属于用户配置，不导出）。
 //   - 枚举用展示名（leveled/skiplist/standard-bloom 等，与 options.h 的
 //     *Name 函数一致），人类可读且跨版本稳定。
 // 注意事项:
@@ -273,7 +273,7 @@ namespace lsm {
         // --------------------------------------------------------------------
 
         // 功能: 把 Options 全部用户可配字段序列化为缩进 JSON 对象文本。
-        // 说明: observed_write_read_ratio 为库内运行时观测量，不导出。
+        // 说明: observed_write_read_ratio / disable_intra_l0 为库内运行时量，不导出。
         inline std::string Serialize(const Options& opt) {
             std::string s = "{\n";
             const auto str = [&s](const char* k, const std::string& v) {

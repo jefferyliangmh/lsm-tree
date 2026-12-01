@@ -67,6 +67,27 @@ int main() {
         Check(push.size() == 1 && push[0].to_level == 1 &&
             push[0].input_file_numbers.size() == 5,
             "modest L0 still compacts every file into L1");
+
+        // 每个文件都比 max_file_size 大：合并最新 4 个会切出不少于 4 个文件。
+        // 必须改走整层 L0→L1，否则 Compact 会反复原地重写并停住。
+        lsm::Version fat;
+        lsm::Options fat_opt;
+        fat_opt.level0_trigger = 4;
+        fat_opt.max_file_size = 4 * 1024;
+        for (uint64_t number = 1; number <= 10; ++number) {
+            lsm::VersionEdit::FileMeta meta;
+            meta.level = 0;
+            meta.file_number = number;
+            meta.smallest_ikey = "a";
+            meta.largest_ikey = "z";
+            meta.file_size = 8 * 1024;
+            fat.AddFile(0, meta, {});
+        }
+        const auto full = policy.PickCompaction(fat, fat_opt);
+        Check(full.size() == 1 && full[0].to_level == 1,
+            "oversized L0 files are pushed to L1 instead of intra-L0");
+        Check(!full.empty() && full[0].input_file_numbers.size() == 10,
+            "that push still takes every L0 file");
     }
 
     namespace fs = std::filesystem;
@@ -157,5 +178,45 @@ int main() {
         Check(wrong == 0, "reopen sees the same values");
     }
     fs::remove_all(root);
+
+    // 与 lsm_test 的 leveled compaction 同一组小文件参数。L0 一旦堆过
+    // 2*trigger，不能因为切分后文件数不减就把 Compact 卡死。
+    const fs::path leveled = fs::temp_directory_path() / "lsm_intra_l0_leveled";
+    fs::remove_all(leveled);
+    lsm::Options leveled_opt;
+    leveled_opt.db_path = leveled.string();
+    leveled_opt.sync_wal = false;
+    leveled_opt.memtable_entries = 50;
+    leveled_opt.level0_trigger = 2;
+    leveled_opt.max_file_size = 4 * 1024;
+    leveled_opt.max_bytes_for_level_base = 16 * 1024;
+    leveled_opt.block_cache_capacity = 16 * 1024 * 1024;
+    fs::create_directories(leveled_opt.db_path);
+    {
+        lsm::DB db(leveled_opt);
+        bool puts_ok = true;
+        for (int i = 0; i < 600; ++i) {
+            if (!db.Put("k" + std::to_string(i), std::string(64, 'v')).ok())
+                puts_ok = false;
+        }
+        Check(puts_ok, "leveled-style puts");
+        Check(db.Flush().ok(), "leveled-style flush");
+        Check(db.Compact().ok(), "leveled-style compact returns");
+        const auto st = db.GetStats();
+        size_t deep = 0;
+        for (size_t level = 2; level < st.level_files.size(); ++level)
+            deep += st.level_files[level];
+        std::printf("leveled-style levels");
+        for (auto n : st.level_files) std::printf(" %zu", n);
+        std::printf("\n");
+        Check(deep > 0, "data reached L2 or below");
+        int missing = 0;
+        std::string value;
+        for (int i = 0; i < 600; ++i) {
+            if (!db.Get("k" + std::to_string(i), &value).ok()) ++missing;
+        }
+        Check(missing == 0, "leveled-style keys readable");
+    }
+    fs::remove_all(leveled);
     return g_fails == 0 ? 0 : 1;
 }
