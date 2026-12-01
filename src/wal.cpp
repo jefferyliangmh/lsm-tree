@@ -752,19 +752,24 @@ namespace lsm {
                 return;
             }
         }
+        // mu_ 必须包住指针替换。Append 在 mu_ 下读 file_，而
+        // sealed = move(file_); file_ = move(next_); 中间 file_ 为空。
+        // 只拿 io_mu_ 时写线程会读到空句柄，返回 "WAL not open"。
+        // 锁顺序与 Reset 一致：先 mu_ 再 io_mu_。落盘在两把锁之外。
         Status failed;
         std::unique_ptr<WritableFile> sealed;
+        bool sync_in_place = false;
         {
+            std::lock_guard<std::mutex> commit(mu_);
             std::lock_guard<std::mutex> io(io_mu_);
             if (!file_) return;
             if (unsynced_bytes_.load(std::memory_order_relaxed) == 0) return;
             failed = file_->Flush();
             if (!failed.ok()) {
-                // 排空失败就留在原文件上，下一次再试。不在 io_mu_ 内拿 mu_。
+                // 排空失败就留在原文件上，下一次再试。
             }
             else if (!next_) {
-                failed = file_->Sync();
-                if (failed.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
+                sync_in_place = true;
             }
             else {
                 sealed = std::move(file_);
@@ -774,13 +779,16 @@ namespace lsm {
                 unsynced_bytes_.store(0, std::memory_order_relaxed);
             }
         }
-        if (!sealed) {
-            if (!failed.ok()) {
-                std::lock_guard<std::mutex> lk(mu_);
-                last_error_ = failed;
-            }
+        if (!failed.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_error_ = failed;
             return;
         }
+        if (sync_in_place) {
+            SyncFileInPlace();
+            return;
+        }
+        if (!sealed) return;
         const Status dir_status = FileSystem::Default()->SyncDir(ParentDir(segment_stem_));
         if (!dir_status.ok())
             std::fprintf(stderr, "[lsm] WAL segment SyncDir failed: %s\n",

@@ -229,6 +229,37 @@ int main() {
         Check(found == kCount, "segment wal replay across reopen");
     }
 
+    {
+        const fs::path dir = root / "race";
+        fs::create_directories(dir);
+        const std::string path = (dir / "WAL-9.log").string();
+        lsm::WAL::Tuning tuning;
+        tuning.sync_interval_us = 1000;
+        tuning.bytes_per_sync = 0;
+        tuning.preallocate_bytes = 0;
+        tuning.group_commit_us = 0;
+        constexpr int kThreads = 4;
+        constexpr int kEach = 400;
+        std::atomic<int> failures{ 0 };
+        {
+            lsm::WAL wal(path, true, 1, false, tuning);
+            Check(wal.OpenStatus().ok(), "race wal opens");
+            std::vector<std::thread> threads;
+            for (int t = 0; t < kThreads; ++t) {
+                threads.emplace_back([&, t] {
+                    for (int i = 0; i < kEach; ++i) {
+                        const lsm::Status st = wal.Append(
+                            "r" + std::to_string(t) + "_" + std::to_string(i),
+                            "v", lsm::ValueType::kValue);
+                        if (!st.ok()) failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+            for (std::thread& thread : threads) thread.join();
+        }
+        Check(failures.load() == 0, "segment switch does not report WAL not open");
+    }
+
     fs::remove_all(root);
     return g_fails == 0 ? 0 : 1;
 }
