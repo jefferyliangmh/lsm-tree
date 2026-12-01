@@ -159,6 +159,76 @@ int main() {
             "group commit merged concurrent fsyncs");
     }
 
+    {
+        const fs::path dir = root / "segments";
+        fs::create_directories(dir);
+        const std::string path = (dir / "WAL-7.log").string();
+        lsm::WAL::Tuning tuning;
+        tuning.sync_interval_us = 60u * 1000u * 1000u;
+        tuning.bytes_per_sync = 256;
+        tuning.preallocate_bytes = 0;
+        tuning.group_commit_us = 0;
+        constexpr int kCount = 30;
+        {
+            lsm::WAL wal(path, true, 1, false, tuning);
+            Check(wal.OpenStatus().ok(), "segment wal opens");
+            for (int i = 0; i < kCount; ++i) {
+                const lsm::Status st = wal.Append("k" + std::to_string(i),
+                    std::string(80, 'x'), lsm::ValueType::kValue);
+                if (!st.ok()) {
+                    Check(false, "segment append");
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        }
+        int files = 0;
+        int records = 0;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("WAL-7", 0) != 0 || entry.path().extension() != ".log")
+                continue;
+            ++files;
+            lsm::WAL reader(entry.path().string(), false, 1, false, {}, true);
+            records += static_cast<int>(reader.Recover().size());
+        }
+        std::printf("segments files=%d records=%d\n", files, records);
+        Check(files >= 2, "budget sealed a second WAL segment");
+        Check(records == kCount, "segment files contain every record");
+    }
+
+    {
+        lsm::Options opt;
+        opt.db_path = (root / "segdb").string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 1000;
+        opt.wal_bytes_per_sync = 200;
+        opt.wal_group_commit_us = 0;
+        opt.wal_preallocate_bytes = 0;
+        opt.memtable_entries = 30;
+        opt.memtable_bytes = 1u << 20;
+        fs::create_directories(opt.db_path);
+        constexpr int kCount = 120;
+        {
+            lsm::DB db(opt);
+            for (int i = 0; i < kCount; ++i) {
+                const lsm::Status st = db.Put("s" + std::to_string(i), "v");
+                if (!st.ok()) {
+                    Check(false, "segdb put");
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        lsm::DB db(opt);
+        int found = 0;
+        for (int i = 0; i < kCount; ++i) {
+            std::string value;
+            if (db.Get("s" + std::to_string(i), &value).ok() && value == "v") ++found;
+        }
+        Check(found == kCount, "segment wal replay across reopen");
+    }
+
     fs::remove_all(root);
     return g_fails == 0 ? 0 : 1;
 }

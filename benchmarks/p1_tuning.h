@@ -9,7 +9,8 @@
 //   LSM_WRITE_BUF       单独覆盖 write_buffer_bytes
 //   LSM_ASYNC_ROTATE    单独覆盖 async_rotation_io
 //   LSM_PAR_FLUSH       单独覆盖 parallel_flush_builders（同时把 flush_threads 抬到该值）
-//   LSM_HEAP_MERGE      单独覆盖 compaction_heap_merge（阶段 4.1 堆归并）
+//   LSM_WAL_SYNC_INTERVAL_US  后台刷盘间隔（微秒）。0 = 每批返回前落盘。
+//   LSM_WAL_BYTES_PER_SYNC    未刷盘字节达到该值时后台立即刷盘。0 = 不按字节触发。
 //
 // 全部未设置时不改动任何选项，行为与改造前逐字节一致。
 //
@@ -89,6 +90,11 @@ namespace bench {
         // 没有执行线程可用（parallel_flush_builders 仅在 flush_threads>1 时有意义）。
         if (par > 1 && opt->flush_threads < static_cast<int>(par))
             opt->flush_threads = static_cast<int>(par);
+        // 与 lsm_bench 同一组变量。未设置时保持 0：sync_wal=true 仍是每批返回前落盘。
+        opt->wal_sync_interval_us = static_cast<uint32_t>(
+            EnvNum("LSM_WAL_SYNC_INTERVAL_US", opt->wal_sync_interval_us));
+        opt->wal_bytes_per_sync = static_cast<size_t>(
+            EnvNum("LSM_WAL_BYTES_PER_SYNC", opt->wal_bytes_per_sync));
     }
 
     // 功能: 返回当前模式名（打印口径标识）：LSM_P1=1 → "P1-ALL-ON"，

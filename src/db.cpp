@@ -44,30 +44,14 @@
 namespace lsm {
 
     namespace {
-        // 功能: 解析 "WAL-<代际号>.log" 文件名，提取十进制代际号。
-        // 参数: name 目录中的文件名；generation 出参，解析成功时写入代际号。
-        // 返回: 前后缀完全匹配且数字段被完整消费时为 true。
-        // 线程安全: 纯函数，可并发。
-        // 注意: 前缀 "WAL-" 与后缀 ".log" 各 4 字节（与命名格式约定一致）；
-        //       from_chars 要求 parsed.ptr == end，拒绝 "WAL-12x.log" 之类
-        //       带多余字符的文件，避免把垃圾文件误当 WAL 重放。
-        // 三处打开 WAL 必须用同一份调优，否则轮转后预算刷盘或预分配会丢掉。
-        WAL::Tuning MakeWalTuning(const Options& opt) {
-            WAL::Tuning tuning;
-            tuning.spin_ns = opt.wal_spin_ns;
-            tuning.direct_encode = opt.wal_direct_encode;
-            const bool budget = opt.wal_sync_interval_us > 0 || opt.wal_bytes_per_sync > 0;
-            // 严格每批 fsync 不叠用户态缓冲（多一次拷贝，对 1ms 级落盘没有帮助）。
-            // 预算模式必须保留缓冲，并在返回前 Flush 进内核。
-            tuning.write_buffer_bytes = (opt.sync_wal && !budget) ? 0 : opt.write_buffer_bytes;
-            tuning.sync_interval_us = opt.wal_sync_interval_us;
-            tuning.bytes_per_sync = opt.wal_bytes_per_sync;
-            tuning.group_commit_us = opt.wal_group_commit_us;
-            tuning.preallocate_bytes = opt.wal_preallocate_bytes;
-            return tuning;
-        }
+        // 功能: 解析 "WAL-<代际>.log" 或预算换段产生的 "WAL-<代际>_<段号>.log"。
+        // 段号 0 只写成 WAL-<代际>.log，不接受 WAL-<代际>_0.log。
+        struct WalFileName {
+            uint64_t generation = 0;
+            uint32_t segment = 0;
+        };
 
-        bool ParseWalGeneration(const std::string& name, uint64_t* generation) {
+        bool ParseWalName(const std::string& name, WalFileName* out) {
             constexpr const char* prefix = "WAL-";
             constexpr const char* suffix = ".log";
             constexpr size_t prefix_size = 4;
@@ -78,8 +62,45 @@ namespace lsm {
                 return false;
             const char* begin = name.data() + prefix_size;
             const char* end = name.data() + name.size() - suffix_size;
-            const auto parsed = std::from_chars(begin, end, *generation);
-            return parsed.ec == std::errc{} && parsed.ptr == end;
+            uint64_t generation = 0;
+            const auto parsed = std::from_chars(begin, end, generation);
+            if (parsed.ec != std::errc{}) return false;
+            uint32_t segment = 0;
+            if (parsed.ptr != end) {
+                if (*parsed.ptr != '_') return false;
+                const auto segment_parsed = std::from_chars(parsed.ptr + 1, end, segment);
+                if (segment_parsed.ec != std::errc{} || segment_parsed.ptr != end ||
+                    segment == 0)
+                    return false;
+            }
+            out->generation = generation;
+            out->segment = segment;
+            return true;
+        }
+
+        // 三处打开 WAL 必须用同一份调优，否则轮转后预算刷盘或预分配会丢掉。
+        WAL::Tuning MakeWalTuning(const Options& opt) {
+            WAL::Tuning tuning;
+            tuning.spin_ns = opt.wal_spin_ns;
+            tuning.direct_encode = opt.wal_direct_encode;
+            const bool budget = opt.sync_wal &&
+                (opt.wal_sync_interval_us > 0 || opt.wal_bytes_per_sync > 0);
+            // 严格每批 fsync 不叠用户态缓冲（多一次拷贝，对毫秒级落盘没有帮助）。
+            // 预算模式才把间隔/字节阈值传下去。sync_wal=false 时清零，避免后台
+            // FlushFileBuffers 拖住本来不落盘的写路径。
+            tuning.write_buffer_bytes = (opt.sync_wal && !budget) ? 0 : opt.write_buffer_bytes;
+            tuning.sync_interval_us = budget ? opt.wal_sync_interval_us : 0;
+            tuning.bytes_per_sync = budget ? opt.wal_bytes_per_sync : 0;
+            tuning.group_commit_us = opt.wal_group_commit_us;
+            tuning.preallocate_bytes = opt.wal_preallocate_bytes;
+            return tuning;
+        }
+
+        bool ParseWalGeneration(const std::string& name, uint64_t* generation) {
+            WalFileName parsed;
+            if (!ParseWalName(name, &parsed)) return false;
+            *generation = parsed.generation;
+            return true;
         }
 
         // 功能: 计算从 started 到当前的耗时，单位纳秒。
@@ -259,30 +280,41 @@ namespace lsm {
         if (manifest_sequence == (std::numeric_limits<uint64_t>::max)())
             throw std::runtime_error("sequence number space exhausted");
 
-        // 收集目录中的 WAL：兼容旧版单文件 "wal.log"（代际 0）与新版
-        // "WAL-<代际>.log" 多代际文件；按代际升序排序，重放必须从旧到新。
+        // 收集目录中的 WAL：兼容旧版单文件 "wal.log"（代际 0）、
+        // "WAL-<代际>.log"，以及预算换段的 "WAL-<代际>_<段号>.log"。
+        // 先按代际、再按段号排序，重放必须从旧到新。
         std::vector<std::string> children;
         st = FileSystem::Default()->GetChildren(opt_.db_path, &children);
         if (!st.ok()) throw std::runtime_error("list WAL files: " + st.ToString());
         const bool legacy_wal_exists = std::find(children.begin(), children.end(),
             "wal.log") != children.end();
-        std::vector<std::pair<uint64_t, std::string>> wal_generations;
-        // 循环意图: 挑出所有合法 WAL 文件名并解析代际号；非法名字直接忽略。
-        for (const auto& child : children) {
+        struct WalRef {
             uint64_t generation = 0;
-            if (ParseWalGeneration(child, &generation))
-                wal_generations.push_back({ generation, child });
+            uint32_t segment = 0;
+            std::string name;
+        };
+        std::vector<WalRef> wal_generations;
+        // 循环意图: 挑出所有合法 WAL 文件名；非法名字直接忽略。
+        for (const auto& child : children) {
+            WalFileName parsed;
+            if (ParseWalName(child, &parsed))
+                wal_generations.push_back(
+                    { parsed.generation, parsed.segment, child });
         }
-        std::sort(wal_generations.begin(), wal_generations.end());
+        std::sort(wal_generations.begin(), wal_generations.end(),
+            [](const WalRef& a, const WalRef& b) {
+                if (a.generation != b.generation) return a.generation < b.generation;
+                return a.segment < b.segment;
+            });
 
         // minimum_log: MANIFEST 记录的"仍需重放的最小 WAL 代际"。
         // 一致性校验（错误分支）：MANIFEST 引用了不存在的 WAL 代际，或库有
         // 数据（sequence != 0）却找不到任何 WAL，都说明目录被破坏/误删，
-        // 必须拒绝打开而不是静默丢数据。
+        // 必须拒绝打开而不是静默丢数据。同一代际的任意一段都算该代际还在。
         const uint64_t minimum_log = versions_.LogNumber();
         if (minimum_log != 0 && std::none_of(wal_generations.begin(),
-            wal_generations.end(), [minimum_log](const auto& entry) {
-                return entry.first == minimum_log;
+            wal_generations.end(), [minimum_log](const WalRef& entry) {
+                return entry.generation == minimum_log;
             }))
             throw std::runtime_error("MANIFEST references a missing WAL generation");
         if (minimum_log == 0 && !legacy_wal_exists && wal_generations.empty() &&
@@ -292,17 +324,22 @@ namespace lsm {
         // 构造重放清单：只取 >= minimum_log 的代际（更旧的已被 flush 固化，
         // 其 WAL 已可删除）。全新空库（无 MANIFEST 数据且无 WAL）补一个
         // 代际 0 的 wal.log 作为首个活动日志。
-        struct WalInput { uint64_t generation; std::string path; };
+        struct WalInput {
+            uint64_t generation = 0;
+            uint32_t segment = 0;
+            std::string path;
+        };
         std::vector<WalInput> wal_inputs;
         if (legacy_wal_exists && minimum_log == 0)
-            wal_inputs.push_back({ 0, opt_.db_path + "/wal.log" });
-        for (const auto& [generation, name] : wal_generations) {
-            if (minimum_log == 0 || generation >= minimum_log)
-                wal_inputs.push_back({ generation, opt_.db_path + "/" + name });
+            wal_inputs.push_back({ 0, 0, opt_.db_path + "/wal.log" });
+        for (const auto& entry : wal_generations) {
+            if (minimum_log == 0 || entry.generation >= minimum_log)
+                wal_inputs.push_back({ entry.generation, entry.segment,
+                    opt_.db_path + "/" + entry.name });
         }
         // 只读: 不虚构 wal.log 占位项——该文件可能不存在，只读重放只消费实存文件。
         if (!read_only_ && wal_inputs.empty() && minimum_log == 0 && manifest_sequence == 0)
-            wal_inputs.push_back({ 0, opt_.db_path + "/wal.log" });
+            wal_inputs.push_back({ 0, 0, opt_.db_path + "/wal.log" });
 
         // 恢复第二步——WAL 重放：所有未固化记录进同一个新建 memtable
         //（恢复期单线程，无并发写）。recovered_sequence 单调推进，
@@ -318,6 +355,7 @@ namespace lsm {
         // 丢弃并删除所有更晚代际（一致点之后的数据不可信），实现时间点恢复。
         bool pit_stopped = false;
         uint64_t pit_stopped_generation = 0;
+        uint32_t pit_stopped_segment = 0;
         size_t pit_replayed_count = 0;
         for (size_t wi = 0; wi < wal_inputs.size(); ++wi) {
             const auto& input = wal_inputs[wi];
@@ -351,6 +389,7 @@ namespace lsm {
             if (stopped_early && opt_.wal_recovery_mode == WalRecoveryMode::kPointInTime) {
                 pit_stopped = true;
                 pit_stopped_generation = input.generation;
+                pit_stopped_segment = input.segment;
                 pit_replayed_count = wi + 1;
                 std::fprintf(stderr,
                     "[lsm] WAL point-in-time recovery stopped at generation %llu, "
@@ -374,8 +413,10 @@ namespace lsm {
                 }
             }
             wal_generations.erase(std::remove_if(wal_generations.begin(), wal_generations.end(),
-                [pit_stopped_generation](const auto& entry) {
-                    return entry.first > pit_stopped_generation;
+                [pit_stopped_generation, pit_stopped_segment](const WalRef& entry) {
+                    if (entry.generation > pit_stopped_generation) return true;
+                    return entry.generation == pit_stopped_generation &&
+                        entry.segment > pit_stopped_segment;
                 }), wal_generations.end());
         }
 
@@ -388,13 +429,13 @@ namespace lsm {
         if (read_only_) {
             // B.6: 只读打开不创建/续写活动 WAL（wal_ 保持 nullptr，写接口已拒）；
             // 代际号仅记录内存值供观测，不触碰磁盘。
-            current_wal_number_ = wal_generations.empty() ? 0 : wal_generations.back().first;
+            current_wal_number_ = wal_generations.empty() ? 0 : wal_generations.back().generation;
         }
         else {
             if (!wal_generations.empty()) {
-                current_wal_number_ = wal_generations.back().first;
+                current_wal_number_ = wal_generations.back().generation;
                 wal_ = std::make_unique<WAL>(opt_.db_path + "/" +
-                    wal_generations.back().second, opt_.sync_wal, recovered_sequence + 1,
+                    wal_generations.back().name, opt_.sync_wal, recovered_sequence + 1,
                     opt_.collect_write_path_stats,
                     MakeWalTuning(opt_));
             }

@@ -90,10 +90,11 @@ namespace lsm {
         int         max_levels = 7;
         // 每批 WAL 是否要求持久化。默认 false（基准口径，靠 OS 页缓存，掉电可能丢尾批）。
         // true 且下面两个预算都为 0：每批返回前 fdatasync/FlushFileBuffers。
-        // 单线程吞吐约为 batch_size / 一次落盘延迟（云盘约 1.2ms，batch=4 时约 3200 ops/s）。
+        // 单线程吞吐约为 batch_size / 一次落盘延迟（这块盘约 2.5ms，batch=4 时约 1600 ops/s）。
         // true 且 wal_sync_interval_us 或 wal_bytes_per_sync 非 0：写入在进入内核后即可返回，
-        // 后台线程按时间或字节预算刷盘。进程崩溃不丢已返回的写（页缓存还在）；
-        // 掉电最多丢掉一个预算窗口。关闭和轮转前会强制刷完。
+        // 后台把当前 WAL 段封口并刷盘，新的追加写到下一段。进程崩溃不丢已返回的写；
+        // 掉电最多丢掉尚未刷完的那一段。sync_wal=false 时忽略这两个预算——
+        // 后台刷盘不会让「不要求落盘」的路径更快，只会和追加抢文件。
         bool        sync_wal = false;
         // 后台 WAL 刷盘间隔（微秒）。0 = 关闭。与 sync_wal 配合使用，见上。
         // 落盘约 1ms 的盘上建议 10000：写者大部分时间不被 fsync 堵住，掉电窗口约 10ms。

@@ -224,8 +224,10 @@ int main(int argc, char** argv) {
         opt.async_rotation_io ? 1 : 0, opt.parallel_flush_builders, opt.flush_threads);
 
     std::printf("=== Multi-thread benchmark (%d threads; keys=%d; ops/thread=%d; "
-        "sync_wal=%s; diagnostics=%s; latency sample interval=64 ops) ===\n  DB root: %s\n",
+        "sync_wal=%s; wal_sync_interval_us=%u; wal_bytes_per_sync=%zu; "
+        "diagnostics=%s; latency sample interval=64 ops) ===\n  DB root: %s\n",
         num_threads, num_keys, ops_per_thread, opt.sync_wal ? "true" : "false",
+        opt.wal_sync_interval_us, opt.wal_bytes_per_sync,
         opt.collect_write_path_stats ? "true" : "false", db_root.string().c_str());
 
     const int kKeys = num_keys;
@@ -253,6 +255,11 @@ int main(int argc, char** argv) {
         int put_errors = 0;
         // 循环: 顺序写基线键 key_0..key_{kKeys-1}，值为固定 100 字节。
         for (int i = 0; i < kKeys; ++i) {
+            if (i > 0 && i % 50000 == 0) {
+                std::printf("[progress] %d/%d puts, %.1fs elapsed\n",
+                    i, kKeys, SecsSince(t_write));
+                std::fflush(stdout);
+            }
             auto st = db.Put("key_" + std::to_string(i), val);
             if (!st.ok()) {
                 // 错误日志限流：只打前 10 条，避免故障时刷屏拖慢退出。

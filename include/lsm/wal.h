@@ -153,7 +153,13 @@ namespace lsm {
         // 多写者且本批真要 fsync 时，短暂放开锁让跟随者入队，再合并成一次刷盘。
         void MaybeGather(std::unique_lock<std::mutex>& lk, uint64_t my_ticket);
         void SyncLoop();
-        void DurableSync();
+        void SealActiveSegment();
+        void SyncFileInPlace();
+        void FinalSync();
+        Status PrepareNextSegment();
+        Status AdoptWritable(std::unique_ptr<WritableFile>* slot,
+            std::unique_ptr<WritableFile> raw);
+        std::string SegmentPath(uint32_t index) const;
         // 就地把一条 v2 记录编码进 buf 末尾（先占 8 字节头，回填 len/crc）。
         static void EncodeRecord(std::string* buf, uint64_t sequence, ValueType type,
             const std::string& key, const std::string& value);
@@ -214,12 +220,22 @@ namespace lsm {
         std::atomic<int>      reset_waiters_{ 0 };
 
         // 预算刷盘：与组提交锁分开，避免 fsync 期间堵住入队。
+        // 编号 WAL（WAL-<代际>.log）在预算模式下换段：写者继续往新文件追加，
+        // FlushFileBuffers 只作用在已经封口的旧文件上，两者不再抢同一把文件锁。
+        // wal.log / 其它名字保持原文件内刷盘（旧行为）。严格模式不换段。
         std::mutex              io_mu_;
         std::mutex              sync_mu_;
         std::condition_variable sync_cv_;
         std::atomic<bool>       stop_sync_{ false };
         std::thread             sync_thread_;
         std::atomic<uint64_t>   unsynced_bytes_{ 0 };
+        std::string             segment_stem_;
+        uint32_t                segment_index_ = 0;
+        uint32_t                opened_index_ = 0;
+        bool                    segment_switch_ = false;
+        std::unique_ptr<WritableFile> next_;
+        std::string             next_path_;
+        uint32_t                next_index_ = 0;
     };
 
 } // namespace lsm

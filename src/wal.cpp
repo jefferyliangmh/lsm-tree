@@ -17,6 +17,7 @@
 #include "lsm/env.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -33,6 +34,47 @@ namespace lsm {
         constexpr uint8_t kWalV2Version = 2;          // 格式版本号
         // v2 payload 固定头：marker(1) + version(1) + type(1) + seq(8) + klen(4) + vlen(4)
         constexpr size_t kV2HeaderSize = 19;
+
+        // 从 WAL-<代际>.log 或 WAL-<代际>_<段号>.log 拆出茎和段号。
+        // 其它名字（wal.log、budget.wal）不能换段，恢复逻辑认不出旁路文件。
+        void DescribeWalPath(const std::string& path, std::string* stem,
+            uint32_t* index, bool* switchable) {
+            *index = 0;
+            *switchable = false;
+            *stem = path;
+            const auto slash = path.find_last_of("/\\");
+            const std::string dir = slash == std::string::npos
+                ? std::string() : path.substr(0, slash + 1);
+            const std::string name = slash == std::string::npos
+                ? path : path.substr(slash + 1);
+            constexpr const char* kSuffix = ".log";
+            if (name.size() <= 8 || name.compare(name.size() - 4, 4, kSuffix) != 0)
+                return;
+            if (name.compare(0, 4, "WAL-") != 0) return;
+            const std::string body = name.substr(0, name.size() - 4);
+            const char* begin = body.data() + 4;
+            const char* end = body.data() + body.size();
+            uint64_t generation = 0;
+            const auto parsed = std::from_chars(begin, end, generation);
+            if (parsed.ec != std::errc{}) return;
+            uint32_t segment = 0;
+            if (parsed.ptr != end) {
+                if (*parsed.ptr != '_') return;
+                const auto segment_parsed = std::from_chars(parsed.ptr + 1, end, segment);
+                if (segment_parsed.ec != std::errc{} || segment_parsed.ptr != end ||
+                    segment == 0)
+                    return;
+            }
+            *switchable = true;
+            *index = segment;
+            *stem = dir + "WAL-" + std::to_string(generation);
+        }
+
+        std::string ParentDir(const std::string& stem) {
+            const auto pos = stem.find_last_of("/\\");
+            if (pos == std::string::npos || pos == 0) return ".";
+            return stem.substr(0, pos);
+        }
 
         struct WriterCount {
             std::atomic<int>& n;
@@ -108,6 +150,8 @@ namespace lsm {
         collect_write_path_stats_(collect_write_path_stats),
         tuning_(tuning),
         next_sequence_(initial_sequence) {
+        DescribeWalPath(path_, &segment_stem_, &segment_index_, &segment_switch_);
+        opened_index_ = segment_index_;
         if (read_only) {
             // 只读重放只需要 Recover（内部自开随机读句柄），无需任何写侧状态。
             return;
@@ -611,12 +655,64 @@ namespace lsm {
         gathering_ = false;
     }
 
-    void WAL::DurableSync() {
+    std::string WAL::SegmentPath(uint32_t index) const {
+        if (!segment_switch_) return path_;
+        if (index == 0) return segment_stem_ + ".log";
+        return segment_stem_ + "_" + std::to_string(index) + ".log";
+    }
+
+    Status WAL::AdoptWritable(std::unique_ptr<WritableFile>* slot,
+        std::unique_ptr<WritableFile> raw) {
+        if (!raw) return Status::IOError("WAL segment not open");
+        if (tuning_.write_buffer_bytes > 0)
+            raw = std::make_unique<BufferedWritableFile>(std::move(raw),
+                tuning_.write_buffer_bytes);
+        if (tuning_.preallocate_bytes > 0)
+            raw->SetPreallocation(tuning_.preallocate_bytes);
+        *slot = std::move(raw);
+        return Status::OK();
+    }
+
+    Status WAL::PrepareNextSegment() {
+        if (!segment_switch_) return Status::OK();
+        uint32_t index = 0;
+        {
+            std::lock_guard<std::mutex> io(io_mu_);
+            if (next_) return Status::OK();
+            index = segment_index_ + 1;
+        }
+        const std::string path = SegmentPath(index);
+        std::unique_ptr<WritableFile> raw;
+        Status st = FileSystem::Default()->NewWritableFile(path, &raw);
+        if (!st.ok()) return st;
+        std::lock_guard<std::mutex> io(io_mu_);
+        if (next_ || segment_index_ + 1 != index) {
+            raw.reset();
+            FileSystem::Default()->DeleteFile(path);
+            return Status::OK();
+        }
+        st = AdoptWritable(&next_, std::move(raw));
+        if (!st.ok()) {
+            next_.reset();
+            FileSystem::Default()->DeleteFile(path);
+            return st;
+        }
+        next_path_ = path;
+        next_index_ = index;
+        return Status::OK();
+    }
+
+    void WAL::SyncFileInPlace() {
         Status st;
         {
             std::lock_guard<std::mutex> io(io_mu_);
             if (!file_) return;
-            st = file_->Sync();
+            const auto sync_started = collect_write_path_stats_
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            st = file_->Flush();
+            if (st.ok()) st = file_->Sync();
+            if (collect_write_path_stats_)
+                sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
             if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
         }
         if (!st.ok()) {
@@ -625,8 +721,85 @@ namespace lsm {
         }
     }
 
+    void WAL::FinalSync() {
+        SyncFileInPlace();
+        std::string orphan;
+        {
+            std::lock_guard<std::mutex> io(io_mu_);
+            if (next_) {
+                orphan = next_path_;
+                next_.reset();
+                next_path_.clear();
+            }
+        }
+        if (!orphan.empty()) FileSystem::Default()->DeleteFile(orphan);
+    }
+
+    // 把当前文件封口并在锁外刷盘，写者改往下一段追加。
+    // 非编号 WAL 或新段打不开时退回原文件内刷盘。
+    void WAL::SealActiveSegment() {
+        if (!segment_switch_) {
+            SyncFileInPlace();
+            return;
+        }
+        if (!next_) {
+            Status prep = PrepareNextSegment();
+            if (!prep.ok()) {
+                std::fprintf(stderr,
+                    "[lsm] WAL segment prepare failed, syncing in place: %s\n",
+                    prep.ToString().c_str());
+                SyncFileInPlace();
+                return;
+            }
+        }
+        Status failed;
+        std::unique_ptr<WritableFile> sealed;
+        {
+            std::lock_guard<std::mutex> io(io_mu_);
+            if (!file_) return;
+            if (unsynced_bytes_.load(std::memory_order_relaxed) == 0) return;
+            failed = file_->Flush();
+            if (!failed.ok()) {
+                // 排空失败就留在原文件上，下一次再试。不在 io_mu_ 内拿 mu_。
+            }
+            else if (!next_) {
+                failed = file_->Sync();
+                if (failed.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
+            }
+            else {
+                sealed = std::move(file_);
+                file_ = std::move(next_);
+                segment_index_ = next_index_;
+                next_path_.clear();
+                unsynced_bytes_.store(0, std::memory_order_relaxed);
+            }
+        }
+        if (!sealed) {
+            if (!failed.ok()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                last_error_ = failed;
+            }
+            return;
+        }
+        const Status dir_status = FileSystem::Default()->SyncDir(ParentDir(segment_stem_));
+        if (!dir_status.ok())
+            std::fprintf(stderr, "[lsm] WAL segment SyncDir failed: %s\n",
+                dir_status.ToString().c_str());
+        if (!sealed) return;
+        const auto sync_started = collect_write_path_stats_
+            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        Status st = sealed->Sync();
+        if (collect_write_path_stats_)
+            sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
+        if (!st.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_error_ = st;
+        }
+    }
+
     void WAL::SyncLoop() {
         while (!stop_sync_.load(std::memory_order_acquire)) {
+            if (segment_switch_ && !next_) (void)PrepareNextSegment();
             std::unique_lock<std::mutex> lk(sync_mu_);
             const auto slice = tuning_.sync_interval_us > 0
                 ? std::chrono::microseconds(tuning_.sync_interval_us)
@@ -634,17 +807,18 @@ namespace lsm {
             sync_cv_.wait_for(lk, slice, [this] {
                 return stop_sync_.load(std::memory_order_acquire) ||
                     (tuning_.bytes_per_sync > 0 &&
-                        unsynced_bytes_.load(std::memory_order_relaxed) >= tuning_.bytes_per_sync);
+                        unsynced_bytes_.load(std::memory_order_relaxed) >=
+                        tuning_.bytes_per_sync);
                 });
             if (stop_sync_.load(std::memory_order_acquire)) break;
-            const bool due = unsynced_bytes_.load(std::memory_order_relaxed) > 0 &&
+            const uint64_t pending = unsynced_bytes_.load(std::memory_order_relaxed);
+            const bool due = pending > 0 &&
                 (tuning_.sync_interval_us > 0 ||
-                    (tuning_.bytes_per_sync > 0 &&
-                        unsynced_bytes_.load(std::memory_order_relaxed) >= tuning_.bytes_per_sync));
+                    (tuning_.bytes_per_sync > 0 && pending >= tuning_.bytes_per_sync));
             lk.unlock();
-            if (due) DurableSync();
+            if (due) SealActiveSegment();
         }
-        DurableSync();
+        FinalSync();
     }
 
     // leader 专用：整批一次 Append + 可选 Sync（在 mu_ 外执行）。
@@ -953,6 +1127,20 @@ namespace lsm {
             }
         }
         file_.reset();
+        if (next_) {
+            const std::string orphan = next_path_;
+            next_.reset();
+            next_path_.clear();
+            if (!orphan.empty()) FileSystem::Default()->DeleteFile(orphan);
+        }
+        if (segment_switch_) {
+            const uint32_t last = std::max(segment_index_, opened_index_);
+            for (uint32_t i = 0; i <= last; ++i) {
+                const std::string segment = SegmentPath(i);
+                if (segment != path_) FileSystem::Default()->DeleteFile(segment);
+            }
+            segment_index_ = opened_index_;
+        }
         std::unique_ptr<WritableFile> replacement;
         Status st = FileSystem::Default()->NewWritableFile(path_, &replacement);
         if (!st.ok()) {
