@@ -113,6 +113,47 @@ namespace lsm {
 
         }
 
+        // C2 计时：steady_clock 纪元毫秒（封存表入队时刻戳用）。
+        int64_t SteadyNowMs() {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        // C2 计时守卫：flush_mu_ 获取等待。collect=false 时不取时、零开销，
+        // 锁行为与裸 lock_guard 完全一致。等待段在加锁成功后立即结算
+        // （只计等待，不含临界区）；析构只放锁。
+        struct TimedFlushLock {
+            std::unique_lock<std::mutex> lk;
+            TimedFlushLock(std::mutex& m, std::atomic<uint64_t>& c, bool collect_stats)
+                : lk(m, std::defer_lock) {
+                const auto started = collect_stats ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{};
+                lk.lock();
+                if (collect_stats)
+                    c.fetch_add(ElapsedNanos(started), std::memory_order_relaxed);
+            }
+        };
+
+        // C2 计时守卫：compaction_mu_ 持有时长（临界区全程，不含获取等待——
+        // 成员声明序 lk 先加锁、started 后起表）。覆盖工单/前台 Compact/
+        // 检查点冻结段；collect=false 时不取时、零开销。
+        struct TimedCompactionLock {
+            std::unique_lock<std::mutex> lk;
+            std::atomic<uint64_t>& counter;
+            std::chrono::steady_clock::time_point started;
+            bool collect;
+            TimedCompactionLock(std::mutex& m, std::atomic<uint64_t>& c, bool collect_stats)
+                : lk(m), counter(c),
+                started(collect_stats ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{}),
+                collect(collect_stats) {
+            }
+            ~TimedCompactionLock() {
+                if (collect)
+                    counter.fetch_add(ElapsedNanos(started), std::memory_order_relaxed);
+            }
+        };
+
         // 同进程内已打开的目录登记表。文件锁只能挡住"另一个进程"，
         // POSIX fcntl 对同进程的第二个 fd 直接放行，会让两个 DB 实例
         // 同时重放 WAL、同时追加 MANIFEST。这里补齐这一层。
@@ -1041,7 +1082,8 @@ namespace lsm {
     //          时长至少 write_slowdown_delay_ms，随 L0/trigger 加到最多 5ms；
     //          L0 未到该门槛时不睡（队列停在 2 是 flush 常态，不是写放大失控）；
     //       ③ compaction backlog: 在途 + 排队 >= max_compaction_backlog（默认 2）
-    //          → 再短睡。单在途调度下 backlog 很少到 2。
+    //          → 谓词短睡（C2：backlog 降下即提前醒，上限 write_slowdown_delay_ms）。
+    //          单在途调度下 backlog 很少到 2。
     // 原理: P1-5 lock_free_backpressure 开启时先走无锁快路径——只读原子镜像
     //       （immutable_count_ / l0_file_count_ / queued_ / inflight 标志），无压力时
     //       一把互斥锁都不拿；读计数拿全局锁会与 flush/轮转的队列增删互相争抢。
@@ -1119,17 +1161,26 @@ namespace lsm {
                 return Status::IOError("database commit state is uncertain; reopen database");
         }
         // backlog 分支: compaction 消化不过来时同样短睡，防止 L0 堆积
-        // 拖垮读放大；这里用加锁版 CompactionQueued（已在慢路径，语义精确）。
+        // 拖垮读放大。C2: 谓词等待——backlog 降到阈值以下（工单收尾/flush
+        // 弹出的 notify）或关闭/状态不确定即提前醒，不再固定睡满 delay；
+        // 等待上限仍是 write_slowdown_delay_ms，语义只放宽不收紧。
         if (scheduler_ && opt_.max_compaction_backlog > 0) {
-            const size_t backlog =
-                (compaction_inflight_.load(std::memory_order_acquire) ? 1u : 0u) +
-                scheduler_->CompactionQueued();
-            if (backlog >= opt_.max_compaction_backlog) {
+            const auto backlog_below = [this] {
+                const size_t backlog =
+                    (compaction_inflight_.load(std::memory_order_acquire) ? 1u : 0u) +
+                    scheduler_->CompactionQueuedFast();
+                return backlog < opt_.max_compaction_backlog ||
+                    shutdown_.load(std::memory_order_acquire) ||
+                    versions_.CommitStateUncertain();
+            };
+            if (!backlog_below()) {
                 stats_.write_slowdowns.fetch_add(1, std::memory_order_relaxed);
                 memtable_cv_.wait_for(lk,
-                    std::chrono::milliseconds(opt_.write_slowdown_delay_ms));
+                    std::chrono::milliseconds(opt_.write_slowdown_delay_ms), backlog_below);
                 if (shutdown_.load(std::memory_order_acquire))
                     return Status::IOError("database is shutting down");
+                if (versions_.CommitStateUncertain())
+                    return Status::IOError("database commit state is uncertain; reopen database");
             }
         }
         return Status::OK();
@@ -1232,7 +1283,9 @@ namespace lsm {
             // 旧表封存（带旧 WAL 代际与 last_sequence，flush 据此推进
             // log_number）、原子镜像同步、指针切换、发布新读视图，四者
             // 对外必须表现为一个原子步骤。
-            immutable_mems_.push_back({ old, old_log_number, last_sequence });
+            // C2: 记录入队时刻（flush 弹出时累计「入队→发布」延迟）。
+            immutable_mems_.push_back({ old, old_log_number, last_sequence,
+                opt_.collect_write_path_stats ? SteadyNowMs() : 0 });
             // release 发布计数镜像，与背压快路径的 acquire 读配对（P1-5）。
             immutable_count_.store(immutable_mems_.size(), std::memory_order_release);
             size_t queue_size = immutable_mems_.size();
@@ -1418,6 +1471,14 @@ namespace lsm {
             if (immutable_mems_.empty() ||
                 immutable_mems_.front().memtable != pending.memtable)
                 return Status::Corruption("immutable flush queue changed unexpectedly");
+            // C2: 入队→发布延迟（本表数据从冻结到进入读视图的时长）。
+            if (opt_.collect_write_path_stats && pending.enqueued_ms > 0) {
+                const int64_t delta_ms = SteadyNowMs() - pending.enqueued_ms;
+                if (delta_ms > 0)
+                    stats_.immutable_publish_ns.fetch_add(
+                        static_cast<uint64_t>(delta_ms) * 1000000ull,
+                        std::memory_order_relaxed);
+            }
             immutable_mems_.erase(immutable_mems_.begin());
             // release 同步原子镜像（P1-5 背压快路径据此放行写者）。
             immutable_count_.store(immutable_mems_.size(), std::memory_order_release);
@@ -1575,6 +1636,14 @@ namespace lsm {
                 if (immutable_mems_.empty() ||
                     immutable_mems_.front().memtable != j.pending.memtable)
                     return Status::Corruption("immutable flush queue changed unexpectedly");
+                // C2: 入队→发布延迟（与串行路径同一口径）。
+                if (opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
+                    const int64_t delta_ms = SteadyNowMs() - j.pending.enqueued_ms;
+                    if (delta_ms > 0)
+                        stats_.immutable_publish_ns.fetch_add(
+                            static_cast<uint64_t>(delta_ms) * 1000000ull,
+                            std::memory_order_relaxed);
+                }
                 immutable_mems_.erase(immutable_mems_.begin());
                 immutable_count_.store(immutable_mems_.size(), std::memory_order_release);
                 PublishSuperVersionLocked();
@@ -1673,7 +1742,9 @@ namespace lsm {
             }
         }
 
-        std::lock_guard flush_lock(flush_mu_);
+        // C2: flush_mu_ 获取等待计时（collect 关闭时零开销）。
+        TimedFlushLock flush_lock(flush_mu_, stats_.flush_mutex_wait_ns,
+            opt_.collect_write_path_stats);
         bool has_immutable = false;
         {
             std::lock_guard lk(memtable_mu_);
@@ -1757,7 +1828,9 @@ namespace lsm {
     //       Compact() 与后台工单共用这把锁），避免两份任务选中同一批 SST。
     void DB::CompactionWorkerBody() {
         compaction_pending_.store(false, std::memory_order_release);
-        std::lock_guard lk(compaction_mu_);
+        // C2: compaction_mu_ 持有时长计时（获取等待 + 单轮归并全程）。
+        TimedCompactionLock lk(compaction_mu_, stats_.compaction_lock_hold_ns,
+            opt_.collect_write_path_stats);
         if (shutdown_.load(std::memory_order_acquire)) return;
         compaction_running_.fetch_add(1, std::memory_order_acq_rel);
         if (flush_running_.load(std::memory_order_acquire) > 0)
@@ -1788,7 +1861,9 @@ namespace lsm {
         if (read_only_) return Status::IOError("database is read-only");
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
-        std::lock_guard lk(compaction_mu_);
+        // C2: compaction_mu_ 持有时长计时（前台排空全程）。
+        TimedCompactionLock lk(compaction_mu_, stats_.compaction_lock_hold_ns,
+            opt_.collect_write_path_stats);
         Status st = CompactLocked();
         compaction_pending_.store(false, std::memory_order_release);
         return st;
@@ -2026,7 +2101,9 @@ namespace lsm {
         if (read_only_) return Status::IOError("database is read-only");
         Status st = RotateMemtable();
         if (!st.ok()) return st;
-        std::lock_guard flush_lock(flush_mu_);
+        // C2: flush_mu_ 获取等待计时（与后台工单同一计数器）。
+        TimedFlushLock flush_lock(flush_mu_, stats_.flush_mutex_wait_ns,
+            opt_.collect_write_path_stats);
         while (true) {
             {
                 std::lock_guard memtable_lock(memtable_mu_);
@@ -2103,8 +2180,11 @@ namespace lsm {
         // 冻结布局：compaction_mu_ 挡后台/前台归并（防 SST 被删），
         // flush_mu_ 挡后台刷盘（防元数据在复制窗口内变动）。写路径不持这两把锁，
         // 创建期间 Put/Delete 不阻塞；Flush 之后的新写入不进检查点。
-        std::lock_guard comp_lk(compaction_mu_);
-        std::lock_guard flush_lk(flush_mu_);
+        // C2: 冻结段两把锁同样计时；声明顺序保持 compaction→flush 锁序。
+        TimedCompactionLock comp_lk(compaction_mu_, stats_.compaction_lock_hold_ns,
+            opt_.collect_write_path_stats);
+        TimedFlushLock flush_lk(flush_mu_, stats_.flush_mutex_wait_ns,
+            opt_.collect_write_path_stats);
 
         // 失败收口: best-effort 删除检查点目录内全部已建文件后返回错误
         //（目录本身保留）。目录在创建前已验空，其中任何文件都是本次产物，
@@ -2260,6 +2340,10 @@ namespace lsm {
         s.write_path.rotation_ns = stats_.rotation_ns.load(std::memory_order_relaxed);
         s.write_path.background_flush_ns = stats_.background_flush_ns.load(std::memory_order_relaxed);
         s.write_path.background_flushes = stats_.background_flushes.load(std::memory_order_relaxed);
+        s.write_path.flush_mutex_wait_ns = stats_.flush_mutex_wait_ns.load(std::memory_order_relaxed);
+        s.write_path.immutable_publish_ns = stats_.immutable_publish_ns.load(std::memory_order_relaxed);
+        s.write_path.compaction_lock_hold_ns =
+            stats_.compaction_lock_hold_ns.load(std::memory_order_relaxed);
         {
             // 共享锁保障 wal_ 指针读取与轮转的独占替换互斥。
             std::shared_lock write_lk(write_mu_);

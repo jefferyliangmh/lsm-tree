@@ -1,0 +1,109 @@
+=== LSM comparison: local LSM ===
+keys=500000 reads/phase=500000 threads=8 ops/thread=200000 runs=5
+DB root: C:\Users\Home\AppData\Local\Temp\lsm_external_compare\local_lsm
+WAL sync=off; compression=off; write buffer=4 MiB; cache=512 MiB; latency sample interval=64 ops
+[RUN 1] open=0.0178s
+  [WRITE] 500000 puts in 4.993s => 100141 ops/s
+  [WRITE-LAT] n=7813 p50=7 us p95=14 us p99=24 us max=5482 us
+  [READ-H] 500000 gets in 1.799s => 277983 ops/s
+  [READ-H-LAT] n=7813 p50=2 us p95=6 us p99=16 us max=549 us
+  [READ-M] 500000 gets in 0.239s => 2090612 ops/s
+  [READ-M-LAT] n=7813 p50=0 us p95=0 us p99=1 us max=18 us
+  [MIXED] 500000 ops in 4.202s => 118986 ops/s (puts=249975 gets=250025)
+  [MIXED-LAT] n=7813 p50=7 us p95=14 us p99=22 us max=354 us
+  [MT-WRITE] starting 8 threads x 200000 ops
+  [MT-WRITE] 1600000 ops in 16.706s => 95773 ops/s
+  [MT-WRITE-LAT] n=25000 p50=49 us p95=111 us p99=178 us max=48095 us
+  [MT-READ] starting 8 threads x 200000 ops
+  [MT-READ] 1600000 gets in 3.882s => 412195 ops/s
+  [MT-READ-LAT] n=25000 p50=7 us p95=14 us p99=20 us max=62305 us
+  [CLOSE] draining and closing database
+[OpenBatch] loaded 6/6
+[Recover] decoded 193 records, seq=2349975, loaded=6, missing=0
+[Recover]   L1: 6 files
+  [CLOSE] 3.607s
+  [RECOVERY] reopen=0.0104s verify=4.124s keys=500000+249975+1600000
+[RUN 2] open=0.0191s
+  [WRITE] 500000 puts in 5.665s => 88255 ops/s
+  [WRITE-LAT] n=7813 p50=10 us p95=14 us p99=24 us max=1805 us
+  [READ-H] 500000 gets in 1.722s => 290291 ops/s
+  [READ-H-LAT] n=7813 p50=2 us p95=5 us p99=16 us max=209 us
+  [READ-M] 500000 gets in 0.693s => 721829 ops/s
+  [READ-M-LAT] n=7813 p50=1 us p95=1 us p99=1 us max=122 us
+  [MIXED] 500000 ops in 6.052s => 82617 ops/s (puts=249975 gets=250025)
+  [MIXED-LAT] n=7813 p50=8 us p95=16 us p99=28 us max=8616 us
+  [MT-WRITE] starting 8 threads x 200000 ops
+  [MT-WRITE] 1600000 ops in 19.634s => 81491 ops/s
+  [MT-WRITE-LAT] n=25000 p50=51 us p95=120 us p99=233 us max=61316 us
+  [MT-READ] starting 8 threads x 200000 ops
+  [MT-READ] 1600000 gets in 3.826s => 418143 ops/s
+  [MT-READ-LAT] n=25000 p50=7 us p95=15 us p99=21 us max=23492 us
+  [CLOSE] draining and closing database
+[OpenBatch] loaded 6/6
+[Recover] decoded 194 records, seq=2349975, loaded=6, missing=0
+[Recover]   L1: 6 files
+  [CLOSE] 3.489s
+  [RECOVERY] reopen=0.0112s verify=3.679s keys=500000+249975+1600000
+[RUN 3] open=0.0186s
+  [WRITE] 500000 puts in 4.434s => 112767 ops/s
+  [WRITE-LAT] n=7813 p50=7 us p95=13 us p99=22 us max=183 us
+  [READ-H] 500000 gets in 2.248s => 222402 ops/s
+  [READ-H-LAT] n=7813 p50=3 us p95=6 us p99=23 us max=2757 us
+  [READ-M] 500000 gets in 0.235s => 2129770 ops/s
+  [READ-M-LAT] n=7813 p50=0 us p95=0 us p99=0 us max=18 us
+  [MIXED] 500000 ops in 3.063s => 163222 ops/s (puts=249975 gets=250025)
+  [MIXED-LAT] n=7813 p50=6 us p95=11 us p99=20 us max=4491 us
+  [MT-WRITE] starting 8 threads x 200000 ops
+  [MT-WRITE] 1600000 ops in 18.257s => 87638 ops/s
+  [MT-WRITE-LAT] n=25000 p50=53 us p95=119 us p99=207 us max=65184 us
+  [MT-READ] starting 8 threads x 200000 ops
+  [MT-READ] 1600000 gets in 4.435s => 360776 ops/s
+  [MT-READ-LAT] n=25000 p50=8 us p95=16 us p99=23 us max=52266 us
+  [CLOSE] draining and closing database
+[OpenBatch] loaded 6/6
+[Recover] decoded 187 records, seq=2349975, loaded=6, missing=0
+[Recover]   L1: 6 files
+  [CLOSE] 4.620s
+  [RECOVERY] reopen=0.0105s verify=3.208s keys=500000+249975+1600000
+[RUN 4] open=0.0184s
+  [WRITE] 500000 puts in 4.874s => 102587 ops/s
+  [WRITE-LAT] n=7813 p50=7 us p95=14 us p99=21 us max=4492 us
+  [READ-H] 500000 gets in 2.085s => 239807 ops/s
+  [READ-H-LAT] n=7813 p50=3 us p95=6 us p99=22 us max=393 us
+  [READ-M] 500000 gets in 0.230s => 2172512 ops/s
+  [READ-M-LAT] n=7813 p50=0 us p95=0 us p99=0 us max=18 us
+  [MIXED] 500000 ops in 3.161s => 158191 ops/s (puts=249975 gets=250025)
+  [MIXED-LAT] n=7813 p50=6 us p95=12 us p99=20 us max=3278 us
+  [MT-WRITE] starting 8 threads x 200000 ops
+  [MT-WRITE] 1600000 ops in 17.874s => 89515 ops/s
+  [MT-WRITE-LAT] n=25000 p50=51 us p95=113 us p99=189 us max=65985 us
+  [MT-READ] starting 8 threads x 200000 ops
+  [MT-READ] 1600000 gets in 4.251s => 376402 ops/s
+  [MT-READ-LAT] n=25000 p50=7 us p95=16 us p99=25 us max=46365 us
+  [CLOSE] draining and closing database
+[OpenBatch] loaded 6/6
+[Recover] decoded 197 records, seq=2349975, loaded=6, missing=0
+[Recover]   L1: 6 files
+  [CLOSE] 2.951s
+  [RECOVERY] reopen=0.0097s verify=3.284s keys=500000+249975+1600000
+[RUN 5] open=0.0183s
+  [WRITE] 500000 puts in 4.420s => 113118 ops/s
+  [WRITE-LAT] n=7813 p50=7 us p95=13 us p99=22 us max=3176 us
+  [READ-H] 500000 gets in 2.092s => 239048 ops/s
+  [READ-H-LAT] n=7813 p50=3 us p95=6 us p99=16 us max=197 us
+  [READ-M] 500000 gets in 0.476s => 1051241 ops/s
+  [READ-M-LAT] n=7813 p50=0 us p95=1 us p99=1 us max=69 us
+  [MIXED] 500000 ops in 4.132s => 120994 ops/s (puts=249975 gets=250025)
+  [MIXED-LAT] n=7813 p50=7 us p95=14 us p99=21 us max=568 us
+  [MT-WRITE] starting 8 threads x 200000 ops
+  [MT-WRITE] 1600000 ops in 18.274s => 87558 ops/s
+  [MT-WRITE-LAT] n=25000 p50=53 us p95=118 us p99=200 us max=121145 us
+  [MT-READ] starting 8 threads x 200000 ops
+  [MT-READ] 1600000 gets in 5.228s => 306057 ops/s
+  [MT-READ-LAT] n=25000 p50=9 us p95=16 us p99=21 us max=52116 us
+  [CLOSE] draining and closing database
+[OpenBatch] loaded 6/6
+[Recover] decoded 186 records, seq=2349975, loaded=6, missing=0
+[Recover]   L1: 6 files
+  [CLOSE] 2.586s
+  [RECOVERY] reopen=0.0219s verify=4.080s keys=500000+249975+1600000

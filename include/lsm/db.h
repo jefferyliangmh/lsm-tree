@@ -69,6 +69,9 @@ namespace lsm {
         uint64_t wal_records = 0;            // WAL 记录数（条）
         uint64_t background_flush_ns = 0;    // 后台 flush 耗时累计（ns）
         uint64_t background_flushes = 0;     // 后台 flush 轮次（次）
+        uint64_t flush_mutex_wait_ns = 0;    // 获取 flush_mu_ 的等待累计（ns，C2；前台 Flush/后台工单）
+        uint64_t immutable_publish_ns = 0;   // immutable 入队→发布进读视图的延迟累计（ns，C2；按表计）
+        uint64_t compaction_lock_hold_ns = 0; // compaction_mu_ 持有时长累计（ns，C2；前台/后台/检查点）
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -236,6 +239,9 @@ namespace lsm {
             std::shared_ptr<MemTable> memtable;   // 冻结表（shared_ptr 让读视图可继续引用）
             uint64_t minimum_log_number = 0;      // 覆盖本表数据的最低 WAL 代际；刷完即可删更旧 WAL
             uint64_t last_sequence = 0;           // 本表最大序列号；提交 VersionEdit 时写入 MANIFEST
+            // C2 计时：入队时刻（steady_clock 纪元毫秒；0=未记录，如恢复期）。
+            // flush 弹出时据此累计「入队→发布」延迟，仅统计开关打开时非零。
+            int64_t enqueued_ms = 0;
         };
 
         // 功能: 背压闸门。原理: 三档判定——immutable ≥ stop 阻塞等 flush
@@ -470,6 +476,9 @@ namespace lsm {
             std::atomic<uint64_t> wal_records{ 0 };           // WAL 记录数（条，同上）
             std::atomic<uint64_t> background_flush_ns{ 0 };   // 后台 flush 耗时（ns）
             std::atomic<uint64_t> background_flushes{ 0 };    // 后台 flush 轮次（次）
+            std::atomic<uint64_t> flush_mutex_wait_ns{ 0 };   // flush_mu_ 获取等待（ns，C2）
+            std::atomic<uint64_t> immutable_publish_ns{ 0 };  // immutable 入队→发布延迟（ns，C2）
+            std::atomic<uint64_t> compaction_lock_hold_ns{ 0 }; // compaction_mu_ 持有时长（ns，C2）
             std::atomic<size_t> immutable_memtables_peak{ 0 };  // 队列峰值（个）；CAS 循环取 max
             std::atomic<uint64_t> user_write_bytes{ 0 };      // 用户 key+value 字节累计（字节）
             std::atomic<uint64_t> flush_bytes{ 0 };           // flush 输出字节（字节）
