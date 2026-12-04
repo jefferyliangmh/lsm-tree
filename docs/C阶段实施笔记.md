@@ -7,13 +7,20 @@
 - #47 C0.2 tiered 底层重写守卫 + CompactLocked 后台单轮化 ✅（BuildTiered 加 opt 参数+字节估算守卫；三策略调用点跳过空输入；CompactLocked(bool drain=true)，后台单轮+pending 续投；TestTieredBottommostGuard；13/13 绿）
 - C0 验收：soak 60s PASS writes=3,345,664 reads=20,231,168 write_ops/s=55,617 read_ops/s=336,313 errors=0（baseline/p2-batch1/soak_c0_win_60.txt；不低于 B.4 基线 51,695/319,048）
 - 注意：hybrid 底层 tiered 仅当 hybrid_leveled_from > last 才走（测试构造教训）；ctest 必须在 build-msvc 目录跑
-- #48 C0.3 Windows 基线重测（bench_external_compare 500000 500000 8 200000 交错五轮中位）
-- #49 C1 WAL 锁外编码/CRC + leader 自适应聚批（≤10µs，队列停增即止）
-- #50 C2 backlog 谓词 + 三计时（flush_mu_ 等待/immutable 入队→发布/compaction 持锁）
-- #51 C3 MANIFEST tag6 每文件 last_sequence + L0 最老N选取 + IntraL0 + trivial move（格式已授权）
-- #52 C4 预取独立缓冲 + compaction 失败退避（参照 flush_retry_not_before_ms_）
-- #53 C5 Bloom 浅层位 + hybrid 短窗口 + WAL 大小上限
-- #54 终验：五轮交错 + 全量回归 + soak；读不达标就撤
+- #48 C0.3 Windows 基线重测 ✅（c916efb 五轮中位：WRITE 102587 / READ-H 239807 / READ-M 2090612 / MIXED 120994 / MT-WRITE 87638 / MT-READ 376402；baseline/p2-batch1/C0.3基线中位.md）
+- #49 C1 WAL 锁外编码/CRC + leader 自适应聚批 ✅（随 perf/sync-wal 分支归并：就地编码 direct_encode 已有；MaybeGather 改 1µs 片轮询、队列停增 ≈2µs 即带队，上限 group_commit_us 默认 200µs——是否收紧到 10µs 留待实测）
+- #50 C2 backlog 谓词 + 三计时 ✅（8f5d413：backlog 谓词 wait_for；flush_mutex_wait_ns/immutable_publish_ns/compaction_lock_hold_ns；TimedFlushLock/TimedCompactionLock 守卫）
+- #51 C3 MANIFEST tag6 + L0 最老N + IntraL0 + trivial move ✅（188f94b：tag6=u32下标+u64末序号自描述；最老N双重保守守卫默认关；trivial move 单文件无重叠直移元数据；IntraL0 随分支已有）
+- #52 C4 预取独立缓冲 + compaction 失败退避 ✅（b028c9d：EnablePrivatePrefetch 私有缓冲不灌共享 cache；compaction_retry_not_before_ms_ 冷却窗口）
+- #53 C5 Bloom 浅层位 + hybrid 短窗口 + WAL 大小上限 ✅（21dca91：Bloom 浅层位现状已合理保持；hybrid_ratio_window 短窗口默认关；max_wal_bytes 默认 64MiB 四处同口径）
+- #54 终验 ✅（21dca91：五轮中位 WRITE 116484/+13.5%、READ-H 328194/+36.9%、MT-WRITE 97574/+11.3%、MT-READ 394799/+4.9%、MIXED 165451/+36.7%；读无退步硬门槛通过；soak_c5 PASS errors=0 write 54573；全量回归 16/16 绿；详见 baseline/p2-batch1/C阶段终验对比.md）
+
+## perf/sync-wal 分支归并（2026-12-05，用户授权）
+- 远程分支 7 提交（c6464c1..80ccf0a）基于 master 40bf2d0，快进归并；分析详见 docs/sync-wal分支分析与修正.md
+- fsync=true 评估：预算刷盘+封口换段+段池预建+预分配方向正确（同构 RocksDB），属先进有效
+- 修正 4 处：①显式按批 sync 不被预算降级（FlushBatch batch_sync 无条件 Sync + DB 只传 wo.sync）②自适应聚批停增即止 ③预建段 NewAppendableFile 防截断崩溃残留 ④bytes_per_sync 提交后即时评估
+- 修正提交 c916efb；测试自身修正：SuperVersion 延迟释放等读线程首读、l0_slowdown 改语义判定（去机器速度依赖）
+- 构建：build-msvc（MSVC Release+Ninja）；build-msvc-setup.bat 为 vcvars64+cmake 构建脚本（未跟踪）
 
 ## C0.1 设计定稿（快照完成水位）
 **缺陷**：seq_ 是并发批乱序完成取最大者（db.cpp:676-680/702-703）；GetSnapshot 取 seq_（db.cpp:935-937）→ 快照 seq 覆盖尚未插完的较小号段 → 同一快照先读 NotFound 后可见（快照内容随时间变化，违反不可变性）。
