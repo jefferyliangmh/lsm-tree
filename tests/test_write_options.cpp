@@ -21,7 +21,10 @@
 //          原值仍在（墓碑未进 memtable）且粘滞拒写；重开后 sync Write 成功。
 //   case6: 用户态写缓冲开启时按批 sync 仍真实落盘（Sync 排空缓冲），
 //          不 Flush 直接重开数据可读。
-// 注意事项: 可传 argv[1]=1..6 单跑某个 case；默认全跑。故障注入只命中
+//   case7: 预算刷盘模式下 wo.sync=true 显式要求不被降级（Sync 故障被
+//          本批消耗，失败批不进 memtable）——B.2 契约在预算模式下成立。
+//   case8: 预算模式默认写不逐批 fsync（故障不被消耗），关闭后重开可恢复。
+// 注意事项: 可传 argv[1]=1..8 单跑某个 case；默认全跑。故障注入只命中
 //           WAL 文件（路径含 ".log"），SST/MANIFEST 的 Sync 不受影响。
 // ============================================================================
 #include "lsm/db.h"
@@ -326,6 +329,77 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case7: 预算刷盘模式（sync_wal=true + wal_sync_interval_us）下，
+    //        WriteOptions.sync=true 的显式要求不得被静默降级——注入 Sync
+    //        故障必须被本批消耗（返回前真的 fsync）；失败批不进 memtable。
+    //        守护 B.2 契约在预算模式下依然成立。
+    // ------------------------------------------------------------------------
+    void TestBudgetExplicitSyncHonored() {
+        const fs::path dir = Root() / "budget_explicit";
+        fs::remove_all(dir);
+        auto plan = std::make_shared<test::FaultPlan>();
+        auto real = lsm::FileSystem::Default();
+        test::FaultInjectingFileSystem injected(real, plan);
+        {
+            test::ScopedFileSystemOverride guard(&injected);
+            lsm::Options opt = BaseOptions(dir);
+            opt.sync_wal = true;
+            opt.wal_sync_interval_us = 60u * 1000u * 1000u;  // 后台窗口远大于测试时长
+            opt.wal_group_commit_us = 0;
+            opt.wal_preallocate_bytes = 0;
+            lsm::DB db(opt);
+            plan->Arm(test::FaultPoint::kSync, ".log");
+            lsm::WriteOptions wo;
+            wo.sync = true;
+            auto st = db.Put(Key(0), Val(0), wo);
+            Check(!st.ok() && st.code() == lsm::Code::kIOError,
+                "case7 预算模式下 wo.sync=true 仍返回前 fsync（错误传播）");
+            Check(!plan->IsArmed(), "case7 Sync 故障已消耗（显式要求未被预算降级）");
+            std::string got;
+            Check(db.Get(Key(0), &got).IsNotFound(),
+                "case7 fsync 失败的批未进 memtable");
+        }
+        {
+            lsm::Options opt = BaseOptions(dir);
+            opt.sync_wal = true;
+            opt.wal_sync_interval_us = 60u * 1000u * 1000u;
+            lsm::DB db(opt);
+            Check(db.Put(Key(2), Val(2)).ok(), "case7 重开后写入服务恢复");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case8: 预算模式下默认写（wo.sync=false）不逐批 fsync——写入期间装填的
+    //        Sync 故障不被消耗；关闭落盘后重开数据全部可恢复。
+    // ------------------------------------------------------------------------
+    void TestBudgetDefaultNoPerBatchSync() {
+        const fs::path dir = Root() / "budget_default";
+        fs::remove_all(dir);
+        constexpr int N = 32;
+        auto plan = std::make_shared<test::FaultPlan>();
+        auto real = lsm::FileSystem::Default();
+        test::FaultInjectingFileSystem injected(real, plan);
+        {
+            test::ScopedFileSystemOverride guard(&injected);
+            lsm::Options opt = BaseOptions(dir);
+            opt.sync_wal = true;
+            opt.wal_sync_interval_us = 60u * 1000u * 1000u;
+            opt.wal_group_commit_us = 0;
+            opt.wal_preallocate_bytes = 0;
+            lsm::DB db(opt);
+            plan->Arm(test::FaultPoint::kSync, ".log");
+            bool ok = true;
+            for (int i = 0; i < N; ++i)
+                if (!db.Put(Key(i), Val(i)).ok()) { ok = false; break; }
+            Check(ok, "case8 预算模式默认写全部成功");
+            Check(plan->IsArmed(), "case8 写入期间零 fsync（故障未被消耗）");
+        }
+        Check(ReopenAndVerify(dir, N), "case8 预算模式关闭落盘后重开全部可读");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -336,6 +410,8 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 4) TestMixedConcurrent();
     if (only == 0 || only == 5) TestDeleteWriteSync();
     if (only == 0 || only == 6) TestSyncWithWriteBuffer();
+    if (only == 0 || only == 7) TestBudgetExplicitSyncHonored();
+    if (only == 0 || only == 8) TestBudgetDefaultNoPerBatchSync();
     if (g_failures == 0) {
         std::printf("write_options tests: all passed\n");
         return 0;

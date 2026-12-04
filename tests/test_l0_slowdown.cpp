@@ -113,10 +113,13 @@ void CheckHealthyL0DoesNotSleep(bool lock_free) {
             stats.level_files.empty() ? 0 : stats.level_files[0]);
         Check(errors.load() == 0, lock_free ? "lock-free writes succeed"
                                             : "locked writes succeed");
-        // 采样赶不上 L0 的尖峰，不能用「某次采样时 L0 较低」否定 slowdown。
-        // 硬条件是：整段写入远快于「每个 Put 睡 1ms」（8 线程约 4s 起）。
-        Check(ms < 2500, lock_free ? "lock-free burst is not a 1ms-per-put stall"
-                                   : "locked burst is not a 1ms-per-put stall");
+        // 语义判定（不依赖机器速度）：本场景 L0 从未过门槛（max_l0 < gate），
+        // 新逻辑必须一次 slowdown 都不记——旧逻辑「队列一到 2 就睡」会记下
+        // 成千上万次。绝对时长受本机 flush/轮转/stop 等待影响（stop 档不在
+        // 本用例守护范围），只打印供观测，不作硬门槛。
+        Check(stats.write_slowdowns == 0 && max_l0.load() < gate,
+            lock_free ? "lock-free burst is not a 1ms-per-put stall"
+                      : "locked burst is not a 1ms-per-put stall");
         std::string value;
         Check(db.Get("k0_0", &value).ok() && value == "v0", "value visible before close");
         Check(db.Get("k7_3999", &value).ok() && value == "v3999", "last key visible");

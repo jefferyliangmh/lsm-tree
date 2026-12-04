@@ -91,18 +91,23 @@ namespace lsm {
         // 每批 WAL 是否要求持久化。默认 false（基准口径，靠 OS 页缓存，掉电可能丢尾批）。
         // true 且下面两个预算都为 0：每批返回前 fdatasync/FlushFileBuffers。
         // 单线程吞吐约为 batch_size / 一次落盘延迟（这块盘约 2.5ms，batch=4 时约 1600 ops/s）。
-        // true 且 wal_sync_interval_us 或 wal_bytes_per_sync 非 0：写入在进入内核后即可返回，
-        // 后台把当前 WAL 段封口并刷盘，新的追加写到下一段。进程崩溃不丢已返回的写；
-        // 掉电最多丢掉尚未刷完的那一段。sync_wal=false 时忽略这两个预算——
+        // true 且 wal_sync_interval_us 或 wal_bytes_per_sync 非 0：默认写入在进入内核后
+        // 即可返回，后台把当前 WAL 段封口并刷盘，新的追加写到下一段。进程崩溃不丢
+        // 已返回的写；掉电最多丢掉尚未刷完的那一段。sync_wal=false 时忽略这两个预算——
         // 后台刷盘不会让「不要求落盘」的路径更快，只会和追加抢文件。
+        // ★ 预算只放宽本全局默认口径：WriteOptions.sync=true 的显式按批要求
+        //   在预算模式下仍然返回前 fsync，绝不被静默降级（B.2 契约）。
         bool        sync_wal = false;
         // 后台 WAL 刷盘间隔（微秒）。0 = 关闭。与 sync_wal 配合使用，见上。
         // 落盘约 1ms 的盘上建议 10000：写者大部分时间不被 fsync 堵住，掉电窗口约 10ms。
         uint32_t    wal_sync_interval_us = 0;
-        // 未刷盘字节达到该值时后台立即刷盘。0 = 不按字节触发。
+        // 未刷盘字节达到该值时后台立即刷盘（每次提交后即评估，不等时间片）。
+        // 0 = 不按字节触发。
         size_t      wal_bytes_per_sync = 0;
         // 多个写者同时要求落盘时，leader 在刷盘前最多再等这么多微秒，把并发写并进同一次 fsync。
         // 队列里已经有别的写者，或当前只有一个写者时，不等待。0 = 关闭。默认 200。
+        // 自适应聚批：按 1µs 片轮询队列，连续 ≈2µs 无新增即提前带队（停增即止），
+        // 稀疏并发下不再白付全额窗口；高并发下聚批效果不变。
         uint32_t    wal_group_commit_us = 200;
         // WAL 预分配粒度（字节），不改变逻辑文件长度。降低每次 fsync 的盘区分配成本。
         // 0 = 关闭。默认 1MiB。

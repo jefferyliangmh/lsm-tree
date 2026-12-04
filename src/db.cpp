@@ -599,12 +599,15 @@ namespace lsm {
         return Put(key, value, WriteOptions{});
     }
 
-    // B.2 按批 sync 重载：有效 sync = wo.sync || 全局 sync_wal——任一为真
-    // 即本批落盘前 fsync；wo.sync=true 可在全局异步档下单条要求持久化。
+    // B.2 按批 sync 重载：只把「显式按批要求」wo.sync 传给 WAL；全局
+    // sync_wal 由 WAL 构造时的 sync_ 承载，落盘判定在 WAL 内完成——
+    // 非预算：sync_ || batch_sync 逐批 fsync（OR 语义不变）；
+    // 预算：仅 wo.sync=true 的批返回前 fsync，全局默认走后台刷盘。
+    // 若在此处 OR 进全局口径，预算模式将无法区分显式要求与默认口径。
     Status DB::Put(const std::string& key, const std::string& value, const WriteOptions& wo) {
         WriteBatch batch;
         batch.Put(key, value);
-        return WriteInternal(batch.entries, wo.sync || opt_.sync_wal);
+        return WriteInternal(batch.entries, wo.sync);
     }
 
     // 功能: 删除一个 key（写入 kDeletion 墓碑，读路径遇墓碑返回 NotFound；
@@ -613,11 +616,11 @@ namespace lsm {
         return Delete(key, WriteOptions{});
     }
 
-    // B.2 按批 sync 重载（语义同 Put 重载）。
+    // B.2 按批 sync 重载（语义同 Put 重载：只传显式要求 wo.sync）。
     Status DB::Delete(const std::string& key, const WriteOptions& wo) {
         WriteBatch batch;
         batch.Delete(key);
-        return WriteInternal(batch.entries, wo.sync || opt_.sync_wal);
+        return WriteInternal(batch.entries, wo.sync);
     }
 
     // 功能: P1-8 批量提交入口：整批一次 WAL 组提交，批内序列号连续，
@@ -626,10 +629,10 @@ namespace lsm {
         return Write(batch, WriteOptions{});
     }
 
-    // B.2 按批 sync 重载：sync 要求随批传入 WAL 组提交；与同批合并的其他
-    // 写者取最高要求（任一要求 sync 即整批 fsync，只多不少）。
+    // B.2 按批 sync 重载：只传显式要求 wo.sync（全局口径由 WAL sync_ 承载）；
+    // 组提交合并批内取最高要求（任一显式要求 sync 即整批 fsync，只多不少）。
     Status DB::Write(const WriteBatch& batch, const WriteOptions& wo) {
-        return WriteInternal(batch.entries, wo.sync || opt_.sync_wal);
+        return WriteInternal(batch.entries, wo.sync);
     }
 
     // ============================================================================
@@ -646,8 +649,9 @@ namespace lsm {
     //       只有轮转的指针替换段取独占端，把互斥开销压到最小。
     //       先插 memtable 再判轮转，保证触发轮转的那批数据已在旧表中。
     // 参数: entries 待写条目（key/value/type）；空批直接返回 OK。
-    //       sync 本批有效持久化要求（调用方已算好 wo.sync || sync_wal），
-    //       透传 WAL；组提交合并批内取最高要求（B.2）。
+    //       sync 本批「显式」持久化要求（wo.sync）；全局 sync_wal 由 WAL
+    //       构造时的 sync_ 承载，二者在 WAL 内合成落盘判定（预算模式只
+    //       放宽全局默认，不削弱显式要求）。组提交合并批内取最高要求（B.2）。
     // 返回: OK 或背压/IO 错误；WAL 失败时号段由 CompleteSequenceRange
     //       记为已消耗，避免序列号复用与水位停滞。
     // 线程安全: 可并发；持 write_mu_ 共享端期间 memtable 指针不会切换。
@@ -707,8 +711,9 @@ namespace lsm {
             const auto wal_started = opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // 开关分派: 单条走 Append，多条走 AppendBatch（P1-8，整批一次
-            // leader/follower 组提交）。返回即代表本批已按有效 sync 口径落盘
-            //（全局 sync_wal 或本批 sync 任一为真即 fsync；B.2）。
+            // leader/follower 组提交）。返回即代表本批已按有效口径落盘：
+            // 非预算——全局 sync_wal 或本批显式 sync 任一为真即 fsync；
+            // 预算——显式 sync 批返回前 fsync，其余进入内核即返回（B.2）。
             Status st = single
                 ? wal_->Append(first->key, first->value, first->type, &s, sync)
                 : wal_->AppendBatch(entries, &s, sync);

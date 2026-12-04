@@ -265,6 +265,47 @@ int main() {
         Check(failures.load() == 0, "segment switch does not report WAL not open");
     }
 
+    {
+        // 预建段不得截断崩溃残留：段名由代际+段号唯一决定，同名残留文件里
+        // 可能有已确认记录。先在 WAL-11_1.log 预置合法记录，再开预算 WAL
+        // 触发封口换段——残留记录必须原样保留（重放可见），不能被清空。
+        const fs::path dir = root / "leftover";
+        fs::create_directories(dir);
+        const std::string leftover = (dir / "WAL-11_1.log").string();
+        {
+            lsm::WAL writer(leftover, false, 1, false, {}, false);
+            Check(writer.OpenStatus().ok(), "leftover segment writer opens");
+            for (int i = 0; i < 3; ++i) {
+                const lsm::Status st = writer.Append(
+                    "old" + std::to_string(i), "kept", lsm::ValueType::kValue);
+                if (!st.ok()) { Check(false, "leftover append"); break; }
+            }
+        }
+        {
+            lsm::WAL::Tuning tuning;
+            tuning.sync_interval_us = 60u * 1000u * 1000u;
+            tuning.bytes_per_sync = 64;
+            tuning.preallocate_bytes = 0;
+            tuning.group_commit_us = 0;
+            lsm::WAL wal((dir / "WAL-11.log").string(), true, 100, false, tuning);
+            Check(wal.OpenStatus().ok(), "leftover base wal opens");
+            for (int i = 0; i < 10; ++i) {
+                const lsm::Status st = wal.Append("n" + std::to_string(i),
+                    std::string(80, 'y'), lsm::ValueType::kValue);
+                if (!st.ok()) { Check(false, "leftover base append"); break; }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        lsm::WAL reader(leftover, false, 1, false, {}, true);
+        const auto records = reader.Recover();
+        Check(records.size() == 3, "pre-created segment does not truncate crash leftovers");
+        bool kept = records.size() == 3;
+        for (size_t i = 0; i < records.size(); ++i)
+            if (records[i].key != "old" + std::to_string(i) || records[i].value != "kept")
+                kept = false;
+        Check(kept, "leftover records replay intact");
+    }
+
     fs::remove_all(root);
     return g_fails == 0 ? 0 : 1;
 }

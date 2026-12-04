@@ -248,6 +248,9 @@ static void TestSuperVersionDeferredRelease() {
         }
         });
 
+    // 等读线程真正跑起来再开始安装：否则主线程可能在读线程首次被调度
+    // 前就完成全部安装并置 stop，reads==0 是调度产物而非生命周期缺陷。
+    while (reads.load(std::memory_order_acquire) == 0) std::this_thread::yield();
     // 循环: 安装 100 个新版本并立即清理旧版本，制造释放竞争窗口。
     for (int i = 0; i < 100; ++i) {
         auto* sv = new lsm::SuperVersion();

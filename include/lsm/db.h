@@ -253,8 +253,9 @@ namespace lsm {
         // 推进 seq_ 与连续完成水位（C0.1）→ 达阈值则解共享锁后 RotateMemtable +
         // ScheduleFlush｝。
         // 线程安全: 可并发。WAL 失败时号段记为已消耗（CompleteSequenceRange）。
-        // 参数: sync 本批有效持久化要求（调用方已算好 wo.sync || options.sync_wal），
-        //       透传 WAL；组提交合并批内取最高要求（B.2）。
+        // 参数: sync 本批显式持久化要求（wo.sync）；全局 sync_wal 由 WAL
+        //       构造时的 sync_ 承载，落盘判定在 WAL 内合成（预算模式不削弱
+        //       显式要求）。组提交合并批内取最高要求（B.2）。
         Status WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync);
         // 功能: 冻结活跃 memtable 入 immutable 队列，换新表与新 WAL。
         // 原理: P1-6 开启时先 rotate_mu_ 串行做「领文件号 + 建 WAL + SyncDir」

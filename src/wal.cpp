@@ -641,6 +641,9 @@ namespace lsm {
 
     // 仅在「这次刷盘真的会 fsync」且还有别的写者正要入队时等待。
     // 单线程或队列里已经有跟随者时立即返回，避免白等。
+    // C1 自适应聚批：不再固定睡满 group_commit_us——按 1µs 片轮询队列，
+    // 连续两片（≈2µs）无新票号即认为到达流停了，立刻带队刷盘；上限仍是
+    // group_commit_us。高并发下聚批效果不变，稀疏并发下不再白付全额窗口。
     void WAL::MaybeGather(std::unique_lock<std::mutex>& lk, uint64_t my_ticket) {
         if (budget_mode_ || tuning_.group_commit_us == 0) return;
         if (gathering_ || leader_active_) return;
@@ -648,9 +651,24 @@ namespace lsm {
         if (writers_in_.load(std::memory_order_acquire) < 2) return;
         if (next_ticket_ > my_ticket + 1) return;
         gathering_ = true;
-        const auto delay = std::chrono::microseconds(tuning_.group_commit_us);
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::microseconds(tuning_.group_commit_us);
+        uint64_t last_seen = next_ticket_;
+        int idle_slices = 0;
         lk.unlock();
-        std::this_thread::sleep_for(delay);
+        while (std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(1));
+            lk.lock();
+            const uint64_t now_ticket = next_ticket_;
+            lk.unlock();
+            if (now_ticket != last_seen) {
+                last_seen = now_ticket;
+                idle_slices = 0;
+            }
+            else if (++idle_slices >= 2) {
+                break;   // 队列停增：不再等满窗口
+            }
+        }
         lk.lock();
         gathering_ = false;
     }
@@ -709,7 +727,10 @@ namespace lsm {
             seg.index = begin + static_cast<uint32_t>(i);
             seg.path = SegmentPath(seg.index);
             std::unique_ptr<WritableFile> raw;
-            Status st = FileSystem::Default()->NewWritableFile(seg.path, &raw);
+            // NewAppendableFile（OPEN_ALWAYS，不截断）：段名由代际+段号唯一
+            // 决定，崩溃残留的同名段里可能有已确认记录，绝不能截断清掉。
+            // 残留完整记录会在重开时按序重放；尾部半写由 tolerate 恢复截断。
+            Status st = FileSystem::Default()->NewAppendableFile(seg.path, &raw);
             if (!st.ok()) {
                 for (auto& item : made) {
                     item.file.reset();
@@ -875,6 +896,8 @@ namespace lsm {
                         tuning_.bytes_per_sync);
                 });
             if (stop_sync_.load(std::memory_order_acquire)) break;
+            // 被字节阈值唤醒（而非超时）时立即处理，不受定时片约束；
+            // 提交侧每次 Flush 后 notify，阈值触发不再等下一个时间片。
             const uint64_t pending = unsynced_bytes_.load(std::memory_order_relaxed);
             const bool due = pending > 0 &&
                 (tuning_.sync_interval_us > 0 ||
@@ -922,15 +945,27 @@ namespace lsm {
 
             bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
 
-            // 严格模式：返回前 fsync。预算模式：只把用户态缓冲排空进内核，
-            // 真正的 fsync 交给后台线程，写者不被每次落盘堵住。
-            if ((sync_ || batch_sync) && !budget_mode_) {
+            // 落盘判定（持久性契约，不可削弱）：
+            //   batch_sync=调用方对「本批」的显式 fsync 要求（WriteOptions.sync），
+            //     无论预算开关如何都必须返回前 Sync——预算只能放宽全局默认
+            //     sync_ 的等待方式，绝不能静默降级显式要求。
+            //   全局 sync_ 且无预算：每批返回前 Sync（旧语义）。
+            //   全局 sync_ 且开预算：只排空用户态缓冲进内核（进程崩溃不丢），
+            //     真正 fsync 由后台按间隔/字节封口刷盘（掉电最多丢未刷窗口）。
+            if (batch_sync || (sync_ && !budget_mode_)) {
                 const auto sync_started = collect_write_path_stats_
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 st = file_->Sync();
                 if (collect_write_path_stats_)
                     sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
                 if (!st.ok()) return st;
+                if (budget_mode_) {
+                    // 显式 sync 批已整文件落盘（Sync 覆盖此前所有未刷字节）。
+                    // 累计后在 io_mu_ 内清零，与 SealActiveSegment 的读-判-清
+                    // 同锁串行，不会丢并发增量；避免后台对已刷数据空封口。
+                    unsynced_bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
+                    unsynced_bytes_.store(0, std::memory_order_relaxed);
+                }
             }
             else if (budget_mode_) {
                 st = file_->Flush();

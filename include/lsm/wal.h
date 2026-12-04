@@ -76,7 +76,8 @@ namespace lsm {
             uint32_t sync_interval_us = 0;
             // > 0 时未刷盘字节达到该值，后台线程立即刷盘。
             size_t   bytes_per_sync = 0;
-            // > 0 且确有第二个写者在路上时，leader 刷盘前最多等待这么多微秒。
+            // > 0 且确有第二个写者在路上时，leader 刷盘前最多等待这么多微秒；
+            // 自适应：按 1µs 片轮询，队列连续 ≈2µs 无新增即提前带队（停增即止）。
             uint32_t group_commit_us = 0;
             // > 0 时按该粒度预分配 WAL 盘区（不改变逻辑长度）。
             size_t   preallocate_bytes = 0;
@@ -98,14 +99,16 @@ namespace lsm {
 
         // 单条写入：内部走与 AppendBatch 相同的组提交协议。
         // sequence 非空时返回本条分配到的全局序列号。
-        // sync=true 时本条强制 fsync（与全局 sync_ 取 OR）；默认 false 跟随全局。
+        // sync=true 时本条强制返回前 fsync——即使开了预算刷盘也不降级
+        // （预算只放宽全局 sync 的等待方式，不削弱显式要求）；默认 false 跟随全局。
         Status Append(const std::string& key, const std::string& value, ValueType type,
             uint64_t* sequence = nullptr, bool sync = false);
 
         // 整批一次入队、一个票号、一次 I/O。批内序列号连续递增，
         // first_sequence 返回批内第一条的序列号。
-        // sync=true 时本批强制 fsync（与全局 sync_ 取 OR）；默认 false 跟随全局。
-        // 组提交合并多批时，批内任一批要求 sync 则整批 fsync（pending_sync_ 累积）。
+        // sync=true 时本批强制返回前 fsync（预算模式下同样不降级）；
+        // 默认 false 跟随全局。组提交合并多批时，批内任一批要求 sync 则
+        // 整批 fsync（pending_sync_ 累积）。
         Status AppendBatch(const std::vector<WriteBatch::Entry>& entries,
             uint64_t* first_sequence = nullptr, bool sync = false);
 
@@ -148,7 +151,8 @@ namespace lsm {
 
         // leader 专用：把整批字节一次 Append + 可选 Sync。在 mu_ 外执行。
         // direct_buf 非空=就地编码路径（字节已拼好）；否则拼接 batch 各记录。
-        // batch_sync=本批是否有写者要求强制 fsync（与全局 sync_ 取 OR 决定是否 Sync）。
+        // batch_sync=本批有写者显式要求 fsync：无条件返回前 Sync；
+        // 全局 sync_ 仅在未开预算时才逐批 Sync（预算模式交后台封口刷盘）。
         Status FlushBatch(const std::vector<PendingWrite>& batch,
             const std::string* direct_buf, bool batch_sync);
         // 多写者且本批真要 fsync 时，短暂放开锁让跟随者入队，再合并成一次刷盘。
