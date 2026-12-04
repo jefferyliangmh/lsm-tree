@@ -877,9 +877,11 @@ namespace lsm {
         // 走同步归并，行为与 SyncCompactionIO 完全一致。
         if (AsyncIOBackend* io = AsyncIOBackend::Default()) {
             // 循环: 逐个输入文件批量预取数据块；null reader 跳过（Run 内
-            // 会统一报参数错误）。
+            // 会统一报参数错误）。C4: 启用独立预取缓冲——输入块每块只读一次，
+            // 预取进私有缓冲供归并迭代器消费，不灌共享 cache 挤点查热块。
             for (const auto& reader : readers) {
                 if (!reader) continue;
+                reader->EnablePrivatePrefetch(true);
                 Status st = reader->PrefetchDataBlocks(io);
                 // 分支: 预取失败 → 仅提示降级，不中断归并（后续 ReadBlock
                 // 未命中会走同步读盘，正确性不受影响）。

@@ -19,10 +19,13 @@
 //   Get/NewIterator 可多线程并发（底层缓存与文件读取自身线程安全）。
 // ============================================================================
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 #include "lsm/block.h"
 #include "lsm/block_cache.h"
@@ -170,13 +173,23 @@ namespace lsm {
         Result Get(const Slice& user_key,
             uint64_t snapshot_seq = kMaxSequenceNumber) const;
 
-        // 把尚未缓存的数据块通过 AsyncIOBackend 读入 block cache。
+        // 把尚未缓存的数据块通过 AsyncIOBackend 批量预读。
         // 单个块失败不会使整个预取失败；Submit/Wait 失败则返回错误。
-        // 原理: 跳过已缓存/越界块，按 32 块窗口批量 Submit+Wait；逐块校验
-        //   crc 后以惰性 Insert（eager=false）只灌原始字节，不构造 Block，
-        //   避免对从未被读的块浪费 CPU。迭代器顺序扫描前调用，随机读转顺序读。
-        // 参数: backend 异步后端（空指针/空表为无操作）。线程安全: const，可并发。
+        // 原理: 跳过已缓存/越界块，按 32 块窗口批量 Submit+Wait；逐块校验 crc。
+        // C4 独立缓冲：启用后预取块只进本读取器的私有缓冲（prefetch_buf_），
+        //   不灌共享 block cache——compaction 输入块每块只读一次，灌共享缓存
+        //   只会挤掉点查热块；迭代器 LoadBlock 优先消费私有缓冲，消费即移除。
+        //   未启用时保持旧行为（惰性 Insert 进共享缓存）。
+        // 参数: backend 异步后端（空指针/空表为无操作）。
+        // 线程安全: const 可并发调用预取（私有缓冲自带锁）；启用独立缓冲的
+        //   读取器供 compaction 迭代器单线程消费。
         Status PrefetchDataBlocks(AsyncIOBackend* backend) const;
+
+        // C4: 启用/关闭独立预取缓冲（compaction 输入专用）。启用后预取不再
+        // 写共享 cache，迭代器从私有缓冲取块。应在创建迭代器前设置。
+        void EnablePrivatePrefetch(bool enable) const {
+            private_prefetch_.store(enable, std::memory_order_release);
+        }
 
         // 功能: 挂接过滤器遥测（lookups/bloom_hits/rejects/false_positives/found）。
         // 注意: 裸指针，调用方保证生命周期；应在发布给读者前设置。
@@ -288,6 +301,13 @@ namespace lsm {
         uint64_t                          file_number_ = 0;  // 文件号（缓存键成分）
         uint64_t                          file_size_ = 0;    // 文件字节数（越界校验上界）
         std::shared_ptr<ShardedLRUCache>  cache_;       // 共享块缓存（可为空=不缓存）
+
+        // C4 独立预取缓冲：块偏移 → 已校验块体（不含 trailer）。仅启用
+        // private_prefetch_ 时填充；迭代器 LoadBlock 命中即取走（move+erase）。
+        // mutable + 自带锁：预取（const）与迭代器消费可并发，不污染共享 cache。
+        mutable std::mutex prefetch_mu_;
+        mutable std::unordered_map<uint64_t, std::string> prefetch_buf_;
+        mutable std::atomic<bool> private_prefetch_{ false };
 
         BloomFilter             bloom_;         // 本表过滤器（不可变，可并发查询）
         std::vector<IndexEntry> index_;         // 块索引（按块首键升序）

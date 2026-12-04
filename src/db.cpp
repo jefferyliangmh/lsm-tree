@@ -1800,6 +1800,11 @@ namespace lsm {
     // 线程安全: 可并发；投单失败回滚标志防卡死。
     void DB::ScheduleCompactionWork() {
         if (shutdown_.load(std::memory_order_acquire) || !scheduler_) return;
+        // C4: 失败冷却窗口内拒绝投单（与 flush 退避同构）。pending 标志保留，
+        // 窗口过后由后台巡检补投；避免盘错/损坏时高频空转重试。
+        const int64_t not_before =
+            compaction_retry_not_before_ms_.load(std::memory_order_acquire);
+        if (not_before > 0 && SteadyNowMs() < not_before) return;
         bool expected = false;
         if (!compaction_inflight_.compare_exchange_strong(expected, true,
             std::memory_order_acq_rel))
@@ -1843,6 +1848,16 @@ namespace lsm {
         if (!st.ok()) {
             std::fprintf(stderr, "[lsm] background compaction stopped: %s\n",
                 st.ToString().c_str());
+            // C4: 失败退避（参照 flush_retry_not_before_ms_ 先例）——设置
+            // now + bg_interval_ms 冷却窗口，ScheduleCompactionWork 窗口内拒投；
+            // 重新置 pending（工单开头已清），窗口过后由后台巡检补投重试。
+            const auto retry_at = std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(opt_.bg_interval_ms);
+            compaction_retry_not_before_ms_.store(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    retry_at.time_since_epoch()).count(),
+                std::memory_order_release);
+            compaction_pending_.store(true, std::memory_order_release);
             return;
         }
         // C0.2: 单轮后仍有可选任务 → 置 pending，收尾续投链接手下一轮。

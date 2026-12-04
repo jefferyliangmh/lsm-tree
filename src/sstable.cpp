@@ -657,7 +657,13 @@ namespace lsm {
                 EngineCounters::prefetch_blocks.fetch_add(1, std::memory_order_relaxed);
                 EngineCounters::prefetch_bytes.fetch_add(item.buf.size(),
                     std::memory_order_relaxed);
-                if (cache_) {
+                // C4: 启用独立缓冲 → 只进私有 map，不灌共享 cache（compaction
+                // 输入块每块只读一次，灌共享缓存挤掉点查热块得不偿失）。
+                if (private_prefetch_.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lk(prefetch_mu_);
+                    prefetch_buf_[item.handle.offset] = std::move(item.buf);
+                }
+                else if (cache_) {
                     ShardedLRUCache::CacheKey ck{ file_number_, item.handle.offset };
                     // 5.4：默认 eager=false——只缓存原始字节，不构造 Block。
                     cache_->Insert(ck, std::move(item.buf));
@@ -709,29 +715,43 @@ namespace lsm {
             return false;
         }
 
-        // 一次读块体+trailer 并逐项校验（与 ReadBlock 同一套格式约束）。
-        buf_.resize(h.size + kBlockTrailerSize);
-        Slice result;
-        Status st = r_->file_->Read(h.offset, buf_.size(), &result, buf_.data());
-        if (!st.ok()) {
-            status_ = st;
-            return false;
+        // C4: 私有预取缓冲命中 → 直接取走已校验块体（预取时已验 trailer/CRC），
+        // 免一次磁盘读；消费即移除，缓冲随扫描推进收敛到空。
+        bool from_prefetch = false;
+        if (r_->private_prefetch_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(r_->prefetch_mu_);
+            auto it = r_->prefetch_buf_.find(h.offset);
+            if (it != r_->prefetch_buf_.end() && it->second.size() == h.size) {
+                buf_ = std::move(it->second);
+                r_->prefetch_buf_.erase(it);
+                from_prefetch = true;
+            }
         }
-        if (result.size() != buf_.size()) {
-            status_ = Status::Corruption("truncated data block: " + r_->path_);
-            return false;
+        if (!from_prefetch) {
+            // 一次读块体+trailer 并逐项校验（与 ReadBlock 同一套格式约束）。
+            buf_.resize(h.size + kBlockTrailerSize);
+            Slice result;
+            Status st = r_->file_->Read(h.offset, buf_.size(), &result, buf_.data());
+            if (!st.ok()) {
+                status_ = st;
+                return false;
+            }
+            if (result.size() != buf_.size()) {
+                status_ = Status::Corruption("truncated data block: " + r_->path_);
+                return false;
+            }
+            if (buf_[h.size] != 0) {
+                status_ = Status::Corruption("unsupported data block compression: " + r_->path_);
+                return false;
+            }
+            uint32_t stored_crc;
+            std::memcpy(&stored_crc, buf_.data() + h.size + 1, 4);
+            if (stored_crc != CRC32C::Compute(buf_.data(), h.size)) {
+                status_ = Status::Corruption("data block checksum mismatch: " + r_->path_);
+                return false;
+            }
+            buf_.resize(h.size);  // 剥掉 trailer，buf_ 只留块体
         }
-        if (buf_[h.size] != 0) {
-            status_ = Status::Corruption("unsupported data block compression: " + r_->path_);
-            return false;
-        }
-        uint32_t stored_crc;
-        std::memcpy(&stored_crc, buf_.data() + h.size + 1, 4);
-        if (stored_crc != CRC32C::Compute(buf_.data(), h.size)) {
-            status_ = Status::Corruption("data block checksum mismatch: " + r_->path_);
-            return false;
-        }
-        buf_.resize(h.size);  // 剥掉 trailer，buf_ 只留块体
 
         // 块尾 4B 为 restart 点个数；据此反推记录区上界 restarts_offset_。
         uint32_t num_restarts = 0;

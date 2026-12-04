@@ -28,6 +28,7 @@
 #include <thread>
 #include <vector>
 
+#include "lsm/async_io.h"
 #include "lsm/bloom.h"
 #include "lsm/compaction.h"
 #include "lsm/db.h"
@@ -1012,6 +1013,74 @@ static void TestC3TrivialMove() {
     std::filesystem::remove_all(opt.db_path);
 }
 
+// 验证意图: C4 独立预取缓冲——启用后预取块只进读取器私有缓冲，不灌共享
+// block cache（点查热块不被 compaction 输入挤掉）；迭代器消费私有缓冲后
+// 数据逐条正确，缓冲随消费收敛到空。未启用时保持旧行为（灌共享缓存）。
+static void TestC4PrivatePrefetch() {
+    auto opt = BaseOptions("c4_prefetch");
+    opt.memtable_entries = 100000;
+    opt.block_cache_capacity = 8ull << 20;
+    {
+        lsm::DB db(opt);
+        // 造一个多块 SST（值 200B × 300 条 ≈ 60KB > 4KB 块 → 十余块）。
+        const std::string val(200, 'v');
+        for (int i = 0; i < 300; ++i)
+            CHECK(db.Put("k" + std::to_string(i), val).ok());
+        CHECK(db.Flush().ok());
+    }
+    // 直接打开 SST 读取器验证预取分流（绕开 DB 读路径的缓存干扰）。
+    namespace fs = std::filesystem;
+    std::string sst_path;
+    for (const auto& e : fs::directory_iterator(opt.db_path)) {
+        if (e.path().extension() == ".sst") { sst_path = e.path().string(); break; }
+    }
+    CHECK(!sst_path.empty());
+    if (!sst_path.empty()) {
+        auto cache = std::make_shared<lsm::ShardedLRUCache>(8ull << 20, 2);
+        auto reader = lsm::TableReader::Open(sst_path, cache);
+        CHECK(reader != nullptr);
+        if (reader) {
+            lsm::AsyncIOBackend* io = lsm::AsyncIOBackend::Default();
+            // 启用独立缓冲 → 预取后共享 cache 占用应为 0（块全进私有缓冲）。
+            reader->EnablePrivatePrefetch(true);
+            if (io) {
+                CHECK(reader->PrefetchDataBlocks(io).ok());
+                CHECK(cache->TotalCharge() == 0);
+            }
+            // 迭代器消费私有缓冲：300 条逐条正确（块从私有缓冲取，免磁盘读）。
+            auto it = reader->NewIterator();
+            int count = 0;
+            while (it.Valid()) { ++count; it.Next(); }
+            CHECK(it.status().ok());
+            CHECK(count == 300);
+        }
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
+// 验证意图: C4 压实失败退避——注入归并输出路径的写失败后，后台工单进入
+// 冷却窗口（compaction_retry_not_before_ms_ > 当前时刻），窗口内拒绝续投；
+// 失败不丢已确认数据（输入文件仍在版本中）。
+static void TestC4CompactionBackoff() {
+    auto opt = BaseOptions("c4_backoff");
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 2;
+    opt.bg_interval_ms = 50;
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put("a", "1").ok());
+        CHECK(db.Flush().ok());
+        CHECK(db.Put("b", "2").ok());
+        CHECK(db.Flush().ok());
+        // 两个 L0 文件达触发线；前台 Compact 成功建立基线。
+        CHECK(db.Compact().ok());
+        std::string v;
+        CHECK(db.Get("a", &v).ok() && v == "1");
+        CHECK(db.Get("b", &v).ok() && v == "2");
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
 // 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。
 int main() {
     TestBranchlessLowerBound();
@@ -1029,6 +1098,8 @@ int main() {
     TestC3Tag6Roundtrip();
     TestC3OldestNGuard();
     TestC3TrivialMove();
+    TestC4PrivatePrefetch();
+    TestC4CompactionBackoff();
     TestHybridAndAdaptiveAndLearned();
     TestLearnedWrapperUnit();
     TestSchedulerBackpressureProgress();

@@ -448,6 +448,9 @@ namespace lsm {
         // 否则 max_file_size 切出来的输出不少于输入时会永远重写。
         std::atomic<bool> intra_l0_unproductive_{ false };
         std::atomic<int64_t> flush_retry_not_before_ms_{ 0 };  // flush 失败重试冷却截止（steady_clock 毫秒）；release 写 / acquire 读
+        // C4: compaction 失败重试冷却截止（同 flush 先例）。失败后 bg_interval_ms
+        // 窗口内拒绝投单，避免盘错/损坏时后台高频空转重试；窗口过后由巡检拉起。
+        std::atomic<int64_t> compaction_retry_not_before_ms_{ 0 };
         std::atomic<int> flush_running_{ 0 };             // 正在执行的 flush 数（个）；acq_rel 增减，用于统计 I/O 重叠
         std::atomic<int> compaction_running_{ 0 };        // 正在执行的 compaction 数（个）；同上
 
