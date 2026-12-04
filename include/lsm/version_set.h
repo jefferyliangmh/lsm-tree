@@ -48,6 +48,9 @@ namespace lsm {
             std::string largest_ikey;    // 文件内最大内部键
             uint64_t file_size;          // 文件字节数（层容量统计用）
             std::shared_ptr<TableReader> reader;  // 已打开的读取器（共享所有权）
+            // C3：文件内最大序列号（MANIFEST tag6；0=旧格式未记录）。
+            // L0「最老 N 个」选取按它排数据年龄；读路径不依赖。
+            uint64_t last_sequence = 0;
         };
         // 各层文件列表：L0 按文件号降序（新→旧），Ln 按 smallest_ikey 升序。
         // 发布后不可变；构建期仅 LogAndApply 持 mu_ 的单线程修改。

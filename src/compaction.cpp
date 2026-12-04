@@ -261,6 +261,79 @@ namespace lsm {
         return in;
     }
 
+    // C3「最老 N 个」L0→L1 选取。正确性论证：
+    //   部分下推的风险是「留下文件里的旧值盖住已下推的新值」——只有当留下
+    //   文件与选中段存在公共 user key 且留下文件含更旧版本时才会发生。
+    //   文件内最小 seq 无法从元数据得到，无法仅凭末序号排除该风险，故采用
+    //   双重保守守卫，全部满足才部分下推，否则回退全量：
+    //   ① 所有 L0 文件末序号已知（tag6），按末序号升序取最老 N 个，留下
+    //      文件末序号严格大于选中段最大值（数据年龄整体更新）；
+    //   ② 选中段与每个留下文件的 user key 区间不相交（无公共 key，覆盖序
+    //      无从破坏）。随机键负载下区间几乎总相交 → 自动回退全量；顺序/
+    //      分段键负载下守卫生效，单轮归并体量降为 N 个文件。
+    //   输出文件号最新，L0 读序新→旧不被破坏；L1 侧重叠纳入 + 干净切割
+    //   与全量路径同规则，层内不相交不变量不受影响。
+    LeveledPolicy::Input LeveledPolicy::BuildL0OldestNCompaction(const Version& v, int n) {
+        Input in;
+        if (v.levels.empty() || n < 1) return in;
+        const auto& l0 = v.levels[0];
+        if (l0.size() <= static_cast<size_t>(n)) return in;  // 不够分 → 全量路径
+        // 末序号必须全部已知（旧格式文件缺 tag6 → 回退全量，保守）。
+        for (const auto& f : l0)
+            if (f.last_sequence == 0) return in;
+        // 按末序号升序排（数据年龄：小=老）。平局按文件号升序，保证确定性。
+        std::vector<const Version::FileMeta*> aged;
+        aged.reserve(l0.size());
+        for (const auto& f : l0) aged.push_back(&f);
+        std::sort(aged.begin(), aged.end(),
+            [](const Version::FileMeta* a, const Version::FileMeta* b) {
+                if (a->last_sequence != b->last_sequence)
+                    return a->last_sequence < b->last_sequence;
+                return a->number < b->number;
+            });
+        const uint64_t boundary = aged[static_cast<size_t>(n) - 1]->last_sequence;
+        // 守卫①：留下文件的数据必须整体新于选中段——留下文件的最小记录 seq
+        // 不可得，用「留下文件末序号 > boundary 且 user key 区间与选中段不相交」
+        // 双条件兜底：区间不相交时不存在公共 key，覆盖序无从破坏。
+        std::string sel_min, sel_max;
+        for (int i = 0; i < n; ++i) {
+            const auto* f = aged[static_cast<size_t>(i)];
+            if (sel_min.empty() ||
+                CompareInternal(Slice(f->smallest_ikey), Slice(sel_min)) < 0)
+                sel_min = f->smallest_ikey;
+            if (sel_max.empty() ||
+                CompareInternal(Slice(f->largest_ikey), Slice(sel_max)) > 0)
+                sel_max = f->largest_ikey;
+        }
+        for (size_t i = static_cast<size_t>(n); i < aged.size(); ++i) {
+            const auto* f = aged[i];
+            if (f->last_sequence <= boundary) return in;  // 年龄序不满足
+            // 区间相交判定（user key 口径，端点相接也算相交）。
+            const Slice f_uk_min = UserKeyOf(Slice(f->smallest_ikey));
+            const Slice f_uk_max = UserKeyOf(Slice(f->largest_ikey));
+            const Slice s_uk_min = UserKeyOf(Slice(sel_min));
+            const Slice s_uk_max = UserKeyOf(Slice(sel_max));
+            if (CompareUserKeys(f_uk_min, s_uk_max) <= 0 &&
+                CompareUserKeys(f_uk_max, s_uk_min) >= 0)
+                return in;  // 相交 → 回退全量（保守，绝不破坏覆盖序）
+        }
+        // 成立：构建选中段 → L1 的任务（L1 重叠 + 干净切割与全量路径同规则）。
+        in.from_level = 0;
+        in.to_level = 1;
+        in.smallest_ikey = sel_min;
+        in.largest_ikey = sel_max;
+        for (int i = 0; i < n; ++i)
+            in.input_file_numbers.push_back(aged[static_cast<size_t>(i)]->number);
+        auto l1_overlap = v.Overlapping(1, in.smallest_ikey, in.largest_ikey);
+        for (const auto* f : l1_overlap) in.input_file_numbers.push_back(f->number);
+        if (!l1_overlap.empty())
+            ExpandToCleanCut(v, 1, &in.smallest_ikey, &in.largest_ikey,
+                &in.input_file_numbers);
+        in.is_bottommost = !HasOverlappingFilesBelow(v, in.to_level,
+            in.smallest_ikey, in.largest_ikey);
+        return in;
+    }
+
     // L0 按文件号降序存放（下标 0 是最新）。只取最新的 batch 个，并至少留下
     // 一个更老的文件。输出拿到更新的文件号，读序仍是新→旧。不能合并最老的
     // 几个：那样输出会变成最新文件，旧值会盖住尚未参与合并的新值。
@@ -322,6 +395,14 @@ namespace lsm {
             ExpandToCleanCut(v, level + 1, &in.smallest_ikey, &in.largest_ikey,
                 &in.input_file_numbers);
 
+        // C3 trivial move：干净切割后仍是单文件、目标层无重叠 → 只改元数据
+        // 层归属，不读不写数据块。前提：源层两两不相交（扩张不会因重叠吸纳
+        // 额外文件，单文件即完整干净切割）；更深层重叠由 is_bottommost 判定
+        // 保留墓碑，平移不丢任何记录，读正确性与归并完全一致。
+        if (in.input_file_numbers.size() == 1 && next_overlap.empty() &&
+            level >= 1 && v.IsLevelDisjoint(level)) {
+            in.trivial_move = true;
+        }
         in.is_bottommost = !HasOverlappingFilesBelow(v, in.to_level,
             in.smallest_ikey, in.largest_ikey);
         return in;
@@ -369,6 +450,14 @@ namespace lsm {
                 Input intra = BuildIntraL0Compaction(v, std::max(2, opt.level0_trigger));
                 if (IntraL0ReducesFiles(v, intra, opt)) {
                     result.push_back(std::move(intra));
+                    return result;
+                }
+            }
+            // C3: 最老 N 个部分下推（守卫不满足返回空 → 回退全量）。
+            if (opt.l0_compaction_oldest_n > 0) {
+                Input oldest = BuildL0OldestNCompaction(v, opt.l0_compaction_oldest_n);
+                if (!oldest.input_file_numbers.empty()) {
+                    result.push_back(std::move(oldest));
                     return result;
                 }
             }
@@ -438,6 +527,14 @@ namespace lsm {
                     auto intra = leveled.BuildIntraL0Compaction(v, std::max(2, opt.level0_trigger));
                     if (IntraL0ReducesFiles(v, intra, opt)) {
                         result.push_back(std::move(intra));
+                        return result;
+                    }
+                }
+                // C3: 与 leveled 入口同一口径的最老 N 部分下推。
+                if (opt.l0_compaction_oldest_n > 0) {
+                    auto oldest = leveled.BuildL0OldestNCompaction(v, opt.l0_compaction_oldest_n);
+                    if (!oldest.input_file_numbers.empty()) {
+                        result.push_back(std::move(oldest));
                         return result;
                     }
                 }
@@ -558,6 +655,7 @@ namespace lsm {
         };
         std::string out_smallest, out_largest;  // 当前输出文件的 ikey 区间边界
         bool out_has_entry = false;             // 当前输出是否已写入过记录
+        uint64_t out_max_seq = 0;               // C3：当前输出已写入记录的最大 seq
 
         std::string last_user_key;   // 上一条已处理记录的 user key（去重判据，复用缓冲）
         bool have_last = false;      // 是否已有上一条记录（首条必视为新 key）
@@ -591,6 +689,9 @@ namespace lsm {
             m.smallest_ikey = out_smallest;
             m.largest_ikey = out_largest;
             m.file_size = builder->ApproxSize();
+            // C3 tag6：文件内实际写入记录的最大序列号。
+            m.last_sequence = out_max_seq;
+            m.has_last_sequence = true;
             outputs->push_back(std::move(m));
             return Status::OK();
             };
@@ -685,6 +786,7 @@ namespace lsm {
                     out_path = output_dir + "/" + std::to_string(out_number) + ".sst";
                     builder = std::make_unique<TableBuilder>(out_path, opt);
                     out_has_entry = false;
+                    out_max_seq = 0;  // C3：新输出重新累计
                 }
             }
 
@@ -716,6 +818,7 @@ namespace lsm {
                         out_has_entry = true;
                     }
                     out_largest.assign(c.Key().data(), c.Key().size());
+                    if (cur_seq > out_max_seq) out_max_seq = cur_seq;  // C3
                     builder->Add(c.Key(), c.Value());
                     ++total_written;
                 }
@@ -728,6 +831,7 @@ namespace lsm {
                             out_has_entry = true;
                         }
                         out_largest.assign(c.Key().data(), c.Key().size());
+                        if (cur_seq > out_max_seq) out_max_seq = cur_seq;  // C3
                         builder->Add(c.Key(), c.Value());
                         ++total_written;
                     }

@@ -12,6 +12,9 @@
 //     tag 3 = DeletedFiles: u32 条数 + 每条 (u32 level, u64 file_number)
 //     tag 4 = AddedFiles:   u32 条数 + 每条 (u32 level, u64 file_number,
 //             u64 file_size, 长度前缀串 smallest_ikey, 长度前缀串 largest_ikey)
+//     tag 6 = FileLastSequence：C3 新增，可选，位于 tag4 列表之后，
+//             每条 = u32 文件下标 + u64 末序号，按下标回填对应文件；
+//             旧记录无此 tag（has=false）。
 //   - 定长整数按本机字节序 memcpy（目标平台 x86/ARM 均小端）；字符串为
 //     u32 长度前缀 + 原始字节。tag 编号 1/2/5/3/4 是历史格式，禁止重排。
 //   - has_* 标志区分「未设置」与「设置为 0」：回放只覆盖记录里出现的字段，
@@ -93,6 +96,19 @@ std::string VersionEdit::Encode() const {
             PutStr(out, f.smallest_ikey);
             PutStr(out, f.largest_ikey);
         }
+        // C3 tag6：每文件末序号（可选），统一放在 tag4 列表之后，每条
+        // 携带文件下标（u32）+ 末序号（u64），自描述、无回放歧义——
+        // 部分文件携带/缺失时也能精确对位。不能夹在文件条目中间——
+        // tag4 按条数一次读满，夹带会被误当文件条目解析。未携带时不写，
+        // 旧编码逐字节不变；旧版解码器遇 tag6 判损坏——格式升级单向。
+        for (size_t i = 0; i < added_files_.size(); ++i) {
+            const auto& f = added_files_[i];
+            if (f.has_last_sequence) {
+                PutU32(out, 6);
+                PutU32(out, static_cast<uint32_t>(i));
+                PutU64(out, f.last_sequence);
+            }
+        }
     }
     return out;
 }
@@ -152,6 +168,17 @@ bool VersionEdit::Decode(const char* data, size_t size) {
                 if (!GetStr(p, lim, f.largest_ikey)) return false;
                 added_files_.push_back(std::move(f));
             }
+        } else if (tag == 6) {
+            // C3 tag6：每文件末序号，位于 tag4 列表之后；每条携带文件
+            // 下标（u32）+ 末序号（u64），按下标精确回填。下标越界或
+            // 重复登记 → 判损坏（格式自洽守护）。
+            uint32_t idx;
+            uint64_t seq;
+            if (!GetU32(p, lim, idx) || !GetU64(p, lim, seq)) return false;
+            if (idx >= added_files_.size()) return false;
+            if (added_files_[idx].has_last_sequence) return false;
+            added_files_[idx].last_sequence = seq;
+            added_files_[idx].has_last_sequence = true;
         } else {
             // 分支: 未知 tag → 判损坏（无前向兼容跳过机制）。
             return false;

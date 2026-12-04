@@ -1448,7 +1448,8 @@ namespace lsm {
         // LogAndApply 写 MANIFEST 并安装新 Version——这一步必须串行（MANIFEST
         // 顺序性），是 flush 不能整体并行的根本原因。
         VersionEdit edit;
-        edit.AddFile(0, file_number, smallest, largest, sst_size);
+        // C3 tag6：本表末序号随文件元数据持久化（L0 最老 N 选取用）。
+        edit.AddFile(0, file_number, smallest, largest, sst_size, pending.last_sequence);
         edit.SetLastSequence(pending.last_sequence);
         edit.SetLogNumber(next_log_number);
         st = versions_.LogAndApply(&edit, { reader });
@@ -1621,7 +1622,9 @@ namespace lsm {
         for (size_t i = 0; i < jobs.size(); ++i) {
             Job& j = jobs[i];
             VersionEdit edit;
-            edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size);
+            // C3 tag6：与串行路径同一口径。
+            edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
+                j.pending.last_sequence);
             edit.SetLastSequence(j.pending.last_sequence);
             edit.SetLogNumber(j.next_log_number);
             Status st = versions_.LogAndApply(&edit, { j.reader });
@@ -1946,6 +1949,35 @@ namespace lsm {
     Status DB::DoCompaction(const CompactionPolicy::Input& input) {
         auto current = versions_.Current();
 
+        // C3 trivial move：单文件 Ln→Ln+1 无重叠——只改元数据层归属，
+        // 不读不写数据块（文件内容逐字节不动，墓碑原样保留）。
+        if (input.trivial_move && input.input_file_numbers.size() == 1 &&
+            input.from_level >= 1 && input.to_level == input.from_level + 1) {
+            const uint64_t num = input.input_file_numbers[0];
+            const Version::FileMeta* meta = nullptr;
+            if (input.from_level >= 0 &&
+                input.from_level < static_cast<int>(current->levels.size())) {
+                for (const auto& f : current->levels[input.from_level])
+                    if (f.number == num) { meta = &f; break; }
+            }
+            if (!meta) return Status::IOError("trivial move input not in version");
+            VersionEdit edit;
+            edit.DeleteFile(input.from_level, num);
+            // 文件号不变、内容不变；末序号随元数据透传（tag6）。
+            edit.AddFile(input.to_level, num, meta->smallest_ikey,
+                meta->largest_ikey, meta->file_size, meta->last_sequence);
+            edit.SetLastSequence(seq_.load(std::memory_order_relaxed));
+            Status st = versions_.LogAndApply(&edit, { meta->reader });
+            if (!st.ok()) {
+                std::fprintf(stderr,
+                    "[DoCompaction] trivial move LogAndApply FAILED (L%d→L%d): %s\n",
+                    input.from_level, input.to_level, st.ToString().c_str());
+                return st;
+            }
+            stats_.compactions.fetch_add(1, std::memory_order_relaxed);
+            return Status::OK();
+        }
+
         // P1 4.5：一次遍历版本的所有层，建 文件号 → (reader, size, level) 索引。
         // 原实现对每个输入文件做三次 O(files×levels) 嵌套扫描
         // （收 reader / 累加 input_bytes / 构造 DeleteFile），此处合并为
@@ -2053,8 +2085,9 @@ namespace lsm {
                 edit.DeleteFile(it->second.level, num);
         }
         for (auto& m : outputs) {
+            // C3 tag6：输出文件末序号 = 实际写入记录的最大 seq（Run 内统计）。
             edit.AddFile(input.to_level, m.file_number,
-                m.smallest_ikey, m.largest_ikey, m.file_size);
+                m.smallest_ikey, m.largest_ikey, m.file_size, m.last_sequence);
         }
         edit.SetLastSequence(seq_.load(std::memory_order_relaxed));
 

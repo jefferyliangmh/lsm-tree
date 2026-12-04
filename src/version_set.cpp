@@ -162,7 +162,7 @@ namespace lsm {
         if (level >= static_cast<int>(levels.size())) levels.resize(level + 1);
 
         FileMeta m{ f.file_number, f.smallest_ikey, f.largest_ikey, f.file_size,
-                   std::move(reader) };
+                   std::move(reader), f.last_sequence };
         levels[level].push_back(std::move(m));
     }
 
@@ -809,8 +809,13 @@ namespace lsm {
         // 自足，回放这一条记录即可恢复完整层布局。
         for (size_t level = 0; level < current_->levels.size(); ++level) {
             for (const auto& f : current_->levels[level]) {
-                edit.AddFile(static_cast<int>(level), f.number,
-                    f.smallest_ikey, f.largest_ikey, f.file_size);
+                // C3: 末序号随快照保留（旧文件为 0 时不写 tag6，字节不变）。
+                if (f.last_sequence != 0)
+                    edit.AddFile(static_cast<int>(level), f.number,
+                        f.smallest_ikey, f.largest_ikey, f.file_size, f.last_sequence);
+                else
+                    edit.AddFile(static_cast<int>(level), f.number,
+                        f.smallest_ikey, f.largest_ikey, f.file_size);
             }
         }
         std::string record;

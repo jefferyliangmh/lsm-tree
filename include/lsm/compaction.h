@@ -45,6 +45,9 @@ namespace lsm {
             std::string smallest_ikey;             // 输入覆盖的最小内部键
             std::string largest_ikey;              // 输入覆盖的最大内部键
             bool is_bottommost = false;   // 是否是最底层（决定墓碑能否丢弃）
+            // C3 trivial move：单文件 Ln→Ln+1 且目标层无区间重叠时，
+            // 只改元数据层归属（不读不写数据块）。由策略判定、DoCompaction 执行。
+            bool trivial_move = false;
             // B.3: 活跃读快照序列号（升序，由 DB 在 Run 前从注册表导出）。
             // 归并对每个快照保留其可见的最新版本（含墓碑）；空列表 = 无快照，
             // 丢弃判定退化为原逻辑（只留最新版），输出逐字节一致（有守护）。
@@ -75,6 +78,10 @@ namespace lsm {
         // 功能: 构建 L0→L1 任务：L0 文件互相重叠，必须全部纳入，
         //   再加上 L1 重叠文件并 ExpandToCleanCut；据更下层重叠判定 is_bottommost。
         Input BuildL0Compaction(const Version& v);
+        // 功能: C3「最老 N 个」L0→L1 选取：按每文件末序号取最老 N 个连续段，
+        //   仅当留下文件的数据整体更新（末序号严格大于选中段最大值）才成立；
+        //   任一文件缺末序号或年龄序不满足 → 返回空输入，调用方回退全量。
+        Input BuildL0OldestNCompaction(const Version& v, int n);
         // 功能: L0 文件数已经远高于触发线时，只把最新的一批 L0 文件合成一个
         //   仍留在 L0 的新文件。新文件号更大，读序仍是新→旧，不会把旧值抬到
         //   更新的文件前面。不能改成合并最老的几个：输出文件号会变成最新。

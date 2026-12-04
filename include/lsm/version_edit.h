@@ -47,13 +47,27 @@ public:
         std::string smallest_ikey;    // 最小内部键（含 tag）
         std::string largest_ikey;     // 最大内部键
         uint64_t file_size = 0;       // 文件字节数
+        // C3 tag6：文件内最大序列号（0=未记录，旧格式文件）。
+        // 供 L0「最老 N 个」选取按数据年龄排序；不参与读路径正确性。
+        uint64_t last_sequence = 0;
+        bool has_last_sequence = false;  // 是否携带 tag6（旧记录回放为 false）
     };
 
     // 功能: 登记一张新增 SST（flush/compaction 产物）。仅构建线程调用。
+    // 不带 last_sequence 的重载保持旧编码字节（无 tag6），逐字节守护不变。
     void AddFile(int level, uint64_t file_number,
                  const std::string& smallest, const std::string& largest,
                  uint64_t file_size) {
         added_files_.push_back({level, file_number, smallest, largest, file_size});
+    }
+    // C3: 携带每文件末序号的登记（编码追加 tag6）。
+    void AddFile(int level, uint64_t file_number,
+                 const std::string& smallest, const std::string& largest,
+                 uint64_t file_size, uint64_t last_sequence) {
+        FileMeta f{level, file_number, smallest, largest, file_size};
+        f.last_sequence = last_sequence;
+        f.has_last_sequence = true;
+        added_files_.push_back(std::move(f));
     }
     // 功能: 登记一张待删除 SST（compaction 输入）；回放时从有效集合剔除。
     void DeleteFile(int level, uint64_t file_number) {

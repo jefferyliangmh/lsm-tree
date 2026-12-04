@@ -828,6 +828,190 @@ static void TestBatchRegistrationEquivalence() {
     CHECK(!batch.IsLevelDisjoint(99));
 }
 
+// 验证意图: C3 tag6——每文件末序号的编码往返；未携带字段的旧编码逐字节不变；
+// 无前置文件列表的孤立 tag6 判损坏。
+static void TestC3Tag6Roundtrip() {
+    lsm::VersionEdit e;
+    e.SetLastSequence(42);
+    e.AddFile(0, 7, "sm", "lg", 100);            // 旧式登记：无 tag6
+    e.AddFile(1, 8, "aa", "zz", 200, 42);        // C3 登记：携带 tag6
+    const std::string bytes = e.Encode();
+    lsm::VersionEdit d;
+    CHECK(d.Decode(bytes.data(), bytes.size()));
+    CHECK(d.AddedFiles().size() == 2);
+    if (d.AddedFiles().size() == 2) {
+        CHECK(!d.AddedFiles()[0].has_last_sequence);
+        CHECK(d.AddedFiles()[1].has_last_sequence);
+        CHECK(d.AddedFiles()[1].last_sequence == 42);
+    }
+    // 旧编码兼容：不带 tag6 的记录编码与历史格式一致（仅 tag1+tag4）。
+    lsm::VersionEdit legacy;
+    legacy.SetLastSequence(42);
+    legacy.AddFile(0, 7, "sm", "lg", 100);
+    lsm::VersionEdit legacy_d;
+    const std::string legacy_bytes = legacy.Encode();
+    CHECK(legacy_d.Decode(legacy_bytes.data(), legacy_bytes.size()));
+    CHECK(!legacy_d.AddedFiles()[0].has_last_sequence);
+    // 孤立 tag6（无 tag4 前置）→ 判损坏。
+    std::string bad;
+    uint32_t tag6 = 6; uint64_t seq = 9;
+    bad.append(reinterpret_cast<const char*>(&tag6), 4);
+    bad.append(reinterpret_cast<const char*>(&seq), 8);
+    lsm::VersionEdit bad_d;
+    CHECK(!bad_d.Decode(bad.data(), bad.size()));
+}
+
+// 验证意图: C3 最老 N 选取的双重守卫——年龄序 + 区间不相交同时满足才部分
+// 下推；任一不满足（末序号缺失/年龄交错/区间相交）回退全量 L0。
+static void TestC3OldestNGuard() {
+    lsm::Options opt;
+    // trigger=4 → intra-L0 门槛 max(2*4,4)=8；4 个 L0 文件只触发 L0→L1
+    // 分支，不会先被 intra-L0 截走（构造教训：文件数须低于 intra 门槛）。
+    opt.level0_trigger = 4;
+    opt.l0_compaction_oldest_n = 2;
+    auto IK = [](const char* k, uint64_t seq) {
+        return lsm::MakeInternalKey(k, seq, lsm::ValueType::kValue);
+    };
+    lsm::LeveledPolicy policy;
+
+    // 构造 4 个 L0 文件：按末序号 10/20/30/40，键区间两两不相交。
+    auto MakeDisjoint = [&](bool with_seq) {
+        lsm::Version v;
+        v.levels.resize(3);
+        const char* mins[] = { "a", "e", "i", "m" };
+        const char* maxs[] = { "d", "h", "l", "z" };
+        for (int i = 0; i < 4; ++i) {
+            lsm::VersionEdit::FileMeta f{ 0, static_cast<uint64_t>(10 + i),
+                IK(mins[i], 1), IK(maxs[i], 1), 50 };
+            if (with_seq) {
+                f.last_sequence = static_cast<uint64_t>(10 * (i + 1));
+                f.has_last_sequence = true;
+            }
+            v.AddFile(0, f, nullptr);
+        }
+        return v;
+    };
+
+    // 守卫全满足 → 选最老 2 个（末序号 10/20，文件号 10/11），不拉其余。
+    auto ok_v = MakeDisjoint(true);
+    auto ok_in = policy.PickCompaction(ok_v, opt);
+    CHECK(ok_in.size() == 1);
+    if (!ok_in.empty()) {
+        CHECK(ok_in[0].from_level == 0);
+        CHECK(ok_in[0].to_level == 1);
+        CHECK(ok_in[0].input_file_numbers.size() == 2);
+        bool has10 = false, has11 = false, has12 = false;
+        for (auto n : ok_in[0].input_file_numbers) {
+            if (n == 10) has10 = true;
+            if (n == 11) has11 = true;
+            if (n == 12) has12 = true;
+        }
+        CHECK(has10 && has11 && !has12);
+    }
+
+    // 末序号缺失（旧格式）→ 回退全量 4 个。
+    auto noseq_v = MakeDisjoint(false);
+    auto noseq_in = policy.PickCompaction(noseq_v, opt);
+    CHECK(noseq_in.size() == 1);
+    if (!noseq_in.empty()) CHECK(noseq_in[0].input_file_numbers.size() == 4);
+
+    // 区间相交 → 回退全量（把最老两个的区间扩到覆盖其余）。
+    auto overlap_v = MakeDisjoint(true);
+    overlap_v.levels[0].clear();
+    {
+        // 文件号 10/11（最老）区间 a..z 覆盖全部；12/13 区间不相交但被覆盖。
+        lsm::VersionEdit::FileMeta f0{ 0, 10, IK("a", 1), IK("z", 1), 50 };
+        f0.last_sequence = 10; f0.has_last_sequence = true;
+        lsm::VersionEdit::FileMeta f1{ 0, 11, IK("b", 1), IK("y", 1), 50 };
+        f1.last_sequence = 20; f1.has_last_sequence = true;
+        lsm::VersionEdit::FileMeta f2{ 0, 12, IK("c", 1), IK("d", 1), 50 };
+        f2.last_sequence = 30; f2.has_last_sequence = true;
+        lsm::VersionEdit::FileMeta f3{ 0, 13, IK("e", 1), IK("f", 1), 50 };
+        f3.last_sequence = 40; f3.has_last_sequence = true;
+        overlap_v.AddFile(0, f0, nullptr);
+        overlap_v.AddFile(0, f1, nullptr);
+        overlap_v.AddFile(0, f2, nullptr);
+        overlap_v.AddFile(0, f3, nullptr);
+    }
+    auto ov_in = policy.PickCompaction(overlap_v, opt);
+    CHECK(ov_in.size() == 1);
+    if (!ov_in.empty()) CHECK(ov_in[0].input_file_numbers.size() == 4);
+
+    // 关闭开关（默认 0）→ 全量，行为与 C3 之前一致。
+    auto off_opt = opt;
+    off_opt.l0_compaction_oldest_n = 0;
+    auto off_in = policy.PickCompaction(ok_v, off_opt);
+    CHECK(off_in.size() == 1);
+    if (!off_in.empty()) CHECK(off_in[0].input_file_numbers.size() == 4);
+}
+
+// 验证意图: C3 trivial move——单文件 Ln→Ln+1 无重叠时只改元数据层归属，
+// 数据块字节不动；值/墓碑语义与重启恢复不受影响。
+static void TestC3TrivialMove() {
+    // 第一段：策略级确定性守护——单文件 Ln 无下层重叠 → trivial_move；
+    // 有重叠 → 普通归并。不依赖后台调度时序（DB 级断言会被异步归并干扰）。
+    {
+        lsm::Options opt;
+        opt.level0_trigger = 100;            // L0 不触发
+        opt.max_bytes_for_level_base = 1;    // L1 必超容量
+        auto IK = [](const char* k) {
+            return lsm::MakeInternalKey(k, 1, lsm::ValueType::kValue);
+        };
+        lsm::Version v;
+        v.levels.resize(4);
+        lsm::VersionEdit::FileMeta f{ 1, 5, IK("a"), IK("c"), 100 };
+        v.AddFile(1, f, nullptr);
+        lsm::LeveledPolicy policy;
+        auto in = policy.PickCompaction(v, opt);
+        CHECK(in.size() == 1);
+        if (!in.empty()) {
+            CHECK(in[0].trivial_move);
+            CHECK(in[0].from_level == 1);
+            CHECK(in[0].to_level == 2);
+            CHECK(in[0].input_file_numbers.size() == 1);
+        }
+        // L2 放重叠文件 → 不得平移（必须真归并）。
+        lsm::VersionEdit::FileMeta g{ 2, 6, IK("b"), IK("d"), 100 };
+        v.AddFile(2, g, nullptr);
+        auto in2 = policy.PickCompaction(v, opt);
+        CHECK(in2.size() == 1);
+        if (!in2.empty()) CHECK(!in2[0].trivial_move);
+    }
+    // 第二段：DB 级数据正确性——小容量驱动多轮下沉（含平移路径），
+    // 值/墓碑语义与重启恢复不受影响。后台异步归并随时序推进，只断言
+    // 数据不变量，不断言瞬时层级布局。
+    auto opt = BaseOptions("c3_move");
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 100;
+    opt.max_bytes_for_level_base = 1;
+    {
+        lsm::DB db(opt);
+        for (const char* k : { "a", "b", "c" })
+            CHECK(db.Put(k, "1").ok());
+        CHECK(db.Flush().ok());
+        for (const char* k : { "x", "y", "z" })
+            CHECK(db.Put(k, "2").ok());
+        CHECK(db.Flush().ok());
+        CHECK(db.Compact().ok());
+        std::string v;
+        CHECK(db.Get("a", &v).ok() && v == "1");
+        CHECK(db.Get("z", &v).ok() && v == "2");
+        CHECK(db.Delete("a").ok());
+        CHECK(db.Flush().ok());
+        CHECK(db.Compact().ok());
+        CHECK(db.Get("a", &v).IsNotFound());
+        CHECK(db.Get("b", &v).ok() && v == "1");
+    }
+    {
+        lsm::DB db(opt);
+        std::string v;
+        CHECK(db.Get("z", &v).ok() && v == "2");
+        CHECK(db.Get("a", &v).IsNotFound());
+        CHECK(db.Get("b", &v).ok() && v == "1");
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
 // 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。
 int main() {
     TestBranchlessLowerBound();
@@ -842,6 +1026,9 @@ int main() {
     TestPolicies();
     TestTieredBottommostGuard();
     TestTieredNoResurrection();
+    TestC3Tag6Roundtrip();
+    TestC3OldestNGuard();
+    TestC3TrivialMove();
     TestHybridAndAdaptiveAndLearned();
     TestLearnedWrapperUnit();
     TestSchedulerBackpressureProgress();

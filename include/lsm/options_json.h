@@ -296,6 +296,7 @@ namespace lsm {
             num("bloom_bits_per_key", opt.bloom_bits_per_key);
             num("index_interval", opt.index_interval);
             num("level0_trigger", opt.level0_trigger);
+            num("l0_compaction_oldest_n", opt.l0_compaction_oldest_n);
             num("max_levels", opt.max_levels);
             boolean("sync_wal", opt.sync_wal);
             num("wal_sync_interval_us", opt.wal_sync_interval_us);
@@ -392,6 +393,7 @@ namespace lsm {
             set_int("bloom_bits_per_key", &opt->bloom_bits_per_key);
             set_int("index_interval", &opt->index_interval);
             set_int("level0_trigger", &opt->level0_trigger);
+            set_int("l0_compaction_oldest_n", &opt->l0_compaction_oldest_n);
             set_int("max_levels", &opt->max_levels);
             set_bool("sync_wal", &opt->sync_wal);
             set_u32("wal_sync_interval_us", &opt->wal_sync_interval_us);
