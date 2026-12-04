@@ -306,6 +306,10 @@ namespace lsm {
         // 注意: LogAndApply 失败时保留输入输出文件（防误删已提交数据）。
         // 线程安全: 调用方须持 compaction_mu_。
         Status DoCompaction(const CompactionPolicy::Input& input);
+        // C5: 采样 hybrid 读写比。hybrid_ratio_window>0 且窗口增量样本 ≥64
+        //   时用短窗口增量比（负载转型及时响应），否则回退全生命周期累计比。
+        //   每次采样推进窗口基线。线程安全: 调用方须持 compaction_mu_。
+        double SampleWriteReadRatio();
         // 功能: 后台守护循环：bg_interval_ms 周期/被唤醒 → 检查轮转与 flush
         // 需求 → 补投 compaction → PurgeObsolete 旧读视图 → RetuneFilter。
         // 线程安全: 仅 bg_ 单线程执行；shutdown_ acquire 读控制退出。
@@ -451,6 +455,11 @@ namespace lsm {
         // C4: compaction 失败重试冷却截止（同 flush 先例）。失败后 bg_interval_ms
         // 窗口内拒绝投单，避免盘错/损坏时后台高频空转重试；窗口过后由巡检拉起。
         std::atomic<int64_t> compaction_retry_not_before_ms_{ 0 };
+        // C5: hybrid 短窗口观测基线（上次采样时的累计 puts/gets）。仅
+        // compaction_mu_ 持有者读写（CompactLocked/CompactionWorkerBody），
+        // 用普通成员即可；窗口增量 = 当前累计 - 基线。
+        uint64_t ratio_window_puts_ = 0;
+        uint64_t ratio_window_gets_ = 0;
         std::atomic<int> flush_running_{ 0 };             // 正在执行的 flush 数（个）；acq_rel 增减，用于统计 I/O 重叠
         std::atomic<int> compaction_running_{ 0 };        // 正在执行的 compaction 数（个）；同上
 

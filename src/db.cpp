@@ -792,8 +792,11 @@ namespace lsm {
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 // 轮转阈值: 条数 >= memtable_entries 或字节 >= memtable_bytes
                 //（默认 4MiB；bench 覆盖 entries=35000）。任一命中即触发轮转。
+                // C5: WAL 代际字节达 max_wal_bytes 也触发——限制崩溃重放体量。
                 need_flush = mutable_mem_->Size() >= opt_.memtable_entries ||
-                    mutable_mem_->Bytes() >= opt_.memtable_bytes;
+                    mutable_mem_->Bytes() >= opt_.memtable_bytes ||
+                    (opt_.max_wal_bytes > 0 && wal_ &&
+                        wal_->BytesWritten() >= opt_.max_wal_bytes);
             }
             else {
                 // 慢路径（AppendOnly 等非线程安全表）: 整段持 memtable_mu_
@@ -812,8 +815,11 @@ namespace lsm {
                         std::memory_order_relaxed);
                 // C0.1: 与快路径一致——整段插入在锁内完成后登记区间。
                 CompleteSequenceRange(s, s + entries.size() - 1);
+                // C5: 与快路径同一口径（含 WAL 字节上限）。
                 need_flush = mutable_mem_->Size() >= opt_.memtable_entries ||
-                    mutable_mem_->Bytes() >= opt_.memtable_bytes;
+                    mutable_mem_->Bytes() >= opt_.memtable_bytes ||
+                    (opt_.max_wal_bytes > 0 && wal_ &&
+                        wal_->BytesWritten() >= opt_.max_wal_bytes);
             }
             stats_.user_write_bytes.fetch_add(user_bytes, std::memory_order_relaxed);
             stats_.puts.fetch_add(entries.size(), std::memory_order_relaxed);
@@ -1732,9 +1738,12 @@ namespace lsm {
         bool need_rotate = false;
         {
             std::lock_guard lk(memtable_mu_);
+            // C5: 与写路径/巡检同一口径（含 WAL 字节上限）。
             need_rotate = immutable_mems_.empty() && mutable_mem_ &&
                 (mutable_mem_->Size() >= opt_.memtable_entries ||
-                    mutable_mem_->Bytes() >= opt_.memtable_bytes);
+                    mutable_mem_->Bytes() >= opt_.memtable_bytes ||
+                    (opt_.max_wal_bytes > 0 && wal_ &&
+                        wal_->BytesWritten() >= opt_.max_wal_bytes));
         }
         if (need_rotate) {
             Status st = RotateMemtable();
@@ -1861,11 +1870,9 @@ namespace lsm {
             return;
         }
         // C0.2: 单轮后仍有可选任务 → 置 pending，收尾续投链接手下一轮。
+        // C5: 与 CompactLocked 同一短窗口采样口径。
         Options pick_opt = opt_;
-        const uint64_t puts = stats_.puts.load(std::memory_order_relaxed);
-        const uint64_t gets = stats_.gets.load(std::memory_order_relaxed);
-        pick_opt.observed_write_read_ratio = static_cast<double>(puts) /
-            static_cast<double>(gets == 0 ? 1 : gets);
+        pick_opt.observed_write_read_ratio = SampleWriteReadRatio();
         pick_opt.disable_intra_l0 =
             intra_l0_unproductive_.load(std::memory_order_relaxed);
         if (!policy_->PickCompaction(*versions_.Current(), pick_opt).empty())
@@ -1887,6 +1894,34 @@ namespace lsm {
         return st;
     }
 
+    // C5: 采样 hybrid 读写比（短窗口）。窗口关闭（默认）时直接返回累计比，
+    // 与既有口径逐字节一致；开启时用最近窗口增量比，样本不足回退累计比。
+    // 调用方持 compaction_mu_，基线成员无并发访问。
+    double DB::SampleWriteReadRatio() {
+        const uint64_t puts = stats_.puts.load(std::memory_order_relaxed);
+        const uint64_t gets = stats_.gets.load(std::memory_order_relaxed);
+        const uint64_t total = puts + gets;
+        double ratio = static_cast<double>(puts) /
+            static_cast<double>(gets == 0 ? 1 : gets);
+        if (opt_.hybrid_ratio_window > 0) {
+            const uint64_t dputs = puts - ratio_window_puts_;
+            const uint64_t dgets = gets - ratio_window_gets_;
+            const uint64_t dtotal = dputs + dgets;
+            // 窗口样本足够才用增量比（防噪声）；否则保留累计比。
+            if (dtotal >= 64) {
+                ratio = static_cast<double>(dputs) /
+                    static_cast<double>(dgets == 0 ? 1 : dgets);
+            }
+            // 累计操作数达到窗口跨度即推进基线（滚动短窗口）。
+            if (total - (ratio_window_puts_ + ratio_window_gets_) >=
+                opt_.hybrid_ratio_window) {
+                ratio_window_puts_ = puts;
+                ratio_window_gets_ = gets;
+            }
+        }
+        return ratio;
+    }
+
     // 功能: "策略选输入 → 逐个归并 → 发布新视图"。drain=true 反复执行直到
     //       无活可做（前台 Compact/析构收尾）；drain=false 只做一轮（C0.2
     //       后台工单），剩余工作由 pending 续投/后台巡检分轮消化。
@@ -1898,17 +1933,13 @@ namespace lsm {
     //       失败立即上抛，已完成的轮次不回滚（各自已独立提交）。
     Status DB::CompactLocked(bool drain) {
         while (true) {
-            const uint64_t puts = stats_.puts.load(std::memory_order_relaxed);
-            const uint64_t gets = stats_.gets.load(std::memory_order_relaxed);
-            // gets==0 时按 1 计，避免除零（纯写负载视为极高读写比）。
             // 数据竞争修复（Linux TSan 实测）: 观测比值不得回填共享 opt_——
             // flush 线程 TableBuildOptions 在 flush_mu_ 下整拷 opt_，与这里的
             // compaction_mu_ 是不同的锁，写读并发即 data race（UB）。
-            // 改为栈上局部副本承载观测值，opt_ 构造后真正只读；
-            // 策略消费的值与计算口径不变，默认行为零变化。
+            // 改为栈上局部副本承载观测值，opt_ 构造后真正只读。
+            // C5: SampleWriteReadRatio 支持短窗口（默认关=累计比，口径不变）。
             Options pick_opt = opt_;
-            pick_opt.observed_write_read_ratio = static_cast<double>(puts) /
-                static_cast<double>(gets == 0 ? 1 : gets);
+            pick_opt.observed_write_read_ratio = SampleWriteReadRatio();
             // 上一轮 L0 内部合并没把文件数降下来时，这次直接整层下推。
             pick_opt.disable_intra_l0 =
                 intra_l0_unproductive_.load(std::memory_order_relaxed);
@@ -2325,9 +2356,13 @@ namespace lsm {
             {
                 std::lock_guard lk(memtable_mu_);
                 has_immutable = !immutable_mems_.empty();
+                // C5: WAL 字节上限与写路径同口径（wal_ 指针替换受 write_mu_
+                // 独占保护，此处短暂持 memtable_mu_ 读 BytesWritten 原子值安全）。
                 mutable_over_threshold = mutable_mem_ &&
                     (mutable_mem_->Size() >= opt_.memtable_entries ||
-                        mutable_mem_->Bytes() >= opt_.memtable_bytes);
+                        mutable_mem_->Bytes() >= opt_.memtable_bytes ||
+                        (opt_.max_wal_bytes > 0 && wal_ &&
+                            wal_->BytesWritten() >= opt_.max_wal_bytes));
             }
 
             // 兜底分支: 有积压就补投（in-flight CAS 会自动去重）。

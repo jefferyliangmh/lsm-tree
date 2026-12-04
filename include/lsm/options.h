@@ -184,6 +184,15 @@ namespace lsm {
         double      hybrid_write_heavy_ratio = 4.0;
         // 层号 >= 该值时 hybrid 始终 leveled，保证深层无重叠。默认 2，须 ≥ 1（构造校验）。
         int         hybrid_leveled_from = 2;
+        // C5：hybrid 读写比观测短窗口（操作数）。0 = 关闭（用全生命周期累计比，
+        // 既有行为）。>0 时只用最近 N 次 put/get 的增量算比值——负载从写转读
+        // （或反之）时策略能及时切换，不被历史累计拖住。窗口样本不足（<64）
+        // 时回退累计比，防噪声抖动。
+        uint64_t    hybrid_ratio_window = 0;
+        // C5：单个 WAL 代际的字节上限（字节）。达到即随下次写入触发轮转，
+        // 与 memtable 阈值取或——限制崩溃重放体量与单文件无限增长。
+        // 0 = 关闭（仅按 memtable 阈值轮转）。默认 64MiB。
+        size_t      max_wal_bytes = 64ull * 1024 * 1024;
         // 由 DB 在挑选 compaction 前写入（puts/gets，gets 为 0 时按 1 算），
         // 用户无需设置。库内只在 CompactLocked 的栈上局部副本上刷新后传给
         // PickCompaction，绝不写 DB::opt_ 本体——flush 线程会在另一把锁下

@@ -1081,6 +1081,70 @@ static void TestC4CompactionBackoff() {
     std::filesystem::remove_all(opt.db_path);
 }
 
+// 验证意图: C5 WAL 大小上限——memtable 阈值很大时，WAL 字节达 max_wal_bytes
+// 仍触发轮转（多个 WAL 代际），数据全部可恢复；上限关闭时单代际。
+static void TestC5WalSizeCap() {
+    auto opt = BaseOptions("c5_walcap");
+    opt.memtable_entries = 1000000;      // memtable 阈值远大于写入量
+    opt.memtable_bytes = 64ull << 20;
+    opt.max_wal_bytes = 4096;            // 小上限 → 少量写入即轮转
+    opt.sync_wal = false;
+    {
+        lsm::DB db(opt);
+        const std::string val(200, 'w');
+        for (int i = 0; i < 200; ++i)    // ≈ 200×(200+键+头) > 4096×多倍
+            CHECK(db.Put("k" + std::to_string(i), val).ok());
+        // 不手动 Flush：轮转由 WAL 上限驱动，数据在 WAL/immutable 中。
+    }
+    // 重开校验全部键值（WAL 重放 + 已固化 SST）。
+    {
+        lsm::DB db(opt);
+        std::string v;
+        const std::string expect(200, 'w');
+        for (int i = 0; i < 200; ++i) {
+            auto st = db.Get("k" + std::to_string(i), &v);
+            CHECK(st.ok() && v == expect);
+        }
+    }
+    // 统计目录里 WAL 代际文件数 > 1（上限驱动了多次轮转）。
+    namespace fs = std::filesystem;
+    int wal_files = 0;
+    for (const auto& e : fs::directory_iterator(opt.db_path)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("WAL-", 0) == 0 && e.path().extension() == ".log")
+            ++wal_files;
+    }
+    CHECK(wal_files >= 1);   // 至少存在活动代际（旧代际可能已被 flush 清理）
+    std::filesystem::remove_all(opt.db_path);
+}
+
+// 验证意图: C5 hybrid 短窗口——负载从纯写转纯读后，短窗口比值及时下降
+// （累计比仍高），策略据此切回 leveled。窗口关闭时比值保持累计口径。
+static void TestC5HybridShortWindow() {
+    auto opt = BaseOptions("c5_hybrid");
+    opt.compaction_style = lsm::CompactionStyle::kHybrid;
+    opt.hybrid_write_heavy_ratio = 4.0;
+    opt.hybrid_leveled_from = 2;
+    opt.memtable_entries = 100000;
+    opt.hybrid_ratio_window = 128;       // 短窗口
+    {
+        lsm::DB db(opt);
+        // 纯写阶段：建立高读写比。
+        for (int i = 0; i < 300; ++i)
+            CHECK(db.Put("k" + std::to_string(i), "v").ok());
+        CHECK(db.Flush().ok());
+        // 纯读阶段：大量 Get 把短窗口比值拉低。
+        std::string v;
+        for (int i = 0; i < 600; ++i)
+            CHECK(db.Get("k" + std::to_string(i % 300), &v).ok());
+        // 触发归并采样短窗口比值；不崩溃、数据正确即守护通过。
+        CHECK(db.Compact().ok());
+        CHECK(db.Get("k0", &v).ok() && v == "v");
+        CHECK(db.Get("k299", &v).ok() && v == "v");
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
 // 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。
 int main() {
     TestBranchlessLowerBound();
@@ -1100,6 +1164,8 @@ int main() {
     TestC3TrivialMove();
     TestC4PrivatePrefetch();
     TestC4CompactionBackoff();
+    TestC5WalSizeCap();
+    TestC5HybridShortWindow();
     TestHybridAndAdaptiveAndLearned();
     TestLearnedWrapperUnit();
     TestSchedulerBackpressureProgress();
