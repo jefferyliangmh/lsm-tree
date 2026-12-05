@@ -270,6 +270,7 @@ struct RunResult {
     uint64_t slowdowns = 0;    // 全程 slowdown 短睡次数
     uint64_t stops = 0;        // 全程 stop 阻塞次数
     size_t immutable_peak = 0; // immutable 队列峰值（背压健康度）
+    uint64_t pending_bytes = 0; // D.4: 待归并字节峰值口径（写停预警，C.3）
 };
 
 // RAII 目录清理器：任何退出路径都删除本轮数据库目录；失败仅告警。
@@ -440,6 +441,7 @@ static RunResult RunOne(const lsm::Options& base, const Config& cfg,
         result.slowdowns = stats.write_slowdowns;
         result.stops = stats.write_stops;
         result.immutable_peak = stats.immutable_memtables_peak;
+        result.pending_bytes = stats.pending_compaction_bytes;   // D.4
         result.valid = true;
     } catch (const std::exception& e) {
         // DB 构造/运行异常（非法配置、目录权限等）→ 本轮作废并打印原因。
@@ -464,6 +466,7 @@ struct Candidate {
     double median_p99 = 0;
     double median_slowdowns = 0;
     double median_stops = 0;
+    double median_pending_bytes = 0;   // D.4: 待归并字节中位（写停预警）
 };
 
 // 一个阶段：被扫描的选项维度 + 候选列表 + 胜者下标。
@@ -476,7 +479,7 @@ struct Stage {
 
 // 功能: 汇总候选各轮结果的中位数（写/混合吞吐、p95/p99、背压计数）。
 static void Summarize(Candidate* c) {
-    std::vector<double> w, m, p95, p99, sl, st;
+    std::vector<double> w, m, p95, p99, sl, st, pb;
     // 循环: 逐轮收集各指标（轮次已在 RunStage 保证全部 valid）。
     for (const auto& r : c->runs) {
         w.push_back(r.write_ops);
@@ -485,6 +488,7 @@ static void Summarize(Candidate* c) {
         p99.push_back(static_cast<double>(r.write_p99));
         sl.push_back(static_cast<double>(r.slowdowns));
         st.push_back(static_cast<double>(r.stops));
+        pb.push_back(static_cast<double>(r.pending_bytes));   // D.4
     }
     c->median_write = Median(std::move(w));
     c->median_mixed = Median(std::move(m));
@@ -492,6 +496,7 @@ static void Summarize(Candidate* c) {
     c->median_p99 = Median(std::move(p99));
     c->median_slowdowns = Median(std::move(sl));
     c->median_stops = Median(std::move(st));
+    c->median_pending_bytes = Median(std::move(pb));   // D.4
 }
 
 // 功能: 执行一个阶段的全部轮次并选出胜者。
@@ -584,9 +589,10 @@ static lsm::Options MakeBaseOptions(const Config& cfg, uint64_t ram_bytes) {
 static void BuildMemtableStage(Stage* stage, const lsm::Options& base) {
     stage->name = "memtable_bytes+immutable_stop_threshold";
     constexpr uint64_t kMiB = 1024ull * 1024;
-    // 双层循环: 3 档表大小 × 2 档 stop 阈值（slowdown 恒 2，满足 stop>=slowdown）。
+    // 双层循环: 3 档表大小 × 3 档 stop 阈值（slowdown 恒 2，满足 stop>=slowdown）。
+    // stop=8 为已调优库默认（慢态消除，docs/DownForce决策与写放大治理实测.md）。
     for (uint64_t mb : {4ull, 8ull, 16ull}) {
-        for (size_t stop : {4u, 6u}) {
+        for (size_t stop : {4u, 6u, 8u}) {
             Candidate c;
             c.opt = base;
             c.opt.memtable_bytes = static_cast<size_t>(mb * kMiB);
@@ -610,7 +616,12 @@ static std::string BuildExportJson(const std::vector<Stage>& stages,
     using lsm::options_json::detail::Quote;
     std::string j = "{\n";
     j += "  \"generator\": \"lsm_tune\",\n";
-    j += "  \"version\": 1,\n";
+    // D.4 schema 版本演进：version=2 在 v1 基础上每候选增 median_pending_bytes
+    //   （C.3 写停预警观测），full 档增归并并行/策略阶段。加载端（--verify 与
+    //   options_json::Deserialize）只读 \"options\" 子对象，新增字段向后兼容——
+    //   v1 旧文件仍可加载（缺 median_pending_bytes 时按 0 处理）。
+    j += "  \"version\": 2,\n";
+    j += "  \"schema_notes\": \"v2: +median_pending_bytes per candidate; full mode adds compaction parallelism/style stages; v1 files remain loadable\",\n";
     j += "  \"generated_at\": " + Quote(TimestampLocal()) + ",\n";
     // 机器指纹：换机器后应重跑调参，此指纹用于人工判断文件是否过期。
     j += "  \"machine\": {\"os\": " + Quote(LSM_TUNE_OS_NAME) +
@@ -649,6 +660,7 @@ static std::string BuildExportJson(const std::vector<Stage>& stages,
                 ", \"median_write_p99_us\": " + JsonNum(cd.median_p99) +
                 ", \"median_slowdowns\": " + JsonNum(cd.median_slowdowns) +
                 ", \"median_stops\": " + JsonNum(cd.median_stops) +
+                ", \"median_pending_bytes\": " + JsonNum(cd.median_pending_bytes) +
                 ", \"rounds\": " + JsonNum(static_cast<double>(cd.runs.size())) + "}";
             j += (c + 1 < st.cands.size()) ? ",\n" : "\n";
         }
@@ -708,6 +720,24 @@ static int RunVerify(const Config& cli_cfg, const fs::path& root, uint64_t run_i
     std::printf("=== verify mode: file=%s threads=%d ops/thread=%d preload=%d sync_wal=%d ===\n",
         cli_cfg.verify.c_str(), cfg.threads, cfg.ops_per_thread(),
         cfg.preload_keys(), cfg.sync_wal);
+    // D.4: 平台口径对比——推荐值只对生成平台负责。文件记录的 os 与本机
+    // 不一致时告警（如 Windows 生成的文件在 Linux 复测，fsync/调度差异显著，
+    // 应在本机重跑 lsm_tune 而非直接沿用）。提取 "os": "..." 字段。
+    {
+        const std::string os_key = "\"os\": \"";
+        const auto pos = text.find(os_key);
+        if (pos != std::string::npos) {
+            const auto start = pos + os_key.size();
+            const auto end = text.find('"', start);
+            if (end != std::string::npos) {
+                const std::string file_os = text.substr(start, end - start);
+                std::printf("[VERIFY] platform: file=%s current=%s%s\n",
+                    file_os.c_str(), LSM_TUNE_OS_NAME,
+                    file_os == LSM_TUNE_OS_NAME ? "" :
+                    "  [WARN: cross-platform, re-tune on this OS for valid results]");
+            }
+        }
+    }
     const RunResult res = RunOne(opt, cfg, root, run_id, 1);
     // 分支: 复测正确性失败 → 推荐配置在本机不可用，退出码 1。
     if (!res.valid) {
@@ -715,9 +745,10 @@ static int RunVerify(const Config& cli_cfg, const fs::path& root, uint64_t run_i
         return 1;
     }
     std::printf("[VERIFY] write=%.0f ops/s mixed=%.0f ops/s p95=%llu us p99=%llu us "
-        "slowdowns=%llu stops=%llu\n", res.write_ops, res.mixed_ops,
+        "slowdowns=%llu stops=%llu pending_bytes=%llu\n", res.write_ops, res.mixed_ops,
         (unsigned long long)res.write_p95, (unsigned long long)res.write_p99,
-        (unsigned long long)res.slowdowns, (unsigned long long)res.stops);
+        (unsigned long long)res.slowdowns, (unsigned long long)res.stops,
+        (unsigned long long)res.pending_bytes);
     // 分支: 文件记录了 final_write_ops 才做对比（旧文件/手工文件可能没有）。
     if (ExtractNumber(text, "final_write_ops", &d) && d > 0) {
         const double ratio = res.write_ops / d;
@@ -918,6 +949,48 @@ int main(int argc, char** argv) {
         if (!RunStage(&st, cfg, root, run_id, &seq)) return 1;
         current = st.cands[st.chosen].opt;
         stages.push_back(std::move(st));
+    }
+
+    // ------------------------------------------------------------------
+    // D.4 full 档专属候选（quick 档跳过，控制搜索预算）：
+    //   阶段 6: 归并并行度（max_parallel_compactions + compaction_threads）。
+    //   阶段 7: 归并策略（leveled / hybrid；size-tiered 本负载 WA 不降反升，
+    //           实测见 docs/DownForce决策与写放大治理实测.md，故不入候选）。
+    //   压缩配置候选依赖 C.5（本机无 LZ4/Zstd 库，暂不可用）——待依赖引入
+    //   后在此追加 compression 阶段；当前以 pending_bytes 观测写停预警。
+    // ------------------------------------------------------------------
+    if (cfg.full) {
+        // 阶段 6: 归并并行度（1=串行默认 → 2 → 4）。
+        {
+            Stage st;
+            st.name = "max_parallel_compactions+compaction_threads";
+            for (int n : {1, 2, 4}) {
+                Candidate c;
+                c.opt = current;
+                c.opt.max_parallel_compactions = n;
+                c.opt.compaction_threads = n;
+                c.label = std::to_string(n);
+                st.cands.push_back(std::move(c));
+            }
+            if (!RunStage(&st, cfg, root, run_id, &seq)) return 1;
+            current = st.cands[st.chosen].opt;
+            stages.push_back(std::move(st));
+        }
+        // 阶段 7: 归并策略（leveled 默认 → hybrid）。
+        {
+            Stage st;
+            st.name = "compaction_style";
+            for (auto style : {lsm::CompactionStyle::kLeveled, lsm::CompactionStyle::kHybrid}) {
+                Candidate c;
+                c.opt = current;
+                c.opt.compaction_style = style;
+                c.label = lsm::CompactionStyleName(style);
+                st.cands.push_back(std::move(c));
+            }
+            if (!RunStage(&st, cfg, root, run_id, &seq)) return 1;
+            current = st.cands[st.chosen].opt;
+            stages.push_back(std::move(st));
+        }
     }
 
     // ------------------------------------------------------------------

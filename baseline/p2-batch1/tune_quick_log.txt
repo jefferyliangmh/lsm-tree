@@ -1,0 +1,63 @@
+=== lsm_tune: os=windows cores=4 ram=16289 MiB compiler=MSVC 19.52.37029.0 ===
+mode=quick threads=4 preload=50000 ops/thread=50000 rounds=2 sync_wal=0
+db-root: C:\Users\Home\AppData\Local\Temp\
+heuristics: direct_encode=1 lockfree_bp=1 async_rotate=1 heap_merge=1 shards=auto compaction_threads=1 cache=1024 MiB
+--- baseline (factory defaults) ---
+  baseline write=702063 ops/s mixed=818953 ops/s
+--- stage [wal_spin_ns]: 4 candidates x 2 rounds ---
+  [wal_spin_ns] round 1/2 cand=0: write=644077 ops/s mixed=907650 ops/s p95=8 us p99=45 us slowdowns=0 stops=0
+  [wal_spin_ns] round 1/2 cand=8000: write=668271 ops/s mixed=930464 ops/s p95=8 us p99=21 us slowdowns=3 stops=0
+  [wal_spin_ns] round 1/2 cand=12000: write=688840 ops/s mixed=919000 ops/s p95=8 us p99=15 us slowdowns=3 stops=0
+  [wal_spin_ns] round 1/2 cand=20000: write=652218 ops/s mixed=798267 ops/s p95=7 us p99=21 us slowdowns=6 stops=0
+  [wal_spin_ns] round 2/2 cand=0: write=646058 ops/s mixed=903870 ops/s p95=9 us p99=32 us slowdowns=3 stops=0
+  [wal_spin_ns] round 2/2 cand=8000: write=678700 ops/s mixed=851266 ops/s p95=8 us p99=18 us slowdowns=3 stops=0
+  [wal_spin_ns] round 2/2 cand=12000: write=583892 ops/s mixed=920511 ops/s p95=8 us p99=25 us slowdowns=0 stops=0
+  [wal_spin_ns] round 2/2 cand=20000: write=683259 ops/s mixed=900909 ops/s p95=8 us p99=13 us slowdowns=3 stops=0
+  => chosen 8000 (median write=673485 ops/s, mixed=890865 ops/s)
+--- stage [write_buffer_bytes]: 3 candidates x 2 rounds ---
+  [write_buffer_bytes] round 1/2 cand=0: write=125349 ops/s mixed=210797 ops/s p95=51 us p99=118 us slowdowns=1 stops=0
+  [write_buffer_bytes] round 1/2 cand=65536: write=672095 ops/s mixed=898732 ops/s p95=8 us p99=25 us slowdowns=0 stops=0
+  [write_buffer_bytes] round 1/2 cand=262144: write=695932 ops/s mixed=952810 ops/s p95=7 us p99=14 us slowdowns=3 stops=0
+  [write_buffer_bytes] round 2/2 cand=0: write=124700 ops/s mixed=184598 ops/s p95=52 us p99=129 us slowdowns=3 stops=0
+  [write_buffer_bytes] round 2/2 cand=65536: write=678600 ops/s mixed=811443 ops/s p95=8 us p99=24 us slowdowns=1 stops=0
+  [write_buffer_bytes] round 2/2 cand=262144: write=697535 ops/s mixed=840123 ops/s p95=7 us p99=14 us slowdowns=3 stops=0
+  => chosen 262144 (median write=696733 ops/s, mixed=896466 ops/s)
+--- stage [flush_threads+parallel_flush_builders]: 3 candidates x 2 rounds ---
+  [flush_threads+parallel_flush_builders] round 1/2 cand=1: write=698521 ops/s mixed=947933 ops/s p95=8 us p99=14 us slowdowns=3 stops=0
+  [flush_threads+parallel_flush_builders] round 1/2 cand=2: write=688024 ops/s mixed=945813 ops/s p95=7 us p99=15 us slowdowns=2 stops=0
+  [flush_threads+parallel_flush_builders] round 1/2 cand=4: write=693878 ops/s mixed=961672 ops/s p95=7 us p99=19 us slowdowns=2 stops=0
+  [flush_threads+parallel_flush_builders] round 2/2 cand=1: write=692009 ops/s mixed=908355 ops/s p95=8 us p99=21 us slowdowns=2 stops=0
+  [flush_threads+parallel_flush_builders] round 2/2 cand=2: write=695017 ops/s mixed=965162 ops/s p95=7 us p99=18 us slowdowns=3 stops=0
+  [flush_threads+parallel_flush_builders] round 2/2 cand=4: write=689046 ops/s mixed=921944 ops/s p95=7 us p99=14 us slowdowns=2 stops=0
+  => chosen 1 (median write=695265 ops/s, mixed=928144 ops/s)
+--- stage [memtable_bytes+immutable_stop_threshold]: 9 candidates x 2 rounds ---
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=4MiB/stop4: write=716139 ops/s mixed=843545 ops/s p95=7 us p99=11 us slowdowns=3 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=4MiB/stop6: write=651663 ops/s mixed=842469 ops/s p95=6 us p99=11 us slowdowns=4 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=4MiB/stop8: write=710971 ops/s mixed=760983 ops/s p95=8 us p99=14 us slowdowns=5 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=8MiB/stop4: write=706082 ops/s mixed=975444 ops/s p95=7 us p99=17 us slowdowns=2 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=8MiB/stop6: write=703433 ops/s mixed=979666 ops/s p95=8 us p99=20 us slowdowns=2 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=8MiB/stop8: write=699538 ops/s mixed=835475 ops/s p95=7 us p99=11 us slowdowns=3 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=16MiB/stop4: write=704056 ops/s mixed=955185 ops/s p95=8 us p99=13 us slowdowns=6 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=16MiB/stop6: write=689005 ops/s mixed=821205 ops/s p95=8 us p99=19 us slowdowns=0 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 1/2 cand=16MiB/stop8: write=697301 ops/s mixed=909477 ops/s p95=8 us p99=18 us slowdowns=1 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=4MiB/stop4: write=722402 ops/s mixed=862412 ops/s p95=7 us p99=10 us slowdowns=4 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=4MiB/stop6: write=736139 ops/s mixed=867124 ops/s p95=7 us p99=13 us slowdowns=5 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=4MiB/stop8: write=734405 ops/s mixed=882466 ops/s p95=7 us p99=11 us slowdowns=5 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=8MiB/stop4: write=693075 ops/s mixed=844467 ops/s p95=8 us p99=18 us slowdowns=0 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=8MiB/stop6: write=706573 ops/s mixed=982655 ops/s p95=7 us p99=17 us slowdowns=0 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=8MiB/stop8: write=693751 ops/s mixed=849124 ops/s p95=8 us p99=16 us slowdowns=3 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=16MiB/stop4: write=705935 ops/s mixed=846320 ops/s p95=7 us p99=12 us slowdowns=3 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=16MiB/stop6: write=712070 ops/s mixed=977836 ops/s p95=7 us p99=10 us slowdowns=0 stops=0
+  [memtable_bytes+immutable_stop_threshold] round 2/2 cand=16MiB/stop8: write=723765 ops/s mixed=972899 ops/s p95=7 us p99=12 us slowdowns=3 stops=0
+  => chosen 4MiB/stop4 (median write=719270 ops/s, mixed=852979 ops/s)
+--- stage [block_cache_shard_bits]: 2 candidates x 2 rounds ---
+  [block_cache_shard_bits] round 1/2 cand=4: write=718069 ops/s mixed=836989 ops/s p95=7 us p99=14 us slowdowns=2 stops=0
+  [block_cache_shard_bits] round 1/2 cand=8: write=727585 ops/s mixed=865759 ops/s p95=8 us p99=19 us slowdowns=3 stops=0
+  [block_cache_shard_bits] round 2/2 cand=4: write=724004 ops/s mixed=879056 ops/s p95=8 us p99=11 us slowdowns=5 stops=0
+  [block_cache_shard_bits] round 2/2 cand=8: write=716791 ops/s mixed=890363 ops/s p95=7 us p99=13 us slowdowns=5 stops=0
+  => chosen 4 (median write=721036 ops/s, mixed=858023 ops/s)
+--- final recheck (1 round(s)) ---
+  recheck 1/1: write=726497 ops/s mixed=854665 ops/s
+=== result: baseline=702063 -> tuned=726497 ops/s (1.03x) ===
+recommended options written to: C:\Users\Home\Desktop\lsm-tree\baseline\p2-batch1\tune_quick.json
+load it with: lsm_tune --verify "baseline\p2-batch1\tune_quick.json"

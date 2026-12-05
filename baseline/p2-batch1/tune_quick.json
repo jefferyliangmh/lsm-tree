@@ -1,0 +1,127 @@
+{
+  "generator": "lsm_tune",
+  "version": 2,
+  "schema_notes": "v2: +median_pending_bytes per candidate; full mode adds compaction parallelism/style stages; v1 files remain loadable",
+  "generated_at": "2026-12-05T20:05:27",
+  "machine": {"os": "windows", "cores": 4, "ram_bytes": 17081204736, "compiler": "MSVC 19.52.37029.0"},
+  "workload": {"mode": "quick", "threads": 4, "preload_keys": 50000, "ops_per_thread": 50000, "sync_wal": false, "rounds_per_candidate": 2, "latency_sample_interval": 64, "value_bytes": 100},
+  "baseline_write_ops": 702063.04736784287,
+  "final_write_ops": 726497.09255863552,
+  "final_mixed_ops": 854664.69580987818,
+  "evidence": [
+    {
+      "stage": "wal_spin_ns",
+      "chosen": "8000",
+      "reason": "highest median write ops/s",
+      "candidates": [
+        {"value": "0", "median_write_ops": 645067.50745842222, "median_mixed_ops": 905760.02446628944, "median_write_p95_us": 8.5, "median_write_p99_us": 38.5, "median_slowdowns": 1.5, "median_stops": 0, "median_pending_bytes": 1281191, "rounds": 2},
+        {"value": "8000", "median_write_ops": 673485.26694519445, "median_mixed_ops": 890865.0262001357, "median_write_p95_us": 8, "median_write_p99_us": 19.5, "median_slowdowns": 3, "median_stops": 0, "median_pending_bytes": 2135115, "rounds": 2},
+        {"value": "12000", "median_write_ops": 636366.38885214739, "median_mixed_ops": 919755.46016312344, "median_write_p95_us": 8, "median_write_p99_us": 20, "median_slowdowns": 1.5, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2},
+        {"value": "20000", "median_write_ops": 667738.51335697458, "median_mixed_ops": 849588.22877291148, "median_write_p95_us": 7.5, "median_write_p99_us": 17, "median_slowdowns": 4.5, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2}
+      ]
+    },
+    {
+      "stage": "write_buffer_bytes",
+      "chosen": "262144",
+      "reason": "highest median write ops/s",
+      "candidates": [
+        {"value": "0", "median_write_ops": 125024.27991577449, "median_mixed_ops": 197697.8732577927, "median_write_p95_us": 51.5, "median_write_p99_us": 123.5, "median_slowdowns": 2, "median_stops": 0, "median_pending_bytes": 1281039, "rounds": 2},
+        {"value": "65536", "median_write_ops": 675347.17340182676, "median_mixed_ops": 855087.54876143439, "median_write_p95_us": 8, "median_write_p99_us": 24.5, "median_slowdowns": 0.5, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2},
+        {"value": "262144", "median_write_ops": 696733.334277121, "median_mixed_ops": 896466.49822177656, "median_write_p95_us": 7, "median_write_p99_us": 14, "median_slowdowns": 3, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2}
+      ]
+    },
+    {
+      "stage": "flush_threads+parallel_flush_builders",
+      "chosen": "1",
+      "reason": "highest median write ops/s",
+      "candidates": [
+        {"value": "1", "median_write_ops": 695264.90000833885, "median_mixed_ops": 928144.0157847316, "median_write_p95_us": 8, "median_write_p99_us": 17.5, "median_slowdowns": 2.5, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2},
+        {"value": "2", "median_write_ops": 691520.35368903889, "median_mixed_ops": 955487.48533291067, "median_write_p95_us": 7, "median_write_p99_us": 16.5, "median_slowdowns": 2.5, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2},
+        {"value": "4", "median_write_ops": 691461.9861939894, "median_mixed_ops": 941807.62882755371, "median_write_p95_us": 7, "median_write_p99_us": 16.5, "median_slowdowns": 2, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2}
+      ]
+    },
+    {
+      "stage": "memtable_bytes+immutable_stop_threshold",
+      "chosen": "4MiB/stop4",
+      "reason": "highest median write ops/s",
+      "candidates": [
+        {"value": "4MiB/stop4", "median_write_ops": 719270.44189622952, "median_mixed_ops": 852978.6190625024, "median_write_p95_us": 7, "median_write_p99_us": 10.5, "median_slowdowns": 3.5, "median_stops": 0, "median_pending_bytes": 2561435.5, "rounds": 2},
+        {"value": "4MiB/stop6", "median_write_ops": 693901.23673818493, "median_mixed_ops": 854796.27682181331, "median_write_p95_us": 6.5, "median_write_p99_us": 12, "median_slowdowns": 4.5, "median_stops": 0, "median_pending_bytes": 3415282.5, "rounds": 2},
+        {"value": "4MiB/stop8", "median_write_ops": 722687.91569916066, "median_mixed_ops": 821724.78453361243, "median_write_p95_us": 7.5, "median_write_p99_us": 12.5, "median_slowdowns": 5, "median_stops": 0, "median_pending_bytes": 1280741, "rounds": 2},
+        {"value": "8MiB/stop4", "median_write_ops": 699578.71473820996, "median_mixed_ops": 909955.30939365248, "median_write_p95_us": 7.5, "median_write_p99_us": 17.5, "median_slowdowns": 1, "median_stops": 0, "median_pending_bytes": 1280997.5, "rounds": 2},
+        {"value": "8MiB/stop6", "median_write_ops": 705002.98356106854, "median_mixed_ops": 981160.602657635, "median_write_p95_us": 7.5, "median_write_p99_us": 18.5, "median_slowdowns": 1, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2},
+        {"value": "8MiB/stop8", "median_write_ops": 696644.44277253305, "median_mixed_ops": 842299.74818838632, "median_write_p95_us": 7.5, "median_write_p99_us": 13.5, "median_slowdowns": 3, "median_stops": 0, "median_pending_bytes": 2562082.5, "rounds": 2},
+        {"value": "16MiB/stop4", "median_write_ops": 704995.39556773379, "median_mixed_ops": 900752.56018942595, "median_write_p95_us": 7.5, "median_write_p99_us": 12.5, "median_slowdowns": 4.5, "median_stops": 0, "median_pending_bytes": 1281045.5, "rounds": 2},
+        {"value": "16MiB/stop6", "median_write_ops": 700537.76396147476, "median_mixed_ops": 899520.76033633528, "median_write_p95_us": 7.5, "median_write_p99_us": 14.5, "median_slowdowns": 0, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2},
+        {"value": "16MiB/stop8", "median_write_ops": 710533.3457975277, "median_mixed_ops": 941187.76866470044, "median_write_p95_us": 7.5, "median_write_p99_us": 15, "median_slowdowns": 2, "median_stops": 0, "median_pending_bytes": 0, "rounds": 2}
+      ]
+    },
+    {
+      "stage": "block_cache_shard_bits",
+      "chosen": "4",
+      "reason": "highest median write ops/s",
+      "candidates": [
+        {"value": "4", "median_write_ops": 721036.28461954906, "median_mixed_ops": 858022.61643272336, "median_write_p95_us": 7.5, "median_write_p99_us": 12.5, "median_slowdowns": 3.5, "median_stops": 0, "median_pending_bytes": 2561586, "rounds": 2},
+        {"value": "8", "median_write_ops": 722187.78446601424, "median_mixed_ops": 878060.91190166399, "median_write_p95_us": 7.5, "median_write_p99_us": 16, "median_slowdowns": 4, "median_stops": 0, "median_pending_bytes": 2561501.5, "rounds": 2}
+      ]
+    }
+  ],
+  "options": {
+    "db_path": "./lsm_db",
+    "memtable_bytes": 4194304,
+    "memtable_entries": 100000,
+    "bloom_bits_per_key": 10,
+    "index_interval": 16,
+    "level0_trigger": 4,
+    "l0_compaction_oldest_n": 0,
+    "max_levels": 7,
+    "hybrid_ratio_window": 0,
+    "max_wal_bytes": 67108864,
+    "max_parallel_compactions": 1,
+    "background_write_rate": 0,
+    "sync_wal": false,
+    "wal_sync_interval_us": 10000,
+    "wal_bytes_per_sync": 0,
+    "wal_group_commit_us": 200,
+    "wal_preallocate_bytes": 1048576,
+    "wal_recovery_mode": "tolerate-tail",
+    "manifest_recovery_mode": "strict",
+    "use_bloom": true,
+    "bg_interval_ms": 50,
+    "block_restart_interval": 8,
+    "block_size": 4096,
+    "block_cache_capacity": 1073741824,
+    "block_cache_shard_bits": 4,
+    "max_file_size": 16777216,
+    "max_bytes_for_level_base": 268435456,
+    "max_bytes_for_level_multiplier": 10,
+    "immutable_slowdown_threshold": 2,
+    "immutable_stop_threshold": 4,
+    "write_slowdown_delay_ms": 1,
+    "collect_write_path_stats": false,
+    "compaction_style": "leveled",
+    "tiered_fanout": 4,
+    "hybrid_write_heavy_ratio": 4,
+    "hybrid_leveled_from": 2,
+    "flush_threads": 1,
+    "compaction_threads": 1,
+    "max_compaction_backlog": 2,
+    "pipelined_compaction_io": true,
+    "compaction_heap_merge": true,
+    "memtable_type": "skiplist",
+    "filter_kind": "standard-bloom",
+    "bloom_target_fpr": 0.01,
+    "bloom_bits_min": 4,
+    "bloom_bits_max": 16,
+    "memtable_shards": 0,
+    "manifest_compaction_records": 1024,
+    "manifest_compaction_bytes": 1048576,
+    "file_number_reservation_size": 256,
+    "wal_spin_ns": 8000,
+    "wal_direct_encode": true,
+    "lock_free_backpressure": true,
+    "write_buffer_bytes": 262144,
+    "async_rotation_io": true,
+    "parallel_flush_builders": 1
+  }
+}

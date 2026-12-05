@@ -1,0 +1,5 @@
+=== lsm_tune: os=windows cores=4 ram=16289 MiB compiler=MSVC 19.52.37029.0 ===
+=== verify mode: file=baseline\p2-batch1\tune_quick.json threads=4 ops/thread=50000 preload=50000 sync_wal=0 ===
+[VERIFY] platform: file=windows current=windows
+[VERIFY] write=498804 ops/s mixed=620324 ops/s p95=7 us p99=9 us slowdowns=5 stops=3 pending_bytes=5489325
+[VERIFY] recorded final_write_ops=726497, measured/recorded=0.69  [WARN: >20% below recorded, consider re-tuning]
