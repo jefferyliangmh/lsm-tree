@@ -25,6 +25,7 @@
 // ============================================================================
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <map>
 #include <memory>
@@ -268,6 +269,36 @@ namespace lsm {
         }
 
     private:
+        // C2 计时守卫：compaction_mu_ 持有时长（临界区全程）。覆盖工单/
+        // 前台 Compact/析构收尾；collect=false 时不取时、零开销。
+        // ★ C.1 并行 Run 段的放/回锁必须经本守卫的 lk（单一所有权）：
+        //   曾用第二个 unique_lock(defer_lock) 接管同一 mutex 再 unlock，
+        //   外层 lk.owns_ 仍为 true，回锁后双守卫析构双重解锁 → UB
+        //   （实测 ~10% 间歇 0xc0000409：unlock 抛 EPERM 从线程逃逸
+        //   terminate）。UnlockForParallelRun/RelockAfterParallelRun
+        //   保证任何时刻只有一个守卫自认所有者。
+        struct TimedCompactionLock {
+            std::unique_lock<std::mutex> lk;
+            std::atomic<uint64_t>& counter;
+            std::chrono::steady_clock::time_point started;
+            bool collect;
+            TimedCompactionLock(std::mutex& m, std::atomic<uint64_t>& c, bool collect_stats)
+                : lk(m), counter(c),
+                started(collect_stats ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{}),
+                collect(collect_stats) {
+            }
+            ~TimedCompactionLock() {
+                if (collect) {
+                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - started).count();
+                    counter.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                }
+            }
+            void UnlockForParallelRun() { lk.unlock(); }
+            void RelockAfterParallelRun() { lk.lock(); }
+        };
+
         // B.6 全量构造（私有）：read_only=true 走只读分支——跳过建目录/LOCK/
         // 进程内登记/活动 WAL/后台线程，恢复零文件改动；由公有 DB(opt) 与
         // OpenReadOnly 工厂委托调用。
@@ -344,8 +375,10 @@ namespace lsm {
         // C0.2: drain=true 循环到策略选不出任务（前台 Compact/析构收尾用）；
         // drain=false 只做一轮即返回（后台工单用），剩余工作经 pending 续投
         // 与后台巡检分轮消化，避免单个工单长时间独占 compaction_mu_。
-        // 线程安全: 调用方须持 compaction_mu_（名字中 Locked 即指此）。
-        Status CompactLocked(bool drain = true);
+        // 线程安全: 调用方须经 owner 守卫持 compaction_mu_（名字中 Locked 即指此）。
+        // owner: 持锁计时守卫。C.1 并行 Run 段经 owner->lk 放/回锁——
+        //   所有权始终单一（修复双重解锁 UB，见 TimedCompactionLock 注释）。
+        Status CompactLocked(TimedCompactionLock* owner, bool drain = true);
         // 功能: 执行一次归并：建文件号索引（4.5）→ compaction_io_->Run 归并
         // 输出 → SyncDir → 打开输出 reader → LogAndApply → 逐出缓存并删旧文件。
         // 注意: LogAndApply 失败时保留输入输出文件（防误删已提交数据）。

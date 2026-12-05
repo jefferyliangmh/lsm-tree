@@ -166,7 +166,18 @@ namespace lsm {
             file_->SetPreallocation(tuning_.preallocate_bytes);
         budget_mode_ = tuning_.sync_interval_us > 0 || tuning_.bytes_per_sync > 0;
         if (budget_mode_)
-            sync_thread_ = std::thread([this] { SyncLoop(); });
+            // 异常兜底：线程函数逃逸异常会直接 std::terminate。记粘性错误
+            //（后续 FlushBatch/Sync 会上报）并停线程，写路径退化为报错而非崩溃。
+            sync_thread_ = std::thread([this] {
+                try { SyncLoop(); }
+                catch (const std::exception& e) {
+                    last_error_ = Status::IOError(std::string("WAL sync loop exception: ") + e.what());
+                    stop_sync_.store(true, std::memory_order_release);
+                } catch (...) {
+                    last_error_ = Status::IOError("WAL sync loop unknown exception");
+                    stop_sync_.store(true, std::memory_order_release);
+                }
+            });
         // 预留批容量，避免前几批反复扩容。
         pending_.reserve(64);
         batch_scratch_.reserve(64);

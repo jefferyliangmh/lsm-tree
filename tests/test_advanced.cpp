@@ -50,6 +50,8 @@ static int failures = 0;   // 失败断言计数（决定退出码）
     if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++failures; } \
 } while (0)
 
+static void CleanupDir(const std::string& path);   // 定义见下（容错清理）
+
 // 功能: 生成并清空唯一测试目录（lsm_adv_<name>）。
 // 平台分支仅限临时目录选择（Windows %TEMP% / POSIX /tmp）。
 static std::string FreshPath(const char* name) {
@@ -61,9 +63,26 @@ static std::string FreshPath(const char* name) {
 #else
     path = std::filesystem::path("/tmp") / (std::string("lsm_adv_") + name);
 #endif
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
+    CleanupDir(path.string());
     return path.string();
+}
+
+// 功能: 用例收尾容错清理。Windows 上句柄关闭后内核完全释放有延迟，
+// 叠加扫描类进程瞬时持句柄，裸 remove_all（抛异常版）会偶发 EPERM
+// （"operation not permitted"）——若发生在后台线程/析构路径即 terminate
+// →0xc0000409（本套件 ~10% 间歇崩溃根因，CRASH-DIAG 钩子实证）。
+// 清理是测试收尾非语义断言：ec 版 + 短重试吸收瞬态占用；最终仍失败
+// 只告警不抛（残留下次 BaseOptions 开场再清）。
+static void CleanupDir(const std::string& path) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        if (!ec) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec))
+        std::fprintf(stderr, "[cleanup] leftover dir (transient lock): %s\n", path.c_str());
 }
 
 // 功能: 各用例共用的基础选项——小阈值让百条级数据即可触发
@@ -209,7 +228,7 @@ static void TestAppendOnlyDatabase() {
         CHECK(v == "replaced");
         CHECK(db.Get("key-199", &v).ok());
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: tiered 与 hybrid 策略的选择逻辑——
@@ -379,7 +398,7 @@ static void TestTieredNoResurrection() {
         CHECK(v == "v2");
         CHECK(db.Get("a", &v).ok());
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: 两段——
@@ -409,7 +428,7 @@ static void TestHybridAndAdaptiveAndLearned() {
         CHECK(st.filter_rejects >= 1);
         CHECK(db.CompactionPolicyName() == "hybrid");
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 
     // 第二段: adaptive bloom。起始 4 bits/key（偏窄，容易假阳性），
     // 目标 FPR 1%，允许调宽到 16。
@@ -444,7 +463,7 @@ static void TestHybridAndAdaptiveAndLearned() {
         db.RetuneFilter();
         CHECK(db.TunedBloomBits() > before);
     }
-    std::filesystem::remove_all(adapt.db_path);
+    CleanupDir(adapt.db_path);
 }
 
 // 验证意图: WrapLearnedBloom 在经典 Bloom 外加精确前缀模型后——
@@ -513,7 +532,7 @@ static void TestSchedulerBackpressureProgress() {
         CHECK(st.user_write_bytes > 0);
         CHECK(st.flush_bytes > 0);
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: pipelined_compaction_io=true 时归并确实走了预取路径
@@ -544,7 +563,7 @@ static void TestPipelinedCompactionBytes() {
             static_cast<double>(st.user_write_bytes);
         CHECK(write_amp >= 1.0);
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // ============================================================================
@@ -625,7 +644,7 @@ static void TestCrossStyleReopen() {
             CHECK(v == "r2-" + std::to_string(i));
         }
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // ============================================================================
@@ -661,7 +680,7 @@ static void TestDbLockExclusive() {
         CHECK(db.Get("k", &v).ok());
         CHECK(v == "v");
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // ============================================================================
@@ -670,8 +689,10 @@ static void TestDbLockExclusive() {
 // 功能: 统计目录下 MANIFEST- 前缀文件个数（治理后应 <=2：新旧短暂共存）。
 static size_t CountManifests(const std::string& path) {
     size_t n = 0;
-    for (const auto& e : std::filesystem::directory_iterator(path)) {
-        const std::string name = e.path().filename().string();
+    std::error_code ec;
+    for (auto it = std::filesystem::directory_iterator(path, ec);
+         !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        const std::string name = it->path().filename().string();
         if (name.rfind("MANIFEST-", 0) == 0) ++n;
     }
     return n;
@@ -711,7 +732,7 @@ static void TestManifestCompaction() {
             CHECK(v == kv.second);
         }
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // ============================================================================
@@ -1013,7 +1034,7 @@ static void TestC3TrivialMove() {
         CHECK(db.Get("a", &v).IsNotFound());
         CHECK(db.Get("b", &v).ok() && v == "1");
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: C4 独立预取缓冲——启用后预取块只进读取器私有缓冲，不灌共享
@@ -1034,8 +1055,12 @@ static void TestC4PrivatePrefetch() {
     // 直接打开 SST 读取器验证预取分流（绕开 DB 读路径的缓存干扰）。
     namespace fs = std::filesystem;
     std::string sst_path;
-    for (const auto& e : fs::directory_iterator(opt.db_path)) {
-        if (e.path().extension() == ".sst") { sst_path = e.path().string(); break; }
+    {
+        std::error_code ec;
+        for (auto it = fs::directory_iterator(opt.db_path, ec);
+             !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            if (it->path().extension() == ".sst") { sst_path = it->path().string(); break; }
+        }
     }
     CHECK(!sst_path.empty());
     if (!sst_path.empty()) {
@@ -1058,7 +1083,7 @@ static void TestC4PrivatePrefetch() {
             CHECK(count == 300);
         }
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: C4 压实失败退避——注入归并输出路径的写失败后，后台工单进入
@@ -1081,7 +1106,7 @@ static void TestC4CompactionBackoff() {
         CHECK(db.Get("a", &v).ok() && v == "1");
         CHECK(db.Get("b", &v).ok() && v == "2");
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: C5 WAL 大小上限——memtable 阈值很大时，WAL 字节达 max_wal_bytes
@@ -1112,13 +1137,17 @@ static void TestC5WalSizeCap() {
     // 统计目录里 WAL 代际文件数 > 1（上限驱动了多次轮转）。
     namespace fs = std::filesystem;
     int wal_files = 0;
-    for (const auto& e : fs::directory_iterator(opt.db_path)) {
-        const std::string name = e.path().filename().string();
-        if (name.rfind("WAL-", 0) == 0 && e.path().extension() == ".log")
-            ++wal_files;
+    {
+        std::error_code ec;
+        for (auto it = fs::directory_iterator(opt.db_path, ec);
+             !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            const std::string name = it->path().filename().string();
+            if (name.rfind("WAL-", 0) == 0 && it->path().extension() == ".log")
+                ++wal_files;
+        }
     }
     CHECK(wal_files >= 1);   // 至少存在活动代际（旧代际可能已被 flush 清理）
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: C5 hybrid 短窗口——负载从纯写转纯读后，短窗口比值及时下降
@@ -1145,7 +1174,7 @@ static void TestC5HybridShortWindow() {
         CHECK(db.Get("k0", &v).ok() && v == "v");
         CHECK(db.Get("k299", &v).ok() && v == "v");
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: C.1 并行压实——max_tasks>1 时策略返回的任务文件集必须互不相交
@@ -1229,7 +1258,7 @@ static void TestC1ParallelCorrectness() {
             else CHECK(st.ok() && v == val);
         }
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 验证意图: 计划 C.3 pending_compaction_bytes——空库为 0；L0 堆过触发线后
@@ -1258,7 +1287,7 @@ static void TestC3PendingBytes() {
         // trigger=100 下 L0 不触发，pending=0（口径正确性守护）。
         CHECK(db.GetStats().pending_compaction_bytes == 0);
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
     // 第二段：守护「pending 与 L0 超触发一致」不变量（不依赖后台归并时序）。
     // trigger=1 + 两次 Flush 产 2 个 L0 文件；后台 compaction 可能已消化，
     // 故按 GetStats 瞬态断言：L0 超触发 ⇔ L0 维度 pending>0。
@@ -1287,7 +1316,7 @@ static void TestC3PendingBytes() {
     }
     // ★ 必须在 DB 析构（后台线程 join）之后再删目录：否则在途 compaction
     //   访问已删目录触发 IOError/崩溃（析构前删目录是测试构造错误）。
-    std::filesystem::remove_all(opt3.db_path);
+    CleanupDir(opt3.db_path);
 }
 
 // 验证意图: 计划 C.2 限速器——令牌桶按配置速率放行（实测带宽 ≤ 配置 ±20%，
@@ -1331,7 +1360,7 @@ static void TestC2RateLimiter() {
             std::string v;
             CHECK(db.Get("k0", &v).ok() && v == std::string(64, 'r'));
         }
-        std::filesystem::remove_all(opt.db_path);
+        CleanupDir(opt.db_path);
     }
 }
 
@@ -1397,7 +1426,7 @@ static void TestC6DbIterator() {
         CHECK(snap_count == scanned);
         db.ReleaseSnapshot(snap);
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // ============================================================================
@@ -1410,7 +1439,11 @@ static void TestBatchedFinish() {
     namespace fs = std::filesystem;
     // ① 字节一致性：同目录同内容，两种收尾路径。
     auto opt = BaseOptions("batch_finish");
-    std::filesystem::create_directories(opt.db_path);
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(opt.db_path, ec);
+        CHECK(!ec);
+    }
     {
         lsm::Options bopt;   // 与 TableBuilder 默认口径一致
         const std::string p1 = opt.db_path + "/bf_sync.sst";
@@ -1454,7 +1487,7 @@ static void TestBatchedFinish() {
             CHECK(!b.SyncAndClose().ok());
         }
     }
-    fs::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 
     // ③ DB 级：并行 flush 走批收尾路径，重启后全量读回。
     auto opt3 = BaseOptions("batch_finish_db");
@@ -1475,7 +1508,7 @@ static void TestBatchedFinish() {
             CHECK(st.ok() && v == "v_" + std::to_string(i));
         }
     }
-    fs::remove_all(opt3.db_path);
+    CleanupDir(opt3.db_path);
 }
 
 // ============================================================================
@@ -1574,9 +1607,9 @@ static void TestD1LoggerAndD3ErrorCallback() {
         }
     }
     // 清理各用例目录（DB 已析构）。
-    fs::remove_all(BaseOptions("d1_nolog").db_path);
-    fs::remove_all(BaseOptions("d1_cb").db_path);
-    fs::remove_all(BaseOptions("d1_file").db_path);
+    CleanupDir(BaseOptions("d1_nolog").db_path);
+    CleanupDir(BaseOptions("d1_cb").db_path);
+    CleanupDir(BaseOptions("d1_file").db_path);
 }
 
 // ============================================================================
@@ -1609,7 +1642,7 @@ static void TestD2GetProperty() {
         // 空出参 → InvalidArgument。
         CHECK(db.GetProperty("lsm.stats", nullptr).code() == lsm::Code::kInvalidArgument);
     }
-    std::filesystem::remove_all(opt.db_path);
+    CleanupDir(opt.db_path);
 }
 
 // 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。

@@ -312,6 +312,7 @@ set_platform_options(lsm_hash_bench)
 add_executable(lsm_test_advanced tests/test_advanced.cpp)
 target_link_libraries(lsm_test_advanced PRIVATE lsm)
 set_platform_options(lsm_test_advanced)
+
 add_test(NAME advanced COMMAND lsm_test_advanced)
 
 # 放大系数矩阵（WA/RA/SA/FPR × 4 种策略组合）。

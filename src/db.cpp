@@ -134,25 +134,8 @@ namespace lsm {
             }
         };
 
-        // C2 计时守卫：compaction_mu_ 持有时长（临界区全程，不含获取等待——
-        // 成员声明序 lk 先加锁、started 后起表）。覆盖工单/前台 Compact/
-        // 检查点冻结段；collect=false 时不取时、零开销。
-        struct TimedCompactionLock {
-            std::unique_lock<std::mutex> lk;
-            std::atomic<uint64_t>& counter;
-            std::chrono::steady_clock::time_point started;
-            bool collect;
-            TimedCompactionLock(std::mutex& m, std::atomic<uint64_t>& c, bool collect_stats)
-                : lk(m), counter(c),
-                started(collect_stats ? std::chrono::steady_clock::now()
-                    : std::chrono::steady_clock::time_point{}),
-                collect(collect_stats) {
-            }
-            ~TimedCompactionLock() {
-                if (collect)
-                    counter.fetch_add(ElapsedNanos(started), std::memory_order_relaxed);
-            }
-        };
+        // C2 计时守卫 TimedCompactionLock 已迁移至 db.h 私有区
+        //（CompactLocked 签名需要；单一所有权放/回锁修复见其注释）。
 
         // 同进程内已打开的目录登记表。文件锁只能挡住"另一个进程"，
         // POSIX fcntl 对同进程的第二个 fd 直接放行，会让两个 DB 实例
@@ -593,8 +576,9 @@ namespace lsm {
                     flush_status.ToString().c_str());
                 return;
             }
-            std::lock_guard lk(compaction_mu_);
-            Status compact_status = CompactLocked();
+            TimedCompactionLock lk(compaction_mu_, stats_.compaction_lock_hold_ns,
+                opt_.collect_write_path_stats);
+            Status compact_status = CompactLocked(&lk);
             if (!compact_status.ok())
                 std::fprintf(stderr, "[DB::~DB] final compaction failed: %s\n",
                     compact_status.ToString().c_str());
@@ -1903,7 +1887,7 @@ namespace lsm {
         compaction_running_.fetch_add(1, std::memory_order_acq_rel);
         if (flush_running_.load(std::memory_order_acquire) > 0)
             stats_.overlap_events.fetch_add(1, std::memory_order_relaxed);
-        Status st = CompactLocked(false);
+        Status st = CompactLocked(&lk, false);
         compaction_running_.fetch_sub(1, std::memory_order_acq_rel);
         if (!st.ok()) {
             // D.1+D.3: 统一事件通知（ERROR 日志 + 后台错误回调），并记重试冷却。
@@ -1948,12 +1932,14 @@ namespace lsm {
         TimedCompactionLock lk(compaction_mu_, stats_.compaction_lock_hold_ns,
             opt_.collect_write_path_stats);
         while (compaction_inflight_.load(std::memory_order_acquire)) {
-            std::unique_lock<std::mutex> wait_lk(compaction_mu_, std::defer_lock);
-            wait_lk.unlock();
+            // ★ 经外层守卫的 lk 放/回锁（单一所有权）。旧写法用第二个
+            // defer_lock 守卫接管同一 mutex，unlock 不改外层 owns_，
+            // 回锁后双守卫各自析构解锁 → 双重解锁 UB（间歇崩溃根因）。
+            lk.UnlockForParallelRun();
             std::this_thread::yield();
-            wait_lk.lock();
+            lk.RelockAfterParallelRun();
         }
-        Status st = CompactLocked();
+        Status st = CompactLocked(&lk);
         compaction_pending_.store(false, std::memory_order_release);
         return st;
     }
@@ -1995,7 +1981,7 @@ namespace lsm {
     // 注意: 外层 while(true) 是 compaction 轮次循环，终止条件是策略返回空
     //       （所有层都达标）或单轮模式做完一轮；单轮内任一 DoCompaction
     //       失败立即上抛，已完成的轮次不回滚（各自已独立提交）。
-    Status DB::CompactLocked(bool drain) {
+    Status DB::CompactLocked(TimedCompactionLock* owner, bool drain) {
         while (true) {
             // 数据竞争修复（Linux TSan 实测）: 观测比值不得回填共享 opt_——
             // flush 线程 TableBuildOptions 在 flush_mu_ 下整拷 opt_，与这里的
@@ -2045,21 +2031,29 @@ namespace lsm {
                 }
                 if (prepare_failed) return prepare_err;
 
-                // 放锁并行 Run（仅非 trivial 任务）。compaction_mu_ 由调用方
-                // 持有，此处用 defer_lock 守卫接管所有权后 unlock，让多个 Run
-                // 真正并发；join 后重新 lock，守卫析构恰好解锁一次（不会与
-                // 调用方的 TimedCompactionLock 双重解锁）。Run 只读输入 reader
-                // （shared_ptr 保活）+ 写各自输出文件，互不干扰。
+                // 放锁并行 Run（仅非 trivial 任务）。★ 经调用方守卫的 lk
+                // 放/回锁（单一所有权）——旧写法第二个 defer_lock 守卫接管
+                // 同一 mutex 造成双重解锁 UB（间歇崩溃根因，已修复）。
+                // Run 只读输入 reader（shared_ptr 保活）+ 写各自输出文件。
                 {
-                    std::unique_lock<std::mutex> parallel_lk(compaction_mu_, std::defer_lock);
-                    parallel_lk.unlock();
+                    owner->UnlockForParallelRun();
                     std::vector<std::thread> runners;
                     for (size_t i = 0; i < jobs.size(); ++i) {
                         if (is_trivial[i]) continue;
-                        runners.emplace_back([this, &jobs, i] { RunCompactionJob(&jobs[i]); });
+                        // 异常兜底：线程函数逃逸异常会直接 std::terminate
+                        //（0xc0000409）。转成工单失败状态走既有失败清理路径。
+                        runners.emplace_back([this, &jobs, i] {
+                            try { RunCompactionJob(&jobs[i]); }
+                            catch (const std::exception& e) {
+                                jobs[i].status = Status::IOError(
+                                    std::string("compaction job exception: ") + e.what());
+                            } catch (...) {
+                                jobs[i].status = Status::IOError("compaction job unknown exception");
+                            }
+                        });
                     }
                     for (auto& t : runners) t.join();
-                    parallel_lk.lock();
+                    owner->RelockAfterParallelRun();
                 }
 
                 // 重新持锁逐个提交（串行）+ trivial move。任一 Run 失败则

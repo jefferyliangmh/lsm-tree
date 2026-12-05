@@ -21,6 +21,7 @@
 // ============================================================================
 #include "lsm/scheduler.h"
 
+#include <cstdio>
 #include <utility>
 
 namespace lsm {
@@ -103,7 +104,17 @@ namespace lsm {
                 // 镜像递减与入队递增对称，均在 mu_ 内，QueuedFast 允许瞬时偏差。
                 queued_.fetch_sub(1, std::memory_order_relaxed);
             }
-            fn();
+            // 异常兜底：DB 侧工单已自带 try/catch，这里是最后一道防线——
+            // 任务异常若逃逸线程函数会直接 std::terminate（0xc0000409）。
+            // 记录后继续消费队列（单任务失败不应拖垮整个池）。
+            try {
+                fn();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[lsm] pool %s task exception: %s\n",
+                    name_.c_str(), e.what());
+            } catch (...) {
+                std::fprintf(stderr, "[lsm] pool %s task unknown exception\n", name_.c_str());
+            }
             completed_.fetch_add(1, std::memory_order_relaxed);
         }
     }
