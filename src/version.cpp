@@ -91,6 +91,12 @@ namespace lsm {
     // 线程安全: 内部持 mu_；与 GetReadView/Install 互斥，读者 Unref 无锁并发。
     void VersionManager::PurgeObsolete() {
         std::lock_guard lk(mu_);
+        // [PURGE-DIAG] 临时：待回收队列长度（确认巡检循环阻塞）。
+        {
+            static uint64_t call_n = 0;
+            if ((call_n++ % 50) == 0)
+                std::fprintf(stderr, "[PURGE-DIAG] pending_free_=%zu\n", pending_free_.size());
+        }
         auto it = pending_free_.begin();
         // 循环: 遍历待回收队列；终止条件扫到队尾。每轮处理一个视图：
         // 引用归零 → delete 并从队列移除（erase 返回下一迭代器）；否则保留。

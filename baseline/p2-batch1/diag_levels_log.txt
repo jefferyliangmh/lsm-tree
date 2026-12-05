@@ -1,0 +1,36 @@
+[OpenBatch] loaded 37/37
+[Recover] decoded 251 records, seq=13136709, loaded=37, missing=0
+[Recover]   L1: 31 files
+[Recover]   L2: 6 files
+[soak] seconds=60 keys=1000000 threads=4 read_pct=20 vmin=64 vmax=256 sync=0 dir=C:\Users\Home\AppData\Local\Temp\lsm_soak_db
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 10 2211519 272847 24 22 2/8 0/1 290.2 222
+[levels] L0=16 L1=32 L2=10
+[sample] 20 4367514 413169 65 23 0/8 0/1 448.1 347
+[levels] L0=52 L1=58 L2=10
+[sample] 30 6501053 529505 103 24 0/8 0/1 780.3 413
+[levels] L0=75 L1=68 L2=10
+[sample] 40 8609423 643048 141 25 1/8 0/1 564.6 507
+[levels] L0=72 L1=103 L2=10
+[sample] 50 10931092 751740 182 25 1/8 0/1 1308.3 587
+[levels] L0=113 L1=103 L2=10
+[sample] 60 13220608 856064 222 25 0/8 0/1 865.9 639
+[levels] L0=153 L1=103 L2=10
+[soak] load done: writes=13220608 reads=856064 wall=60.2s write_ops/s=219679 read_ops/s=14225 errors=0
+[verify] 200000/1000000 keys, bad=0
+[verify] 400000/1000000 keys, bad=0
+[verify] 600000/1000000 keys, bad=0
+[verify] 800000/1000000 keys, bad=0
+[verify] 1000000/1000000 keys, bad=0
+[soak] live verify: keys=1000000 bad=0
+[soak] post-load handles=175
+[verify] 200000/1000000 keys, bad=0
+[verify] 400000/1000000 keys, bad=0
+[verify] 600000/1000000 keys, bad=0
+[verify] 800000/1000000 keys, bad=0
+[verify] 1000000/1000000 keys, bad=0
+[soak] reopen verify: keys=1000000 bad=0
+[soak] rss trend: first_half=709.6MiB second_half=709.6MiB -> OK
+[soak] handle trend: first_half=452 second_half=452 -> OK
+[soak] peaks: compact_q=1 imm=8 pending_bytes=2224457195 sst_bytes=2258.8MiB
+[soak] RESULT: PASS (errors=0 live_bad=0 reopen_bad=0 rss=OK handles=OK)

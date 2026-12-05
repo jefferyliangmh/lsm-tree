@@ -1,0 +1,103 @@
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] worker START #1
+[COMPACT-DIAG] worker done st_ok=1 L0=1 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=2 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=3 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] CAS fail #1 (inflight stuck?)
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] worker done st_ok=1 L0=4 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=3 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=3 next_tasks=0 intra_dis=0
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] worker done st_ok=1 L0=9 next_tasks=1 intra_dis=0
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] CAS fail #201 (inflight stuck?)
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] worker done st_ok=1 L0=18 next_tasks=1 intra_dis=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #21
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #41
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=0 intra_dis=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[OpenBatch] loaded 68/68
+[Recover] decoded 84 records, seq=2630853, loaded=68, missing=0
+[Recover]   L1: 31 files
+[Recover]   L2: 37 files
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[soak] seconds=30 keys=1000000 threads=4 read_pct=20 vmin=64 vmax=256 sync=0 dir=C:\Users\Home\AppData\Local\Temp\lsm_soak_db
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 10 1821994 173205 15 2 7/8 0/1 268.0 182
+[levels] L0=8 L1=30
+[sample] 20 1936224 222610 25 3 2/8 0/1 353.0 276
+[levels] L0=13 L1=57
+[sample] 30 2642808 270336 36 3 2/8 0/1 344.3 270
+[levels] L0=24 L1=57
+[soak] load done: writes=2643456 reads=270336 wall=30.3s write_ops/s=87105 read_ops/s=8908 errors=0
+[verify] 200000/1000000 keys, bad=0
+[verify] 400000/1000000 keys, bad=0
+[verify] 600000/1000000 keys, bad=0
+[verify] 800000/1000000 keys, bad=0
+[verify] 1000000/1000000 keys, bad=0
+[soak] live verify: keys=1000000 bad=0
+[soak] post-load handles=237
+[verify] 200000/1000000 keys, bad=0
+[verify] 400000/1000000 keys, bad=0
+[verify] 600000/1000000 keys, bad=0
+[verify] 800000/1000000 keys, bad=0
+[verify] 1000000/1000000 keys, bad=0
+[soak] reopen verify: keys=1000000 bad=0
+[soak] rss trend: first_half=321.8MiB second_half=321.8MiB -> OK
+[soak] handle trend: first_half=243 second_half=243 -> OK
+[soak] peaks: compact_q=1 imm=8 pending_bytes=258867235 sst_bytes=350.2MiB
+[soak] RESULT: PASS (errors=0 live_bad=0 reopen_bad=0 rss=OK handles=OK)

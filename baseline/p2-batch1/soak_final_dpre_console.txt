@@ -1,0 +1,36 @@
+[OpenBatch] loaded 9/9
+[Recover] decoded 497 records, seq=26506556, loaded=9, missing=0
+[Recover]   L1: 9 files
+[soak] seconds=120 keys=100000 threads=4 read_pct=20 vmin=64 vmax=256 sync=0 dir=C:\Users\Home\AppData\Local\Temp\lsm_soak_db
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 5 1100589 270353 22 2 0/4 0/1 88.7 148
+[sample] 10 2297590 521358 43 5 1/4 0/1 163.6 182
+[sample] 15 3528810 870898 63 6 3/4 0/1 314.4 170
+[sample] 20 4293451 1024330 94 8 0/4 0/1 281.7 187
+[sample] 25 5156216 1236397 112 9 1/4 0/1 260.9 175
+[sample] 30 5993626 1430837 128 10 0/4 0/1 261.3 179
+[sample] 35 7095333 1715086 146 12 0/4 0/1 215.8 172
+[sample] 40 8243953 2046887 167 13 0/4 0/1 247.3 194
+[sample] 46 9436626 2351573 185 13 0/4 0/1 302.7 212
+[sample] 51 10549070 2590416 205 14 1/4 0/1 475.5 203
+[sample] 56 11746046 2866563 225 15 1/4 0/1 401.1 224
+[sample] 61 12663999 3080251 247 15 2/4 0/1 452.2 240
+[sample] 66 13830499 3330653 267 16 1/4 0/1 501.6 245
+[sample] 71 14957567 3578903 283 16 2/4 0/1 394.9 248
+[sample] 76 16207875 3893112 302 17 1/4 0/1 544.3 219
+[sample] 81 17340384 4187938 320 17 1/4 0/1 597.0 255
+[sample] 86 18435881 4448367 342 18 1/4 0/1 592.3 246
+[sample] 91 19782116 4801892 362 18 1/4 0/1 760.7 281
+[sample] 96 21031263 5087759 384 19 1/4 0/1 445.9 245
+[sample] 101 22057182 5336227 404 19 1/4 0/1 714.6 279
+[sample] 106 23234051 5595355 421 19 2/4 0/1 695.6 312
+[sample] 111 24618894 5908503 437 20 1/4 0/1 641.3 262
+[sample] 116 25735881 6174499 453 20 1/4 0/1 832.2 294
+[sample] 121 26790400 6403584 468 20 0/4 0/1 889.2 320
+[soak] load done: writes=26790400 reads=6403584 wall=121.0s write_ops/s=221416 read_ops/s=52924 errors=0
+[soak] live verify: keys=100000 bad=0
+[soak] post-load handles=116
+[soak] reopen verify: keys=100000 bad=0
+[soak] rss trend: first_half=392.8MiB second_half=685.4MiB -> GROWING
+[soak] handle trend: first_half=217 second_half=277 -> OK
+[soak] RESULT: FAIL (errors=0 live_bad=0 reopen_bad=0 rss=GROWING handles=OK)

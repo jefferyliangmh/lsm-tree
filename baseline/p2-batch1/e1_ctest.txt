@@ -1,0 +1,110 @@
+Test project C:/Users/Home/Desktop/lsm-tree/build-msvc
+      Start  1: unit
+ 1/16 Test  #1: unit .............................   Passed   21.00 sec
+      Start  2: crc32c
+ 2/16 Test  #2: crc32c ...........................   Passed    0.18 sec
+      Start  3: hash_avx2
+ 3/16 Test  #3: hash_avx2 ........................   Passed    0.22 sec
+      Start  4: concurrent_write
+ 4/16 Test  #4: concurrent_write .................   Passed    2.55 sec
+      Start  5: p1_write_path
+ 5/16 Test  #5: p1_write_path ....................   Passed   13.97 sec
+      Start  6: wal_recovery
+ 6/16 Test  #6: wal_recovery .....................   Passed    2.97 sec
+      Start  7: write_options
+ 7/16 Test  #7: write_options ....................   Passed   10.06 sec
+      Start  8: sync_budget
+ 8/16 Test  #8: sync_budget ......................***Failed   11.31 sec
+[ PASS ] budget wal opens
+budget 2000 appends 103.3 ms
+[ PASS ] budget close recovers 2000 records
+strict 2000 appends 4867.8 ms
+[ PASS ] budget is at least 2x faster than per-batch fsync
+[OpenBatch] loaded 2/2
+[Recover] decoded 8 records, seq=500, loaded=2, missing=0
+[Recover]   L0: 1 files
+[Recover]   L1: 1 files
+[ PASS ] budget db reopen after rotation
+group batches=41 records=160
+[ PASS ] group commit counted every record
+[ PASS ] group commit merged concurrent fsyncs
+[ PASS ] segment wal opens
+segment dir syncs=1
+[ PASS ] segment directory sync happened
+[ PASS ] directory sync is batched, not once per seal
+segments files=2 records=30
+[ PASS ] budget sealed a second WAL segment
+[ PASS ] segment files contain every record
+[OpenBatch] loaded 1/1
+[Recover] decoded 7 records, seq=120, loaded=1, missing=0
+[Recover]   L1: 1 files
+[ PASS ] segment wal replay across reopen
+[ PASS ] race wal opens
+[ PASS ] segment switch does not report WAL not open
+[ PASS ] leftover segment writer opens
+[ PASS ] leftover base wal opens
+[ FAIL ] pre-created segment does not truncate crash leftovers
+[ FAIL ] leftover records replay intact
+
+      Start  9: intra_l0
+ 9/16 Test  #9: intra_l0 .........................   Passed    3.24 sec
+      Start 10: l0_slowdown
+10/16 Test #10: l0_slowdown ......................***Failed   71.15 sec
+[ PASS ] slowdown threshold 0 stays off
+[ PASS ] immutable below threshold does not sleep
+[ PASS ] healthy L0 does not sleep when immutable is already at 2
+[ PASS ] L0 at 2*trigger sleeps
+[ PASS ] trigger 2 still waits until 4 L0 files
+[ PASS ] trigger 2 sleeps once L0 reaches 4
+[ PASS ] delay scales with l0/trigger
+[ PASS ] delay caps at 5ms
+[ PASS ] configured delay is not shortened
+  healthy locked: 795 ops/s, 40232 ms, slowdowns=660 stops=10672 imm_peak=16 max_l0=53 gate=32 l0_now=10
+[ PASS ] locked writes succeed
+[ FAIL ] locked burst is not a 1ms-per-put stall
+[ PASS ] value visible before close
+[ PASS ] last key visible
+[OpenBatch] loaded 1/1
+[Recover] decoded 518 records, seq=26867, loaded=1, missing=0
+[Recover]   L1: 1 files
+[ PASS ] value survives reopen
+  healthy lock-free: 1115 ops/s, 28702 ms, slowdowns=0 stops=10571 imm_peak=16 max_l0=20 gate=32 l0_now=6
+[ PASS ] lock-free writes succeed
+[ PASS ] lock-free burst is not a 1ms-per-put stall
+[ PASS ] value visible before close
+[ PASS ] last key visible
+[OpenBatch] loaded 1/1
+[Recover] decoded 544 records, seq=29340, loaded=1, missing=0
+[Recover]   L1: 1 files
+[ PASS ] value survives reopen
+[ PASS ] flush and compact
+  realistic: 1079 ms, slowdowns=1 stops=58 compactions=15 levels= 3 1 0 0 0 0 0
+[ PASS ] overwrite and delete survive compaction
+[OpenBatch] loaded 4/4
+[Recover] decoded 80 records, seq=2000, loaded=4, missing=0
+[Recover]   L0: 3 files
+[Recover]   L1: 1 files
+[ PASS ] reopen sees latest value
+1 check(s) failed
+
+      Start 11: manifest_recovery
+11/16 Test #11: manifest_recovery ................   Passed    0.64 sec
+      Start 12: read_only
+12/16 Test #12: read_only ........................   Passed    0.46 sec
+      Start 13: snapshot
+13/16 Test #13: snapshot .........................   Passed    0.71 sec
+      Start 14: checkpoint
+14/16 Test #14: checkpoint .......................   Passed    0.88 sec
+      Start 15: crash
+15/16 Test #15: crash ............................   Passed    1.46 sec
+      Start 16: advanced
+16/16 Test #16: advanced .........................   Passed   10.75 sec
+
+88% tests passed, 2 tests failed out of 16
+
+Total Test time (real) = 151.83 sec
+
+The following tests FAILED:
+	  8 - sync_budget (Failed)
+	 10 - l0_slowdown (Failed)
+Errors while running CTest

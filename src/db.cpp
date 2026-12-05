@@ -1851,8 +1851,14 @@ namespace lsm {
         if (not_before > 0 && SteadyNowMs() < not_before) return;
         bool expected = false;
         if (!compaction_inflight_.compare_exchange_strong(expected, true,
-            std::memory_order_acq_rel))
+            std::memory_order_acq_rel)) {
+            // [COMPACT-DIAG] 临时：CAS 失败（已有在途）计数。
+            static std::atomic<uint64_t> cas_fail{ 0 };
+            const auto n = cas_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n % 200 == 1) std::fprintf(stderr, "[COMPACT-DIAG] CAS fail #%llu (inflight stuck?)\n",
+                (unsigned long long)n);
             return;
+        }
         const bool queued = scheduler_->ScheduleCompaction([this] {
             try {
                 CompactionWorkerBody();
@@ -1879,6 +1885,13 @@ namespace lsm {
     // 线程安全: compaction_mu_ 保证同一 DB 同时只有一个归并在跑（前台
     //       Compact() 与后台工单共用这把锁），避免两份任务选中同一批 SST。
     void DB::CompactionWorkerBody() {
+        // [COMPACT-DIAG] 临时：工单启动计数（区分调度卡死 vs 选取空）。
+        {
+            static std::atomic<uint64_t> starts{ 0 };
+            const auto n = starts.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n % 20 == 1) std::fprintf(stderr, "[COMPACT-DIAG] worker START #%llu\n",
+                (unsigned long long)n);
+        }
         compaction_pending_.store(false, std::memory_order_release);
         // C2: compaction_mu_ 持有时长计时（获取等待 + 单轮归并全程）。
         TimedCompactionLock lk(compaction_mu_, stats_.compaction_lock_hold_ns,
@@ -1912,7 +1925,16 @@ namespace lsm {
         pick_opt.observed_write_read_ratio = SampleWriteReadRatio();
         pick_opt.disable_intra_l0 =
             intra_l0_unproductive_.load(std::memory_order_relaxed);
-        if (!policy_->PickCompaction(*versions_.Current(), pick_opt).empty())
+        auto cur = versions_.Current();
+        auto next_tasks = policy_->PickCompaction(*cur, pick_opt);
+        // [COMPACT-DIAG] 临时：工单完成时的选取结果与 L0 数（定位冻结）。
+        {
+            size_t l0n = (cur && !cur->levels.empty()) ? cur->levels[0].size() : 0;
+            std::fprintf(stderr, "[COMPACT-DIAG] worker done st_ok=%d L0=%zu next_tasks=%zu intra_dis=%d\n",
+                st.ok() ? 1 : 0, l0n, next_tasks.size(),
+                intra_l0_unproductive_.load(std::memory_order_relaxed) ? 1 : 0);
+        }
+        if (!next_tasks.empty())
             compaction_pending_.store(true, std::memory_order_release);
     }
 
@@ -2450,7 +2472,14 @@ namespace lsm {
     // 注意: 循环终止于 shutdown_；wait_for 超时 bg_interval_ms（默认 50ms）
     //       保证即使无人 notify 也会周期巡检。
     void DB::BackgroundLoop() {
+        uint64_t bg_iter = 0;
         while (!shutdown_.load(std::memory_order_acquire)) {
+            // [BG-DIAG] 临时：巡检迭代计数与归并标志状态。
+            if ((bg_iter++ % 100) == 0)
+                std::fprintf(stderr, "[BG-DIAG] iter=%llu pending=%d inflight=%d\n",
+                    (unsigned long long)bg_iter,
+                    compaction_pending_.load(std::memory_order_relaxed) ? 1 : 0,
+                    compaction_inflight_.load(std::memory_order_relaxed) ? 1 : 0);
             {
                 std::unique_lock lk(background_mu_);
                 background_cv_.wait_for(lk,
@@ -2483,6 +2512,15 @@ namespace lsm {
             // 可能因 inflight CAS 失败被吞掉 → L0 超阈值却无人触发归并。这里
             // 每轮用策略探一次当前版本，有可选任务即置 pending 补投，不再依赖
             // 外部置位。探测只读版本快照，与写路径无锁竞争。
+            // [BG-DIAG] 临时：无条件输出标志与探测执行情况。
+            {
+                const bool pd = compaction_pending_.load(std::memory_order_acquire);
+                const bool ifl = compaction_inflight_.load(std::memory_order_acquire);
+                if ((bg_iter % 200) == 1)
+                    std::fprintf(stderr, "[BG-DIAG] iter=%llu pending=%d inflight=%d probe_will_run=%d\n",
+                        (unsigned long long)bg_iter, pd ? 1 : 0, ifl ? 1 : 0,
+                        (!pd && !ifl && policy_) ? 1 : 0);
+            }
             if (!compaction_pending_.load(std::memory_order_acquire) &&
                 !compaction_inflight_.load(std::memory_order_acquire) && policy_) {
                 Options pick_opt = opt_;
@@ -2495,7 +2533,16 @@ namespace lsm {
                 pick_opt.disable_intra_l0 =
                     intra_l0_unproductive_.load(std::memory_order_relaxed);
                 auto cur = versions_.Current();
-                if (cur && !policy_->PickCompaction(*cur, pick_opt).empty())
+                auto probe_tasks = cur ? policy_->PickCompaction(*cur, pick_opt)
+                                       : std::vector<CompactionPolicy::Input>{};
+                // [BG-DIAG] 临时：逐迭代探测点版本 L0 数与选取结果。
+                {
+                    size_t l0n = (cur && !cur->levels.empty()) ? cur->levels[0].size() : 0;
+                    if (l0n >= 4 || (bg_iter % 200) == 1)
+                        std::fprintf(stderr, "[BG-DIAG] iter=%llu probe L0=%zu tasks=%zu\n",
+                            (unsigned long long)bg_iter, l0n, probe_tasks.size());
+                }
+                if (!probe_tasks.empty())
                     compaction_pending_.store(true, std::memory_order_release);
             }
             if (compaction_pending_.load(std::memory_order_acquire))

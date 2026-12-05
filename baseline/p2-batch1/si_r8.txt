@@ -1,0 +1,33 @@
+  P1 tuning: baseline-default (spin_ns=12000 direct=1 lockfree_bp=1 wbuf=65536 async_rotate=1 par_flush=1 flush_threads=1)
+=== Multi-thread benchmark (8 threads; keys=100000; ops/thread=200000; sync_wal=false; wal_sync_interval_us=0; wal_bytes_per_sync=0; diagnostics=true; latency sample interval=64 ops) ===
+  DB root: C:\Users\Home\AppData\Local\Temp\lsm_si_r8
+--- Write phase ---
+[progress] 50000/100000 puts, 0.1s elapsed
+[OpenBatch] loaded 5/5
+[Recover] decoded 193 records, seq=2443732, loaded=5, missing=0
+[Recover]   L1: 5 files
+  Put: 0.225s, 444313 ops/s, errors=0
+--- Concurrent write/backpressure phase (8 threads) ---
+  Writes: 1600000 ops in 4.870s => 328547 ops/s
+[MT-WRITE-LAT] sampled=25000 min=1 us p50=4 us p95=9 us p99=59 us max=19684 us
+[WRITE-PATH] measured-stage sum=30046.076 ms; avg ns/op: capacity=9317 (49.6%), write_lock=160 (0.9%), WAL=4781 (25.5%), memtable_lock=0 (0.0%), memtable_add=2488 (13.2%), rotation=2032 (10.8%)
+[WAL-DETAIL] avg ns/op: mutex=538 queue=2523 append_io=155 sync=0; batches=1492118 records=1600000 avg_batch=1.07
+[BG-FLUSH] count=116 aggregate=3469.656 ms avg=29.911 ms
+  Flush: 0.050s, status=OK
+  Stats: puts=1700000 flushes=120 compactions=10 immutable=0 immutable_peak=4 slowdowns=1233 stops=40 levels= 48 2 0 0 0 0 0
+--- Single-thread verify phase ---
+  Verify: 0.242s, 412644 ops/s, missing=0 wrong=0
+--- Multi-thread read phase (8 threads) ---
+[MT-READ] 8 threads × 200000 ops in 1.885s  =>  848631 ops/s  (hits=1600000 miss=0 wrong=0 hit_rate=100.00%)
+[MT-READ-LAT] sampled=25000 min=2 us p50=3 us p95=5 us p99=6 us max=21964 us
+--- Concurrent mixed read/write phase (8 threads; 50% puts) ---
+[MT-MIXED] 1600000 ops in 3.605s => 443804 ops/s (puts=800000 gets=800000 errors=0)
+[MT-MIXED-LAT] sampled=25000 min=1 us p50=4 us p95=8 us p99=34 us max=19176 us
+[WRITE-PATH] measured-stage sum=16716.514 ms; avg ns/op: capacity=8979 (43.0%), write_lock=175 (0.8%), WAL=6498 (31.1%), memtable_lock=0 (0.0%), memtable_add=3120 (14.9%), rotation=2124 (10.2%)
+[WAL-DETAIL] avg ns/op: mutex=604 queue=3647 append_io=196 sync=0; batches=782784 records=800000 avg_batch=1.02
+[BG-FLUSH] count=51 aggregate=1751.588 ms avg=34.345 ms
+[MT-MIXED-FLUSH] 0.034s status=OK
+--- Post-MT verify phase ---
+  Post-MT verify: errors=0
+--- Recovery verification ---
+  Verified 2500000 keys after restart in 3.478s

@@ -1,0 +1,37 @@
+[OpenBatch] loaded 7/7
+[Recover] decoded 460 records, seq=25450070, loaded=7, missing=0
+[Recover]   L0: 1 files
+[Recover]   L1: 6 files
+[soak] seconds=120 keys=100000 threads=4 read_pct=20 vmin=64 vmax=256 sync=0 dir=C:\Users\Home\AppData\Local\Temp\lsm_soak_db
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 5 583536 165630 14 2 3/4 0/1 85.1 134
+[sample] 10 1096223 279703 26 3 1/4 0/1 220.1 159
+[sample] 15 1927523 489934 40 4 0/4 0/1 260.8 169
+[sample] 20 2654489 732274 54 6 1/4 0/1 243.6 148
+[sample] 25 3531607 929634 70 7 1/4 0/1 252.8 172
+[sample] 30 4456429 1154503 86 9 1/4 0/1 239.2 154
+[sample] 35 5231177 1456100 101 10 2/4 0/1 203.0 165
+[sample] 40 6152160 1698505 117 11 2/4 0/1 293.3 154
+[sample] 45 7046801 1943246 130 12 4/4 0/1 319.9 169
+[sample] 50 7891542 2142502 150 13 2/4 0/1 338.6 174
+[sample] 56 8502740 2304570 165 14 0/4 0/1 293.8 180
+[sample] 61 9075127 2400666 183 15 0/4 0/1 310.3 185
+[sample] 66 10050436 2638597 197 16 1/4 0/1 277.7 203
+[sample] 71 10327856 2712471 202 16 2/4 0/1 305.4 183
+[sample] 76 11146364 2961765 218 17 1/4 0/1 342.0 170
+[sample] 81 12605905 3485766 237 19 1/4 0/1 341.7 156
+[sample] 86 14070917 4622069 256 21 1/4 0/1 276.4 172
+[sample] 91 15803494 5281084 281 23 0/4 0/1 286.8 156
+[sample] 96 17432316 5916429 306 25 1/4 0/1 311.7 158
+[sample] 101 19253234 6637264 328 27 0/4 0/1 253.0 176
+[sample] 106 20934536 7312683 351 28 2/4 0/1 339.9 178
+[sample] 111 22667556 8077694 373 30 1/4 0/1 375.8 159
+[sample] 116 24263554 8699406 397 32 2/4 0/1 344.8 186
+[sample] 121 25683456 9299200 418 34 0/4 0/1 99.5 168
+[soak] load done: writes=25683456 reads=9299200 wall=120.8s write_ops/s=212623 read_ops/s=76984 errors=0
+[soak] live verify: keys=100000 bad=0
+[soak] post-load handles=115
+[soak] reopen verify: keys=100000 bad=0
+[soak] rss trend: first_half=298.2MiB second_half=292.2MiB -> OK
+[soak] handle trend: first_half=176 second_half=168 -> OK
+[soak] RESULT: PASS (errors=0 live_bad=0 reopen_bad=0 rss=OK handles=OK)

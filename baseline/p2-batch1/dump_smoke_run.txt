@@ -1,0 +1,55 @@
+== dump smoke ==
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=5000, loaded=1, missing=0
+[Recover]   L0: 1 files
+=== lsm.stats ===
+puts=0
+gets=0
+flushes=0
+compactions=0
+user_write_bytes=0
+flush_bytes=0
+compaction_input_bytes=0
+compaction_output_bytes=0
+write_slowdowns=0
+write_stops=0
+memtable_entries=0
+immutable_memtables=0
+immutable_memtables_peak=0
+pending_compaction_bytes=0
+block_cache_hits=0
+block_reads=0
+filter_false_positives=0
+active_snapshots=0
+=== lsm.level-files ===
+L0=1
+L1=0
+L2=0
+L3=0
+L4=0
+L5=0
+L6=0
+=== lsm.level-bytes ===
+L0=120351
+L1=0
+L2=0
+L3=0
+L4=0
+L5=0
+L6=0
+=== lsm.write-path ===
+capacity_pct=0.0
+wal_pct=0.0
+add_pct=0.0
+rotation_pct=0.0
+background_flushes=0
+=== lsm.compaction ===
+compaction_input_bytes=0
+compaction_output_bytes=0
+write_amplification=0.000
+conflict_candidates=0
+conflict_blocked=0
+=== lsm.pending ===
+pending_compaction_bytes=0
+write_stops=0
+compaction_queue_depth=0

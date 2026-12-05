@@ -1,0 +1,10 @@
+=== I/O accounting: threads=8 ops/thread=200000 value=100B (sync=off, library defaults) ===
+wall=16.71s ops=1600000 throughput=95738 ops/s
+[engine] user=168.5MB wal=209.7MB flush=177.8MB compact_out=355.5MB (in=355.6MB)
+[engine] disk_total=743.1MB => 44.5 MB/s  WA=4.41x  peak_util=16.1%
+[os]     WriteTransferCount=743.1MB => 44.5 MB/s  WA=4.41x  peak_util=16.1%
+[write-phase] secs=11.87 ops/s=134764 engine=43.0MB/s os=43.4MB/s peak_util=15.7% (flushes=110 compact_out=125.1MB)
+[meta]   flushes=111 compactions=14 slowdowns=2437 stops=384
+[conflict] candidates=4 blocked=0 rate=0.0%
+[wa-by-level] L1=177.8MB/12次 L2=177.7MB/2次
+[stages] capacity=50.5% wal=28.4% add=13.9% rotation=6.8% (avg ns/op: cap=25025 wal=14050 rot=3363; bg_flush=110次 avg=87.0ms)

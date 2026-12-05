@@ -1,0 +1,50 @@
+Test project C:/Users/Home/Desktop/lsm-tree/build-msvc
+    Start  8: sync_budget
+1/2 Test  #8: sync_budget ......................   Passed    5.69 sec
+    Start 10: l0_slowdown
+2/2 Test #10: l0_slowdown ......................***Failed   63.78 sec
+[ PASS ] slowdown threshold 0 stays off
+[ PASS ] immutable below threshold does not sleep
+[ PASS ] healthy L0 does not sleep when immutable is already at 2
+[ PASS ] L0 at 2*trigger sleeps
+[ PASS ] trigger 2 still waits until 4 L0 files
+[ PASS ] trigger 2 sleeps once L0 reaches 4
+[ PASS ] delay scales with l0/trigger
+[ PASS ] delay caps at 5ms
+[ PASS ] configured delay is not shortened
+  healthy locked: 1175 ops/s, 27226 ms, slowdowns=0 stops=10953 imm_peak=16 max_l0=18 gate=32 l0_now=5
+[ PASS ] locked writes succeed
+[ PASS ] locked burst is not a 1ms-per-put stall
+[ PASS ] value visible before close
+[ PASS ] last key visible
+[OpenBatch] loaded 1/1
+[Recover] decoded 508 records, seq=29797, loaded=1, missing=0
+[Recover]   L1: 1 files
+[ PASS ] value survives reopen
+  healthy lock-free: 921 ops/s, 34738 ms, slowdowns=1793 stops=10302 imm_peak=16 max_l0=63 gate=32 l0_now=12
+[ PASS ] lock-free writes succeed
+[ FAIL ] lock-free burst is not a 1ms-per-put stall
+[ PASS ] value visible before close
+[ PASS ] last key visible
+[OpenBatch] loaded 1/1
+[Recover] decoded 536 records, seq=29010, loaded=1, missing=0
+[Recover]   L1: 1 files
+[ PASS ] value survives reopen
+[ PASS ] flush and compact
+  realistic: 1155 ms, slowdowns=0 stops=59 compactions=15 levels= 3 1 0 0 0 0 0
+[ PASS ] overwrite and delete survive compaction
+[OpenBatch] loaded 4/4
+[Recover] decoded 80 records, seq=2000, loaded=4, missing=0
+[Recover]   L0: 3 files
+[Recover]   L1: 1 files
+[ PASS ] reopen sees latest value
+1 check(s) failed
+
+
+50% tests passed, 1 tests failed out of 2
+
+Total Test time (real) =  69.49 sec
+
+The following tests FAILED:
+	 10 - l0_slowdown (Failed)
+Errors while running CTest

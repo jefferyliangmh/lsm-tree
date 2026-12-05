@@ -1,0 +1,141 @@
+=== LSM-Tree regression tests ===
+CRC32C backend: hardware-sse4.2
+[ RUN      ] Arena
+[        OK ] Arena (0.001s)
+[ RUN      ] MANIFEST round-trip
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=20, loaded=1, missing=0
+[Recover]   L0: 1 files
+[        OK ] MANIFEST round-trip (0.064s)
+[ RUN      ] Compaction clean cut
+[        OK ] Compaction clean cut (0.000s)
+[ RUN      ] VersionManager isolation
+[        OK ] VersionManager isolation (0.000s)
+[ RUN      ] SuperVersion deferred release
+[        OK ] SuperVersion deferred release (0.007s)
+[ RUN      ] WAL group commit
+[        OK ] WAL group commit (0.201s)
+[ RUN      ] Write-path diagnostics
+[        OK ] Write-path diagnostics (0.059s)
+[ RUN      ] WAL reset during writes
+[        OK ] WAL reset during writes (0.066s)
+[ RUN      ] CRUD and restart
+[OpenBatch] loaded 3/3
+[Recover] decoded 5 records, seq=501, loaded=3, missing=0
+[Recover]   L0: 3 files
+[        OK ] CRUD and restart (0.085s)
+[ RUN      ] Compaction preservation
+  compact: level files = 0 6 0 0 0 0 0
+[        OK ] Compaction preservation (0.134s)
+[ RUN      ] Concurrent stress
+  stress: puts=16000 gets=16000 flushes=24 compactions=5
+[        OK ] Concurrent stress (1.003s)
+[ RUN      ] Concurrent writer backpressure progress
+[OpenBatch] loaded 20/20
+[Recover] decoded 85 records, seq=7542, loaded=20, missing=0
+[Recover]   L0: 3 files
+[Recover]   L1: 7 files
+[Recover]   L2: 10 files
+[        OK ] Concurrent writer backpressure progress (2.851s)
+[ RUN      ] Leveled compaction
+  leveled: levels = 0 4 8 0 0 0 0
+[        OK ] Leveled compaction (0.304s)
+[ RUN      ] Leveled non-overlap
+  no-overlap: levels = 0 2 6 0 0 0 0
+[        OK ] Leveled non-overlap (0.180s)
+[ RUN      ] Model operations and restart
+[OpenBatch] loaded 5/5
+[Recover] decoded 31 records, seq=500, loaded=5, missing=0
+[Recover]   L0: 2 files
+[Recover]   L1: 3 files
+[        OK ] Model operations and restart (0.456s)
+[ RUN      ] Repeated key across blocks
+[        OK ] Repeated key across blocks (0.045s)
+[ RUN      ] File number recovery
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 5 records, seq=2, loaded=2, missing=0
+[Recover]   L0: 2 files
+[OpenBatch] loaded 3/3
+[Recover] decoded 7 records, seq=3, loaded=3, missing=0
+[Recover]   L0: 3 files
+[        OK ] File number recovery (0.094s)
+[ RUN      ] Flush failure preservation
+[OpenBatch] loaded 2/2
+[Recover] decoded 4 records, seq=2, loaded=2, missing=0
+[Recover]   L0: 2 files
+[        OK ] Flush failure preservation (0.055s)
+[ RUN      ] Missing manifest SST
+[OpenBatch] 1 missing: [3]
+[OpenBatch] no valid files (all 1 missing)
+[        OK ] Missing manifest SST (0.048s)
+[ RUN      ] Corrupt SST status
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[        OK ] Corrupt SST status (0.037s)
+[ RUN      ] MANIFEST sync failure injection
+[        OK ] MANIFEST sync failure injection (0.016s)
+[ RUN      ] Recovery read failure
+[        OK ] Recovery read failure (0.050s)
+[ RUN      ] WAL append failure
+[        OK ] WAL append failure (0.017s)
+[ RUN      ] CURRENT rename failure
+[        OK ] CURRENT rename failure (0.012s)
+[ RUN      ] Directory sync failure
+[        OK ] Directory sync failure (0.006s)
+[ RUN      ] SST read failure status
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[        OK ] SST read failure status (0.048s)
+[ RUN      ] Truncated MANIFEST
+[        OK ] Truncated MANIFEST (0.043s)
+[ RUN      ] Tombstone bottommost range
+[        OK ] Tombstone bottommost range (0.000s)
+[ RUN      ] Block cache recency
+[        OK ] Block cache recency (0.000s)
+[ RUN      ] SST iterator checksum
+[        OK ] SST iterator checksum (0.038s)
+[ RUN      ] Compaction error propagation
+[        OK ] Compaction error propagation (0.098s)
+[ RUN      ] WAL truncated tail and sequence
+[lsm] WAL recovery: truncated C:\Users\Home\AppData\Local\Temp\lsm_prod_wal_tail at byte 62 (mode=tolerate-tail, records=2)
+[        OK ] WAL truncated tail and sequence (0.016s)
+[ RUN      ] WAL checksum corruption
+[        OK ] WAL checksum corruption (0.004s)
+[ RUN      ] MANIFEST checksum corruption
+[        OK ] MANIFEST checksum corruption (0.055s)
+[ RUN      ] Immutable queue backpressure and retry
+[lsm][ERROR] IOError: background flush failed: IOError: injected filesystem failure: C:\Users\Home\AppData\Local\Temp\lsm_prod_immutable_backpressure/3.sst
+[lsm][WARN] flush retry cooldown 500ms armed
+[OpenBatch] loaded 3/3
+[Recover] decoded 5 records, seq=3, loaded=3, missing=0
+[Recover]   L0: 3 files
+[        OK ] Immutable queue backpressure and retry (0.665s)
+[ RUN      ] Durable WAL generation restart
+[OpenBatch] loaded 1/1
+[Recover] decoded 7 records, seq=8, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 7 records, seq=8, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 7 records, seq=8, loaded=1, missing=0
+[Recover]   L1: 1 files
+[        OK ] Durable WAL generation restart (0.140s)
+[ RUN      ] Concurrent same key across WAL generations
+[OpenBatch] loaded 3/3
+[Recover] decoded 39 records, seq=254, loaded=3, missing=0
+[Recover]   L0: 2 files
+[Recover]   L1: 1 files
+[OpenBatch] loaded 3/3
+[Recover] decoded 39 records, seq=254, loaded=3, missing=0
+[Recover]   L0: 2 files
+[Recover]   L1: 1 files
+[        OK ] Concurrent same key across WAL generations (1.012s)
+
+[PASS] all tests (37 cases; 7.911s)
+exit=0 

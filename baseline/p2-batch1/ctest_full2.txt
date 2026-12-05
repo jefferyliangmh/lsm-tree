@@ -1,0 +1,78 @@
+Test project C:/Users/Home/Desktop/lsm-tree/build-msvc
+      Start  1: unit
+ 1/16 Test  #1: unit .............................   Passed   26.26 sec
+      Start  2: crc32c
+ 2/16 Test  #2: crc32c ...........................   Passed    0.22 sec
+      Start  3: hash_avx2
+ 3/16 Test  #3: hash_avx2 ........................   Passed    0.20 sec
+      Start  4: concurrent_write
+ 4/16 Test  #4: concurrent_write .................   Passed    3.71 sec
+      Start  5: p1_write_path
+ 5/16 Test  #5: p1_write_path ....................   Passed   27.42 sec
+      Start  6: wal_recovery
+ 6/16 Test  #6: wal_recovery .....................   Passed    3.14 sec
+      Start  7: write_options
+ 7/16 Test  #7: write_options ....................   Passed    6.26 sec
+      Start  8: sync_budget
+ 8/16 Test  #8: sync_budget ......................   Passed    8.84 sec
+      Start  9: intra_l0
+ 9/16 Test  #9: intra_l0 .........................   Passed    5.40 sec
+      Start 10: l0_slowdown
+10/16 Test #10: l0_slowdown ......................***Failed  155.43 sec
+[ PASS ] slowdown threshold 0 stays off
+[ PASS ] immutable below threshold does not sleep
+[ PASS ] healthy L0 does not sleep when immutable is already at 2
+[ PASS ] L0 at 2*trigger sleeps
+[ PASS ] trigger 2 still waits until 4 L0 files
+[ PASS ] trigger 2 sleeps once L0 reaches 4
+[ PASS ] delay scales with l0/trigger
+[ PASS ] delay caps at 5ms
+[ PASS ] configured delay is not shortened
+  healthy locked: 511 ops/s, 62614 ms, slowdowns=408 stops=10234 imm_peak=16 max_l0=37 gate=32 l0_now=3
+[ PASS ] locked writes succeed
+[ FAIL ] locked burst is not a 1ms-per-put stall
+[ PASS ] value visible before close
+[ PASS ] last key visible
+[OpenBatch] loaded 1/1
+[Recover] decoded 576 records, seq=26449, loaded=1, missing=0
+[Recover]   L1: 1 files
+[ PASS ] value survives reopen
+  healthy lock-free: 367 ops/s, 87227 ms, slowdowns=0 stops=12161 imm_peak=16 max_l0=21 gate=32 l0_now=4
+[ PASS ] lock-free writes succeed
+[ PASS ] lock-free burst is not a 1ms-per-put stall
+[ PASS ] value visible before close
+[ PASS ] last key visible
+[OpenBatch] loaded 1/1
+[Recover] decoded 507 records, seq=25804, loaded=1, missing=0
+[Recover]   L1: 1 files
+[ PASS ] value survives reopen
+[ PASS ] flush and compact
+  realistic: 3311 ms, slowdowns=12 stops=64 compactions=15 levels= 3 1 0 0 0 0 0
+[ PASS ] overwrite and delete survive compaction
+[OpenBatch] loaded 4/4
+[Recover] decoded 80 records, seq=2000, loaded=4, missing=0
+[Recover]   L0: 3 files
+[Recover]   L1: 1 files
+[ PASS ] reopen sees latest value
+1 check(s) failed
+
+      Start 11: manifest_recovery
+11/16 Test #11: manifest_recovery ................   Passed    2.08 sec
+      Start 12: read_only
+12/16 Test #12: read_only ........................   Passed    2.54 sec
+      Start 13: snapshot
+13/16 Test #13: snapshot .........................   Passed    2.49 sec
+      Start 14: checkpoint
+14/16 Test #14: checkpoint .......................   Passed    3.70 sec
+      Start 15: crash
+15/16 Test #15: crash ............................   Passed    5.12 sec
+      Start 16: advanced
+16/16 Test #16: advanced .........................   Passed   23.98 sec
+
+94% tests passed, 1 tests failed out of 16
+
+Total Test time (real) = 277.20 sec
+
+The following tests FAILED:
+	 10 - l0_slowdown (Failed)
+Errors while running CTest

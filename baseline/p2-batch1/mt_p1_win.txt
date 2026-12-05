@@ -1,0 +1,35 @@
+  P1 tuning: P1-ALL-ON (spin_ns=12000 direct=1 lockfree_bp=1 wbuf=65536 async_rotate=1 par_flush=4 flush_threads=4)
+=== Multi-thread benchmark (8 threads; keys=500000; ops/thread=200000; sync_wal=false; wal_sync_interval_us=0; wal_bytes_per_sync=0; diagnostics=false; latency sample interval=64 ops) ===
+  DB root: C:\Users\Home\AppData\Local\Temp\
+--- Write phase ---
+[progress] 50000/500000 puts, 0.6s elapsed
+[progress] 100000/500000 puts, 0.8s elapsed
+[progress] 150000/500000 puts, 1.2s elapsed
+[progress] 200000/500000 puts, 1.5s elapsed
+[progress] 250000/500000 puts, 1.8s elapsed
+[progress] 300000/500000 puts, 2.1s elapsed
+[progress] 350000/500000 puts, 2.4s elapsed
+[progress] 400000/500000 puts, 2.7s elapsed
+[progress] 450000/500000 puts, 3.0s elapsed
+[OpenBatch] loaded 9/9
+[Recover] decoded 219 records, seq=2830650, loaded=9, missing=0
+[Recover]   L1: 9 files
+  Put: 3.427s, 145903 ops/s, errors=0
+--- Concurrent write/backpressure phase (8 threads) ---
+  Writes: 1600000 ops in 16.918s => 94571 ops/s
+[MT-WRITE-LAT] sampled=25000 min=1 us p50=5 us p95=16 us p99=363 us max=489487 us
+  Flush: 0.057s, status=OK
+  Stats: puts=2100000 flushes=137 compactions=10 immutable=0 immutable_peak=4 slowdowns=2898 stops=352 levels= 77 5 0 0 0 0 0
+--- Single-thread verify phase ---
+  Verify: 5.094s, 98147 ops/s, missing=0 wrong=0
+--- Multi-thread read phase (8 threads) ---
+[MT-READ] 8 threads × 200000 ops in 9.832s  =>  162742 ops/s  (hits=1600000 miss=0 wrong=0 hit_rate=100.00%)
+[MT-READ-LAT] sampled=25000 min=2 us p50=7 us p95=24 us p99=48 us max=147745 us
+--- Concurrent mixed read/write phase (8 threads; 50% puts) ---
+[MT-MIXED] 1600000 ops in 10.444s => 153192 ops/s (puts=800000 gets=800000 errors=0)
+[MT-MIXED-LAT] sampled=25000 min=1 us p50=4 us p95=18 us p99=175 us max=116501 us
+[MT-MIXED-FLUSH] 0.051s status=OK
+--- Post-MT verify phase ---
+  Post-MT verify: errors=0
+--- Recovery verification ---
+  Verified 2900000 keys after restart in 8.759s

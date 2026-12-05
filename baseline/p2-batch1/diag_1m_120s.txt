@@ -1,0 +1,22 @@
+[soak] seconds=120 keys=1000000 threads=4 read_pct=20 vmin=64 vmax=256 sync=0 dir=C:\Users\Home\AppData\Local\Temp\lsm_soak_db
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 10 3838343 350972 47 3 2/3 0/1 537.5 299
+[sample] 20 7050623 547504 109 4 2/3 0/1 621.1 390
+[sample] 30 10352318 726607 171 5 1/3 0/1 1204.8 547
+[sample] 40 13440667 984299 233 6 1/4 0/1 454.1 607
+[sample] 50 17770996 1273512 286 6 2/4 0/1 1518.6 727
+[sample] 60 21448459 1501433 339 6 1/4 0/1 1065.9 804
+[sample] 70 24479052 1699765 401 7 2/4 0/1 1254.8 654
+[sample] 80 27547215 1894145 459 7 2/4 0/1 2071.2 766
+[sample] 90 31563753 2212102 514 7 1/4 0/1 1222.6 876
+[sample] 101 35139959 2502333 562 8 1/4 0/1 880.2 804
+[sample] 111 38505061 2712342 621 8 1/4 0/1 2251.9 899
+[sample] 121 41433344 2917888 676 8 0/4 0/1 2855.7 1001
+[soak] load done: writes=41433344 reads=2917888 wall=120.5s write_ops/s=343797 read_ops/s=24211 errors=0
+[soak] live verify: keys=1000000 bad=0
+[soak] post-load handles=359
+[soak] reopen verify: keys=1000000 bad=0
+[soak] rss trend: first_half=1073.3MiB second_half=1856.3MiB -> GROWING
+[soak] handle trend: first_half=698 second_half=869 -> LEAKING
+[soak] peaks: compact_q=1 imm=4 pending_bytes=4064167939 sst_bytes=3986.8MiB
+[soak] RESULT: FAIL (errors=0 live_bad=0 reopen_bad=0 rss=GROWING handles=LEAKING)

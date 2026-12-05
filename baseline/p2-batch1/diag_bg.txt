@@ -1,0 +1,16 @@
+[soak] seconds=30 keys=1000000 threads=4 read_pct=20 vmin=64 vmax=256 sync=0 dir=C:\Users\Home\AppData\Local\Temp\lsm_soak_db
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 10 931980 141365 19 2 2/7 0/1 183.5 179
+[levels] L0=10 L1=26
+[sample] 20 1866059 221937 40 4 3/7 0/1 275.3 284
+[levels] L0=19 L1=62
+[sample] 30 2416384 260608 55 4 1/7 0/1 415.9 300
+[levels] L0=34 L1=62
+[soak] load done: writes=2416384 reads=260608 wall=30.2s write_ops/s=80078 read_ops/s=8636 errors=0
+[soak] live verify: keys=1000000 bad=0
+[soak] post-load handles=237
+[soak] reopen verify: keys=1000000 bad=0
+[soak] rss trend: first_half=291.6MiB second_half=291.6MiB -> OK
+[soak] handle trend: first_half=254 second_half=254 -> OK
+[soak] peaks: compact_q=1 imm=7 pending_bytes=236552960 sst_bytes=311.4MiB
+[soak] RESULT: PASS (errors=0 live_bad=0 reopen_bad=0 rss=OK handles=OK)

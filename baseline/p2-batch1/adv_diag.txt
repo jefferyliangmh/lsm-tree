@@ -1,0 +1,44 @@
+[OpenBatch] loaded 3/3
+[Recover] decoded 41 records, seq=360, loaded=3, missing=0
+[Recover]   L0: 1 files
+[Recover]   L2: 1 files
+[Recover]   L3: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=192, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 12 records, seq=202, loaded=2, missing=0
+[Recover]   L0: 1 files
+[Recover]   L1: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 10 records, seq=7, loaded=2, missing=0
+[Recover]   L0: 1 files
+[Recover]   L2: 1 files
+[OpenBatch] loaded 3/3
+[Recover] decoded 5 records, seq=7, loaded=3, missing=0
+[Recover]   L0: 3 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 21 records, seq=200, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 4/4
+[Recover] decoded 158 records, seq=7000, loaded=4, missing=0
+[Recover]   L0: 2 files
+[Recover]   L1: 1 files
+[Recover]   L2: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 26 records, seq=500, loaded=1, missing=0
+[Recover]   L1: 1 files
+[BF] enter
+[BF] builders done
+[BF] unit done
+[BF] db writes+flush done
+[BF] db closed
+[OpenBatch] loaded 1/1
+[Recover] decoded 12 records, seq=400, loaded=1, missing=0
+[Recover]   L1: 1 files
+[BF] exit
+advanced tests passed
+exit=0 

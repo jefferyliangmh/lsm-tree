@@ -1,0 +1,188 @@
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] worker START #1
+[COMPACT-DIAG] worker done st_ok=1 L0=1 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=2 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=3 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] CAS fail #1 (inflight stuck?)
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] worker done st_ok=1 L0=7 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=11 next_tasks=1 intra_dis=0
+[BG-DIAG] iter=101 pending=1 inflight=1
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] worker done st_ok=1 L0=24 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] CAS fail #201 (inflight stuck?)
+[BG-DIAG] iter=201 pending=1 inflight=1
+[BG-DIAG] iter=201 pending=1 inflight=1 probe_will_run=0
+[PURGE-DIAG] pending_free_=1
+[PURGE-DIAG] pending_free_=1
+[BG-DIAG] iter=301 pending=1 inflight=1
+[PURGE-DIAG] pending_free_=2
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] CAS fail #401 (inflight stuck?)
+[COMPACT-DIAG] worker done st_ok=1 L0=42 next_tasks=1 intra_dis=0
+[BG-DIAG] iter=401 pending=1 inflight=1
+[BG-DIAG] iter=401 pending=1 inflight=1 probe_will_run=0
+[PURGE-DIAG] pending_free_=1
+[PURGE-DIAG] pending_free_=1
+[BG-DIAG] iter=501 pending=1 inflight=1
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] CAS fail #601 (inflight stuck?)
+[PURGE-DIAG] pending_free_=2
+[BG-DIAG] iter=601 pending=1 inflight=1
+[BG-DIAG] iter=601 pending=1 inflight=1 probe_will_run=0
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] worker done st_ok=1 L0=72 next_tasks=1 intra_dis=0
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] CAS fail #801 (inflight stuck?)
+[BG-DIAG] iter=701 pending=1 inflight=1
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=801 pending=1 inflight=1
+[BG-DIAG] iter=801 pending=1 inflight=1 probe_will_run=0
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] worker done st_ok=1 L0=13 next_tasks=1 intra_dis=0
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #21
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #41
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #61
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #81
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #101
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=0 intra_dis=0
+[BG-DIAG] iter=901 pending=0 inflight=0
+[PURGE-DIAG] pending_free_=0
+[OpenBatch] loaded 129/129
+[Recover] decoded 283 records, seq=9957290, loaded=129, missing=0
+[Recover]   L1: 31 files
+[Recover]   L2: 98 files
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[PURGE-DIAG] pending_free_=0
+[soak] seconds=30 keys=1000000 threads=4 read_pct=20 vmin=64 vmax=256 sync=0 dir=C:\Users\Home\AppData\Local\Temp\lsm_soak_db
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 10 3639619 298352 48 3 1/6 0/1 327.2 297
+[levels] L0=26 L1=68
+[sample] 20 6869945 484873 108 4 1/6 0/1 673.0 386
+[levels] L0=62 L1=68
+[sample] 30 10019860 679680 170 5 2/6 0/1 494.7 538
+[levels] L0=82 L1=129
+[soak] load done: writes=10020352 reads=679680 wall=30.1s write_ops/s=332860 read_ops/s=22578 errors=0
+[verify] 200000/1000000 keys, bad=0
+[verify] 400000/1000000 keys, bad=0
+[verify] 600000/1000000 keys, bad=0
+[verify] 800000/1000000 keys, bad=0
+[verify] 1000000/1000000 keys, bad=0
+[soak] live verify: keys=1000000 bad=0
+[soak] post-load handles=359
+[verify] 200000/1000000 keys, bad=0
+[verify] 400000/1000000 keys, bad=0
+[verify] 600000/1000000 keys, bad=0
+[verify] 800000/1000000 keys, bad=0
+[verify] 1000000/1000000 keys, bad=0
+[soak] reopen verify: keys=1000000 bad=0
+[soak] rss trend: first_half=498.3MiB second_half=498.3MiB -> OK
+[soak] handle trend: first_half=407 second_half=407 -> OK
+[soak] peaks: compact_q=1 imm=6 pending_bytes=1287146039 sst_bytes=1344.4MiB
+[soak] RESULT: PASS (errors=0 live_bad=0 reopen_bad=0 rss=OK handles=OK)

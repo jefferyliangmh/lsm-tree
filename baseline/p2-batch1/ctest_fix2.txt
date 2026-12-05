@@ -1,0 +1,44 @@
+Test project C:/Users/Home/Desktop/lsm-tree/build-msvc
+    Start  1: unit
+1/2 Test  #1: unit .............................   Passed   11.77 sec
+    Start 16: advanced
+2/2 Test #16: advanced .........................Exit code 0xc0000409***Exception:  16.13 sec
+[OpenBatch] loaded 3/3
+[Recover] decoded 45 records, seq=360, loaded=3, missing=0
+[Recover]   L0: 1 files
+[Recover]   L2: 1 files
+[Recover]   L4: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 1 records, seq=192, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 12 records, seq=202, loaded=2, missing=0
+[Recover]   L0: 1 files
+[Recover]   L1: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 10 records, seq=7, loaded=2, missing=0
+[Recover]   L0: 1 files
+[Recover]   L2: 1 files
+[OpenBatch] loaded 3/3
+[Recover] decoded 5 records, seq=7, loaded=3, missing=0
+[Recover]   L0: 3 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 20 records, seq=200, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 5/5
+[Recover] decoded 157 records, seq=7000, loaded=5, missing=0
+[Recover]   L0: 3 files
+[Recover]   L1: 1 files
+[Recover]   L2: 1 files
+
+
+50% tests passed, 1 tests failed out of 2
+
+Total Test time (real) =  28.00 sec
+
+The following tests FAILED:
+	 16 - advanced (Exit code 0xc0000409)
+Errors while running CTest

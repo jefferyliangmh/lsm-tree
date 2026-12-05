@@ -115,6 +115,7 @@ namespace {
         uint64_t slowdowns = 0, stops = 0;     // 背压触发次数
         size_t   arena = 0;             // 活跃 memtable arena 字节
         uint64_t level_bytes_total = 0; // 各层 SST 总字节
+        uint64_t pending_bytes = 0;     // 待归并字节估算（C.3 写停预警）
         size_t   rss_bytes = 0;         // 进程 RSS（字节）
         uint64_t handles = 0;           // 进程句柄/fd 数
     };
@@ -400,8 +401,18 @@ int main(int argc, char** argv) {
     lsm::Options opt;
     opt.db_path = cfg.dir;
     opt.sync_wal = cfg.sync;
-    // 长稳档用默认引擎参数（生产口径），不注入 P1 环境变量调参——
-    // soak 的目的是暴露默认配置在长时间运行下的资源行为。
+    // 长稳档默认用引擎默认参数（生产口径）——soak 的目的是暴露默认配置
+    // 在长时间运行下的资源行为。诊断开关（仅基准，不改库默认）：
+    //   LSM_SOAK_COMPACT_THREADS / LSM_SOAK_FLUSH_THREADS 注入后台线程数，
+    //   用于量化大规模持续写入下 compaction 消化能力（E.2 失控归因）。
+    if (const char* e = std::getenv("LSM_SOAK_COMPACT_THREADS")) {
+        int n = std::atoi(e);
+        if (n >= 1) { opt.compaction_threads = n; opt.max_parallel_compactions = n; }
+    }
+    if (const char* e = std::getenv("LSM_SOAK_FLUSH_THREADS")) {
+        int n = std::atoi(e);
+        if (n >= 1) { opt.flush_threads = n; opt.parallel_flush_builders = n; }
+    }
     std::unique_ptr<lsm::DB> db;
     try {
         db = std::make_unique<lsm::DB>(opt);
@@ -451,6 +462,7 @@ int main(int argc, char** argv) {
         s.flush_q = st.flush_queue_depth; s.compact_q = st.compaction_queue_depth;
         s.slowdowns = st.write_slowdowns; s.stops = st.write_stops;
         s.arena = st.memtable_arena_bytes;
+        s.pending_bytes = st.pending_compaction_bytes;
         for (uint64_t b : st.level_bytes) s.level_bytes_total += b;
         s.rss_bytes = ProcessRSS();
         s.handles = ProcessHandles();
@@ -462,6 +474,15 @@ int main(int argc, char** argv) {
             s.imm, s.imm_peak, s.flush_q, s.compact_q,
             static_cast<double>(s.rss_bytes) / (1024.0 * 1024.0),
             static_cast<unsigned long long>(s.handles));
+        // 诊断行：各层文件数（定位归并卡死的层分布）。
+        {
+            std::string lv;
+            for (size_t i = 0; i < st.level_files.size(); ++i) {
+                if (st.level_files[i] == 0) continue;
+                lv += " L" + std::to_string(i) + "=" + std::to_string(st.level_files[i]);
+            }
+            log("[levels]%s\n", lv.c_str());
+        }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。
         {
@@ -544,6 +565,21 @@ int main(int argc, char** argv) {
         rss_a / (1024.0 * 1024.0), rss_b / (1024.0 * 1024.0), rss_ok ? "OK" : "GROWING");
     log("[soak] handle trend: first_half=%.0f second_half=%.0f -> %s\n",
         h_a, h_b, h_ok ? "OK" : "LEAKING");
+    // DoD E.2 归档：compaction backlog 峰值（排队深度）、immutable 峰值、
+    // 待归并字节峰值、磁盘数据量峰值（空间放大观测）。
+    {
+        size_t cq_peak = 0, imm_peak = 0;
+        uint64_t pending_peak = 0, bytes_peak = 0;
+        for (const auto& s : samples) {
+            cq_peak = (std::max)(cq_peak, s.compact_q);
+            imm_peak = (std::max)(imm_peak, s.imm_peak);
+            pending_peak = (std::max)(pending_peak, s.pending_bytes);
+            bytes_peak = (std::max)(bytes_peak, s.level_bytes_total);
+        }
+        log("[soak] peaks: compact_q=%zu imm=%zu pending_bytes=%llu sst_bytes=%.1fMiB\n",
+            cq_peak, imm_peak, static_cast<unsigned long long>(pending_peak),
+            static_cast<double>(bytes_peak) / (1024.0 * 1024.0));
+    }
     log("[soak] RESULT: %s (errors=%llu live_bad=%llu reopen_bad=%llu rss=%s handles=%s)\n",
         pass ? "PASS" : "FAIL",
         static_cast<unsigned long long>(errors.load()),

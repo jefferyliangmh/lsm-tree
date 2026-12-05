@@ -1,0 +1,224 @@
+Test project C:/Users/Home/Desktop/lsm-tree/build-msvc
+      Start  1: unit
+ 1/16 Test  #1: unit .............................***Failed    6.33 sec
+=== LSM-Tree regression tests ===
+CRC32C backend: hardware-sse4.2
+[ RUN      ] Arena
+[        OK ] Arena (0.000s)
+[ RUN      ] MANIFEST round-trip
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=20, loaded=1, missing=0
+[Recover]   L0: 1 files
+[        OK ] MANIFEST round-trip (0.070s)
+[ RUN      ] Compaction clean cut
+[        OK ] Compaction clean cut (0.000s)
+[ RUN      ] VersionManager isolation
+[        OK ] VersionManager isolation (0.000s)
+[ RUN      ] SuperVersion deferred release
+[        OK ] SuperVersion deferred release (0.008s)
+[ RUN      ] WAL group commit
+[        OK ] WAL group commit (0.167s)
+[ RUN      ] Write-path diagnostics
+[        OK ] Write-path diagnostics (0.054s)
+[ RUN      ] WAL reset during writes
+[        OK ] WAL reset during writes (0.069s)
+[ RUN      ] CRUD and restart
+[OpenBatch] loaded 3/3
+[Recover] decoded 5 records, seq=501, loaded=3, missing=0
+[Recover]   L0: 3 files
+[        OK ] CRUD and restart (0.079s)
+[ RUN      ] Compaction preservation
+  compact: level files = 0 6 0 0 0 0 0
+[        OK ] Compaction preservation (0.123s)
+[ RUN      ] Concurrent stress
+  stress: puts=16000 gets=16000 flushes=29 compactions=6
+[        OK ] Concurrent stress (0.761s)
+[ RUN      ] Concurrent writer backpressure progress
+[OpenBatch] loaded 20/20
+[Recover] decoded 87 records, seq=7838, loaded=20, missing=0
+[Recover]   L0: 3 files
+[Recover]   L1: 7 files
+[Recover]   L2: 10 files
+[        OK ] Concurrent writer backpressure progress (1.724s)
+[ RUN      ] Leveled compaction
+  leveled: levels = 1 4 7 0 0 0 0
+[        OK ] Leveled compaction (0.228s)
+[ RUN      ] Leveled non-overlap
+[ EXCEPTION ] Leveled non-overlap: operation not permitted
+[   FAILED ] Leveled non-overlap (0.133s)
+[ RUN      ] Model operations and restart
+[OpenBatch] loaded 5/5
+[Recover] decoded 31 records, seq=500, loaded=5, missing=0
+[Recover]   L0: 2 files
+[Recover]   L1: 3 files
+[        OK ] Model operations and restart (0.370s)
+[ RUN      ] Repeated key across blocks
+[        OK ] Repeated key across blocks (0.027s)
+[ RUN      ] File number recovery
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 5 records, seq=2, loaded=2, missing=0
+[Recover]   L0: 2 files
+[OpenBatch] loaded 3/3
+[Recover] decoded 7 records, seq=3, loaded=3, missing=0
+[Recover]   L0: 3 files
+[        OK ] File number recovery (0.085s)
+[ RUN      ] Flush failure preservation
+[OpenBatch] loaded 2/2
+[Recover] decoded 4 records, seq=2, loaded=2, missing=0
+[Recover]   L0: 2 files
+[        OK ] Flush failure preservation (0.069s)
+[ RUN      ] Missing manifest SST
+[OpenBatch] 1 missing: [3]
+[OpenBatch] no valid files (all 1 missing)
+[        OK ] Missing manifest SST (0.034s)
+[ RUN      ] Corrupt SST status
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[        OK ] Corrupt SST status (0.036s)
+[ RUN      ] MANIFEST sync failure injection
+[        OK ] MANIFEST sync failure injection (0.012s)
+[ RUN      ] Recovery read failure
+[        OK ] Recovery read failure (0.041s)
+[ RUN      ] WAL append failure
+[        OK ] WAL append failure (0.017s)
+[ RUN      ] CURRENT rename failure
+[        OK ] CURRENT rename failure (0.011s)
+[ RUN      ] Directory sync failure
+[        OK ] Directory sync failure (0.006s)
+[ RUN      ] SST read failure status
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[        OK ] SST read failure status (0.046s)
+[ RUN      ] Truncated MANIFEST
+[        OK ] Truncated MANIFEST (0.050s)
+[ RUN      ] Tombstone bottommost range
+[        OK ] Tombstone bottommost range (0.000s)
+[ RUN      ] Block cache recency
+[        OK ] Block cache recency (0.000s)
+[ RUN      ] SST iterator checksum
+[        OK ] SST iterator checksum (0.033s)
+[ RUN      ] Compaction error propagation
+[        OK ] Compaction error propagation (0.077s)
+[ RUN      ] WAL truncated tail and sequence
+[lsm] WAL recovery: truncated C:\Users\Home\AppData\Local\Temp\lsm_prod_wal_tail at byte 62 (mode=tolerate-tail, records=2)
+[        OK ] WAL truncated tail and sequence (0.020s)
+[ RUN      ] WAL checksum corruption
+[        OK ] WAL checksum corruption (0.003s)
+[ RUN      ] MANIFEST checksum corruption
+[        OK ] MANIFEST checksum corruption (0.054s)
+[ RUN      ] Immutable queue backpressure and retry
+[lsm] background flush failed: IOError: injected filesystem failure: C:\Users\Home\AppData\Local\Temp\lsm_prod_immutable_backpressure/3.sst
+[OpenBatch] loaded 3/3
+[Recover] decoded 5 records, seq=3, loaded=3, missing=0
+[Recover]   L0: 3 files
+[        OK ] Immutable queue backpressure and retry (0.673s)
+[ RUN      ] Durable WAL generation restart
+[OpenBatch] loaded 1/1
+[Recover] decoded 7 records, seq=8, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 7 records, seq=8, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 7 records, seq=8, loaded=1, missing=0
+[Recover]   L1: 1 files
+[        OK ] Durable WAL generation restart (0.120s)
+[ RUN      ] Concurrent same key across WAL generations
+[OpenBatch] loaded 2/2
+[Recover] decoded 39 records, seq=264, loaded=2, missing=0
+[Recover]   L0: 2 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 39 records, seq=264, loaded=2, missing=0
+[Recover]   L0: 2 files
+[        OK ] Concurrent same key across WAL generations (1.034s)
+
+[FAIL] 1 checks failed across 37 test cases in 6.233s
+
+      Start  2: crc32c
+ 2/16 Test  #2: crc32c ...........................   Passed    0.06 sec
+      Start  3: hash_avx2
+ 3/16 Test  #3: hash_avx2 ........................   Passed    0.05 sec
+      Start  4: concurrent_write
+ 4/16 Test  #4: concurrent_write .................   Passed    0.50 sec
+      Start  5: p1_write_path
+ 5/16 Test  #5: p1_write_path ....................   Passed   14.00 sec
+      Start  6: wal_recovery
+ 6/16 Test  #6: wal_recovery .....................   Passed    0.92 sec
+      Start  7: write_options
+ 7/16 Test  #7: write_options ....................   Passed    3.25 sec
+      Start  8: sync_budget
+ 8/16 Test  #8: sync_budget ......................   Passed   10.35 sec
+      Start  9: intra_l0
+ 9/16 Test  #9: intra_l0 .........................   Passed    4.18 sec
+      Start 10: l0_slowdown
+10/16 Test #10: l0_slowdown ......................   Passed   94.35 sec
+      Start 11: manifest_recovery
+11/16 Test #11: manifest_recovery ................   Passed    1.12 sec
+      Start 12: read_only
+12/16 Test #12: read_only ........................   Passed    1.13 sec
+      Start 13: snapshot
+13/16 Test #13: snapshot .........................   Passed    1.00 sec
+      Start 14: checkpoint
+14/16 Test #14: checkpoint .......................   Passed    1.15 sec
+      Start 15: crash
+15/16 Test #15: crash ............................   Passed    2.59 sec
+      Start 16: advanced
+16/16 Test #16: advanced .........................***Failed   11.94 sec
+[OpenBatch] loaded 4/4
+[Recover] decoded 45 records, seq=360, loaded=4, missing=0
+[Recover]   L0: 1 files
+[Recover]   L1: 1 files
+[Recover]   L2: 1 files
+[Recover]   L4: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=1, loaded=1, missing=0
+[Recover]   L0: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 1 records, seq=192, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 12 records, seq=202, loaded=2, missing=0
+[Recover]   L0: 1 files
+[Recover]   L1: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 10 records, seq=7, loaded=2, missing=0
+[Recover]   L0: 1 files
+[Recover]   L2: 1 files
+[OpenBatch] loaded 3/3
+[Recover] decoded 5 records, seq=7, loaded=3, missing=0
+[Recover]   L0: 3 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 21 records, seq=200, loaded=1, missing=0
+[Recover]   L1: 1 files
+[OpenBatch] loaded 2/2
+[Recover] decoded 158 records, seq=7000, loaded=2, missing=0
+[Recover]   L1: 1 files
+[Recover]   L2: 1 files
+[OpenBatch] loaded 1/1
+[Recover] decoded 26 records, seq=500, loaded=1, missing=0
+[Recover]   L1: 1 files
+FAIL C:\Users\Home\Desktop\lsm-tree\tests\test_advanced.cpp:1423: b.Finish().ok()
+FAIL C:\Users\Home\Desktop\lsm-tree\tests\test_advanced.cpp:1432: b.FinishUnsynced().ok()
+FAIL C:\Users\Home\Desktop\lsm-tree\tests\test_advanced.cpp:1434: b.FinishUnsynced().ok()
+FAIL C:\Users\Home\Desktop\lsm-tree\tests\test_advanced.cpp:1435: b.SyncAndClose().ok()
+FAIL C:\Users\Home\Desktop\lsm-tree\tests\test_advanced.cpp:1436: b.SyncAndClose().ok()
+FAIL C:\Users\Home\Desktop\lsm-tree\tests\test_advanced.cpp:1444: s1 == s2 && !s1.empty()
+[OpenBatch] loaded 1/1
+[Recover] decoded 12 records, seq=400, loaded=1, missing=0
+[Recover]   L1: 1 files
+6 checks failed
+
+
+88% tests passed, 2 tests failed out of 16
+
+Total Test time (real) = 154.53 sec
+
+The following tests FAILED:
+	  1 - unit (Failed)
+	 16 - advanced (Failed)
+Errors while running CTest

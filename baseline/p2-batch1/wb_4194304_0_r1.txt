@@ -1,0 +1,27 @@
+  P1 tuning: baseline-default (spin_ns=12000 direct=1 lockfree_bp=1 wbuf=0 async_rotate=1 par_flush=1 flush_threads=1)
+=== Multi-thread benchmark (8 threads; keys=100000; ops/thread=200000; sync_wal=false; wal_sync_interval_us=0; wal_bytes_per_sync=0; diagnostics=false; latency sample interval=64 ops) ===
+  DB root: C:\Users\Home\AppData\Local\Temp\lsm_wb_4194304_0
+--- Write phase ---
+[progress] 50000/100000 puts, 0.5s elapsed
+[OpenBatch] loaded 5/5
+[Recover] decoded 62 records, seq=2492555, loaded=5, missing=0
+[Recover]   L1: 5 files
+  Put: 1.130s, 88527 ops/s, errors=0
+--- Concurrent write/backpressure phase (8 threads) ---
+  Writes: 1600000 ops in 17.940s => 89188 ops/s
+[MT-WRITE-LAT] sampled=25000 min=8 us p50=18 us p95=192 us p99=1184 us max=115533 us
+  Flush: 0.130s, status=OK
+  Stats: puts=1700000 flushes=32 compactions=4 immutable=0 immutable_peak=4 slowdowns=824 stops=87 levels= 16 2 0 0 0 0 0
+--- Single-thread verify phase ---
+  Verify: 0.588s, 170201 ops/s, missing=0 wrong=0
+--- Multi-thread read phase (8 threads) ---
+[MT-READ] 8 threads × 200000 ops in 3.214s  =>  497898 ops/s  (hits=1600000 miss=0 wrong=0 hit_rate=100.00%)
+[MT-READ-LAT] sampled=25000 min=2 us p50=4 us p95=7 us p99=14 us max=47996 us
+--- Concurrent mixed read/write phase (8 threads; 50% puts) ---
+[MT-MIXED] 1600000 ops in 10.457s => 153001 ops/s (puts=800000 gets=800000 errors=0)
+[MT-MIXED-LAT] sampled=25000 min=9 us p50=20 us p95=198 us p99=942 us max=84761 us
+[MT-MIXED-FLUSH] 0.150s status=OK
+--- Post-MT verify phase ---
+  Post-MT verify: errors=0
+--- Recovery verification ---
+  Verified 2500000 keys after restart in 6.132s

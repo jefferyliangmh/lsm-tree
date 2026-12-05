@@ -1,0 +1,116 @@
+[BG-DIAG] iter=1 pending=0 inflight=0
+[PURGE-DIAG] pending_free_=1
+[COMPACT-DIAG] worker START #1
+[COMPACT-DIAG] worker done st_ok=1 L0=1 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=2 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=3 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] CAS fail #1 (inflight stuck?)
+[PURGE-DIAG] pending_free_=3
+[COMPACT-DIAG] worker done st_ok=1 L0=5 next_tasks=1 intra_dis=0
+[BG-DIAG] iter=101 pending=1 inflight=1
+[PURGE-DIAG] pending_free_=2
+[COMPACT-DIAG] worker done st_ok=1 L0=5 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=7 next_tasks=1 intra_dis=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=201 pending=1 inflight=1
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] CAS fail #201 (inflight stuck?)
+[COMPACT-DIAG] worker done st_ok=1 L0=19 next_tasks=1 intra_dis=0
+[PURGE-DIAG] pending_free_=2
+[BG-DIAG] iter=301 pending=1 inflight=1
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=401 pending=1 inflight=1
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] CAS fail #401 (inflight stuck?)
+[COMPACT-DIAG] worker done st_ok=1 L0=17 next_tasks=1 intra_dis=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=501 pending=0 inflight=1
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #21
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker START #41
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[BG-DIAG] iter=601 pending=0 inflight=1
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=0 intra_dis=0
+[PURGE-DIAG] pending_free_=2
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=701 pending=0 inflight=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=801 pending=0 inflight=0
+[PURGE-DIAG] pending_free_=0
+[OpenBatch] loaded 68/68
+[Recover] decoded 103 records, seq=2355371, loaded=68, missing=0
+[Recover]   L1: 31 files
+[Recover]   L2: 37 files
+[BG-DIAG] iter=1 pending=0 inflight=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=101 pending=0 inflight=0
+[PURGE-DIAG] pending_free_=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=201 pending=0 inflight=0
+[PURGE-DIAG] pending_free_=0
+[soak] seconds=30 keys=1000000 threads=4 read_pct=20 vmin=64 vmax=256 sync=0 dir=C:\Users\Home\AppData\Local\Temp\lsm_soak_db
+[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles
+[sample] 10 931980 141365 19 2 2/7 0/1 183.5 179
+[levels] L0=10 L1=26
+[sample] 20 1866059 221937 40 4 3/7 0/1 275.3 284
+[levels] L0=19 L1=62
+[sample] 30 2416384 260608 55 4 1/7 0/1 415.9 300
+[levels] L0=34 L1=62
+[soak] load done: writes=2416384 reads=260608 wall=30.2s write_ops/s=80078 read_ops/s=8636 errors=0
+[verify] 200000/1000000 keys, bad=0
+[verify] 400000/1000000 keys, bad=0
+[verify] 600000/1000000 keys, bad=0
+[verify] 800000/1000000 keys, bad=0
+[verify] 1000000/1000000 keys, bad=0
+[soak] live verify: keys=1000000 bad=0
+[soak] post-load handles=237
+[verify] 200000/1000000 keys, bad=0
+[verify] 400000/1000000 keys, bad=0
+[verify] 600000/1000000 keys, bad=0
+[verify] 800000/1000000 keys, bad=0
+[verify] 1000000/1000000 keys, bad=0
+[soak] reopen verify: keys=1000000 bad=0
+[soak] rss trend: first_half=291.6MiB second_half=291.6MiB -> OK
+[soak] handle trend: first_half=254 second_half=254 -> OK
+[soak] peaks: compact_q=1 imm=7 pending_bytes=236552960 sst_bytes=311.4MiB
+[soak] RESULT: PASS (errors=0 live_bad=0 reopen_bad=0 rss=OK handles=OK)
