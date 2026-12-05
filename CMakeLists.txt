@@ -315,6 +315,12 @@ set_platform_options(lsm_test_advanced)
 
 add_test(NAME advanced COMMAND lsm_test_advanced)
 
+# 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
+add_executable(lsm_ops_test tests/test_ops_tool.cpp)
+target_link_libraries(lsm_ops_test PRIVATE lsm)
+set_platform_options(lsm_ops_test)
+add_test(NAME ops_tool COMMAND lsm_ops_test $<TARGET_FILE:lsm_ops> $<TARGET_FILE:lsm_dump>)
+
 # 放大系数矩阵（WA/RA/SA/FPR × 4 种策略组合）。
 add_executable(lsm_bench_amp benchmarks/bench_amplification.cpp)
 target_link_libraries(lsm_bench_amp PRIVATE lsm)
@@ -367,8 +373,14 @@ add_executable(lsm_tune benchmarks/lsm_tune.cpp)
 target_link_libraries(lsm_tune PRIVATE lsm)
 set_platform_options(lsm_tune)
 
-# D.2: 属性导出小工具——只读打开既有库，文本化 GetProperty 观测数据。
-add_executable(lsm_dump benchmarks/lsm_dump.cpp)
+# 运维工具：status / watch / backup / disk / dump，文本和 JSON 同一套格式。
+# lsm_dump 保留旧命令行，输出与 lsm_ops dump 相同。
+add_executable(lsm_ops benchmarks/lsm_ops.cpp benchmarks/ops_tool.cpp)
+target_link_libraries(lsm_ops PRIVATE lsm)
+set_platform_options(lsm_ops)
+
+# D.2: 属性导出。兼容入口，实现在 ops_tool.cpp。
+add_executable(lsm_dump benchmarks/lsm_dump.cpp benchmarks/ops_tool.cpp)
 target_link_libraries(lsm_dump PRIVATE lsm)
 set_platform_options(lsm_dump)
 if(WIN32)
