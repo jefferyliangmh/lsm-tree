@@ -1,0 +1,201 @@
+// ============================================================================
+// 文件: src/db_iterator.cpp
+// 模块: DB 级归并迭代器实现（计划 C.6）
+// 运行逻辑总览:
+//   构造时从 SuperVersion 收集全部有序源（mutable memtable → immutable
+//   新→旧 → L0 文件号降序 → L1+ 层浅→深），优先级即新旧序。Seek/Next 时
+//   各源游标停在 user key >= 目标处；取最小 user key，按优先级找第一个
+//   seq <= 快照值 的版本——值则输出，墓碑则遮蔽该 key 继续下一 key。
+// 正确性要点:
+//   - 同 user key 的新旧版本可能分散多源；优先级最高源的可见版本即答案，
+//     其余源的同 key 记录全部跳过（ newest-wins，与 Get 语义一致）。
+//   - 快照过滤: seq > snapshot_seq 的记录不可见，跳过继续找同 key 更旧版本。
+//   - 迭代期间持有 SuperVersion 引用，flush/compaction 换版不回收本视图。
+// ============================================================================
+#include "lsm/db_iterator.h"
+
+#include <algorithm>
+
+namespace lsm {
+
+    DBIterator::DBIterator(SuperVersion* sv, uint64_t snapshot_seq)
+        : sv_(sv), snapshot_seq_(snapshot_seq) {
+        BuildSources();
+        SeekInternal(Slice());
+    }
+
+    DBIterator::~DBIterator() {
+        if (sv_) sv_->Unref();
+    }
+
+    // 收集全部源，优先级新→旧：mutable(0) → immutable(1..n，新→旧) →
+    // L0 文件号降序 → L1+ 层浅→深（层内按 key 升序，同层不相交或重叠都
+    // 只需一个源内有序即可；L0 重叠层每文件一个源，按文件号降序定优先级）。
+    void DBIterator::BuildSources() {
+        int prio = 0;
+        auto add_mem = [&](const std::shared_ptr<MemTable>& mem) {
+            if (!mem) return;
+            auto s = std::make_unique<Source>();
+            s->priority = prio++;
+            s->mem_host = mem.get();
+            s->mem_it = std::make_unique<MemTable::Iterator>(mem.get());
+            sources_.push_back(std::move(s));
+        };
+        add_mem(sv_->mutable_mem);
+        // immutable_mems 存储序为旧→新（入队顺序）；Get 逆序遍历即新→旧，
+        // 此处同样逆序建源，保证优先级新→旧（newest-wins）。
+        for (auto it = sv_->immutable_mems.rbegin();
+            it != sv_->immutable_mems.rend(); ++it) add_mem(*it);
+
+        if (sv_->version) {
+            const auto& levels = sv_->version->levels;
+            // L0：文件号降序（新→旧）。levels[0] 已按文件号降序存放。
+            if (!levels.empty()) {
+                for (const auto& f : levels[0]) {
+                    if (!f.reader) continue;
+                    auto s = std::make_unique<Source>();
+                    s->priority = prio++;
+                    s->sst_host = f.reader.get();
+                    s->sst_it = std::make_unique<TableReader::Iterator>(f.reader.get());
+                    sources_.push_back(std::move(s));
+                }
+            }
+            // L1+：层浅→深；层内文件按 key 升序且不相交（或历史重叠按
+            // OrderByNumberDesc 新→旧）。为保 newest-wins，重叠层按文件号
+            // 降序逐文件建源；不相交层顺序无碍（同 key 不会跨文件）。
+            for (size_t lv = 1; lv < levels.size(); ++lv) {
+                if (sv_->version->IsLevelDisjoint(static_cast<int>(lv))) {
+                    for (const auto& f : levels[lv]) {
+                        if (!f.reader) continue;
+                        auto s = std::make_unique<Source>();
+                        s->priority = prio++;
+                        s->sst_host = f.reader.get();
+                        s->sst_it = std::make_unique<TableReader::Iterator>(f.reader.get());
+                        sources_.push_back(std::move(s));
+                    }
+                }
+                else {
+                    const auto& order = sv_->version->OrderByNumberDesc(static_cast<int>(lv));
+                    for (uint32_t idx : order) {
+                        const auto& f = levels[lv][idx];
+                        if (!f.reader) continue;
+                        auto s = std::make_unique<Source>();
+                        s->priority = prio++;
+                        s->sst_host = f.reader.get();
+                        s->sst_it = std::make_unique<TableReader::Iterator>(f.reader.get());
+                        sources_.push_back(std::move(s));
+                    }
+                }
+            }
+        }
+        // sources_ 已按优先级升序（新→旧）。
+    }
+
+    // Seek 回退：重建单个源迭代器（从头开始）。宿主指针在 BuildSources 记录，
+    // 由 SuperVersion 引用保活，重建安全。
+    void DBIterator::RebuildSource(Source* s) {
+        if (s->mem_host) {
+            s->mem_it = std::make_unique<MemTable::Iterator>(s->mem_host);
+        }
+        else if (s->sst_host) {
+            s->sst_it = std::make_unique<TableReader::Iterator>(s->sst_host);
+        }
+    }
+
+    // 各源游标推进到 user key >= target；然后归并出当前最小可见记录。
+    // ★ Seek 可回退：源迭代器只能前进，若目标在当前游标之前（含已耗尽），
+    //   重建该源迭代器从头推进。重建成本 O(源数)，Seek 非热路径可接受。
+    void DBIterator::SeekInternal(const Slice& target) {
+        valid_ = false;
+        for (auto& s : sources_) {
+            // 源已耗尽，或当前游标已越过 target → 重建从头。
+            bool need_rebuild = !s->Valid();
+            if (!need_rebuild) {
+                const Slice ikey = s->IKey();
+                if (ikey.size() < 8) { status_ = Status::Corruption("invalid internal key"); return; }
+                need_rebuild = CompareUserKeys(UserKeyOf(ikey), target) > 0;
+            }
+            if (need_rebuild) RebuildSource(s.get());
+            while (s->Valid()) {
+                const Slice ikey = s->IKey();
+                if (ikey.size() < 8) { status_ = Status::Corruption("invalid internal key"); return; }
+                if (CompareUserKeys(UserKeyOf(ikey), target) >= 0) break;
+                s->Next();
+            }
+            if (!s->Err().ok()) { status_ = s->Err(); return; }
+        }
+        Advance();
+    }
+
+    // 归并主循环：取各源当前最小 user key；按优先级（sources_ 序）找该 key
+    // 的第一个 seq <= snapshot 的版本：值→输出；墓碑→跳过该 key；全部版本
+    // 超快照→跳过该 key。然后把所有源推进过该 key，继续下一轮。
+    void DBIterator::Advance() {
+        valid_ = false;
+        while (true) {
+            // 找最小 user key（各源当前游标）。
+            // ★ 必须拷贝到稳定存储：Slice 指向源迭代器内部缓冲，源 Next()
+            //   会复用/改写该缓冲——若 min_uk 只存切片，推进循环里它会跟着
+            //   变化，导致「跳过同 key」误吞后续键（漏键根因）。
+            std::string min_buf;
+            bool any = false;
+            for (auto& s : sources_) {
+                if (!s->Valid()) continue;
+                const Slice uk = UserKeyOf(s->IKey());
+                if (!any || CompareUserKeys(uk, Slice(min_buf)) < 0) {
+                    min_buf.assign(uk.data(), uk.size());
+                    any = true;
+                }
+            }
+            if (!any) return;   // 全部耗尽
+            const Slice min_uk(min_buf);
+
+            // 按优先级找该 key 的可见最新版本。
+            bool found_value = false;
+            bool tombstone = false;
+            for (auto& s : sources_) {
+                while (s->Valid() && CompareUserKeys(UserKeyOf(s->IKey()), min_uk) == 0) {
+                    const Slice ikey = s->IKey();
+                    const uint64_t seq = SeqOf(ikey);
+                    if (seq <= snapshot_seq_) {
+                        // 该源优先级最高且可见——即答案（值或墓碑）。
+                        if (TypeOf(ikey) == ValueType::kValue) {
+                            user_key_.assign(min_uk.data(), min_uk.size());
+                            const Slice v = s->Value();
+                            value_.assign(v.data(), v.size());
+                            found_value = true;
+                        }
+                        else {
+                            tombstone = true;
+                        }
+                        break;
+                    }
+                    s->Next();   // 超快照版本：找同 key 更旧版本
+                }
+                if (!s->Err().ok()) { status_ = s->Err(); return; }
+                if (found_value || tombstone) break;
+            }
+
+            // 把所有源推进过 min_uk（含未消费的同 key 旧版本）。
+            for (auto& s : sources_) {
+                while (s->Valid() && CompareUserKeys(UserKeyOf(s->IKey()), min_uk) == 0)
+                    s->Next();
+                if (!s->Err().ok()) { status_ = s->Err(); return; }
+            }
+
+            if (found_value) { valid_ = true; return; }
+            // 墓碑或全超快照：继续下一 user key。
+        }
+    }
+
+    void DBIterator::Next() {
+        if (!valid_) return;
+        // Advance 已把全部源推进过当前 key，直接归并下一 key。
+        Advance();
+    }
+
+    void DBIterator::Seek(const Slice& target) {
+        SeekInternal(target);
+    }
+
+} // namespace lsm

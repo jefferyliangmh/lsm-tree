@@ -39,6 +39,7 @@
 namespace lsm {
 
     class AsyncIOBackend;
+    class RateLimiter;
     struct FilterTelemetry;
 
     // ============================================================================
@@ -76,6 +77,11 @@ namespace lsm {
         TableBuilder(const std::string& path, const Options& opt);
         ~TableBuilder();
 
+        // 计划 C.2: 注入后台写限速器（可空=不限速）。须在 Add 前设置；
+        // 每次块落盘前按块字节申请配额。裸指针，调用方保证生命周期覆盖
+        // builder（DB 成员 rate_limiter_ 先于全部 builder 存活）。
+        void SetRateLimiter(RateLimiter* limiter) noexcept { rate_limiter_ = limiter; }
+
         // 功能: 追加一条 (内部键, 值)；键必须按 CompareInternal 序非递减传入。
         // 原理: 写入当前数据块并累积 user_key 供 Bloom 批量哈希；块估算大小
         //   达 block_size 即 FlushDataBlock。ikey 长度 <8 记 InvalidArgument。
@@ -102,6 +108,7 @@ namespace lsm {
         std::string                   path_;       // 输出文件路径（构造后不变）
         Options                       opt_;        // 配置副本（构造后不变）
         std::unique_ptr<WritableFile> file_;       // 输出句柄（可能被写缓冲装饰）
+        RateLimiter*                  rate_limiter_ = nullptr;  // C.2 后台写限速（可空）
 
         BlockBuilder                  data_block_; // 当前数据块构建器
         std::string                   pending_first_key_;  // 当前块首键（索引用）

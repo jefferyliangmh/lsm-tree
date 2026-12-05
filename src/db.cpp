@@ -305,6 +305,9 @@ namespace lsm {
             compaction_io_ = std::make_unique<PipelinedCompactionIO>();
         else
             compaction_io_ = std::make_unique<SyncCompactionIO>();
+        // C.2: 后台写限速（0=不限速，默认既有行为）。
+        rate_limiter_.SetRate(opt_.background_write_rate);
+        compaction_io_->SetRateLimiter(&rate_limiter_);
 
         // 关键: 恢复第一步——回放 MANIFEST（VersionEdit 日志）重建 VersionSet：
         // 各层 SST 清单、last_sequence、log_number。此时尚无 WAL 重放。
@@ -1081,6 +1084,17 @@ namespace lsm {
         delete snap;
     }
 
+    // 计划 C.6: DB 级归并迭代器工厂。取读视图（Ref 由迭代器接管，析构 Unref）；
+    // 快照序列号：显式 snap 用其固定值，否则取当前连续完成水位（与 GetSnapshot
+    // 同源，保证「创建瞬间已提交」语义）。迭代器遍历期间 flush/compaction
+    // 换版不回收本视图（引用保活）。
+    DBIterator* DB::NewIterator(const Snapshot* snap) {
+        SuperVersion* sv = version_mgr_.GetReadView();
+        const uint64_t seq = snap ? snap->Sequence()
+            : completed_seq_.load(std::memory_order_acquire);
+        return new DBIterator(sv, seq);
+    }
+
     // 功能: 写前背压闸门，三级压力判定：
     //       ① stop: immutable 数 >= immutable_stop_threshold（默认 4）→ 停等
     //          flush 腾位；② slowdown: >= immutable_slowdown_threshold（默认 2，
@@ -1377,6 +1391,7 @@ namespace lsm {
         std::shared_ptr<TableReader>* reader_out) {
         const Options build_opt = TableBuildOptions(0);
         auto builder = std::make_unique<TableBuilder>(path, build_opt);
+        builder->SetRateLimiter(&rate_limiter_);   // C.2 后台写限速（0=不限）
         auto cleanup_output = [&] {
             builder.reset();
             Status cleanup = FileSystem::Default()->DeleteFile(path);
@@ -2535,6 +2550,27 @@ namespace lsm {
             uint64_t bytes = 0;
             for (auto& f : lvl) bytes += f.file_size;
             s.level_bytes.push_back(bytes);
+        }
+        // 计划 C.3：待归并字节估算（纯观测，写停前瞻预警）。
+        // L0：超触发线的文件都要经 L0→L1 全量重写，按平均文件字节折算；
+        // Ln（1..倒二层）：超出目标容量的字节即待下沉量（几何级数容量，
+        // 与 LeveledPolicy::TargetLevelSize 同口径；double 中间量防溢出）。
+        {
+            uint64_t pending = 0;
+            if (!s.level_files.empty() && !s.level_bytes.empty()) {
+                const size_t trigger = static_cast<size_t>(std::max(1, opt_.level0_trigger));
+                if (s.level_files[0] > trigger) {
+                    const uint64_t avg = s.level_bytes[0] / s.level_files[0];
+                    pending += (s.level_files[0] - trigger) * avg;
+                }
+            }
+            for (size_t lv = 1; lv + 1 < s.level_bytes.size(); ++lv) {
+                double target = static_cast<double>(opt_.max_bytes_for_level_base);
+                for (size_t i = 1; i < lv; ++i) target *= opt_.max_bytes_for_level_multiplier;
+                const uint64_t t = static_cast<uint64_t>(target);
+                if (s.level_bytes[lv] > t) pending += s.level_bytes[lv] - t;
+            }
+            s.pending_compaction_bytes = pending;
         }
         s.user_write_bytes = stats_.user_write_bytes.load(std::memory_order_relaxed);
         s.flush_bytes = stats_.flush_bytes.load(std::memory_order_relaxed);

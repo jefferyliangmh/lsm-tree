@@ -27,6 +27,7 @@
 #include "lsm/sstable.h"
 #include "lsm/async_io.h"
 #include "lsm/buffered_writable_file.h"
+#include "lsm/rate_limiter.h"
 #include "lsm/crc32c.h"
 #include "lsm/env.h"
 #include "lsm/metrics.h"
@@ -146,6 +147,8 @@ namespace lsm {
         h.offset = offset_;
         h.size = raw.size();
 
+        // C.2: 后台写限速——按块体+trailer 字节申请配额（空 limiter 零开销）。
+        if (rate_limiter_) rate_limiter_->Request(raw.size() + kBlockTrailerSize);
         Status st = file_->AppendAt(raw, offset_);
         if (!st.ok()) return st;
         offset_ += raw.size();

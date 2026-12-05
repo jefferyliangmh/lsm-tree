@@ -301,6 +301,7 @@ namespace lsm {
             num("hybrid_ratio_window", static_cast<double>(opt.hybrid_ratio_window));
             num("max_wal_bytes", static_cast<double>(opt.max_wal_bytes));
             num("max_parallel_compactions", opt.max_parallel_compactions);
+            num("background_write_rate", static_cast<double>(opt.background_write_rate));
             boolean("sync_wal", opt.sync_wal);
             num("wal_sync_interval_us", opt.wal_sync_interval_us);
             num("wal_bytes_per_sync", static_cast<double>(opt.wal_bytes_per_sync));
@@ -401,6 +402,7 @@ namespace lsm {
             set_u64("hybrid_ratio_window", &opt->hybrid_ratio_window);
             set_size("max_wal_bytes", &opt->max_wal_bytes);
             set_int("max_parallel_compactions", &opt->max_parallel_compactions);
+            set_u64("background_write_rate", &opt->background_write_rate);
             set_bool("sync_wal", &opt->sync_wal);
             set_u32("wal_sync_interval_us", &opt->wal_sync_interval_us);
             set_size("wal_bytes_per_sync", &opt->wal_bytes_per_sync);

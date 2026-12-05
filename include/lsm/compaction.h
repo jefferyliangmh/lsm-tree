@@ -153,6 +153,8 @@ namespace lsm {
             const Options& opt,
             std::vector<VersionEdit::FileMeta>* outputs) = 0;
         virtual std::string Name() const = 0;   // 执行器名（日志/诊断用）
+        // C.2: 注入后台写限速器（可空=不限速）。默认忽略（自定义执行器可不实现）。
+        virtual void SetRateLimiter(RateLimiter*) {}
     };
 
     // 同步执行器：逐条取最小 internal key 归并。
@@ -172,6 +174,11 @@ namespace lsm {
             const Options& opt,
             std::vector<VersionEdit::FileMeta>* outputs) override;
         std::string Name() const override { return "sync"; }
+        // C.2: 注入后台写限速器（可空=不限速）；DB 打开时经基类指针设置一次。
+        void SetRateLimiter(RateLimiter* limiter) override { rate_limiter_ = limiter; }
+
+    protected:
+        RateLimiter* rate_limiter_ = nullptr;   // C.2 后台写限速（可空）
     };
 
     // 先用 AsyncIOBackend 把输入 SST 的数据块预取进 block cache，再执行归并。
@@ -190,6 +197,8 @@ namespace lsm {
             const Options& opt,
             std::vector<VersionEdit::FileMeta>* outputs) override;
         std::string Name() const override { return "pipelined-async"; }
+        // C.2: 透传限速器给内部同步执行器。
+        void SetRateLimiter(RateLimiter* limiter) override { sync_.SetRateLimiter(limiter); }
 
     private:
         SyncCompactionIO sync_;   // 实际归并执行器（无状态，可安全复用）

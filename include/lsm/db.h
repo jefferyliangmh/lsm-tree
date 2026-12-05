@@ -36,6 +36,8 @@
 #include <vector>
 #include "lsm/block_cache.h"
 #include "lsm/compaction.h"
+#include "lsm/db_iterator.h"
+#include "lsm/rate_limiter.h"
 #include "lsm/memtable.h"
 #include "lsm/options.h"
 #include "lsm/filter_policy.h"
@@ -111,6 +113,11 @@ namespace lsm {
         std::string compaction_io;               // compaction I/O 模式名（pipelined/sync）
         std::vector<uint64_t> level_bytes;       // 各层 SST 总字节（字节，下标=层号）
         std::vector<size_t> level_files;         // 各层文件数（个，下标=层号）
+        // 计划 C.3：待归并字节估算（字节）——写停前瞻预警指标（纯观测，不参与
+        // 调度）。口径：L0 超出 level0_trigger 的文件数 × L0 平均文件字节
+        //（L0 全量下推，超触发部分都要经 L0→L1 重写）+ Σ Ln 超出目标容量字节。
+        // 与 write_stops 正相关（soak 验证）；持续上涨预示即将写停。
+        uint64_t pending_compaction_bytes = 0;
     };
 
     // LSM-Tree KV 引擎。同一 db_path 进程间（LOCK 文件）+ 进程内（路径登记）
@@ -189,6 +196,17 @@ namespace lsm {
         // 功能: 同步执行 compaction 直到策略选不出任务。持 compaction_mu_，
         // 与后台 compaction 互斥。返回: OK / IOError。可并发调用（锁内串行）。
         Status Compact();
+        // 计划 C.2: 运行期调整后台 SST 写限速（字节/秒；0=不限速）。
+        // 只影响 flush/compaction 输出，不影响 WAL 前台写。可并发。
+        void SetBackgroundWriteRate(uint64_t bytes_per_sec) {
+            rate_limiter_.SetRate(bytes_per_sec);
+        }
+        // 计划 C.6: 创建 DB 级归并迭代器（全库 user key 升序范围扫描）。
+        // snap 非空时按快照序列号读（一致性扫描）；nullptr 取当前连续完成
+        // 水位（创建瞬间的已提交视图）。迭代器持有读视图引用，遍历期间
+        // flush/compaction 不阻塞。调用方 delete 释放（或 unique_ptr 持有）。
+        // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
+        DBIterator* NewIterator(const Snapshot* snap = nullptr);
         // ★ B.4 功能: 创建一致性检查点——把当前全部已确认写入固化后的库状态
         //   （SST + MANIFEST + CURRENT + 空 WAL 占位）落进独立目录 dir，
         //   检查点可被 DB/OpenReadOnly 独立打开，与主库此后的一切写删/归并/
@@ -458,6 +476,9 @@ namespace lsm {
 
         std::unique_ptr<CompactionPolicy> policy_;        // 选文件策略（leveled/tiered/hybrid）；构造后不变，方法只读可并发
         std::unique_ptr<CompactionIO> compaction_io_;     // 归并 I/O 执行器（pipelined/sync）；仅 compaction_mu_ 内调用
+        // C.2: 后台写限速器（flush/compaction 共享；0=不限速）。生命周期覆盖
+        // 全部 TableBuilder（成员先于后台线程构造、后于其析构）。
+        RateLimiter rate_limiter_{ 0 };
         std::unique_ptr<FilterPolicy> filter_policy_;     // 过滤器策略（位宽按层倾斜 + Tune）；无状态方法可并发
         std::shared_ptr<FilterTelemetry> filter_telemetry_;  // 过滤器遥测；与各 TableReader 共享，字段全 atomic relaxed
 

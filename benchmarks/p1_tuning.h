@@ -113,6 +113,8 @@ namespace bench {
             EnvNum("LSM_COMPACT_THREADS", opt->compaction_threads));
         opt->max_parallel_compactions = static_cast<int>(
             EnvNum("LSM_COMPACT_PARALLEL", opt->max_parallel_compactions));
+        opt->background_write_rate = static_cast<uint64_t>(
+            EnvNum("LSM_BG_RATE", opt->background_write_rate));
     }
 
     // 功能: 返回当前模式名（打印口径标识）：LSM_P1=1 → "P1-ALL-ON"，

@@ -70,6 +70,7 @@ add_library(lsm STATIC
     src/block_cache.cpp
     src/compaction.cpp
     src/db.cpp
+    src/db_iterator.cpp
     src/metrics.cpp
     src/scheduler.cpp
     src/sstable.cpp

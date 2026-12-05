@@ -219,6 +219,12 @@ namespace lsm {
         // 写密集且资源充裕可经 LSM_PAR_FLUSH 调到 2~4（docs/写性能逼近物理上限-分析.md）。
         // 开关：LSM_PAR_FLUSH=1 回退串行；LSM_P1=1 置 4。
         int         flush_threads = 1;
+        // 计划 C.2：后台 SST 写限速（字节/秒）。0 = 不限速（默认，既有行为）。
+        // 只限制 flush/compaction 的 TableBuilder 块落盘速率，绝不进 WAL
+        // 前台路径。用途：防后台归并打满磁盘带宽、挤压前台读写尾延迟
+        //（对标 RocksDB RateLimiter）。运行期可经 DB::SetBackgroundWriteRate 调整。
+        // 开关：LSM_BG_RATE=<bytes/s>（基准）。
+        uint64_t    background_write_rate = 0;
         // C.1：同一轮 compaction 允许并行执行的任务数上限（个）。默认 1 =
         // 严格串行（既有行为，可回退）。>1 且 compaction_threads>1 时，策略
         // 返回的多个文件集互不相交任务在池内并行归并（Run 阶段锁外），

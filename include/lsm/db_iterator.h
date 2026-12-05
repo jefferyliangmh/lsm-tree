@@ -1,0 +1,92 @@
+#pragma once
+// ============================================================================
+// 文件: include/lsm/db_iterator.h
+// 模块: DB 级归并迭代器（计划 C.6）
+// 职责: 在 SuperVersion 读视图内把 memtable / immutable / 各层 SST 的有序
+//   迭代器做 k 路归并，对外提供全库 user key 升序的范围扫描；支持快照读
+//   （只看 seq <= 快照值 的最新可见版本）与 Seek/前缀遍历。
+//
+// 设计要点:
+//   - 源优先级（新→旧）: mutable memtable → immutable（新→旧）→ L0（文件号
+//     降序）→ L1+（层浅→深）。同 user key 多源出现时取优先级最高源的
+//     「seq <= 快照值」最新版本；墓碑遮蔽更旧值（对外不可见）。
+//   - 生命周期: 持有 SuperVersion 引用（Ref/Unref），迭代期间 flush/compaction
+//     不阻塞、视图不回收；SST reader 由 Version shared_ptr 保活。
+//   - 快照: 构造时固定 seq（调用方传入或取连续完成水位）；迭代期间写入不
+//     影响可见性（seq 过滤）。memtable 迭代器本身可见新插入节点，但新节点
+//     seq > 快照值被过滤，语义一致。
+//   - Seek(target): 各源线性推进到 user key >= target（SST 源经索引二分可
+//     优化，首版统一线性推进保证正确；跳表/flat 源天然有序）。
+// 线程安全: 单迭代器仅一个线程使用；不同迭代器可并发。
+// ============================================================================
+#include <memory>
+#include <string>
+#include <vector>
+#include "lsm/internal_key.h"
+#include "lsm/memtable.h"
+#include "lsm/sstable.h"
+#include "lsm/version.h"
+
+namespace lsm {
+
+    class DBIterator {
+    public:
+        // 功能: 从读视图构造归并迭代器（调用方保证 sv 已 Ref；本类接管引用，
+        //   析构 Unref）。snapshot_seq = 可见性上界（含）。
+        DBIterator(SuperVersion* sv, uint64_t snapshot_seq);
+        ~DBIterator();
+        DBIterator(const DBIterator&) = delete;
+        DBIterator& operator=(const DBIterator&) = delete;
+
+        // 是否指向有效记录（可见的最新版本；墓碑已跳过）。
+        bool Valid() const noexcept { return valid_; }
+        // 当前 user key / value（指向内部缓冲，Next/Seek 后失效）。
+        Slice Key() const noexcept { return Slice(user_key_); }
+        Slice Value() const noexcept { return Slice(value_); }
+        // 首个错误（I/O/损坏）；OK 表示正常。Valid=false 且 status 非 OK 时
+        // 调用方应停止遍历。
+        const Status& status() const noexcept { return status_; }
+
+        // 前进到下一个可见 user key。
+        void Next();
+        // 定位到第一个 user key >= target 的可见记录（target 为 user key）。
+        void Seek(const Slice& target);
+        // 定位到全库最小可见 user key。
+        void SeekToFirst() { Seek(Slice()); }
+
+    private:
+        // 一个归并源：memtable 或 SST，带优先级（越小越新）。
+        struct Source {
+            int priority = 0;                          // 新→旧序号
+            const MemTable* mem_host = nullptr;        // 宿主（Seek 回退重建用）
+            const TableReader* sst_host = nullptr;     // 宿主（Seek 回退重建用）
+            std::unique_ptr<MemTable::Iterator> mem_it;    // memtable 源（二选一）
+            std::unique_ptr<TableReader::Iterator> sst_it; // SST 源（二选一）
+            bool Valid() const { return mem_it ? mem_it->Valid() : sst_it->Valid(); }
+            Slice IKey() const { return mem_it ? mem_it->Key() : sst_it->Key(); }
+            Slice Value() const { return mem_it ? mem_it->Value() : sst_it->Value(); }
+            void Next() { if (mem_it) mem_it->Next(); else sst_it->Next(); }
+            Status Err() const {
+                return sst_it ? sst_it->status() : Status::OK();
+            }
+        };
+
+        // 收集全部源并按优先级排序（构造时一次）。
+        void BuildSources();
+        // Seek 回退时重建单个源迭代器（从头开始）。
+        void RebuildSource(Source* s);
+        // 把各源推进到 user key >= target，并归并出当前最小可见记录。
+        void SeekInternal(const Slice& target);
+        // 从各源当前游标归并出下一个可见 user key（跳过旧版本/墓碑/超快照）。
+        void Advance();
+
+        SuperVersion* sv_;                 // 持有的读视图（析构 Unref）
+        uint64_t snapshot_seq_;            // 可见性上界
+        std::vector<std::unique_ptr<Source>> sources_;  // 按优先级新→旧
+        std::string user_key_;             // 当前可见 user key（稳定存储）
+        std::string value_;                // 当前可见 value（稳定存储）
+        bool valid_ = false;
+        Status status_;
+    };
+
+} // namespace lsm
