@@ -2,7 +2,8 @@
 // 文件：wal.cpp —— 预写日志实现：v2 磁盘格式 + leader/follower 组提交
 //
 // 运行逻辑总览：
-//   写者持 mu_ 入队并领取票号 → 无 leader 时自己成为 leader，swap 走整批，
+//   写者持 mu_ 领取票号 → 小记录在锁内编码，大记录在锁外编码后按
+//   append_ticket_ 顺序接进批缓冲 → 无 leader 时自己成为 leader，swap 走整批，
 //   释放 mu_ 做一次 Append(+Sync) → 回锁推进 flushed/failed 水位并发布 →
 //   等待者按票号判定成败返回。协议细节与两条等待路径见 wal.h 类前注释。
 //
@@ -15,6 +16,7 @@
 #include "lsm/buffered_writable_file.h"
 #include "lsm/crc32c.h"
 #include "lsm/env.h"
+#include "port/port.h"
 
 #include <algorithm>
 #include <charconv>
@@ -117,6 +119,14 @@ namespace lsm {
             return static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - start).count());
+        }
+
+        // 每线程复用的编码缓冲。CRC 和字节拼装在组提交锁外完成，
+        // 不能每条记录都 new 一块；clear 保留 capacity。
+        std::string& WalEncodeBuf() {
+            static thread_local std::string buf;
+            buf.clear();
+            return buf;
         }
     }
 
@@ -228,6 +238,25 @@ namespace lsm {
         std::memcpy(&(*buf)[begin + 4], &crc, sizeof(crc));
     }
 
+    // 等到可以按票号把字节接进批缓冲。
+    // 调用前必须持有 lk，返回时仍然持有。已经轮到自己则立即返回。
+    // 前一条还在锁外编码时先放开锁 pause 自旋，避免小记录睡进 futex；
+    // 自旋超过约数千次再睡，大记录编码不会空转占满核。
+    void WAL::WaitAppendTurn(std::unique_lock<std::mutex>& lk, uint64_t my_ticket) {
+        while (append_ticket_.load(std::memory_order_relaxed) != my_ticket) {
+            lk.unlock();
+            int spins = 0;
+            while (append_ticket_.load(std::memory_order_acquire) != my_ticket &&
+                spins < 4000) {
+                ++spins;
+                port::CpuRelax();
+            }
+            lk.lock();
+            if (append_ticket_.load(std::memory_order_relaxed) == my_ticket) return;
+            cv_.wait(lk);
+        }
+    }
+
     // 单条写入：直接委托 AppendInternal（与整批共用组提交协议）。
     Status WAL::Append(const std::string& key, const std::string& value,
         ValueType type, uint64_t* sequence, bool sync) {
@@ -267,12 +296,35 @@ namespace lsm {
         // 按批 sync：本批要求强制 fsync 则 OR 进待刷盘标志（mu_ 内，线程安全）。
         pending_sync_ |= sync;
 
-        // 整批只占一个票号：批内所有记录要么全部刷盘、要么全部失败。
-        if (tuning_.direct_encode) {
+        // 就地编码：小记录在锁内直接写入（领票时通常已经轮到自己，
+        // 不再多一次解锁）。达到 kParallelEncodeBytes 的记录把 CRC/拷贝
+        // 移出锁，锁里只按票号把字节接上，大值写入才能和别的线程重叠。
+        // 磁盘字节与全部在锁内编码逐字节相同。
+        constexpr size_t kParallelEncodeBytes = 1024;
+        size_t batch_bytes = 0;
+        for (const auto& e : entries)
+            batch_bytes += kV2HeaderSize + e.key.size() + e.value.size();
+        if (tuning_.direct_encode && batch_bytes >= kParallelEncodeBytes) {
+            lk.unlock();
+            std::string& combined = WalEncodeBuf();
+            uint64_t seq = first;
+            for (const auto& e : entries)
+                EncodeRecord(&combined, seq++, e.type, e.key, e.value);
+            lk.lock();
+            WaitAppendTurn(lk, my_ticket);
+            active_buf_.append(combined);
+            pending_records_ += entries.size();
+            append_ticket_.store(my_ticket + 1, std::memory_order_release);
+            cv_.notify_all();
+        }
+        else if (tuning_.direct_encode) {
+            WaitAppendTurn(lk, my_ticket);
             uint64_t seq = first;
             for (const auto& e : entries)
                 EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
             pending_records_ += entries.size();
+            append_ticket_.store(my_ticket + 1, std::memory_order_release);
+            cv_.notify_all();
         }
         else {
             // legacy 编码路径：逐条编码再拼接成 combined，输出字节与就地路径相同。
@@ -302,6 +354,8 @@ namespace lsm {
             }
             pending_.push_back({ std::move(combined), my_ticket });
             pending_records_ += entries.size();
+            // legacy 在同一临界区里领票并入队，没有锁外窗口。
+            append_ticket_.store(next_ticket_, std::memory_order_release);
         }
 
         // 与单条 Append 共用同一套 leader/follower 协议。
@@ -341,9 +395,9 @@ namespace lsm {
                 uint64_t batch_end;
                 if (tuning_.direct_encode) {
                     direct.swap(active_buf_);
-                    // ★ 必须覆盖整批（含自己入队后、成为 leader 前挂进来的记录），
-                    // 否则那些写者的票号永远不会被发布 → 永久挂起。
-                    batch_end = next_ticket_;
+                    // 只发布已经接进缓冲的票号。锁外还在编码的写者票号更高，
+                    // 不能算进这批，否则他们的字节还没进 WAL 票号就被发布。
+                    batch_end = append_ticket_.load(std::memory_order_relaxed);
                 }
                 else {
                     batch_scratch_.swap(pending_);
@@ -445,8 +499,26 @@ namespace lsm {
         const uint64_t my_ticket = next_ticket_++;
         // 按批 sync：本次要求强制 fsync 则 OR 进待刷盘标志（mu_ 内，线程安全）。
         pending_sync_ |= sync;
-        if (tuning_.direct_encode) {
+        // 小记录留在锁内编码：领票后通常已经轮到自己，再解锁自旋只会更慢。
+        // 单条 payload ≥ 1KiB 时才把 CRC/拷贝移出锁，让大值写入互相重叠。
+        // 磁盘字节与锁内编码逐字节相同。
+        if (tuning_.direct_encode && payload_size >= 1024) {
+            lk.unlock();
+            std::string& record = WalEncodeBuf();
+            EncodeRecord(&record, assigned_sequence, type, key, value);
+            lk.lock();
+            WaitAppendTurn(lk, my_ticket);
+            active_buf_.append(record);
+            ++pending_records_;
+            append_ticket_.store(my_ticket + 1, std::memory_order_release);
+            cv_.notify_all();
+        }
+        else if (tuning_.direct_encode) {
+            WaitAppendTurn(lk, my_ticket);
             EncodeRecord(&active_buf_, assigned_sequence, type, key, value);
+            ++pending_records_;
+            append_ticket_.store(my_ticket + 1, std::memory_order_release);
+            cv_.notify_all();
         }
         else {
             std::string payload;
@@ -468,8 +540,9 @@ namespace lsm {
             record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
             record.append(payload);
             pending_.push_back({ std::move(record), my_ticket });
+            ++pending_records_;
+            append_ticket_.store(next_ticket_, std::memory_order_release);
         }
-        ++pending_records_;
 
         // ★ 与 AppendBatch 相同：滞留防护仅对 spin 路径（spin_ns>0）生效。
         // cv 路径（默认）下 PublishProgress 必 notify_all，跟随者醒来抢 leader
@@ -504,8 +577,9 @@ namespace lsm {
                 if (tuning_.direct_encode) {
                     // active_buf_ 里就是本批全部字节，无需再拼接。
                     direct.swap(active_buf_);
-                    // ★ 覆盖整批：自己入队后、成为 leader 前挂进来的记录也在这批里。
-                    batch_end = next_ticket_;
+                    // 只发布已经接进缓冲的票号。锁外还在编码的写者票号更高，
+                    // 不能算进这批，否则他们的字节还没进 WAL 票号就被发布。
+                    batch_end = append_ticket_.load(std::memory_order_relaxed);
                 }
                 else {
                     // swap 而非 move：pending_ 保留已分配的容量，下一批不再扩容。
@@ -1215,7 +1289,10 @@ namespace lsm {
         std::unique_lock lk(mu_);
         ++reset_waiters_;
         cv_.wait(lk, [this] {
-            return !leader_active_ && pending_.empty() && active_buf_.empty();
+            // append_ticket_ 追上 next_ticket_：锁外没有还在编码、尚未接字节的写者。
+            // 否则 Reset 换文件后，那些写者会把记录写进已经废弃的缓冲。
+            return !leader_active_ && pending_.empty() && active_buf_.empty() &&
+                append_ticket_.load(std::memory_order_relaxed) == next_ticket_;
             });
         --reset_waiters_;
 

@@ -3,7 +3,7 @@
 // 文件: port/port_posix.h
 // 模块: 平台层（POSIX 平台原语常量映射，Linux 和 macOS 共用）
 // 职责: 把 open/mode 等系统常量收敛为 lsm::port 命名，供 env_posix.cpp 使用；
-//       另声明物理内存查询接口（lsm_tune 调参工具推导 cache 容量用）。
+//       另声明物理内存查询与自旋让出 CpuRelax（写路径等锁时用）。
 //
 // 设计要点: 业务代码只见 port::kOpen* 常量，不见 O_* 平台宏；平台差异
 //   （如 macOS 无 O_DIRECT）在此处一次性抹平，只经 port/port.h 引入。
@@ -41,5 +41,13 @@ namespace lsm {
 		// 定义见 env_posix.cpp（外部链接）。纯查询，可并发。
 		uint64_t PhysicalMemoryBytes();
 
+		// 让出执行端口，自旋等锁时避免占满流水线。x86 用 pause。
+		inline void CpuRelax() noexcept {
+#if defined(__i386__) || defined(__x86_64__)
+			asm volatile("pause" ::: "memory");
+#else
+			asm volatile("" ::: "memory");
+#endif
+		}
 	} // namespace port
 } // namespace lsm

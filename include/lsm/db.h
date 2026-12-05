@@ -28,7 +28,6 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -467,9 +466,11 @@ namespace lsm {
         std::atomic<uint64_t> completed_seq_{ 0 };
         std::mutex watermark_mu_;                  // 保护 next_expected_/completed_ranges_，串行化水位推进
         uint64_t next_expected_ = 1;               // 尚未被水位吸收的最小序列号（水位 = next_expected_-1）
-        // 挂起的已完成区间（first→last）：只保留与水位不连续的区间，通常为空
-        // 或少数在途批；乱序完成时由后继批补发吸收。区间互不重叠（WAL 分配串行）。
-        std::map<uint64_t, uint64_t> completed_ranges_;
+        // 挂起的已完成区间（first, last），按 first 升序。只保留与水位不连续的
+        // 区间，通常为空或少数在途批。用 vector 而不是 map：并发完成时每条
+        // 写入都可能挂一个区间，map 节点分配会变成写路径上的堆分配。
+        // 区间互不重叠（WAL 分配串行），在途批数量级等于写线程数。
+        std::vector<std::pair<uint64_t, uint64_t>> completed_ranges_;
 
         // B.3: 活跃读快照注册表（shared_ptr 共享给每个 Snapshot 句柄，
         // 句柄晚于 DB 析构也不悬空）。compaction 经 Sorted() 取升序快照

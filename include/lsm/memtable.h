@@ -12,8 +12,8 @@
 //   - internal key = user_key + seq + type，排序 user_key 升序、seq 降序，
 //     FindGE(user_key, snapshot_seq) 一步命中可见最新版本。
 //   - 迭代器对多个分片做 min-heap k 路归并，Next() O(log 分片数)。
-// 性能相关: memtable_bytes=4MiB / entries=100000 触发轮转（bench 覆盖
-//   entries=35000）；分片数按硬件并发与预算自适应（ComputeOptimalShards）。
+// 性能相关: 分片数按字节预算取到 kMaxShards，不再卡在核数上
+//   （ComputeOptimalShards）。小核数机器上卡核数会让多写线程撞同一把锁。
 // 注意事项: kSkipList 的 Add 内部自带分片锁（IsThreadSafeAdd=true）；
 //   flat 路径写者须由上层 DB::memtable_mu_ 串行化。读路径全程无写锁。
 // ============================================================================
@@ -25,7 +25,6 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 #include "lsm/arena.h"
@@ -73,27 +72,24 @@ namespace lsm {
             }
         }
 
-        // 功能: 计算最优分片数。用户显式指定则规整后直接用；否则自适应：
-        //   min(硬件并发线程数, 预算/512KiB)，再向上取 2 的幂、封顶 kMaxShards。
-        // 原理: 分片数≈并发写者数时锁竞争最小；每分片至少摊 512KiB 预算，
-        //   避免小 memtable 被切得过碎（每片节点太少、迭代归并开销白付）。
+        // 功能: 计算最优分片数。用户显式指定则规整后直接用；否则按字节预算
+        //   取满：预算/512KiB，向上取 2 的幂，封顶 kMaxShards。
+        // 原理: 分片锁是互斥的。分片数应尽量大于并发写线程，而不是等于核数。
+        //   2 核上跑 2 个写线程时若只有 2 片，约一半插入撞同一把锁，总吞吐
+        //   会低于单线程。512KiB 下限避免小 memtable 被切得过碎。
         // 参数: opt 配置项。返回: 2 的幂分片数（1..kMaxShards）。无状态，可并发。
         static int ComputeOptimalShards(const Options& opt) {
             if (opt.memtable_shards > 0)
                 return NormalizeShards(opt.memtable_shards);
             constexpr size_t kMinShardBytes = 512 * 1024;  // 每分片最小预算（字节）
-            const int hw = static_cast<int>(std::thread::hardware_concurrency());
-            const int concurrent = hw > 0 ? hw : 4;  // 探测失败时按 4 核估计
             size_t budget = opt.memtable_bytes > 0 ? opt.memtable_bytes
-                : (4ull * 1024 * 1024);              // 缺省按默认 4MiB 预算
+                : (16ull * 1024 * 1024);
             int max_by_bytes = static_cast<int>(budget / kMinShardBytes);
             if (max_by_bytes < 1) max_by_bytes = 1;
             if (max_by_bytes > kMaxShards) max_by_bytes = kMaxShards;
-            int target = std::min(concurrent, max_by_bytes);
-            if (target < 1) target = 1;
             int n = 1;
             // 向上取 2 的幂：使 ShardOf 可用位与代替取模。
-            while (n < target && n < kMaxShards) n <<= 1;
+            while (n < max_by_bytes && n < kMaxShards) n <<= 1;
             return n;
         }
 
@@ -120,12 +116,26 @@ namespace lsm {
                 return;
             }
             const uint32_t h = ShardOf(user_key);
-            std::string ikey = MakeInternalKey(user_key, seq, type);
-            const size_t add_bytes = ikey.size() + value.size();
+            // internal key 在栈上拼好再交给跳表。user_key+8 经常超过 SSO，
+            // 若先做成 std::string 则每条写入多一次堆分配，而跳表自己还会
+            // 再拷进 Arena。大于栈缓冲的长键才落到临时 string。
+            const size_t ikey_len = user_key.size() + 8;
+            char stack_ikey[256];
+            std::string heap_ikey;
+            char* ikey_buf = stack_ikey;
+            if (ikey_len > sizeof(stack_ikey)) {
+                heap_ikey.resize(ikey_len);
+                ikey_buf = heap_ikey.data();
+            }
+            if (!user_key.empty())
+                std::memcpy(ikey_buf, user_key.data(), user_key.size());
+            EncodeFixed64BE(ikey_buf + user_key.size(),
+                (seq << 8) | static_cast<uint8_t>(type));
+            const size_t add_bytes = ikey_len + value.size();
             {
                 // 临界区仅覆盖跳表插入；同分片写者在此串行化。
                 std::lock_guard lk(shard_mu_[h]);
-                tables_[h]->Insert(ikey, value);
+                tables_[h]->Insert(Slice(ikey_buf, ikey_len), Slice(value));
             }
             // relaxed 统计：轮转阈值判断允许瞬时误差，无需同步语义。
             size_.fetch_add(1, std::memory_order_relaxed);
@@ -159,9 +169,19 @@ namespace lsm {
             }
             Lookup r;
             const uint32_t h = ShardOf(user_key);
-            std::string target = MakeInternalKey(user_key, snapshot_seq,
-                ValueType::kValue);
-            const auto* n = tables_[h]->FindGE(Slice(target));
+            const size_t ikey_len = user_key.size() + 8;
+            char stack_ikey[256];
+            std::string heap_ikey;
+            char* ikey_buf = stack_ikey;
+            if (ikey_len > sizeof(stack_ikey)) {
+                heap_ikey.resize(ikey_len);
+                ikey_buf = heap_ikey.data();
+            }
+            if (!user_key.empty())
+                std::memcpy(ikey_buf, user_key.data(), user_key.size());
+            EncodeFixed64BE(ikey_buf + user_key.size(),
+                (snapshot_seq << 8) | static_cast<uint8_t>(ValueType::kValue));
+            const auto* n = tables_[h]->FindGE(Slice(ikey_buf, ikey_len));
             if (!n) return r;                       // 表尾：无 >= target 的节点
             Slice k = n->Key();
             if (k.size() < 8) return r;             // 防御：internal key 至少含 8 字节 tag

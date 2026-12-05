@@ -844,22 +844,31 @@ namespace lsm {
     //       本函数把区间挂入集合后从 next_expected_ 起连续吸收，水位
     //       只前进不后退；失败批的号段同样登记（已消耗、无数据），
     //       既防序列号复用也防水位停滞。
-    // 线程安全: watermark_mu_ 短临界区（通常 map 为空、一次吸收即出），
+    // 线程安全: watermark_mu_ 短临界区（顺序完成时挂起表为空、一次吸收即出），
     //       与 memtable_mu_/write_mu_ 无嵌套；release 发布水位与
-    //       GetSnapshot 的 acquire 配对。
+    //       GetSnapshot 的 acquire 配对。挂起表是按 first 排序的 vector，
+    //       不用 map，避免并发完成时每条写入都做一次节点分配。
     void DB::CompleteSequenceRange(uint64_t first, uint64_t last) {
         std::lock_guard lk(watermark_mu_);
         if (last > seq_.load(std::memory_order_relaxed))
             seq_.store(last, std::memory_order_release);
-        completed_ranges_.emplace(first, last);
-        // 循环意图: 从水位边界起吸收所有已就绪的连续区间；遇到空洞即停，
-        // 由覆盖该空洞的后继批完成时补发。
-        while (!completed_ranges_.empty()) {
+        // 与水位相接（含正好接上、以及已经落在水位左侧的区间）直接前进。
+        // 这是单线程和顺序完成的快路径，不进挂起表。
+        if (first <= next_expected_) {
+            if (last + 1 > next_expected_) next_expected_ = last + 1;
+        }
+        else {
+            if (completed_ranges_.capacity() < 16) completed_ranges_.reserve(16);
             auto it = completed_ranges_.begin();
-            if (it->first > next_expected_) break;   // 空洞: 更小的号段还在途
-            if (it->second + 1 > next_expected_)
-                next_expected_ = it->second + 1;
-            completed_ranges_.erase(it);
+            while (it != completed_ranges_.end() && it->first < first) ++it;
+            completed_ranges_.insert(it, std::make_pair(first, last));
+        }
+        // 循环意图: 从水位边界起吸收所有已就绪的连续区间；遇到空洞即停。
+        while (!completed_ranges_.empty() &&
+            completed_ranges_.front().first <= next_expected_) {
+            if (completed_ranges_.front().second + 1 > next_expected_)
+                next_expected_ = completed_ranges_.front().second + 1;
+            completed_ranges_.erase(completed_ranges_.begin());
         }
         completed_seq_.store(next_expected_ - 1, std::memory_order_release);
     }

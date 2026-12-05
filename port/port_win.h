@@ -2,13 +2,15 @@
 // ============================================================================
 // 文件: port/port_win.h
 // 模块: 平台层（Windows 平台原语映射）
-// 职责: 声明 Windows 侧的路径编码转换、句柄类型别名与物理内存查询。
+// 职责: 声明 Windows 侧的路径编码转换、句柄类型别名、物理内存查询
+//   与自旋让出（CpuRelax）。
 //
 // 文件路径需 UTF-8 std::string ↔ UTF-16 LPCWSTR 转换。
 // 文件句柄类型是 HANDLE。
 //
-// 这些只被 env_win.cpp 使用，主框架不直接依赖；只经 port/port.h 引入，
-// 业务代码不得直接 include 本文件（平台判断收敛约束）。
+// 这些声明只经 port/port.h 引入，业务代码不得直接 include 本文件。
+// 转换函数与 PhysicalMemoryBytes 的定义在 env_win.cpp；CpuRelax 是内联的，
+// Windows 写路径经 port.h 使用。
 // 注意事项: 转换函数定义在 env_win.cpp 的 lsm::port（匿名命名空间外），
 //   必须保持外部链接，否则其他编译单元链接报 LNK2019。
 // ============================================================================
@@ -31,6 +33,9 @@ namespace lsm {
 
 		// 文件句柄类型：Windows 用 HANDLE（对应 POSIX 的 int fd）。
 		using FileHandle = HANDLE;
+
+		// 自旋等锁时让出执行端口。对应 POSIX pause。
+		inline void CpuRelax() noexcept { YieldProcessor(); }
 
 	} // namespace port
 } // namespace lsm

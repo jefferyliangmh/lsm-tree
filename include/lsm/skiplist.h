@@ -11,8 +11,8 @@
 //     注意：这不是 CAS 无锁写，并发契约详见下方类注释。
 //   - 读者无锁：next 指针 release 发布 / acquire 读取，读写可并发。
 // 性能相关: 查找/插入期望 O(log n)（层高几何分布、分支因子 4）；紧凑布局
-//   提升缓存命中；Slice 接口避免 std::string 隐式拷贝。
-// 注意事项: rng_ 非线程安全，依赖分片锁；Arena 生命周期必须覆盖本表；
+//   提升缓存命中；Slice 接口避免 std::string 隐式拷贝；查找从当前表高下降。
+// 注意事项: rng_state_ 非线程安全，依赖分片锁；Arena 生命周期必须覆盖本表；
 //   节点内容一经发布不可变（仅 next 指针可被写者更新），保证无锁读安全。
 // ============================================================================
 #pragma once
@@ -21,8 +21,6 @@
 #include <cstdint>
 #include <cstring>
 #include <new>
-#include <random>
-#include <string>
 #include "lsm/arena.h"
 #include "lsm/slice.h"
 
@@ -36,7 +34,7 @@ namespace lsm {
     //     MemTable::shard_mu_[shard] 串行化同一分片的写者。
     //   - 读取是无锁的。next 指针以 release/acquire 发布，读者可以与写者
     //     并发遍历，只看到已发布的节点。
-    //   - rng_（std::mt19937）本身不是线程安全的，同样依赖分片锁保护。
+    //   - rng_state_（xorshift）不是线程安全的，同样依赖分片锁保护。
     //   真正的 CAS 无锁写入需要同时改造链接顺序、max_height_ 更新与随机
     //   高度生成，属于独立的可证伪实验，不在当前实现范围内。
     //
@@ -75,9 +73,10 @@ namespace lsm {
 
         // 功能: 构造空跳表，预建 kMaxHeight 层的哨兵头节点（key/value 为空）。
         // 参数: cmp 键比较器；arena 节点内存来源（生命周期须覆盖本表）。
-        // 线程安全: 构造期单线程。rng_ 用黄金比例常数 0x9e3779b9 作种子，可复现。
+        // 线程安全: 构造期单线程。层高用 xorshift 种子 0x9e3779b9，可复现，
+        //   且只影响内存结构，不进入 SST/WAL 字节。
         SkipList(Comparator cmp, Arena* arena)
-            : cmp_(cmp), arena_(arena), rng_(0x9e3779b9u) {
+            : cmp_(cmp), arena_(arena), rng_state_(0x9e3779b9u) {
             head_ = NewNode(Slice{}, Slice{}, kMaxHeight);
         }
 
@@ -133,19 +132,19 @@ namespace lsm {
         // 也不是 CAS 无锁）。release store 保证节点内容对无锁读者可见。
         // ========================================================================
         // 功能: 插入一条 key/value（允许重复 key，由上层 seq 保证唯一序）。
-        // 原理: 自最高层向下逐层定位每层前驱 prev[i]，再自底向上逐层链接新节点，
-        //   期望 O(log n)。查找阶段用 acquire load，与并发无锁读者一致。
-        // 参数: key 为 internal key 字符串；value 为值（tombstone 时为空）。
-        // 返回: 无。线程安全: 同一分片内由 shard_mu_ 串行化；不同分片可并行。
-        void Insert(const std::string& key, const std::string& value) {
+        // 原理: 从当前表高往下定位前驱（空层不走），再按随机层高链接。
+        //   期望 O(log n)。查找用 acquire，与并发无锁读者一致。
+        // 参数: key/value 只在本函数内使用，NewNode 会把字节拷进 Arena。
+        // 线程安全: 同一分片内由 shard_mu_ 串行化；不同分片可并行。
+        void Insert(const Slice& key, const Slice& value) {
             Node* prev[kMaxHeight];  // 每层的插入前驱节点
             Node* x = head_;
-            Slice target(key);
-            // 定位循环：从最高层往下，每层向右走到最后一个 < target 的节点，
-            // 记录为该层前驱；层层下降即跳表的 O(log n) 查找路径。
-            for (int i = kMaxHeight - 1; i >= 0; --i) {
+            // 只下降到当前表高：更高层在头节点上恒为空，逐层走只会多几次
+            // 原子读。表高用 relaxed——写者已被分片锁串行化。
+            const int cur_height = max_height_.load(std::memory_order_relaxed);
+            for (int i = cur_height - 1; i >= 0; --i) {
                 Node* nx = x->Next(i).load(std::memory_order_acquire);
-                while (nx && cmp_(nx->Key(), target) < 0) {
+                while (nx && cmp_(nx->Key(), key) < 0) {
                     x = nx;
                     nx = x->Next(i).load(std::memory_order_acquire);
                 }
@@ -153,15 +152,13 @@ namespace lsm {
             }
 
             int height = RandomHeight();
-            int cur = max_height_.load(std::memory_order_relaxed);
-            // 分支：新节点比当前表更高时，超出层的前驱补为头节点并抬高表高。
-            // relaxed 足够：写者被分片锁串行化，读者只按 next 指针遍历，不读表高。
-            if (height > cur) {
-                for (int i = cur; i < height; ++i) prev[i] = head_;
+            // 分支：新节点比当前表更高时，超出层的前驱就是头节点。
+            if (height > cur_height) {
+                for (int i = cur_height; i < height; ++i) prev[i] = head_;
                 max_height_.store(height, std::memory_order_relaxed);
             }
 
-            Node* nn = NewNode(Slice(key), Slice(value), height);
+            Node* nn = NewNode(key, value, height);
 
             // 链接循环（自低层向高层）：新节点先继承前驱的后继（尚未发布，
             // relaxed 即可），再以 release store 把新节点挂到前驱之后——
@@ -184,8 +181,12 @@ namespace lsm {
         // 线程安全: 无锁，可与写者并发（acquire load 只见已发布节点）。
         const Node* FindGE(const Slice& target) const {
             Node* x = head_;
-            // 逐层向右逼近 target：每层停在最后一个 < target 的节点。
-            for (int i = kMaxHeight - 1; i >= 0; --i) {
+            // 从已发布表高开始。看到偏小的表高只会少走捷径，第 0 层仍能找到；
+            // 看到刚抬高、尚未链接的层时头节点后继仍是空，会落到下一层。
+            int height = max_height_.load(std::memory_order_relaxed);
+            if (height < 1) height = 1;
+            if (height > kMaxHeight) height = kMaxHeight;
+            for (int i = height - 1; i >= 0; --i) {
                 Node* nx = x->Next(i).load(std::memory_order_acquire);
                 while (nx && cmp_(nx->Key(), target) < 0) {
                     x = nx;
@@ -264,13 +265,21 @@ namespace lsm {
         }
 
         // 功能: 生成新节点随机层高。
-        // 原理: 以 1/kBranching=1/4 概率逐层晋升（几何分布），P(height>=h)=4^-(h-1)，
-        //   保证跳表期望 O(log n) 的查找/插入复杂度；封顶 kMaxHeight。
-        // 线程安全: rng_（mt19937）非线程安全，由分片锁保护。
+        // 原理: xorshift 比 mt19937 轻一个数量级，几何分布仍是每层 1/4
+        //   晋升（低 2 位为 0）。层高只存在于内存节点，不进入磁盘格式。
+        // 线程安全: rng_state_ 非线程安全，由分片锁保护。
         int RandomHeight() {
+            uint32_t x = rng_state_;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            if (x == 0) x = 0x9e3779b9u;
+            rng_state_ = x;
             int h = 1;
-            // 每次 1/4 概率再升一层，直到掷失败或达到最大层高。
-            while (h < kMaxHeight && (rng_() % kBranching) == 0) ++h;
+            while (h < kMaxHeight && (x & static_cast<uint32_t>(kBranching - 1)) == 0) {
+                ++h;
+                x >>= 2;
+            }
             return h;
         }
 
@@ -280,7 +289,7 @@ namespace lsm {
         std::atomic<size_t> bytes_{ 0 };        // key+value 逻辑字节数；relaxed 统计
         Comparator cmp_;                        // 键比较器（internal key 序），只读
         Arena* arena_;                          // 节点内存来源；非线程安全，靠分片锁串行化
-        mutable std::mt19937 rng_;              // 层高随机源；非线程安全，靠分片锁保护
+        uint32_t rng_state_;                    // 层高随机源；非线程安全，靠分片锁保护
     };
 
 } // namespace lsm

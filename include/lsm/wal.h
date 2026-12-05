@@ -27,8 +27,11 @@ namespace lsm {
     // payload：u8 marker | u8 version | u8 type | u64 seq | u32 klen | u32 vlen | key | value
     //
     // GroupCommit：
-    //   - 每个写者把记录挂进 pending_，领取票号
-    //   - 第一个到达者成为 Leader，取走整批做一次 Append + 可选 Sync
+    //   - 每个写者领取票号。小记录在锁内编码；payload ≥ 1KiB 的记录在锁外
+    //     编码，再按票号顺序把字节接进 active_buf_（append_ticket_）。
+    //     这样大值的 CRC 可以并行，WAL 字节顺序仍与序列号一致。
+    //   - 第一个到达者成为 Leader，取走已经接好的整批做一次 Append + 可选 Sync。
+    //     只发布 append_ticket_ 以前的票号，锁外还在编码的写者不算进这批。
     //   - Leader 完成后推进 flushed_ticket_ = batch_max_ticket
     //   - 等待者直到 flushed_ticket_ >= 自己的票号才返回
     //
@@ -168,6 +171,9 @@ namespace lsm {
         // 就地把一条 v2 记录编码进 buf 末尾（先占 8 字节头，回填 len/crc）。
         static void EncodeRecord(std::string* buf, uint64_t sequence, ValueType type,
             const std::string& key, const std::string& value);
+        // 等到 append_ticket_ == my_ticket。调用前必须持有 lk，返回时仍持有。
+        // 已经轮到自己则立即返回；否则先放开锁 pause 自旋，再睡到条件变量上。
+        void WaitAppendTurn(std::unique_lock<std::mutex>& lk, uint64_t my_ticket);
         // 自旋 + atomic::wait 等待自己的票号被发布。true=已刷盘，false=已失败。
         bool WaitForTicket(uint64_t my_ticket);
         // 入队 + 组提交主循环。record 为空表示走就地编码路径。
@@ -210,6 +216,12 @@ namespace lsm {
         bool        gathering_ = false;      // leader 已放开锁，正在等跟随者入队
         std::atomic<int> writers_in_{ 0 };   // 正停在 Append/AppendBatch 里的写者数
         uint64_t    next_ticket_ = 0;        // 下一个可领取的票号（单调递增）
+        // 下一条允许把编码字节接进 active_buf_/pending_ 的票号。
+        // 大记录的编码在锁外进行，故它会暂时落后于 next_ticket_。
+        // 接字节必须按票号顺序，WAL 里的序列号才不会交错。
+        // Reset 必须等到它追上 next_ticket_，否则锁外还在编码的写者
+        // 会把字节写进已经换掉的文件。用原子是为了等票号时不必先睡进 futex。
+        std::atomic<uint64_t> append_ticket_{ 0 };
         uint64_t    flushed_ticket_ = 0;     // 已成功刷盘水位：票号<它即成功
         uint64_t    failed_ticket_ = 0;      // 已失败水位：票号<它即失败
         Status      last_error_;             // 最近一次刷盘错误（失败者返回它）

@@ -286,9 +286,10 @@ namespace lsm {
         // 自适应位宽上限（bit/key）。默认 16，须 ≥ min 且 ≤ 30（构造校验）。封顶内存开销。
         int         bloom_bits_max = 16;
 
-        // 跳表分片数（个）。0 表示根据 memtable_bytes 和 hardware_concurrency() 自动计算
-        //（min(核数, 预算/512KiB) 向上取 2 的幂，见 ComputeOptimalShards）；
-        // 非 0 时必须是 2 的幂，DB 构造时校验。分片≈并发写者数时锁竞争最小。
+        // 跳表分片数（个）。0 表示按 memtable 字节预算自适应
+        //（预算/512KiB 向上取 2 的幂，封顶 16，见 ComputeOptimalShards），
+        // 不再卡在 hardware_concurrency 上——分片锁是互斥的，片数少于写线程
+        // 时插入会串行。非 0 时必须是 2 的幂，DB 构造时校验。
         int memtable_shards = 0;
 
         // --- MANIFEST 治理 ---
