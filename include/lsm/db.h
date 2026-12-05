@@ -240,6 +240,17 @@ namespace lsm {
         // 功能: 汇总观测快照（原子计数 relaxed 读 + 短暂持锁读队列/层布局）。
         // 返回: Stats 值拷贝。线程安全: const 可并发（mutable 锁）。
         Stats GetStats() const;
+        // D.2: 属性字符串接口——把 GetStats 等观测数据文本化，对接监控文本采集。
+        // 支持的属性名:
+        //   "lsm.stats"        全量计数（puts/gets/flushes/compactions/字节/背压等）
+        //   "lsm.level-files"  各层文件数（L0=.. L1=.. ...）
+        //   "lsm.level-bytes"  各层 SST 字节
+        //   "lsm.write-path"   写路径分段耗时占比
+        //   "lsm.compaction"   归并输入/输出字节、写放大、分层产出、冲突拦截
+        //   "lsm.pending"      待归并字节估算（写停预警）
+        // 返回: OK 且 *value 填文本；未知属性名返回 InvalidArgument。
+        // 线程安全: const 可并发（内部走 GetStats 同一快照口径）。
+        Status GetProperty(const std::string& name, std::string* value) const;
         std::string CompactionPolicyName() const { return policy_->Name(); }  // compaction 策略名（构造后不变）
         std::string MemTableTypeName() const { return lsm::MemTableTypeName(opt_.memtable_type); }  // memtable 实现名
         // 过滤器实现名；policy 未建时按配置枚举回退。只读，可并发。
@@ -515,6 +526,15 @@ namespace lsm {
         // C4: compaction 失败重试冷却截止（同 flush 先例）。失败后 bg_interval_ms
         // 窗口内拒绝投单，避免盘错/损坏时后台高频空转重试；窗口过后由巡检拉起。
         std::atomic<int64_t> compaction_retry_not_before_ms_{ 0 };
+
+        // D.1: 事件日志分发——logger 回调优先，其次 log_path 文件，皆空回退
+        //   stderr（保持改造前行为）。仅事件点调用，热路径零开销。线程安全。
+        void LogEvent(LogLevel level, const std::string& msg) const;
+        // D.3: 后台错误通知——记 ERROR 日志 + 调 background_error_handler（若设）。
+        //   回调契约：内部禁止再入 DB 写接口。不改变 commit_state_uncertain 保护态。
+        void NotifyBackgroundError(const Status& st) const;
+        // D.1: 文件 logger（log_path 非空且无回调时构造）；mutable 因 LogEvent const。
+        mutable std::unique_ptr<FileLogger> file_logger_;
         // C5: hybrid 短窗口观测基线（上次采样时的累计 puts/gets）。仅
         // compaction_mu_ 持有者读写（CompactLocked/CompactionWorkerBody），
         // 用普通成员即可；窗口增量 = 当前累计 - 基线。

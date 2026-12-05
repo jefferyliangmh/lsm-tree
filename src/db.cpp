@@ -308,6 +308,9 @@ namespace lsm {
         // C.2: 后台写限速（0=不限速，默认既有行为）。
         rate_limiter_.SetRate(opt_.background_write_rate);
         compaction_io_->SetRateLimiter(&rate_limiter_);
+        // D.1: 无回调且设了 log_path 时构造文件 logger（打开失败内部回退 stderr）。
+        if (!opt_.logger && !opt_.log_path.empty())
+            file_logger_ = std::make_unique<FileLogger>(opt_.log_path);
 
         // 关键: 恢复第一步——回放 MANIFEST（VersionEdit 日志）重建 VersionSet：
         // 各层 SST 清单、last_sequence、log_number。此时尚无 WAL 重放。
@@ -1742,9 +1745,9 @@ namespace lsm {
             try {
                 ok = FlushWorkerBody();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[lsm] flush worker exception: %s\n", e.what());
+                NotifyBackgroundError(Status::IOError(std::string("flush worker exception: ") + e.what()));
             } catch (...) {
-                std::fprintf(stderr, "[lsm] flush worker unknown exception\n");
+                NotifyBackgroundError(Status::IOError("flush worker unknown exception"));
             }
             // 工单收尾: 先释放在途标志（让新投单可行），失败或关闭则停链；
             // 否则检查队列/阈值，还有活就自我续投——循环由"没活"终止。
@@ -1825,7 +1828,10 @@ namespace lsm {
             // 错误分支: 设置重试时间窗（now + bg_interval_ms，默认 50ms），
             // ScheduleFlushWork 在窗口内拒绝投单；返回 false 停止续投链，
             // 由后台巡检线程在窗口过后重新拉起。
-            std::fprintf(stderr, "[lsm] background flush failed: %s\n", st.ToString().c_str());
+            // D.1+D.3: 统一事件通知（ERROR 日志 + 后台错误回调），并记重试冷却。
+            NotifyBackgroundError(Status::IOError("background flush failed: " + st.ToString()));
+            LogEvent(LogLevel::kWarn, "flush retry cooldown " +
+                std::to_string(opt_.bg_interval_ms) + "ms armed");
             const auto retry_at = std::chrono::steady_clock::now() +
                 std::chrono::milliseconds(opt_.bg_interval_ms);
             flush_retry_not_before_ms_.store(
@@ -1867,9 +1873,9 @@ namespace lsm {
             try {
                 CompactionWorkerBody();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[lsm] compaction worker exception: %s\n", e.what());
+                NotifyBackgroundError(Status::IOError(std::string("compaction worker exception: ") + e.what()));
             } catch (...) {
-                std::fprintf(stderr, "[lsm] compaction worker unknown exception\n");
+                NotifyBackgroundError(Status::IOError("compaction worker unknown exception"));
             }
             // 收尾: 释放在途标志；期间若又有新 pending（flush 完成等）则续投。
             compaction_inflight_.store(false, std::memory_order_release);
@@ -1900,8 +1906,10 @@ namespace lsm {
         Status st = CompactLocked(false);
         compaction_running_.fetch_sub(1, std::memory_order_acq_rel);
         if (!st.ok()) {
-            std::fprintf(stderr, "[lsm] background compaction stopped: %s\n",
-                st.ToString().c_str());
+            // D.1+D.3: 统一事件通知（ERROR 日志 + 后台错误回调），并记重试冷却。
+            NotifyBackgroundError(Status::IOError("background compaction stopped: " + st.ToString()));
+            LogEvent(LogLevel::kWarn, "compaction retry cooldown " +
+                std::to_string(opt_.bg_interval_ms) + "ms armed");
             // C4: 失败退避（参照 flush_retry_not_before_ms_ 先例）——设置
             // now + bg_interval_ms 冷却窗口，ScheduleCompactionWork 窗口内拒投；
             // 重新置 pending（工单开头已清），窗口过后由后台巡检补投重试。
@@ -2534,6 +2542,101 @@ namespace lsm {
     // 线程安全: const 可并发；stats_ 与 EngineCounters 均为 atomic。
     // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
     //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
+    // D.2: 属性字符串接口。纯格式化层，数据全部来自 GetStats 同一快照口径，
+    // 保证 dump 与 GetStats 数值一致。未知属性名返回 InvalidArgument。
+    Status DB::GetProperty(const std::string& name, std::string* value) const {
+        if (!value) return Status::InvalidArgument("null value out-param");
+        const Stats s = GetStats();
+        char buf[256];
+        std::string out;
+        auto append_kv = [&out](const char* k, uint64_t v) {
+            out += k; out += "="; out += std::to_string(v); out += "\n";
+        };
+        if (name == "lsm.stats") {
+            append_kv("puts", s.puts);
+            append_kv("gets", s.gets);
+            append_kv("flushes", s.flushes);
+            append_kv("compactions", s.compactions);
+            append_kv("user_write_bytes", s.user_write_bytes);
+            append_kv("flush_bytes", s.flush_bytes);
+            append_kv("compaction_input_bytes", s.compaction_input_bytes);
+            append_kv("compaction_output_bytes", s.compaction_output_bytes);
+            append_kv("write_slowdowns", s.write_slowdowns);
+            append_kv("write_stops", s.write_stops);
+            append_kv("memtable_entries", s.memtable_entries);
+            append_kv("immutable_memtables", s.immutable_memtables);
+            append_kv("immutable_memtables_peak", s.immutable_memtables_peak);
+            append_kv("pending_compaction_bytes", s.pending_compaction_bytes);
+            append_kv("block_cache_hits", s.block_cache_hits);
+            append_kv("block_reads", s.block_reads);
+            append_kv("filter_false_positives", s.filter_false_positives);
+            append_kv("active_snapshots", s.active_snapshots);
+        } else if (name == "lsm.level-files") {
+            for (size_t i = 0; i < s.level_files.size(); ++i) {
+                std::snprintf(buf, sizeof(buf), "L%zu=%zu\n", i, s.level_files[i]);
+                out += buf;
+            }
+        } else if (name == "lsm.level-bytes") {
+            for (size_t i = 0; i < s.level_bytes.size(); ++i) {
+                std::snprintf(buf, sizeof(buf), "L%zu=%llu\n", i,
+                    (unsigned long long)s.level_bytes[i]);
+                out += buf;
+            }
+        } else if (name == "lsm.write-path") {
+            const auto& wp = s.write_path;
+            const uint64_t sum = wp.capacity_wait_ns + wp.write_lock_wait_ns +
+                wp.wal_append_ns + wp.memtable_lock_wait_ns + wp.memtable_add_ns +
+                wp.rotation_ns;
+            const double d = sum > 0 ? static_cast<double>(sum) : 1.0;
+            std::snprintf(buf, sizeof(buf),
+                "capacity_pct=%.1f\nwal_pct=%.1f\nadd_pct=%.1f\nrotation_pct=%.1f\n",
+                100.0 * wp.capacity_wait_ns / d, 100.0 * wp.wal_append_ns / d,
+                100.0 * wp.memtable_add_ns / d, 100.0 * wp.rotation_ns / d);
+            out += buf;
+            append_kv("background_flushes", wp.background_flushes);
+        } else if (name == "lsm.compaction") {
+            append_kv("compaction_input_bytes", s.compaction_input_bytes);
+            append_kv("compaction_output_bytes", s.compaction_output_bytes);
+            const double wa = s.user_write_bytes > 0
+                ? static_cast<double>(s.compaction_output_bytes) / s.user_write_bytes : 0.0;
+            std::snprintf(buf, sizeof(buf), "write_amplification=%.3f\n", wa);
+            out += buf;
+            append_kv("conflict_candidates", s.compaction_conflict_candidates);
+            append_kv("conflict_blocked", s.compaction_conflict_blocked);
+            for (size_t i = 0; i < s.compaction_tasks_by_level.size(); ++i) {
+                if (s.compaction_tasks_by_level[i] == 0) continue;
+                std::snprintf(buf, sizeof(buf), "L%zu_out_bytes=%llu\nL%zu_tasks=%llu\n",
+                    i, (unsigned long long)s.compaction_output_by_level[i],
+                    i, (unsigned long long)s.compaction_tasks_by_level[i]);
+                out += buf;
+            }
+        } else if (name == "lsm.pending") {
+            append_kv("pending_compaction_bytes", s.pending_compaction_bytes);
+            append_kv("write_stops", s.write_stops);
+            append_kv("compaction_queue_depth", s.compaction_queue_depth);
+        } else {
+            return Status::InvalidArgument("unknown property: " + name);
+        }
+        *value = std::move(out);
+        return Status::OK();
+    }
+
+    // D.1: 事件日志分发。回调优先 → 文件 → stderr（改造前行为）。
+    // 仅事件点调用；msg 已含上下文，这里统一加 [lsm][级别] 前缀（回调除外，
+    // 回调收原始 msg 自行格式化）。线程安全：FileLogger 内部互斥，回调方自保。
+    void DB::LogEvent(LogLevel level, const std::string& msg) const {
+        if (opt_.logger) { opt_.logger(level, msg); return; }
+        if (file_logger_) { file_logger_->Log(level, msg); return; }
+        std::fprintf(stderr, "[lsm][%s] %s\n", LogLevelName(level), msg.c_str());
+    }
+
+    // D.3: 后台错误通知。记 ERROR 日志 + 调回调（若设）。不改变拒写保护态
+    //（commit_state_uncertain 由 VersionSet 独立维护）。回调契约见 options.h。
+    void DB::NotifyBackgroundError(const Status& st) const {
+        LogEvent(LogLevel::kError, st.ToString());
+        if (opt_.background_error_handler) opt_.background_error_handler(st);
+    }
+
     Stats DB::GetStats() const {
         Stats s;
         s.puts = stats_.puts.load(std::memory_order_relaxed);

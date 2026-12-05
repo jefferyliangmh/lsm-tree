@@ -1,0 +1,37 @@
+Test project C:/Users/Home/Desktop/lsm-tree/build-msvc
+      Start  1: unit
+ 1/16 Test  #1: unit .............................   Passed    6.25 sec
+      Start  2: crc32c
+ 2/16 Test  #2: crc32c ...........................   Passed    0.04 sec
+      Start  3: hash_avx2
+ 3/16 Test  #3: hash_avx2 ........................   Passed    0.03 sec
+      Start  4: concurrent_write
+ 4/16 Test  #4: concurrent_write .................   Passed    0.44 sec
+      Start  5: p1_write_path
+ 5/16 Test  #5: p1_write_path ....................   Passed    9.82 sec
+      Start  6: wal_recovery
+ 6/16 Test  #6: wal_recovery .....................   Passed    0.31 sec
+      Start  7: write_options
+ 7/16 Test  #7: write_options ....................   Passed    1.95 sec
+      Start  8: sync_budget
+ 8/16 Test  #8: sync_budget ......................   Passed    6.17 sec
+      Start  9: intra_l0
+ 9/16 Test  #9: intra_l0 .........................   Passed    1.10 sec
+      Start 10: l0_slowdown
+10/16 Test #10: l0_slowdown ......................   Passed   57.23 sec
+      Start 11: manifest_recovery
+11/16 Test #11: manifest_recovery ................   Passed    0.55 sec
+      Start 12: read_only
+12/16 Test #12: read_only ........................   Passed    0.42 sec
+      Start 13: snapshot
+13/16 Test #13: snapshot .........................   Passed    0.69 sec
+      Start 14: checkpoint
+14/16 Test #14: checkpoint .......................   Passed    0.81 sec
+      Start 15: crash
+15/16 Test #15: crash ............................   Passed    1.88 sec
+      Start 16: advanced
+16/16 Test #16: advanced .........................   Passed    9.74 sec
+
+100% tests passed out of 16
+
+Total Test time (real) =  97.52 sec

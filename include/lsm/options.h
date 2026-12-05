@@ -16,9 +16,18 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include "lsm/logger.h"
 
 namespace lsm {
+
+    // D.3 后台错误回调：flush/compaction 失败（含重试冷却触发）时通知调用方。
+    // 参数: 失败状态。契约: 回调内禁止再入 DB 写接口（Put/Delete/Write/Flush/
+    //   Compact），否则可能死锁；只读 Get/GetStats 安全。回调须自身线程安全。
+    //   与 commit_state_uncertain 衔接：提交状态不确定时库已进入拒写保护态，
+    //   回调仅作通知，不改变该保护逻辑。
+    using BackgroundErrorCallback = std::function<void(const class Status&)>;
 
     // Leveled：层间有序、无重叠，读放大低、写放大高。
     // SizeTiered：同层允许重叠，只合并本层文件再晋升，写放大低。
@@ -345,6 +354,20 @@ namespace lsm {
         // 默认 1（串行构建）。仅在 flush_threads > 1 时有意义。
         // 开关：LSM_PAR_FLUSH=<n>（同时把 flush_threads 抬到 n）；LSM_P1=1 置 4。
         int         parallel_flush_builders = 1;
+
+        // --- D.1 可观测日志 ---
+        // 日志回调（优先）。设置后后台事件（错误/重试/截断/检查点/压缩回退）
+        // 经此回调输出；未设回调且 log_path 非空时写文件；两者皆空回退 stderr
+        // （保持改造前行为）。热路径零开销——仅事件点调用。回调须线程安全，
+        // 内部禁止再入 DB 写接口。默认空（stderr）。
+        LoggerCallback logger;
+        // 日志文件路径（logger 回调未设时生效）。追加写；空=不写文件。默认空。
+        std::string log_path;
+
+        // --- D.3 后台错误回调 ---
+        // flush/compaction 失败（含重试冷却触发）时通知调用方。默认空（不通知）。
+        // 契约见 BackgroundErrorCallback 注释：回调内禁止再入 DB 写接口。
+        BackgroundErrorCallback background_error_handler;
     };
 
     // 功能: 枚举 → 展示名（统计/日志用）。未知值回落 "leveled"。无状态，可并发。

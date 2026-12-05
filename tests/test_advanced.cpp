@@ -34,6 +34,7 @@
 #include "lsm/bloom.h"
 #include "lsm/compaction.h"
 #include "lsm/db.h"
+#include "test_support.h"   // D.1/D.3 故障注入守护
 #include "lsm/flat_memtable.h"
 #include "lsm/memtable.h"
 #include "lsm/metrics.h"
@@ -1477,6 +1478,140 @@ static void TestBatchedFinish() {
     fs::remove_all(opt3.db_path);
 }
 
+// ============================================================================
+// D.1 日志接口 + D.3 后台错误回调守护：
+//   ① 无 logger 时正常写入不报错（行为不变）；
+//   ② logger 回调收到分级事件；注入后台 flush 失败 → background_error_handler
+//      收到 ERROR，且重试冷却 WARN 事件入日志；故障消耗后库恢复服务；
+//   ③ log_path 文件 logger 落盘事件（无回调时）。
+// ============================================================================
+static void TestD1LoggerAndD3ErrorCallback() {
+    namespace fs = std::filesystem;
+    // ① 无 logger：正常写入（行为不变守护）。
+    {
+        auto opt = BaseOptions("d1_nolog");
+        lsm::DB db(opt);
+        for (int i = 0; i < 100; ++i)
+            CHECK(db.Put("nl" + std::to_string(i), "v").ok());
+        CHECK(db.Flush().ok());
+    }
+
+    // ② 回调 + 故障注入。
+    {
+        auto opt = BaseOptions("d1_cb");
+        std::atomic<int> info_n{ 0 }, warn_n{ 0 }, error_n{ 0 };
+        std::atomic<int> bg_err_n{ 0 }, bg_err_ok{ 0 };
+        opt.logger = [&](lsm::LogLevel lv, const std::string&) {
+            if (lv == lsm::LogLevel::kInfo) info_n.fetch_add(1);
+            else if (lv == lsm::LogLevel::kWarn) warn_n.fetch_add(1);
+            else error_n.fetch_add(1);
+        };
+        // 回调内只原子计数（禁止 CHECK——全局 failures 非原子，跨线程写
+        // 构成数据竞争）；状态正确性断言移到主线程。
+        opt.background_error_handler = [&](const lsm::Status& st) {
+            if (!st.ok()) bg_err_ok.fetch_add(1);
+            bg_err_n.fetch_add(1);
+        };
+        auto plan = std::make_shared<test::FaultPlan>();
+        auto real = lsm::FileSystem::Default();
+        test::FaultInjectingFileSystem injected(real, plan);
+        test::ScopedFileSystemOverride guard(&injected);
+        {
+            lsm::DB db(opt);
+            const std::string bigval(2048, 'x');   // 大值确保字节阈值快速达到
+            // 装填 SST 追加写故障 → 后台 flush 构建失败 → 回调 + 冷却 WARN。
+            // 注意: 默认 64KiB 写缓冲把 AppendAt 转成 Append 下发（Drain），
+            // 故注入点用 kAppend 而非 kAppendAt。
+            plan->Arm(test::FaultPoint::kAppend, ".sst");
+            // 600 条 × 2KB ≈ 1.2MB，BaseOptions 1MiB 字节阈值 → 多次轮转。
+            for (int i = 0; i < 600; ++i)
+                db.Put("cb" + std::to_string(i), bigval);
+            // 等待后台失败被处理（冷却窗口 20ms，留足余量）。
+            for (int t = 0; t < 200 && bg_err_n.load() == 0; ++t)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(bg_err_n.load() >= 1);          // D.3 回调收到后台错误
+            CHECK(bg_err_ok.load() >= 1);         // 回调收到的状态确为非 OK
+            CHECK(error_n.load() >= 1);           // D.1 ERROR 事件
+            CHECK(warn_n.load() >= 1);            // D.1 重试冷却 WARN
+            CHECK(!plan->IsArmed());              // 故障已消耗
+            // 故障消耗后库恢复服务（重试窗口过后后台补投）。
+            bool recovered = false;
+            for (int t = 0; t < 200 && !recovered; ++t) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                recovered = db.Flush().ok();
+            }
+            CHECK(recovered);
+        }
+    }
+
+    // ③ 文件 logger（无回调）。
+    {
+        auto opt = BaseOptions("d1_file");
+        const std::string log_path = opt.db_path + "/events.log";
+        opt.log_path = log_path;
+        auto plan = std::make_shared<test::FaultPlan>();
+        auto real = lsm::FileSystem::Default();
+        test::FaultInjectingFileSystem injected(real, plan);
+        test::ScopedFileSystemOverride guard(&injected);
+        {
+            lsm::DB db(opt);
+            const std::string bigval(2048, 'x');
+            plan->Arm(test::FaultPoint::kAppend, ".sst");   // 缓冲排空走 Append
+            for (int i = 0; i < 600; ++i)
+                db.Put("fl" + std::to_string(i), bigval);
+            for (int t = 0; t < 200; ++t) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                std::error_code ec;
+                if (fs::exists(log_path, ec) && fs::file_size(log_path, ec) > 0) break;
+            }
+        }
+        std::error_code ec;
+        CHECK(fs::exists(log_path, ec));
+        if (fs::exists(log_path, ec)) {
+            std::ifstream in(log_path);
+            std::string content((std::istreambuf_iterator<char>(in)), {});
+            CHECK(content.find("ERROR") != std::string::npos);
+        }
+    }
+    // 清理各用例目录（DB 已析构）。
+    fs::remove_all(BaseOptions("d1_nolog").db_path);
+    fs::remove_all(BaseOptions("d1_cb").db_path);
+    fs::remove_all(BaseOptions("d1_file").db_path);
+}
+
+// ============================================================================
+// D.2 GetProperty 守护：文本化输出与 GetStats 数值一致；未知属性报错。
+// ============================================================================
+static void TestD2GetProperty() {
+    auto opt = BaseOptions("d2_prop");
+    {
+        lsm::DB db(opt);
+        for (int i = 0; i < 200; ++i)
+            CHECK(db.Put("p" + std::to_string(i), "val" + std::to_string(i)).ok());
+        CHECK(db.Flush().ok());
+        const auto s = db.GetStats();
+        // lsm.stats 含 puts 计数，与 GetStats 一致。
+        std::string v;
+        CHECK(db.GetProperty("lsm.stats", &v).ok());
+        CHECK(v.find("puts=" + std::to_string(s.puts)) != std::string::npos);
+        CHECK(v.find("flushes=" + std::to_string(s.flushes)) != std::string::npos);
+        // lsm.level-files 含 L0 文件数。
+        CHECK(db.GetProperty("lsm.level-files", &v).ok());
+        CHECK(v.find("L0=" + std::to_string(s.level_files[0])) != std::string::npos);
+        // lsm.compaction 含写放大字段。
+        CHECK(db.GetProperty("lsm.compaction", &v).ok());
+        CHECK(v.find("write_amplification=") != std::string::npos);
+        // lsm.pending 含待归并字节。
+        CHECK(db.GetProperty("lsm.pending", &v).ok());
+        CHECK(v.find("pending_compaction_bytes=") != std::string::npos);
+        // 未知属性 → InvalidArgument。
+        CHECK(db.GetProperty("lsm.nonexistent", &v).code() == lsm::Code::kInvalidArgument);
+        // 空出参 → InvalidArgument。
+        CHECK(db.GetProperty("lsm.stats", nullptr).code() == lsm::Code::kInvalidArgument);
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
 // 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。
 int main() {
     TestBranchlessLowerBound();
@@ -1504,6 +1639,8 @@ int main() {
     TestC2RateLimiter();
     TestC6DbIterator();
     TestBatchedFinish();
+    TestD1LoggerAndD3ErrorCallback();
+    TestD2GetProperty();
     TestHybridAndAdaptiveAndLearned();
     TestLearnedWrapperUnit();
     TestSchedulerBackpressureProgress();

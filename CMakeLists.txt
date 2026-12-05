@@ -365,6 +365,11 @@ endif()
 add_executable(lsm_tune benchmarks/lsm_tune.cpp)
 target_link_libraries(lsm_tune PRIVATE lsm)
 set_platform_options(lsm_tune)
+
+# D.2: 属性导出小工具——只读打开既有库，文本化 GetProperty 观测数据。
+add_executable(lsm_dump benchmarks/lsm_dump.cpp)
+target_link_libraries(lsm_dump PRIVATE lsm)
+set_platform_options(lsm_dump)
 if(WIN32)
     target_compile_definitions(lsm_tune PRIVATE LSM_TUNE_OS_NAME="windows")
 else()
