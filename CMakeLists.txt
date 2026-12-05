@@ -334,6 +334,18 @@ add_executable(lsm_bench_write_contention benchmarks/bench_write_contention.cpp)
 target_link_libraries(lsm_bench_write_contention PRIVATE lsm)
 set_platform_options(lsm_bench_write_contention)
 
+# 写路径 I/O 核算基准：引擎统计与 OS 进程 I/O 计数器双口径核算磁盘流量、
+# 写放大与物理带宽占用（验证"~50%带宽"判断），并量化轮转/flush 分段成本。
+add_executable(lsm_bench_io_account benchmarks/bench_io_account.cpp)
+target_link_libraries(lsm_bench_io_account PRIVATE lsm)
+set_platform_options(lsm_bench_io_account)
+
+# flush 耗时分解基准：迭代+Add / Finish(文件Sync) / SyncDir / Open /
+# MANIFEST Append+Sync 逐段计时，flush 重构方向筛选依据（先测后改）。
+add_executable(lsm_bench_flush_breakdown benchmarks/bench_flush_breakdown.cpp)
+target_link_libraries(lsm_bench_flush_breakdown PRIVATE lsm)
+set_platform_options(lsm_bench_flush_breakdown)
+
 # 本机磁盘物理写入性能基准（绕开引擎，直接平台文件 API）：顺序追加吞吐、
 # 持久顺序写、fsync 延迟分布、多线程并发持久写。为写性能逼近物理上限提供参照。
 add_executable(lsm_bench_disk_raw benchmarks/bench_disk_raw.cpp)

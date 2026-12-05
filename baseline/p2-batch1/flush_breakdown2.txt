@@ -1,0 +1,8 @@
+=== flush breakdown: rounds=20 entries=100000 value=100B (library defaults) ===
+  1.iter+Add             avg=   28.43ms p50=   26.04ms max=   48.25ms
+  2.Finish(total)        avg=   43.12ms p50=   43.34ms max=   50.84ms
+  2a.raw drain(Flush)    avg=    0.00ms p50=    0.00ms max=    0.00ms
+  2b.raw devSync         avg=   37.82ms p50=   37.99ms max=   48.65ms
+  3.SyncDir              avg=    2.35ms p50=    2.42ms max=    5.43ms
+  4.Reader::Open         avg=    0.83ms p50=    0.77ms max=    1.24ms
+  5.MANIFEST App+Sync    avg=    2.70ms p50=    3.02ms max=    6.36ms

@@ -1391,7 +1391,8 @@ namespace lsm {
     Status DB::BuildImmutableSst(const ImmutableMemTable& pending,
         const std::string& path, uint64_t file_number,
         std::string* smallest, std::string* largest, uint64_t* size,
-        std::shared_ptr<TableReader>* reader_out) {
+        std::shared_ptr<TableReader>* reader_out,
+        bool defer_sync, std::unique_ptr<TableBuilder>* builder_out) {
         const Options build_opt = TableBuildOptions(0);
         auto builder = std::make_unique<TableBuilder>(path, build_opt);
         builder->SetRateLimiter(&rate_limiter_);   // C.2 后台写限速（0=不限）
@@ -1414,9 +1415,11 @@ namespace lsm {
             builder->Add(key, value);
             it.Next();
         }
-        // 三个错误分支统一走 cleanup_output：Finish 失败 / SyncDir 失败 /
+        // 三个错误分支统一走 cleanup_output：收尾失败 / SyncDir 失败 /
         // reader 打开失败都删半成品，绝不把不完整文件留给提交阶段。
-        Status st = builder->Finish();
+        // defer_sync: 内容收尾后把设备落盘推迟给调用方（批量集中同步）；
+        // 默认路径 Finish 立即落盘，与历史行为逐字节一致。
+        Status st = defer_sync ? builder->FinishUnsynced() : builder->Finish();
         if (!st.ok()) { cleanup_output(); return st; }
         st = FileSystem::Default()->SyncDir(opt_.db_path);
         if (!st.ok()) { cleanup_output(); return st; }
@@ -1427,6 +1430,7 @@ namespace lsm {
         }
         *size = builder->ApproxSize();
         *reader_out = std::move(reader);
+        if (defer_sync && builder_out) *builder_out = std::move(builder);
         (void)file_number;
         return Status::OK();
     }
@@ -1546,6 +1550,8 @@ namespace lsm {
             uint64_t size = 0;
             std::shared_ptr<TableReader> reader;
             Status build_status;
+            // 设备落盘推迟的构建器（提交前集中 SyncAndClose 用）。
+            std::unique_ptr<TableBuilder> builder;
         };
 
         // 快照段: 一次锁内取队首起连续 n 张表；next_log_number 取下一张
@@ -1593,8 +1599,12 @@ namespace lsm {
                 // 异常兜底: 构建线程抛异常不能逃逸（会 terminate），
                 // 转成 IOError 记入工单，由提交前检查统一处理。
                 try {
+                    // defer_sync=true：设备落盘推迟到提交前集中执行——
+                    // 同批文件的脏页共享一次设备 flush 成本（本机实测
+                    // FlushFileBuffers(10MiB)≈38ms 是 flush 最大单项）。
                     j.build_status = BuildImmutableSst(j.pending, j.path, j.file_number,
-                        &j.smallest, &j.largest, &j.size, &j.reader);
+                        &j.smallest, &j.largest, &j.size, &j.reader,
+                        /*defer_sync=*/true, &j.builder);
                 }
                 catch (const std::exception& e) {
                     j.build_status = Status::IOError(std::string("flush build failed: ") + e.what());
@@ -1618,11 +1628,12 @@ namespace lsm {
         }
 
         // drop_built_files: 从下标 from 起删除未提交的产物（先 reset reader
-        // 释放句柄再删文件，Windows 上打开句柄会挡删除）。
+        // 与 builder 释放句柄再删文件，Windows 上打开句柄会挡删除）。
         auto drop_built_files = [&](size_t from) {
             for (size_t i = from; i < jobs.size(); ++i) {
                 if (jobs[i].path.empty()) continue;
                 jobs[i].reader.reset();
+                jobs[i].builder.reset();
                 Status cleanup = FileSystem::Default()->DeleteFile(jobs[i].path);
                 if (!cleanup.ok() && !cleanup.IsNotFound())
                     std::fprintf(stderr, "[lsm] failed to remove uncommitted SST: %s\n",
@@ -1635,6 +1646,22 @@ namespace lsm {
             if (!jobs[i].build_status.ok()) {
                 drop_built_files(0);
                 return jobs[i].build_status;
+            }
+        }
+
+        // ★ 集中设备落盘（组提交思路搬到 SST）：同批文件紧挨着依次
+        // SyncAndClose，让设备/文件系统把同批脏页合并刷写，摊薄单次
+        // FlushFileBuffers 的固定成本。全部成功后才允许任何 MANIFEST
+        // 登记——持久性顺序与串行路径一致（数据落盘 → 目录项已固化 →
+        // 版本日志提交）。任一失败整批放弃，未提交文件删除。
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            if (jobs[i].builder) {
+                Status st = jobs[i].builder->SyncAndClose();
+                jobs[i].builder.reset();
+                if (!st.ok()) {
+                    if (!versions_.CommitStateUncertain()) drop_built_files(0);
+                    return st;
+                }
             }
         }
 

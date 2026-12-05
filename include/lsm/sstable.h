@@ -90,6 +90,18 @@ namespace lsm {
         //   写 Index 块 → 写 44B Footer → Sync 并关闭文件。
         // 返回: 首个错误或 OK；幂等（重复调用返回缓存结果）。
         Status Finish();
+        // 功能: 内容收尾但把设备落盘（Sync+关闭句柄）推迟到 SyncAndClose。
+        // 原理: 本机实测 FlushFileBuffers(10MiB)≈38ms 是 flush 最大单项；
+        //   多表一批构建时把各文件的设备同步集中到提交前一次执行，让同批
+        //   脏页共享设备 flush 成本（组提交思路搬到 SST 落盘）。字节内容与
+        //   Finish 完全一致；MANIFEST 登记前必须 SyncAndClose 成功，持久性
+        //   顺序不变（数据先落盘 → 目录项固化 → 版本日志提交）。
+        // 返回: 首个错误或 OK；幂等。之后必须调用 SyncAndClose 才算完整落盘。
+        Status FinishUnsynced();
+        // 功能: 完成 FinishUnsynced 推迟的设备落盘并关闭文件句柄。
+        // 返回: 首个错误或 OK；幂等。未经 Finish/FinishUnsynced 直接调用报
+        //   IOError（不变量守护）。
+        Status SyncAndClose();
 
         size_t   NumEntries() const noexcept { return entries_; }   // 已写入条目数
         uint64_t ApproxSize() const noexcept { return offset_; }    // 已写字节数（含 trailer）
@@ -123,6 +135,8 @@ namespace lsm {
         uint64_t                      offset_ = 0;     // 当前文件写偏移（字节）
         size_t                        entries_ = 0;    // 已写入条目数
         bool                          finished_ = false;  // Finish 幂等标志
+        bool                          synced_ = false;    // 设备落盘完成标志
+                                                          //（FinishUnsynced 推迟段）
         Status                        error_;        // 首个错误（粘性，后续 Add 忽略）
     };
 

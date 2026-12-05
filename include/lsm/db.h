@@ -296,10 +296,16 @@ namespace lsm {
         // 参数: pending 冻结表；path 输出路径；file_number 已领文件号（仅日志用）；
         // smallest/largest 出参 internal key 边界；size 出参文件字节；
         // reader_out 出参已打开的 TableReader。失败删除半成品文件。
+        // defer_sync=true 时设备落盘推迟：builder_out 返回未析构的构建器，
+        // 调用方须在 LogAndApply 前对每个 builder 调 SyncAndClose（批量
+        // flush 把同批文件的 FlushFileBuffers 集中执行，摊薄设备同步成本）。
+        // defer_sync=false（默认）行为与历史完全一致，builder_out 可为空。
         Status BuildImmutableSst(const ImmutableMemTable& pending,
             const std::string& path, uint64_t file_number,
             std::string* smallest, std::string* largest, uint64_t* size,
-            std::shared_ptr<TableReader>* reader_out);
+            std::shared_ptr<TableReader>* reader_out,
+            bool defer_sync = false,
+            std::unique_ptr<TableBuilder>* builder_out = nullptr);
         // P1-4：并行构建多个 immutable 的 SST，再按队列顺序串行提交。
         // 原理: 构建是纯计算+I/O 可并行；VersionEdit 的 last_sequence/log_number
         // 必须单调、队列只能从队首弹出，故提交严格串行。任一构建失败整批

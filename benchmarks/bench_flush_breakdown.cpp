@@ -1,0 +1,135 @@
+// ============================================================================
+// 文件: benchmarks/bench_flush_breakdown.cpp
+// 模块: flush 耗时分解基准（重构方向筛选依据，先测后改）
+// 职责: 在与引擎 flush 完全相同的调用序列上逐段计时——
+//   ① memtable 迭代 + TableBuilder::Add（纯 CPU + 用户态缓冲）
+//   ② TableBuilder::Finish（余量块 + Bloom + 索引 + footer + 文件 Sync）
+//   ③ SyncDir（目录项持久化）
+//   ④ TableReader::Open（重开读句柄）
+//   ⑤ MANIFEST Append+Sync（模拟 LogAndApply 的日志持久化段）
+// 每段独立报均值/最大值，定位 flush 40-660ms 的真实构成。
+// 用法: lsm_bench_flush_breakdown [rounds=20] [entries=100000] [value_bytes=100]
+// ============================================================================
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+#include "lsm/env.h"
+#include "lsm/memtable.h"
+#include "lsm/options.h"
+#include "lsm/sstable.h"
+
+using Clock = std::chrono::steady_clock;
+static double MsSince(Clock::time_point t) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+}
+
+struct Acc {
+    std::vector<double> v;
+    void Add(double x) { v.push_back(x); }
+    void Report(const char* name) {
+        if (v.empty()) return;
+        std::sort(v.begin(), v.end());
+        double sum = 0; for (double x : v) sum += x;
+        std::printf("  %-22s avg=%8.2fms p50=%8.2fms max=%8.2fms\n",
+            name, sum / v.size(), v[v.size() / 2], v.back());
+    }
+};
+
+int main(int argc, char** argv) {
+    const int rounds = argc > 1 ? std::atoi(argv[1]) : 20;
+    const int entries = argc > 2 ? std::atoi(argv[2]) : 100000;
+    const int vbytes = argc > 3 ? std::atoi(argv[3]) : 100;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lsm_flush_breakdown";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+
+    lsm::Options opt;   // 库默认（写缓冲 64KiB、bloom 10bit、块 4KiB）
+    const std::string val(static_cast<size_t>(vbytes), 'x');
+
+    // 造一张有序 memtable（与 flush 输入同构：分片跳表全表迭代）。
+    lsm::MemTable mem(lsm::MemTableType::kSkipList,
+        lsm::MemTable::ComputeOptimalShards(opt));
+    for (int i = 0; i < entries; ++i)
+        mem.Add(static_cast<uint64_t>(i) + 1,
+            "fb_" + std::to_string(i), val, lsm::ValueType::kValue);
+
+    Acc build, drain, devsync, finish, syncdir, open, manifest;
+    auto fs_default = lsm::FileSystem::Default();
+    // 模拟 MANIFEST：独立追加文件，每轮 Append 一条 ~200B 记录 + Sync。
+    const std::string mf_path = (root / "MANIFEST-sim").string();
+    std::unique_ptr<lsm::WritableFile> mf;
+    if (!fs_default->NewAppendableFile(mf_path, &mf).ok()) return 1;
+    const std::string record(200, 'm');
+
+    for (int r = 0; r < rounds; ++r) {
+        const std::string path = (root / ("fb_" + std::to_string(r) + ".sst")).string();
+        // ① 迭代 + Add
+        auto t = Clock::now();
+        auto builder = std::make_unique<lsm::TableBuilder>(path, opt);
+        auto it = mem.NewIterator();
+        while (it.Valid()) { builder->Add(it.Key(), it.Value()); it.Next(); }
+        build.Add(MsSince(t));
+        // ②a Finish 前排空用户态缓冲：Flush 只下发字节不落盘。
+        // （TableBuilder 未暴露底层句柄，用同尺寸独立文件对照拆两段：
+        //   这里先测 builder->Finish 全程，再用 ②b 的裸文件对照拆出
+        //   排空 vs FlushFileBuffers 的占比。）
+        t = Clock::now();
+        if (!builder->Finish().ok()) return 1;
+        finish.Add(MsSince(t));
+        // ②b 裸文件对照：写等量字节（分 64KiB 块模拟缓冲下发）→ Flush 排空
+        //   计时 → Sync 设备落盘计时。与 ② 的 SST 尺寸一致（近似）。
+        {
+            const std::string raw_path = (root / ("raw_" + std::to_string(r) + ".bin")).string();
+            std::unique_ptr<lsm::WritableFile> raw;
+            if (!fs_default->NewWritableFile(raw_path, &raw).ok()) return 1;
+            const std::string chunk(64 * 1024, 'd');
+            const size_t total = static_cast<size_t>(entries) * (vbytes + 40);
+            for (size_t off = 0; off < total; off += chunk.size())
+                if (!raw->Append(lsm::Slice(chunk.data(),
+                    std::min(chunk.size(), total - off))).ok()) return 1;
+            t = Clock::now();
+            if (!raw->Flush().ok()) return 1;
+            drain.Add(MsSince(t));
+            t = Clock::now();
+            if (!raw->Sync().ok()) return 1;
+            devsync.Add(MsSince(t));
+            raw.reset();
+            fs_default->DeleteFile(raw_path);
+        }
+        // ③ SyncDir
+        t = Clock::now();
+        if (!fs_default->SyncDir(root.string()).ok()) return 1;
+        syncdir.Add(MsSince(t));
+        // ④ Open reader
+        t = Clock::now();
+        auto reader = lsm::TableReader::Open(path, nullptr);
+        open.Add(MsSince(t));
+        if (!reader) return 1;
+        // ⑤ MANIFEST Append+Sync
+        t = Clock::now();
+        if (!mf->Append(lsm::Slice(record)).ok() || !mf->Sync().ok()) return 1;
+        manifest.Add(MsSince(t));
+        reader.reset();
+        builder.reset();
+        fs_default->DeleteFile(path);
+    }
+    std::printf("=== flush breakdown: rounds=%d entries=%d value=%dB (library defaults) ===\n",
+        rounds, entries, vbytes);
+    build.Report("1.iter+Add");
+    finish.Report("2.Finish(total)");
+    drain.Report("2a.raw drain(Flush)");
+    devsync.Report("2b.raw devSync");
+    syncdir.Report("3.SyncDir");
+    open.Report("4.Reader::Open");
+    manifest.Report("5.MANIFEST App+Sync");
+    mf.reset();
+    fs::remove_all(root, ec);
+    return 0;
+}

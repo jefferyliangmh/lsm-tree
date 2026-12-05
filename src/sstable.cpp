@@ -178,7 +178,18 @@ namespace lsm {
     // 线程安全: 仅构建线程调用；幂等——重复调用返回首次的 error_ 状态。
     // 注意: Sync 失败必须上报，不能把未持久化的 SST 登记进 MANIFEST。
     Status TableBuilder::Finish() {
-        // 分支: 幂等保护，二次 Finish 不再写任何字节。
+        // 组合: 内容收尾 + 立即设备落盘（历史行为，字节与时序完全不变）。
+        Status st = FinishUnsynced();
+        if (!st.ok()) return st;
+        return SyncAndClose();
+    }
+
+    // 功能: 内容收尾（数据/过滤器/索引/Footer 全部下发）但不做设备落盘。
+    // 原理: 见头文件——批量 flush 把设备同步集中到提交前，摊薄同批脏页的
+    //   FlushFileBuffers 成本。持久性由调用方保证：MANIFEST 登记前必须
+    //   SyncAndClose 成功。
+    Status TableBuilder::FinishUnsynced() {
+        // 分支: 幂等保护，二次收尾不再写任何字节。
         if (finished_) return error_;
         finished_ = true;
         if (!file_) return Status::IOError("table file not open");
@@ -260,9 +271,26 @@ namespace lsm {
         if (!st.ok()) return st;
         offset_ += 44;
 
-        st = file_->Sync();
-        if (!st.ok()) return st;
+        // ★ 显式排空用户态写缓冲：Flush 只把字节交给底层文件（不下盘），
+        // 保证文件长度完整——推迟路径在 SyncAndClose 之前就要打开 reader
+        // 读 Footer，尾部字节若还留在缓冲里会读到截断文件。
+        // （历史 Finish 路径靠 Sync 内部 Drain 兜底，这里提前排空后 Sync
+        //   的 Drain 成为空操作，字节与时序语义不变。）
+        st = file_->Flush();
+        if (!st.ok()) { error_ = st; return st; }
+        // 内容全部下发完成；设备落盘由 SyncAndClose 承担（Finish 立即调用，
+        // 批量路径推迟到提交前集中执行）。
+        return Status::OK();
+    }
 
+    // 功能: 设备落盘 + 关闭句柄 + 释放构建期缓冲。幂等。
+    Status TableBuilder::SyncAndClose() {
+        if (synced_) return error_;
+        if (!finished_) return Status::IOError("table not finished");
+        synced_ = true;
+        if (!file_) return error_;   // 内容收尾已失败：返回粘性错误
+        Status st = file_->Sync();
+        if (!st.ok()) { error_ = st; return st; }
         file_.reset();
 
         bloom_key_buffer_.clear();

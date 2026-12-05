@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <random>
 #include <string>
@@ -1398,6 +1399,84 @@ static void TestC6DbIterator() {
     std::filesystem::remove_all(opt.db_path);
 }
 
+// ============================================================================
+// 批收尾（FinishUnsynced + SyncAndClose）守护：
+//   ① 单元级：同内容两条路径产出 SST 字节逐一相同（磁盘格式不变）；
+//   ② 不变量：未收尾直接 SyncAndClose 报错；重复调用幂等；
+//   ③ DB 级：并行 flush（批收尾生效路径）写入→重启→全量读回。
+// ============================================================================
+static void TestBatchedFinish() {
+    namespace fs = std::filesystem;
+    // ① 字节一致性：同目录同内容，两种收尾路径。
+    auto opt = BaseOptions("batch_finish");
+    std::filesystem::create_directories(opt.db_path);
+    {
+        lsm::Options bopt;   // 与 TableBuilder 默认口径一致
+        const std::string p1 = opt.db_path + "/bf_sync.sst";
+        const std::string p2 = opt.db_path + "/bf_defer.sst";
+        {
+            lsm::TableBuilder b(p1, bopt);
+            for (int i = 0; i < 500; ++i) {
+                const std::string ikey = lsm::MakeInternalKey(
+                    "bk_" + std::to_string(i), static_cast<uint64_t>(i) + 1,
+                    lsm::ValueType::kValue);
+                b.Add(ikey, "val_" + std::to_string(i));
+            }
+            CHECK(b.Finish().ok());
+        }
+        {
+            lsm::TableBuilder b(p2, bopt);
+            for (int i = 0; i < 500; ++i) {
+                const std::string ikey = lsm::MakeInternalKey(
+                    "bk_" + std::to_string(i), static_cast<uint64_t>(i) + 1,
+                    lsm::ValueType::kValue);
+                b.Add(ikey, "val_" + std::to_string(i));
+            }
+            CHECK(b.FinishUnsynced().ok());
+            // ② 不变量：收尾后推迟段可重复调用（幂等），最终落盘成功。
+            CHECK(b.FinishUnsynced().ok());
+            CHECK(b.SyncAndClose().ok());
+            CHECK(b.SyncAndClose().ok());
+        }
+        // 逐字节比对（文件大小 + 内容）。
+        std::error_code ec;
+        CHECK(fs::file_size(p1, ec) == fs::file_size(p2, ec));
+        std::ifstream f1(p1, std::ios::binary), f2(p2, std::ios::binary);
+        std::string s1((std::istreambuf_iterator<char>(f1)), {});
+        std::string s2((std::istreambuf_iterator<char>(f2)), {});
+        CHECK(s1 == s2 && !s1.empty());
+        f1.close(); f2.close();
+        // ② 不变量：未收尾直接 SyncAndClose 必须报错。
+        {
+            const std::string p3 = opt.db_path + "/bf_unfinished.sst";
+            lsm::TableBuilder b(p3, bopt);
+            CHECK(!b.SyncAndClose().ok());
+        }
+    }
+    fs::remove_all(opt.db_path);
+
+    // ③ DB 级：并行 flush 走批收尾路径，重启后全量读回。
+    auto opt3 = BaseOptions("batch_finish_db");
+    opt3.memtable_entries = 64;
+    opt3.flush_threads = 2;
+    opt3.parallel_flush_builders = 2;
+    {
+        lsm::DB db(opt3);
+        for (int i = 0; i < 400; ++i)
+            CHECK(db.Put("bfk" + std::to_string(i), "v_" + std::to_string(i)).ok());
+        CHECK(db.Flush().ok());
+    }   // DB 先析构（join 后台线程），再清理目录。
+    {
+        lsm::DB db(opt3);
+        for (int i = 0; i < 400; ++i) {
+            std::string v;
+            auto st = db.Get("bfk" + std::to_string(i), &v);
+            CHECK(st.ok() && v == "v_" + std::to_string(i));
+        }
+    }
+    fs::remove_all(opt3.db_path);
+}
+
 // 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。
 int main() {
     TestBranchlessLowerBound();
@@ -1424,6 +1503,7 @@ int main() {
     TestC3PendingBytes();
     TestC2RateLimiter();
     TestC6DbIterator();
+    TestBatchedFinish();
     TestHybridAndAdaptiveAndLearned();
     TestLearnedWrapperUnit();
     TestSchedulerBackpressureProgress();
