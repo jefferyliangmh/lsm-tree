@@ -61,11 +61,54 @@ static int tests_run = 0;   // 已执行用例数
 //   用 error_code 重载静默失败：测试结束后 OS 会清理 %TEMP% 下的残留。
 //   Linux 上 unlink 对已打开的文件成功，无影响。
 static void SafeRemoveAll(const std::string& path) {
+    // 短重试吸收 Windows 句柄延迟释放/扫描器瞬态占用（EPERM）；
+    // 最终失败只告警不抛（测试收尾非语义断言）。
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        if (!ec) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
     std::error_code ec;
     std::filesystem::remove_all(path, ec);
     if (ec) {
         std::fprintf(stderr, "[Cleanup] remove_all(%s) failed: %s\n",
             path.c_str(), ec.message().c_str());
+    }
+}
+
+// 容错目录枚举：瞬态占用时短重试重建迭代器；最终失败返回空列表
+//（调用方 CHECK 会如实报失败，而不是 EPERM 异常终止整个套件）。
+static std::vector<std::filesystem::path> SafeListDir(const std::string& path) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        std::vector<std::filesystem::path> out;
+        std::error_code ec;
+        auto it = std::filesystem::directory_iterator(path, ec);
+        for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec))
+            out.push_back(it->path());
+        if (!ec) return out;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return {};
+}
+
+// 容错建目录：ec 版 + 短重试（瞬态占用吸收）。
+static void SafeCreateDirs(const std::string& path) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        std::error_code ec;
+        std::filesystem::create_directories(path, ec);
+        if (!ec) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+}
+
+// 容错删单文件：ec 版 + 短重试。
+static void SafeRemoveFile(const std::filesystem::path& p) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+        if (!ec) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 }
 
@@ -804,11 +847,11 @@ static void TestMissingManifestSstIsNotSilentlySalvaged() {
         CHECK(db.Flush().ok());
     }
     std::filesystem::path victim;
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        if (entry.path().extension() == ".sst") { victim = entry.path(); break; }
+    for (const auto& p : SafeListDir(path)) {
+        if (p.extension() == ".sst") { victim = p; break; }
     }
     CHECK(!victim.empty());
-    if (!victim.empty()) std::filesystem::remove(victim);
+    if (!victim.empty()) SafeRemoveFile(victim);
     bool open_failed = false;
     try { lsm::DB db(opt); }
     catch (const std::exception&) { open_failed = true; }
@@ -831,8 +874,8 @@ static void TestCorruptSstReadIsNotNotFound() {
         CHECK(db.Flush().ok());
     }
     std::filesystem::path sst;
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        if (entry.path().extension() == ".sst") { sst = entry.path(); break; }
+    for (const auto& p : SafeListDir(path)) {
+        if (p.extension() == ".sst") { sst = p; break; }
     }
     CHECK(!sst.empty());
     // 破坏手法: 首字节 XOR 0x7f（多位翻转，必然破坏 CRC32C 校验）。
@@ -996,9 +1039,9 @@ static void TestTruncatedManifestIsNotAcceptedAsEmptyVersion() {
         CHECK(db.Flush().ok());
     }
     std::filesystem::path manifest;
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        if (entry.path().filename().string().find("MANIFEST-") == 0) {
-            manifest = entry.path();
+    for (const auto& p : SafeListDir(path)) {
+        if (p.filename().string().find("MANIFEST-") == 0) {
+            manifest = p;
             break;
         }
     }
@@ -1084,8 +1127,8 @@ static void TestSstIteratorRejectsBadBlockChecksum() {
         CHECK(db.Flush().ok());
     }
     std::filesystem::path sst;
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        if (entry.path().extension() == ".sst") { sst = entry.path(); break; }
+    for (const auto& p : SafeListDir(path)) {
+        if (p.extension() == ".sst") { sst = p; break; }
     }
     CHECK(!sst.empty());
     // 破坏手法（按磁盘格式定位，只读不改格式定义）:
@@ -1133,7 +1176,7 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
     opt.db_path = db_path;
     opt.memtable_entries = 1000;
     opt.block_cache_capacity = 1024 * 1024;
-    std::filesystem::create_directories(output_path);
+    SafeCreateDirs(output_path);
 
     std::filesystem::path sst_path;
     {
@@ -1141,9 +1184,9 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
         CHECK(db.Put("compaction_key", "value").ok());
         CHECK(db.Flush().ok());
     }
-    for (const auto& entry : std::filesystem::directory_iterator(db_path)) {
-        if (entry.path().extension() == ".sst") {
-            sst_path = entry.path();
+    for (const auto& p : SafeListDir(db_path)) {
+        if (p.extension() == ".sst") {
+            sst_path = p;
             break;
         }
     }
@@ -1182,9 +1225,12 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
             CHECK(!status.ok());
             CHECK(status.IsCorruption());
             CHECK(outputs.empty());
-            CHECK(std::filesystem::exists(sst_path));
-            CHECK(!std::filesystem::exists(
-                std::filesystem::path(output_path) / "9000.sst"));
+            {
+                std::error_code ec;
+                CHECK(std::filesystem::exists(sst_path, ec));
+                CHECK(!std::filesystem::exists(
+                    std::filesystem::path(output_path) / "9000.sst", ec));
+            }
         }
     }
 
@@ -1195,15 +1241,15 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
     db_path = FreshPath("compaction_output_failure_source");
     output_path = FreshPath("compaction_output_failure_dest");
     opt.db_path = db_path;
-    std::filesystem::create_directories(output_path);
+    SafeCreateDirs(output_path);
     {
         lsm::DB db(opt);
         CHECK(db.Put("compaction_key", "value").ok());
         CHECK(db.Flush().ok());
     }
-    for (const auto& entry : std::filesystem::directory_iterator(db_path)) {
-        if (entry.path().extension() == ".sst") {
-            sst_path = entry.path();
+    for (const auto& p : SafeListDir(db_path)) {
+        if (p.extension() == ".sst") {
+            sst_path = p;
             break;
         }
     }
@@ -1233,9 +1279,12 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
             opt, &outputs);
         CHECK(!status.ok());
         CHECK(outputs.empty());
-        CHECK(std::filesystem::exists(sst_path));
-        CHECK(!std::filesystem::exists(
-            std::filesystem::path(output_path) / "9001.sst"));
+        {
+            std::error_code ec;
+            CHECK(std::filesystem::exists(sst_path, ec));
+            CHECK(!std::filesystem::exists(
+                std::filesystem::path(output_path) / "9001.sst", ec));
+        }
     }
     reader.reset();
     SafeRemoveAll(output_path);
@@ -1332,9 +1381,9 @@ static void TestManifestChecksumCorruptionIsReported() {
         CHECK(db.Flush().ok());
     }
     std::filesystem::path manifest;
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        if (entry.path().filename().string().find("MANIFEST-") == 0) {
-            manifest = entry.path();
+    for (const auto& p : SafeListDir(path)) {
+        if (p.filename().string().find("MANIFEST-") == 0) {
+            manifest = p;
             break;
         }
     }
@@ -1462,15 +1511,15 @@ static void TestDurableWalGenerationRestart() {
     }
     std::string active_wal_path;
     // 循环: 扫描 WAL-<代际>.log 文件，解析代际号找到活动 WAL。
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        const std::string name = entry.path().filename().string();
-        if (name.rfind("WAL-", 0) != 0 || entry.path().extension() != ".log")
+    for (const auto& p : SafeListDir(path)) {
+        const std::string name = p.filename().string();
+        if (name.rfind("WAL-", 0) != 0 || p.extension() != ".log")
             continue;
         const size_t suffix = name.size() - 4;
         uint64_t generation = 0;
         try { generation = std::stoull(name.substr(4, suffix - 4)); }
         catch (const std::exception&) { continue; }
-        if (generation == active_log) active_wal_path = entry.path().string();
+        if (generation == active_log) active_wal_path = p.string();
     }
     CHECK(active_log != 0 && !active_wal_path.empty());
     // 模拟"崩溃前最后一笔写入": 直接向活动 WAL 续写一条（seq 接续）。
@@ -1538,16 +1587,17 @@ static void TestConcurrentSameKeyAcrossWalGenerations() {
 
     // 收集全部 WAL 代际文件并删除，验证缺失 WAL 时打开必须失败。
     std::vector<std::filesystem::path> wal_generations;
-    for (const auto& entry : std::filesystem::directory_iterator(path)) {
-        const std::string name = entry.path().filename().string();
-        if (name.rfind("WAL-", 0) == 0 && entry.path().extension() == ".log")
-            wal_generations.push_back(entry.path());
+    for (const auto& p : SafeListDir(path)) {
+        const std::string name = p.filename().string();
+        if (name.rfind("WAL-", 0) == 0 && p.extension() == ".log")
+            wal_generations.push_back(p);
     }
     CHECK(!wal_generations.empty());
     for (const auto& wal_path : wal_generations) {
+        // 容错删除（瞬态占用短重试）；最终仍存在才判失败。
+        SafeRemoveFile(wal_path);
         std::error_code ec;
-        std::filesystem::remove(wal_path, ec);
-        CHECK(!ec);
+        CHECK(!std::filesystem::exists(wal_path, ec));
     }
     bool missing_wal_rejected = false;
     try { lsm::DB db(opt); }

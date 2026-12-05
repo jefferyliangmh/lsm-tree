@@ -70,6 +70,15 @@ void CheckHealthyL0DoesNotSleep(bool lock_free) {
     // 避免库默认 flush_threads=4 加快 L0 产出干扰「L0 健康」前提。
     opt.flush_threads = 1;
     opt.parallel_flush_builders = 1;
+    // 确定性修复（2026-12-05）：慢态机器（~800 ops/s）下 flush 持续产出
+    // 而 compaction 消化不动，L0 峰值冲过 gate=32（实测 53），slowdowns
+    // 合法超容差 → 用例间歇失败（失败点在 locked/lock-free 间漂移，
+    // 机器态敏感而非代码回归）。本用例语义是「L0 健康时不每 Put 睡 1ms」，
+    // 不是测 compaction 吞吐：抬 L1 容量到 1GiB（本场景 SST 总量 ~1MB，
+    // Ln 永不超容量）+ 关后台巡检（1h），写入期间 compaction 根本不触发，
+    // L0 健康前提在任何机况下确定性成立。析构 final compact 不受影响。
+    opt.max_bytes_for_level_base = 1ull << 30;
+    opt.bg_interval_ms = 3600000;
     const size_t gate = 32;  // max(level0_trigger * 2, 4)，trigger = 16
 
     constexpr int kThreads = 8;

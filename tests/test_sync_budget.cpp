@@ -294,7 +294,19 @@ int main() {
                     std::string(80, 'y'), lsm::ValueType::kValue);
                 if (!st.ok()) { Check(false, "leftover base append"); break; }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            // 确定性修复（2026-12-05）：固定睡 100ms 在慢态机器上不足以
+            // 完成「封口换段→预建同名段」全链，偶发截断残留误判。改为
+            // 条件轮询：残留段被重新预建（尺寸变化）即达成前提，上限 5s。
+            const auto deadline = std::chrono::steady_clock::now() +
+                std::chrono::seconds(5);
+            std::error_code fec;
+            const auto initial_size = fs::file_size(leftover, fec);
+            while (std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                std::error_code ec2;
+                const auto now_size = fs::file_size(leftover, ec2);
+                if (!ec2 && now_size != initial_size) break;
+            }
         }
         lsm::WAL reader(leftover, false, 1, false, {}, true);
         const auto records = reader.Recover();
