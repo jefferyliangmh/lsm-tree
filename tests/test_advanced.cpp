@@ -25,6 +25,7 @@
 #include <fstream>
 #include <map>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -1511,6 +1512,56 @@ static void TestBatchedFinish() {
     CleanupDir(opt3.db_path);
 }
 
+// 索引必须被完整消费。klen 越界时旧解析会截断后仍打开，点查落到空索引，
+// 已刷盘的键变成 NotFound。损坏的 SST 必须打不开，重开整库必须失败。
+static void TestTornSstIndexRefusesOpen() {
+    namespace fs = std::filesystem;
+    auto opt = BaseOptions("torn_index");
+    const std::string key = "torn-key";
+    const std::string val = "torn-val";
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put(key, val).ok());
+        CHECK(db.Flush().ok());
+    }
+    std::string sst;
+    for (const auto& ent : fs::directory_iterator(opt.db_path)) {
+        if (ent.path().extension() != ".sst") continue;
+        auto reader = lsm::TableReader::Open(ent.path().string(), nullptr);
+        if (!reader) continue;
+        auto got = reader->Get(key);
+        if (got.status.ok() && got.found && got.value == val) {
+            sst = ent.path().string();
+            break;
+        }
+    }
+    CHECK(!sst.empty());
+    {
+        std::fstream f(sst, std::ios::in | std::ios::out | std::ios::binary);
+        CHECK(static_cast<bool>(f));
+        f.seekg(-44, std::ios::end);
+        char footer[44] = {};
+        f.read(footer, 44);
+        CHECK(f.gcount() == 44);
+        uint64_t index_off = 0;
+        std::memcpy(&index_off, footer, 8);
+        f.seekp(static_cast<std::streamoff>(index_off));
+        const uint32_t huge = 0xffffffffu;
+        f.write(reinterpret_cast<const char*>(&huge), 4);
+        CHECK(static_cast<bool>(f));
+    }
+    CHECK(lsm::TableReader::Open(sst, nullptr) == nullptr);
+    bool refused = false;
+    try {
+        lsm::DB db(opt);
+        (void)db;
+    } catch (const std::runtime_error&) {
+        refused = true;
+    }
+    CHECK(refused);
+    CleanupDir(opt.db_path);
+}
+
 // ============================================================================
 // D.1 日志接口 + D.3 后台错误回调守护：
 //   ① 无 logger 时正常写入不报错（行为不变）；
@@ -1672,6 +1723,7 @@ int main() {
     TestC2RateLimiter();
     TestC6DbIterator();
     TestBatchedFinish();
+    TestTornSstIndexRefusesOpen();
     TestD1LoggerAndD3ErrorCallback();
     TestD2GetProperty();
     TestHybridAndAdaptiveAndLearned();

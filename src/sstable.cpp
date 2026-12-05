@@ -334,7 +334,9 @@ namespace lsm {
     // 原理: footer 布局固定（磁盘格式，禁止改动，test_p1 逐字节守护）：
     //   4 个 u64（index/bloom 的 off/size）+ u32 magic + 8B 保留区；
     //   只解析前 36 字节。所有偏移用 InRange 防回绕校验，损坏即拒绝。
-    // 返回: true 元数据完整；false=截断/magic 不符/越界（文件不可用）。
+    // 返回: true 元数据完整；false=截断/magic 不符/越界/索引未精确消费完
+    //   （文件不可用）。索引区按记录精确铺满，klen 越界或尾部零头都是损坏，
+    //   不能截断后当正常索引打开。
     // 线程安全: 仅打开期调用一次。
     bool TableReader::ParseMeta() {
         // 分支: 文件比 footer 还小或句柄缺失 → 必为损坏。
@@ -386,7 +388,7 @@ namespace lsm {
             const char* p = index_data.data();
             const char* lim = p + index_size;
             // 循环: 逐项消费索引记录（每项 20B 定长头 + klen 字节 ikey，
-            // 磁盘格式禁改）；剩余不足一个定长头即停。
+            // 磁盘格式禁改）。写端按记录精确铺满 index_size，没有填充。
             while (p + 20 <= lim) {
                 uint32_t klen;
                 BlockHandle h;
@@ -395,9 +397,11 @@ namespace lsm {
                 std::memcpy(&h.size, p + 12, 8);
                 p += 20;
 
-                // 分支: klen 超出剩余空间 → 截断，停止解析（容忍尾部零头）。
+                // 分支: klen 超出剩余，或记录结束后仍有不足一条头的零头
+                // → 索引被截断/改写。不能当成正常结束：丢掉后半段索引会让
+                // 这些键在本文件里“不存在”，上层读到更旧层的值。
                 if (static_cast<uint64_t>(klen) > static_cast<uint64_t>(lim - p))
-                    break;
+                    return false;
                 // 分支: 块体+trailer 加法防溢出 + 必须落在数据区内，
                 // 否则判损坏（拒绝任何越界块句柄）。
                 if (h.size > (std::numeric_limits<uint64_t>::max)() - kBlockTrailerSize ||
@@ -406,6 +410,7 @@ namespace lsm {
                 index_.push_back({ std::string(p, klen), h });
                 p += klen;
             }
+            if (p != lim) return false;
         }
 
         num_entries_ = index_.size();
@@ -1155,7 +1160,7 @@ namespace lsm {
     //       磁盘 I/O），校验规则与 ParseMeta 完全一致。
     // 参数: payload_buf 合并区字节；payload_start 该区在文件中的绝对
     //   起点；bloom/index 的 off/size 为文件绝对偏移（换算成相对偏移取子区）。
-    // 返回: true 成功；false=子区间越界/索引项损坏。
+    // 返回: true 成功；false=子区间越界/索引未精确消费完/索引项损坏。
     // 线程安全: 仅打开期调用一次。
     bool TableReader::InitFromPayload(const std::string& payload_buf,
         uint64_t payload_start,
@@ -1180,7 +1185,8 @@ namespace lsm {
 
             const char* p = payload_buf.data() + rel;
             const char* lim = p + index_size;
-            // 循环: 逐项消费 20B 定长头 + klen 字节 ikey；不足一个头即停。
+            // 循环: 逐项消费 20B 定长头 + klen 字节 ikey。写端精确铺满，
+            // 消费不完或 klen 越界都是损坏（与 ParseMeta 同一判据）。
             while (p + 20 <= lim) {
                 uint32_t klen;
                 BlockHandle h;
@@ -1189,10 +1195,10 @@ namespace lsm {
                 std::memcpy(&h.size, p + 12, 8);
                 p += 20;
 
-                // 分支: klen 超出剩余 → 截断零头，停止解析。
+                // 分支: klen 超出剩余 → 损坏，拒绝打开（禁止截断后当正常索引）。
                 if (static_cast<uint64_t>(klen) >
                     static_cast<uint64_t>(lim - p))
-                    break;
+                    return false;
                 // 分支: 防溢出 + 块必须落在数据区内，否则判损坏。
                 if (h.size > (std::numeric_limits<uint64_t>::max)() - kBlockTrailerSize ||
                     !InRange(h.offset, h.size + kBlockTrailerSize, data_end_))
@@ -1200,6 +1206,7 @@ namespace lsm {
                 index_.push_back({ std::string(p, klen), h });
                 p += klen;
             }
+            if (p != lim) return false;
         }
 
         num_entries_ = index_.size();

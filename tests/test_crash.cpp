@@ -315,7 +315,7 @@ namespace {
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-            "usage: lsm_crash_test <worker_exe> [case 1..8]\n");
+            "usage: lsm_crash_test <worker_exe> [case 1..10]\n");
         return 1;
     }
     const fs::path worker_exe = fs::path(argv[1]);
@@ -325,12 +325,13 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 八模式固定顺序（与 crash_worker.cpp 的 mode 字符串一一对应）。
+    // 十模式固定顺序（与 crash_worker.cpp 的 mode 字符串一一对应）。
     const std::vector<std::string> modes = {
         "wal_partial", "wal_after",
         "sst_partial", "sst_after",
         "manifest_partial", "manifest_after",
         "current_before", "current_after",
+        "seq_compact", "seq_rotate",
     };
 
     if (argc >= 3) {

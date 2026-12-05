@@ -689,6 +689,8 @@ namespace lsm {
     //   ① AppendEditLocked 把 edit 追加进 MANIFEST 并 Sync（持久化成功
     //     是提交的前提）；② 拷贝 current_ 生成新 Version，应用删/增文件；
     //   ③ 更新元数据字段后整体替换 current_ 发布；④ 视阈值截断 MANIFEST。
+    //   ④ 失败且提交状态仍确定时返回 OK：编辑已经在旧 MANIFEST 里，调用方
+    //   不得据此删掉刚登记的 SST。仅 commit_state_uncertain_ 时把错误上抛。
     // 原理: 关键: 顺序不可颠倒——日志失败则内存状态分毫不动（崩溃回放
     //   与内存状态始终一致）；若先改内存后写日志，日志失败会留下磁盘上
     //   不存在的版本。copy-on-write 让在途读者继续用旧 Version（shared_ptr
@@ -754,7 +756,19 @@ namespace lsm {
 
         // ★ 必须在 current_ 更新之后截断：WriteSnapshotLocked 写的是 current_
         // 的全量状态，提前调用会把刚提交的 edit 丢掉。
-        return MaybeCompactManifestLocked();
+        // 编辑本身已经 Sync 进当前 MANIFEST。快照重写失败不得再伪装成
+        // 「这次提交失败」——调用方（flush）会据此删掉已经登记的 SST，
+        // 重启时 MANIFEST 指向缺失文件，整库拒开。
+        st = MaybeCompactManifestLocked();
+        if (!st.ok()) {
+            std::fprintf(stderr,
+                "[VersionSet] MANIFEST snapshot failed after durable edit "
+                "(edit kept): %s\n",
+                st.ToString().c_str());
+            if (commit_state_uncertain_) return st;
+            return Status::OK();
+        }
+        return Status::OK();
     }
 
     // ============================================================================
@@ -781,7 +795,8 @@ namespace lsm {
     //   Sync 文件与目录后原子切换 CURRENT 指向新文件，再回收旧 MANIFEST。
     //   空库初始化（Recover）与运行期截断共用这条路径。
     // 原理: 关键: 崩溃安全靠顺序——新 MANIFEST 先完整落盘（Append+Sync+
-    //   SyncDir），CURRENT 才经 tmp+Rename 原子切换；任何时刻崩溃，
+    //   SyncDir），CURRENT 经 tmp+Rename 原子切换成功之后，才把内存里的
+    //   追加句柄换成新文件。切换失败则继续往旧 MANIFEST 追加。任何时刻崩溃，
     //   CURRENT 要么指旧文件（新文件成孤儿被清理）要么指新文件（完整）。
     // 返回: OK 或 I/O 错误。线程安全: 调用者已持 mu_。
     // 注意: 快照必须含全部 AddFile（见下方 ★）；旧文件删除失败仅记日志。
@@ -831,15 +846,17 @@ namespace lsm {
         st = fs->SyncDir(db_path_);
         if (!st.ok()) return st;
 
+        // CURRENT 持久化成功后才把追加句柄换到新文件。若先换再切换失败，
+        // 后续提交会写进恢复时打不开的 MANIFEST，已确认的编辑全部丢失。
+        st = SetCurrentFileLocked(new_manifest_number);
+        if (!st.ok()) return st;
+
         // 内存状态切到新 MANIFEST；计数复位为 1 条快照记录。
         manifest_file_ = std::move(mf);
         manifest_number_ = new_manifest_number;
         manifest_records_ = 1;
         manifest_bytes_ = record.size() + 2 * sizeof(uint32_t);  // +长度头+CRC 头各 4B
         reserved_file_number_end_ = next_file_number_;  // 快照已含新预留上界
-
-        st = SetCurrentFileLocked(new_manifest_number);
-        if (!st.ok()) return st;
 
         // CURRENT 已指向新 MANIFEST，旧文件可以回收。删除失败不影响正确性
         // （Recover 会清理孤儿 MANIFEST），只记日志。

@@ -1213,8 +1213,9 @@ namespace lsm {
         // rotate_mu_ 保证同一时刻只有一个线程在做轮转 I/O，避免 N 个写者
         // 各自建一个 WAL 再互相作废（浪费文件号 + 目录里堆垃圾文件）。
         // 等 rotate_mu_ 时并不持有 write_mu_，所以写入仍可继续。
-        // 开关分派: 异步模式先拿 rotate_mu_（只串行化轮转者，不挡写者）；
-        // 同步模式（默认）直接拿 write_mu_ 独占，整个轮转期间写入暂停。
+        // 开关分派: 异步模式（默认 async_rotation_io=true）先拿 rotate_mu_
+        // （只串行化轮转者，不挡写者）；同步模式直接拿 write_mu_ 独占，
+        // 整个轮转期间写入暂停。
         // defer_lock 让两把锁按模式各取所需，避免无谓加锁。
         std::unique_lock rotate_serial_lk(rotate_mu_, std::defer_lock);
         if (opt_.async_rotation_io) { rotate_serial_lk.lock(); }
@@ -1223,8 +1224,10 @@ namespace lsm {
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
 
-        // 快照段: 短暂持 memtable_mu_ 记下旧表指针、当前序列号与旧 WAL 代际。
-        // old 用于稍后 CAS 式复核（指针没变才提交本次轮转）。
+        // 快照段: 短暂持 memtable_mu_ 记下旧表指针、采样序号与旧 WAL 代际。
+        // old 用于稍后复核（指针没变才提交本次轮转）。这里的序号只给新 WAL
+        // 一个不低于现状的起始号；封存水位与最终发号在独占 write_mu_ 之后
+        // 再读 seq_——异步 SyncDir 窗口里写者还会继续往旧 WAL 发号。
         std::shared_ptr<MemTable> old;
         uint64_t last_sequence = 0;
         uint64_t old_log_number = 0;
@@ -1294,7 +1297,16 @@ namespace lsm {
             // log_number）、原子镜像同步、指针切换、发布新读视图，四者
             // 对外必须表现为一个原子步骤。
             // C2: 记录入队时刻（flush 弹出时累计「入队→发布」延迟）。
-            immutable_mems_.push_back({ old, old_log_number, last_sequence,
+            // 独占 write_mu_ 之后在途 Put 已全部结束。异步轮转把 SyncDir
+            // 移出独占区，窗口内写者仍往旧 WAL 发号，seq_ 会超过轮转开始时
+            // 的采样值。封存水位与新 WAL 的下一序号必须用此刻的 seq_，否则
+            // 新旧代际序号重叠：活读会让较新源里的旧序号盖住更新的值，崩溃
+            // 重放会因序号回退拒开整库。
+            const uint64_t sealed_sequence = seq_.load(std::memory_order_acquire);
+            if (sealed_sequence == (std::numeric_limits<uint64_t>::max)())
+                return Status::Corruption("sequence number space exhausted");
+            new_wal->SetNextSequence(sealed_sequence + 1);
+            immutable_mems_.push_back({ old, old_log_number, sealed_sequence,
                 opt_.collect_write_path_stats ? SteadyNowMs() : 0 });
             // release 发布计数镜像，与背压快路径的 acquire 读配对（P1-5）。
             immutable_count_.store(immutable_mems_.size(), std::memory_order_release);
@@ -2128,7 +2140,9 @@ namespace lsm {
     // 线程安全: 调用方持 compaction_mu_；取号走 file_number_mu_；
     //       LogAndApply 内部串行写 MANIFEST。
     // 注意: 输入选取在策略（PickCompaction）：L0 因 key 重叠必须整簇归并，
-    //       Ln 按 score/size 选；本函数只负责执行与安装。背压联动：在途
+    //       Ln 按 score/size 选；本函数只负责执行与安装。归并不推进
+    //       VersionSet::last_sequence（已刷盘水位只由 flush 按该表末序号
+    //       写入，否则未刷盘 WAL 会在恢复时被跳过）。背压联动：在途
     //       compaction 计入 backlog（见 WaitForWriteCapacity）。
     Status DB::DoCompaction(const CompactionPolicy::Input& input) {
         auto current = versions_.Current();
@@ -2150,7 +2164,9 @@ namespace lsm {
             // 文件号不变、内容不变；末序号随元数据透传（tag6）。
             edit.AddFile(input.to_level, num, meta->smallest_ikey,
                 meta->largest_ikey, meta->file_size, meta->last_sequence);
-            edit.SetLastSequence(seq_.load(std::memory_order_relaxed));
+            // 不推进 last_sequence。它是「已刷进 SST 的水位」，只由 flush 按
+            // 该表自己的末序号写入。compaction 期间 memtable 里还有更大的
+            // 序号；写进去会让恢复把尚未进 SST 的 WAL 记录当成已固化而跳过。
             Status st = versions_.LogAndApply(&edit, { meta->reader });
             if (!st.ok()) {
                 std::fprintf(stderr,
@@ -2283,7 +2299,7 @@ namespace lsm {
             edit.AddFile(input.to_level, m.file_number,
                 m.smallest_ikey, m.largest_ikey, m.file_size, m.last_sequence);
         }
-        edit.SetLastSequence(seq_.load(std::memory_order_relaxed));
+        // 同 trivial move：归并不抬高已刷盘水位（见上）。
         st = versions_.LogAndApply(&edit, out_readers);
         if (!st.ok()) {
             std::fprintf(stderr,

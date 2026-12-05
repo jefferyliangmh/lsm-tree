@@ -16,7 +16,8 @@
 //   - 后台：flush 池 + compaction 池分离（scheduler_）；P1-4 并行构建 SST、
 //     串行按序提交 VersionEdit（MANIFEST 顺序性不可乱）。
 //   - P1-6 轮转：WAL 创建 + SyncDir 移出 write_mu_ 独占区，rotate_mu_
-//     串行化轮转 I/O；指针替换段仍持独占锁（正确性关键）。
+//     串行化轮转 I/O；指针替换段仍持独占锁。封存水位与新 WAL 的下一序号
+//     必须在独占锁之后重读 seq_（异步窗口内写者还会继续发号）。
 // 性能相关: 写吞吐取决于 WAL 批聚合与背压；读吞吐取决于 SuperVersion 与
 //           block cache/bloom。锁体系见各成员注释。
 // 注意事项: 成员声明顺序即构造顺序（block_cache_ 先于 versions_，

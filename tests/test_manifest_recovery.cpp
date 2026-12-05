@@ -16,7 +16,9 @@
 //          故障消耗后重试修复成功。
 //   case5: 尾部半写三变体（头不足 4B / v2 头缺 CRC / 头+CRC 缺载荷）均可修复。
 //   case6: 全垃圾 MANIFEST（零完整记录）——两模式都拒开，不做修复不建备份。
-// 注意事项: 可传 argv[1]=1..6 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case7: 快照重写时 CURRENT 切换失败——编辑已落旧 MANIFEST，Flush 仍成功，
+//          重开两键都在。注入器是栈对象：ScopedFileSystemOverride 不持有指针。
+// 注意事项: 可传 argv[1]=1..7 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -351,10 +353,49 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case7: 快照重写时 CURRENT 切换失败。编辑已经 Sync 进旧 MANIFEST，
+    // Flush 必须成功且不得删掉新 SST；之后还能继续写入并重开读回。
+    // ------------------------------------------------------------------------
+    void TestSnapshotRenameFailureKeepsData() {
+        const fs::path dir = Root() / "snapshot_rename_fail";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.manifest_compaction_records = 3;   // 初始快照 1 + 预留 1 + flush edit 触发重写
+        opt.manifest_compaction_bytes = 0;
+        opt.file_number_reservation_size = 64;
+        opt.write_buffer_bytes = 0;
+        {
+            lsm::DB db(opt);
+            auto plan = std::make_shared<test::FaultPlan>();
+            plan->Arm(test::FaultPoint::kRenameFile, "CURRENT");
+            // ScopedFileSystemOverride 不接管指针。注入器放在 db 之后：
+            // 析构先还原默认文件系统，再销毁注入器，最后才析构 DB。
+            // 否则 new 出来的注入器在进程退出时被 LSan 记成泄漏。
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+            Check(db.Put(Key(0), Val(0)).ok(), "case7 写入成功");
+            Check(db.Flush().ok(), "case7 CURRENT 切换失败后 flush 仍成功");
+            Check(!plan->IsArmed(), "case7 故障已命中");
+            std::string got;
+            Check(db.Get(Key(0), &got).ok() && got == Val(0), "case7 提交后进程内可读");
+            Check(db.Put(Key(1), Val(1)).ok() && db.Flush().ok(), "case7 失败后仍可继续提交");
+        }
+        {
+            lsm::DB db(opt);
+            CheckKeys(db, 2, "case7 重开两键都在");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..6 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..7 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
@@ -364,6 +405,7 @@ int main(int argc, char** argv) {
         { 4, "case4 备份失败拒绝修复", TestBackupFailure },
         { 5, "case5 尾部半写三变体", TestTailVariants },
         { 6, "case6 零完整记录拒开", TestNoValidRecords },
+        { 7, "case7 快照切换失败不丢已提交数据", TestSnapshotRenameFailureKeepsData },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

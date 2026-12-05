@@ -1,0 +1,28 @@
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[PURGE-DIAG] pending_free_=1
+[io_uring] thread-pool fallback, 1 reqs
+[OpenBatch] loaded 1/1
+[Recover] decoded 3 records, seq=8000, loaded=1, missing=0
+[Recover]   L0: 1 files
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=1 tasks=0
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[COMPACT-DIAG] worker START #1
+[COMPACT-DIAG] worker done st_ok=1 L0=1 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=2 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=3 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] CAS fail #1 (inflight stuck?)
+[COMPACT-DIAG] worker done st_ok=1 L0=2 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=2 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=3 next_tasks=0 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=7 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=7 next_tasks=1 intra_dis=0
+[COMPACT-DIAG] worker done st_ok=1 L0=0 next_tasks=0 intra_dis=0
+[BG-DIAG] iter=1 pending=0 inflight=0
+[DB::~DB] db_path missing; skipping final flush/compact
+All concurrent write tests passed

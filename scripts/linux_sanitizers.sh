@@ -8,6 +8,11 @@
 # 用法: bash scripts/linux_sanitizers.sh
 # 注意: TSan 与 ASan 不能同开；分别独立构建目录。TSan 需关闭 PIE 干扰时
 #       可加 -DCMAKE_EXE_LINKER_FLAGS="-no-pie"（视发行版而定）。
+# 注意: 约 4GiB 的主机不要用无上限 --parallel，cc1plus 会被 OOM 杀掉；
+#       本环境用 cmake --build --parallel 1。内存充足时可保持脚本默认。
+# 注意: ctest --output-on-failure 在用例通过时丢掉 stderr。TSan 设了
+#       halt_on_error=0 时，数据竞争不会让 ctest 失败，报告里会看不到
+#       WARNING。判定必须以直接运行测试二进制的 stderr 为准。
 # ============================================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."

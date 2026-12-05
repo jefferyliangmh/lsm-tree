@@ -1,0 +1,62 @@
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[PURGE-DIAG] pending_free_=1
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[PURGE-DIAG] pending_free_=0
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+[BG-DIAG] iter=1 pending=0 inflight=0
+[BG-DIAG] iter=1 pending=0 inflight=0 probe_will_run=1
+[BG-DIAG] iter=1 probe L0=0 tasks=0
+=== sync_wal=false ===
+threads=1 sync=0 ops=20000 elapsed_us=408069 ops/s=49011
+  write_lock_wait=0.9% memtable_lock_wait=0.0% memtable_add=40.6%
+  wal_append=30.9% wal_mutex_wait=1.2% wal_queue_wait=0.0% wal_sync=0.0%
+  wal_batches=20000 wal_records=20000 avg_batch=1.0
+threads=2 sync=0 ops=40000 elapsed_us=886176 ops/s=45138
+  write_lock_wait=1.3% memtable_lock_wait=0.0% memtable_add=62.0%
+  wal_append=93.8% wal_mutex_wait=12.5% wal_queue_wait=14.3% wal_sync=0.0%
+  wal_batches=40000 wal_records=40000 avg_batch=1.0
+threads=4 sync=0 ops=80000 elapsed_us=1956702 ops/s=40885
+  write_lock_wait=1.5% memtable_lock_wait=0.0% memtable_add=137.2%
+  wal_append=201.2% wal_mutex_wait=38.9% wal_queue_wait=60.9% wal_sync=0.0%
+  wal_batches=74976 wal_records=80000 avg_batch=1.1
+threads=8 sync=0 ops=160000 elapsed_us=4104672 ops/s=38980
+  write_lock_wait=1.6% memtable_lock_wait=0.0% memtable_add=264.6%
+  wal_append=453.8% wal_mutex_wait=95.9% wal_queue_wait=182.1% wal_sync=0.0%
+  wal_batches=138021 wal_records=160000 avg_batch=1.2
+=== sync_wal=true (ops scaled down to bound Windows fsync cost; per-thread ops shown in ops= field) ===
+threads=1 sync=1 ops=5000 elapsed_us=223571 ops/s=22364
+  write_lock_wait=0.7% memtable_lock_wait=0.0% memtable_add=22.4%
+  wal_append=56.6% wal_mutex_wait=0.8% wal_queue_wait=0.0% wal_sync=1.4%
+  wal_batches=5000 wal_records=5000 avg_batch=1.0
+threads=2 sync=1 ops=10000 elapsed_us=391515 ops/s=25542
+  write_lock_wait=1.1% memtable_lock_wait=0.0% memtable_add=40.5%
+  wal_append=126.6% wal_mutex_wait=7.3% wal_queue_wait=36.2% wal_sync=1.8%
+  wal_batches=10000 wal_records=10000 avg_batch=1.0
+threads=4 sync=1 ops=12000 elapsed_us=466788 ops/s=25708
+  write_lock_wait=1.0% memtable_lock_wait=0.0% memtable_add=76.3%
+  wal_append=277.8% wal_mutex_wait=27.4% wal_queue_wait=117.2% wal_sync=2.1%
+  wal_batches=10060 wal_records=12000 avg_batch=1.2
+threads=8 sync=1 ops=12000 elapsed_us=455567 ops/s=26341
+  write_lock_wait=1.0% memtable_lock_wait=0.0% memtable_add=118.4%
+  wal_append=582.4% wal_mutex_wait=66.2% wal_queue_wait=280.8% wal_sync=2.5%
+  wal_batches=8544 wal_records=12000 avg_batch=1.4
