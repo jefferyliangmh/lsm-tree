@@ -71,11 +71,18 @@ namespace lsm {
     struct Options {
         // 数据库目录。默认 "./lsm_db"。LOCK/WAL/SST/MANIFEST 都放这里。
         std::string db_path = "./lsm_db";
-        // memtable 字节预算（字节）。默认 4MiB；达到即触发轮转。越大写放大越低、
+        // memtable 字节预算（字节）。默认 16MiB；达到即触发轮转。越大写放大越低、
         // 恢复重放越久。也参与 memtable_shards=0 时的分片数自适应。
-        size_t      memtable_bytes = 4ull * 1024 * 1024;
+        // 写性能关键：小 memtable（旧默认 4MiB）→ flush 过频 → L0 产出速率超过
+        // compaction 消化速率 → L0 堆积触发背压，写者大量时间等容量。
+        // 实测增大 memtable 配合 spin/并行 flush 写吞吐提升约 3×（8 线程
+        // sync=off，docs/写性能逼近物理上限-分析.md）。取 16MiB 平衡写吞吐与
+        // 内存峰值（64MiB 在 4 路并行 flush + 大值长稳下 RSS 峰值过高）；
+        // 内存充裕的写密集场景可经 lsm_tune/LSM_MEMTABLE_BYTES 调到 64MiB。
+        size_t      memtable_bytes = 16ull * 1024 * 1024;
         // memtable 条数上限（条）。默认 100000；与字节预算任一达到即轮转
-        //（基准测试常用 entries=35000 提前触发）。
+        //（基准测试常用 entries=35000 提前触发）。条数阈值防止小值大键场景
+        // 字节预算迟迟不到、单表过大拖慢迭代与恢复。
         size_t      memtable_entries = 100000;
         // Bloom 初始位宽（bit/key）。默认 10 ≈ 1% 假阳性率。越大读放大越低、
         // 过滤器内存越高。自适应策略以此为调参起点。
@@ -203,11 +210,14 @@ namespace lsm {
         bool        disable_intra_l0 = false;
 
         // --- 后台调度 ---
-        // flush 必须按 immutable 队列顺序执行，因此 flush 池默认 1。
-        // compaction 池与 flush 池分离，使归并 I/O 与前台 flush 重叠。
+        // flush 构建可并行（纯计算+独立文件 I/O），提交仍按 immutable 队列
+        // 顺序串行（MANIFEST 顺序性）。compaction 池与 flush 池分离，使归并
+        // I/O 与前台 flush 重叠。
         // flush 池线程数（个）。默认 1，须 ≥ 1（构造校验）。> 1 才可能启用
-        // parallel_flush_builders 的并行构建；提交仍串行。
-        // 开关：LSM_P1=1 置 4；LSM_PAR_FLUSH>1 时自动抬到该值。
+        // parallel_flush_builders 的并行构建；提交仍串行。并行构建加快 flush
+        // 消化但增加句柄/内存峰值（长稳资源趋势偏高），默认串行保稳健；
+        // 写密集且资源充裕可经 LSM_PAR_FLUSH 调到 2~4（docs/写性能逼近物理上限-分析.md）。
+        // 开关：LSM_PAR_FLUSH=1 回退串行；LSM_P1=1 置 4。
         int         flush_threads = 1;
         // compaction 池线程数（个）。默认 1，须 ≥ 1（构造校验）。同一 DB 同一
         // 时刻仍只跑一个 compaction（compaction_mu_ 串行），多线程暂无额外收益。
@@ -267,39 +277,49 @@ namespace lsm {
         // P1-2。WAL 组提交等待：> 0 时写者先自旋这么多纳秒，再 park 到
         // C++20 atomic::wait（Windows WaitOnAddress / Linux futex）。
         // 等待期间不持有组提交锁，消除「唤醒后重新抢锁」的护航队列。
-        // 0 = 沿用 condition_variable 路径（默认）。建议 8000~20000（8~20µs）。
+        // 0 = 沿用 condition_variable 路径。建议 8000~20000（8~20µs）。
+        // 默认 12000（spin 路径）：实测大 memtable 下 cv 路径护航队列使
+        // WAL 队列等待达 77µs/op、写吞吐被钉死；spin 路径降到 ~4µs/op，
+        // 配合大 memtable 写吞吐提升约 3.6×（docs/写性能逼近物理上限-分析.md）。
         // 注意：spin 路径的跟随者不抢 leader 位，故 WAL 需要「队列排空才返回」
         // 的滞留防护；cv 路径禁止该防护（会毁掉批聚合），详见 wal.cpp。
-        // 开关：LSM_WAL_SPIN_NS=<ns>；LSM_P1=1 置 12000。
-        uint32_t    wal_spin_ns = 0;
+        // 开关：LSM_WAL_SPIN_NS=<ns>（置 0 回退 cv 路径）；LSM_P1=1 置 12000。
+        uint32_t    wal_spin_ns = 12000;
 
         // P1-3。WAL 记录就地编码进批缓冲，省掉 payload/record/批拼接三次堆分配
         // 与三次全量 memcpy。产出的 WAL 字节与关闭时完全相同。
-        // 默认 false。开关：LSM_WAL_DIRECT=1；LSM_P1=1 一并打开。
-        bool        wal_direct_encode = false;
+        // 默认 true（就地编码，纯收益无副作用）。开关：LSM_WAL_DIRECT=0 回退。
+        bool        wal_direct_encode = true;
 
         // P1-5。背压快路径：用原子镜像读 immutable 队列长度、compaction 排队数与
         // commit 状态，无背压时完全不抢 memtable_mu_ / VersionSet::mu_ /
         // 线程池 mu_。仅在确实需要减速或停写时才回落到加锁慢路径。
-        // 默认 false。开关：LSM_LOCKFREE_BP=1；LSM_P1=1 一并打开。
-        bool        lock_free_backpressure = false;
+        // 默认 true（无锁快路径，纯收益）。开关：LSM_LOCKFREE_BP=0 回退。
+        bool        lock_free_backpressure = true;
 
-        // P1-1。SST/WAL 用户态写缓冲字节数。0 = 关闭（每次 Append 直接下发系统调用，默认）。
+        // P1-1。SST/WAL 用户态写缓冲字节数。0 = 关闭（每次 Append 直接下发系统调用）。
         // 开启后小写入先在用户态聚合，攒满或 Sync/Finish 时一次下发。
+        // 默认 65536（64KiB）：实测把 WAL 队列等待从 54µs/op 降到 ~3µs/op，
+        // 8 线程写吞吐 89k→293k ops/s（3.3×），是逼近物理上限的关键杠杆
+        //（docs/写性能逼近物理上限-分析.md）。
+        // 语义注意：缓冲使「Append 立即下发系统调用」不再成立——已 Put 数据
+        // 在 Sync/攒满前可能滞留用户态缓冲，跨实例只读重放未必立即可见
+        //（sync=off 本就掉电丢尾批，跨实例可见性本就不保证）。需要逐条即时
+        // 下发语义的场景（故障注入/跨实例只读校验）显式置 0。
         // 严格每批 fsync（sync_wal 且两个预算都为 0）时 DB 仍把本值传 0，避免多一次拷贝。
         // 预算刷盘模式下保留缓冲，每次提交先排空到内核再返回。
-        // 开关：LSM_WRITE_BUF=<字节>；LSM_P1=1 置 65536（64KiB）。
-        size_t      write_buffer_bytes = 0;
+        // 开关：LSM_WRITE_BUF=<字节>（置 0 回退）；LSM_P1=1 置 65536。
+        size_t      write_buffer_bytes = 65536;
 
         // P1-6。memtable 切换时把「创建新 WAL + SyncDir」移出 write_mu_ 独占区，
         // 让其它写者不被目录同步阻塞。切换的原子性仍由 memtable_mu_ 保证；
         // 指针替换段仍持 write_mu_ 独占（正确性关键，不可移出）。
-        // 默认 false。开关：LSM_ASYNC_ROTATE=1；LSM_P1=1 一并打开。
-        bool        async_rotation_io = false;
+        // 默认 true（轮转 I/O 不阻塞写者）。开关：LSM_ASYNC_ROTATE=0 回退。
+        bool        async_rotation_io = true;
 
         // P1-4。flush 并行度：> 1 时允许同时构建多个 immutable 的 SST，
         // 但提交 VersionEdit 仍按队列顺序串行，保证 WAL 代际单调。
-        // 1 = 严格串行（默认）。仅在 flush_threads > 1 时有意义。
+        // 默认 1（串行构建）。仅在 flush_threads > 1 时有意义。
         // 开关：LSM_PAR_FLUSH=<n>（同时把 flush_threads 抬到 n）；LSM_P1=1 置 4。
         int         parallel_flush_builders = 1;
     };

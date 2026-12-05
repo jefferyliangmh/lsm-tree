@@ -2367,6 +2367,26 @@ namespace lsm {
 
             // 兜底分支: 有积压就补投（in-flight CAS 会自动去重）。
             if (has_immutable || mutable_over_threshold) ScheduleFlushWork();
+            // 主动探测压实需求（修复 L0 失控堆积）：旧实现仅在 pending 已置位
+            // 时补投，但 pending 在工单开头被清、flush 的 ScheduleCompaction 又
+            // 可能因 inflight CAS 失败被吞掉 → L0 超阈值却无人触发归并。这里
+            // 每轮用策略探一次当前版本，有可选任务即置 pending 补投，不再依赖
+            // 外部置位。探测只读版本快照，与写路径无锁竞争。
+            if (!compaction_pending_.load(std::memory_order_acquire) &&
+                !compaction_inflight_.load(std::memory_order_acquire) && policy_) {
+                Options pick_opt = opt_;
+                // 探测只为判断「有无任务」，用纯累计比（不推进短窗口基线，
+                // 避免与 compaction_mu_ 持有者的 SampleWriteReadRatio 竞争）。
+                const uint64_t p = stats_.puts.load(std::memory_order_relaxed);
+                const uint64_t g = stats_.gets.load(std::memory_order_relaxed);
+                pick_opt.observed_write_read_ratio =
+                    static_cast<double>(p) / static_cast<double>(g == 0 ? 1 : g);
+                pick_opt.disable_intra_l0 =
+                    intra_l0_unproductive_.load(std::memory_order_relaxed);
+                auto cur = versions_.Current();
+                if (cur && !policy_->PickCompaction(*cur, pick_opt).empty())
+                    compaction_pending_.store(true, std::memory_order_release);
+            }
             if (compaction_pending_.load(std::memory_order_acquire))
                 ScheduleCompactionWork();
             // 回收引用计数归零的旧读视图（读者路径只 Unref 不 delete）。

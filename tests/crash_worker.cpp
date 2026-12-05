@@ -93,6 +93,9 @@ int main(int argc, char** argv) {
     opt.file_number_reservation_size = 1;      // 取号即追加预留记录（确定性）
     opt.manifest_compaction_records = 3;       // 第三条记录后触发快照重写
     opt.manifest_compaction_bytes = 0;         // 关闭字节维度（只用条数）
+    // 关写缓冲：崩溃注入点（SST AppendAt / WAL Append）需精确命中底层
+    // 系统调用；库默认 64KiB 缓冲会聚合小写、偏移注入时点，子进程不被杀。
+    opt.write_buffer_bytes = 0;
 
     std::FILE* side = OpenSide(side_path);
     if (!side) return 1;

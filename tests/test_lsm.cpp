@@ -908,6 +908,9 @@ static void TestInjectedWalAppendFailurePropagates() {
     lsm::Options opt;
     opt.db_path = path;
     opt.block_cache_capacity = 1024 * 1024;
+    // 关写缓冲：故障注入命中底层 Append，需小 Put 即时下发（库默认 64KiB
+    // 缓冲会把小写聚合进用户态，不触发底层 Append，故障无法命中）。
+    opt.write_buffer_bytes = 0;
     {
         lsm::DB db(opt);
         plan->Arm(test::FaultPoint::kAppend, "wal.log");
@@ -1368,6 +1371,12 @@ static void TestImmutableQueueBackpressureAndRetry() {
     opt.write_slowdown_delay_ms = 1;
     opt.bg_interval_ms = 500;
     opt.block_cache_capacity = 1024 * 1024;
+    // 隔离变量：本用例靠「慢 flush + 故障滞留」堆队列触发背压。关写缓冲
+    //（故障命中底层 AppendAt）+ 串行 flush（库默认 4 线程并行 flush 太快，
+    // 队列堆不到 stop 阈值），恢复用例本意的受控慢后台。
+    opt.write_buffer_bytes = 0;
+    opt.flush_threads = 1;
+    opt.parallel_flush_builders = 1;
 
     auto plan = std::make_shared<test::FaultPlan>();
     test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);

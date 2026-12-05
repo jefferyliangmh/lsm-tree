@@ -1,0 +1,5 @@
+  Writes: 1600000 ops in 5.595s => 285978 ops/s
+  Writes: 1600000 ops in 5.021s => 318658 ops/s
+  Writes: 1600000 ops in 5.373s => 297809 ops/s
+  Writes: 1600000 ops in 5.585s => 286489 ops/s
+  Writes: 1600000 ops in 4.286s => 373334 ops/s

@@ -333,6 +333,14 @@ add_executable(lsm_bench_write_contention benchmarks/bench_write_contention.cpp)
 target_link_libraries(lsm_bench_write_contention PRIVATE lsm)
 set_platform_options(lsm_bench_write_contention)
 
+# 本机磁盘物理写入性能基准（绕开引擎，直接平台文件 API）：顺序追加吞吐、
+# 持久顺序写、fsync 延迟分布、多线程并发持久写。为写性能逼近物理上限提供参照。
+add_executable(lsm_bench_disk_raw benchmarks/bench_disk_raw.cpp)
+set_platform_options(lsm_bench_disk_raw)
+if(MSVC)
+    target_compile_definitions(lsm_bench_disk_raw PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
 # 本机自动调参工具: 分阶段坐标下降搜索最佳 Options，导出 JSON 推荐配置。
 # OS/编译器名由构建系统注入宏（遵守"平台判断只在本文件"的架构约束，
 # 工具源码内不写任何平台 #ifdef）；_CRT_SECURE_NO_WARNINGS 供 gmtime/strftime。

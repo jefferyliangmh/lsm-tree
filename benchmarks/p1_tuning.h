@@ -95,6 +95,22 @@ namespace bench {
             EnvNum("LSM_WAL_SYNC_INTERVAL_US", opt->wal_sync_interval_us));
         opt->wal_bytes_per_sync = static_cast<size_t>(
             EnvNum("LSM_WAL_BYTES_PER_SYNC", opt->wal_bytes_per_sync));
+        // 写吞吐瓶颈归因调参（仅基准）：memtable 阈值与 L0 触发/背压档位。
+        // 增大 memtable → 减少 flush/L0 产出速率；抬高 L0 触发 → 减少归并频率。
+        opt->memtable_entries = static_cast<size_t>(
+            EnvNum("LSM_MEMTABLE_ENTRIES", opt->memtable_entries));
+        opt->memtable_bytes = static_cast<size_t>(
+            EnvNum("LSM_MEMTABLE_BYTES", opt->memtable_bytes));
+        opt->level0_trigger = static_cast<int>(
+            EnvNum("LSM_LEVEL0_TRIGGER", opt->level0_trigger));
+        opt->immutable_stop_threshold = static_cast<size_t>(
+            EnvNum("LSM_IMM_STOP", opt->immutable_stop_threshold));
+        opt->immutable_slowdown_threshold = static_cast<size_t>(
+            EnvNum("LSM_IMM_SLOWDOWN", opt->immutable_slowdown_threshold));
+        opt->max_compaction_backlog = static_cast<size_t>(
+            EnvNum("LSM_MAX_BACKLOG", opt->max_compaction_backlog));
+        opt->compaction_threads = static_cast<int>(
+            EnvNum("LSM_COMPACT_THREADS", opt->compaction_threads));
     }
 
     // 功能: 返回当前模式名（打印口径标识）：LSM_P1=1 → "P1-ALL-ON"，

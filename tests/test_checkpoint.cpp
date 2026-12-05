@@ -183,6 +183,10 @@ namespace {
                 ++i;
             }
         });
+        // 等写线程确实开始写入再创建检查点：否则小库检查点极快完成，
+        // 写线程可能尚未被调度，written==0 是时序产物而非「写被阻塞」。
+        while (written.load(std::memory_order_acquire) == 0)
+            std::this_thread::yield();
         auto st = db->CreateCheckpoint(ckpt.generic_string());
         stop.store(true, std::memory_order_release);
         writer.join();

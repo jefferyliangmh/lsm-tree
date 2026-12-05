@@ -121,6 +121,10 @@ namespace {
         lsm::Options opt;
         opt.db_path = dir.generic_string();
         opt.memtable_bytes = 64ull * 1024 * 1024;
+        // 本套件校验「Put 后跨实例只读立即可见 WAL 字节」，依赖 Append
+        // 即时下发系统调用；显式关写缓冲隔离该语义（库默认 64KiB 缓冲会
+        // 让未 Sync 字节滞留用户态，跨实例重放未必立即可见）。
+        opt.write_buffer_bytes = 0;
         return opt;
     }
 

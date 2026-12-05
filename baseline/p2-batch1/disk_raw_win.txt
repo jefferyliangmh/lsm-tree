@@ -1,0 +1,20 @@
+=== Raw disk write benchmark (total=256 MiB, threads=4) ===
+  dir: C:\Users\Home\AppData\Local\Temp\lsm_disk_raw_bench
+
+[1] Buffered sequential append (no per-write fsync):
+  block=   4096 B :    105.9 MB/s  (2.535s)
+  block=  65536 B :    257.3 MB/s  (1.043s)
+  block=1048576 B :    276.4 MB/s  (0.971s)
+  block=4194304 B :    249.0 MB/s  (1.078s)
+
+[2] Durable sequential (fsync every 1 MiB):
+  block=  65536 B :     77.2 MB/s  (3.475s)
+  block=1048576 B :    101.8 MB/s  (2.636s)
+
+[3] fsync latency (4K write + fsync, 2000 samples):
+  [fsync-4K] n=2000 p50=2322 p95=3977 p99=38508 max=252929 us
+
+[4] Concurrent durable write (4 threads, fsync/1MiB each):
+  aggregate=   292.0 MB/s  (wall=0.929s, per-thread sum)
+
+Done.
