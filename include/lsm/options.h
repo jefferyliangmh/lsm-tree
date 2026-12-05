@@ -111,9 +111,14 @@ namespace lsm {
         // ★ 预算只放宽本全局默认口径：WriteOptions.sync=true 的显式按批要求
         //   在预算模式下仍然返回前 fsync，绝不被静默降级（B.2 契约）。
         bool        sync_wal = false;
-        // 后台 WAL 刷盘间隔（微秒）。0 = 关闭。与 sync_wal 配合使用，见上。
-        // 落盘约 1ms 的盘上建议 10000：写者大部分时间不被 fsync 堵住，掉电窗口约 10ms。
-        uint32_t    wal_sync_interval_us = 0;
+        // 后台 WAL 刷盘间隔（微秒）。0 = 关闭（严格每批 fsync）。与 sync_wal 配合，见上。
+        // 默认 10000（10ms 预算刷盘）：sync_wal=true 时写者只把字节排空进内核即返回，
+        // 后台按本间隔封口 fsync。实测（2026-12-05，docs/Options默认值调优盘点.md）：
+        // 严格模式（0）被本机 fsync p50≈2.3ms 钉死在 ~1100 ops/s；预算 10ms 达
+        // ~58600 ops/s（50×），p50 从 4.9ms 降到 17µs。掉电窗口≈10ms（进程崩溃
+        // 不丢已返回写；显式 WriteOptions.sync=true 仍返回前 fsync，B.2 契约不变）。
+        // 需要严格每批落盘语义（如故障注入/精确构造 WAL 尾部）显式置 0。
+        uint32_t    wal_sync_interval_us = 10000;
         // 未刷盘字节达到该值时后台立即刷盘（每次提交后即评估，不等时间片）。
         // 0 = 不按字节触发。
         size_t      wal_bytes_per_sync = 0;

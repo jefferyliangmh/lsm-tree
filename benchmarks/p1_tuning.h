@@ -134,6 +134,18 @@ namespace bench {
             EnvNum("LSM_TIERED_FANOUT", opt->tiered_fanout));
         opt->max_file_size = static_cast<size_t>(
             EnvNum("LSM_MAX_FILE", opt->max_file_size));
+        // ---- sync=on 路径调优旋钮（2026-12-05 默认值盘点新增）----
+        // LSM_WAL_GROUP_US: leader 聚批窗口上限（µs）；0=关闭聚批。
+        opt->wal_group_commit_us = static_cast<uint32_t>(
+            EnvNum("LSM_WAL_GROUP_US", opt->wal_group_commit_us));
+        // LSM_WAL_PREALLOC: WAL 预分配粒度（字节）；0=关闭。
+        opt->wal_preallocate_bytes = static_cast<size_t>(
+            EnvNum("LSM_WAL_PREALLOC", opt->wal_preallocate_bytes));
+        // LSM_CACHE_SHARD: 块缓存分片位数；LSM_RESTART: 块重启点间隔。
+        opt->block_cache_shard_bits = static_cast<int>(
+            EnvNum("LSM_CACHE_SHARD", opt->block_cache_shard_bits));
+        opt->block_restart_interval = static_cast<size_t>(
+            EnvNum("LSM_RESTART", opt->block_restart_interval));
     }
 
     // 功能: 返回当前模式名（打印口径标识）：LSM_P1=1 → "P1-ALL-ON"，

@@ -1430,6 +1430,7 @@ static void TestDurableWalGenerationRestart() {
     lsm::Options opt;
     opt.db_path = path;
     opt.sync_wal = true;
+    opt.wal_sync_interval_us = 0;   // 严格每批落盘（库默认已改预算 10ms）
     opt.memtable_entries = 2;
     opt.memtable_bytes = 1024 * 1024;
     opt.block_cache_capacity = 1024 * 1024;
@@ -1500,6 +1501,7 @@ static void TestConcurrentSameKeyAcrossWalGenerations() {
     lsm::Options opt;
     opt.db_path = path;
     opt.sync_wal = true;
+    opt.wal_sync_interval_us = 0;   // 严格每批落盘（库默认已改预算 10ms）
     opt.memtable_entries = 8;
     opt.memtable_bytes = 1024 * 1024;
     opt.block_cache_capacity = 1024 * 1024;

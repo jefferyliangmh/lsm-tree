@@ -225,6 +225,7 @@ namespace {
         lsm::Options opt;
         opt.db_path = dir.generic_string();
         opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;   // 严格每批 fsync（库默认已改预算 10ms）
         opt.memtable_bytes = 64ull * 1024 * 1024;
         opt.file_number_reservation_size = 1;
         opt.manifest_compaction_records = 3;

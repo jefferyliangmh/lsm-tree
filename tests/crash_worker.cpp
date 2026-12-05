@@ -89,6 +89,7 @@ int main(int argc, char** argv) {
     lsm::Options opt;
     opt.db_path = db_dir;
     opt.sync_wal = true;                       // 确认即持久化
+    opt.wal_sync_interval_us = 0;              // 严格每批 fsync（库默认已改预算 10ms）
     opt.memtable_bytes = 64ull * 1024 * 1024;  // 不自动轮转
     opt.file_number_reservation_size = 1;      // 取号即追加预留记录（确定性）
     opt.manifest_compaction_records = 3;       // 第三条记录后触发快照重写

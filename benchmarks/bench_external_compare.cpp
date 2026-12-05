@@ -118,9 +118,11 @@ public:
 		if (!status.ok()) SetError(status.ToString());
 		return status.ok();
 #else
-		// 本地 LSM：与 bench.cpp/bench_mt.cpp 完全相同的覆盖参数
-		// （memtable 35000 条/4MiB、SST 16MiB、L1 256MiB、缓存 512MiB、
-		// 256 分片、restart=8），保证与自家基准数字可直接互证。
+		// 本地 LSM：★ 本对比基准有意保留 memtable 35000 条/4MiB——
+		// LevelDB/RocksDB 侧同为 4MiB 写缓冲（公平对照口径），不随
+		// bench.cpp/bench_mt.cpp 清理为库默认 16MiB。其余覆盖参数
+		// （SST 16MiB、L1 256MiB、缓存 512MiB、256 分片、restart=8）
+		// 与自家基准一致。库默认口径的绝对性能见 bench_mt。
 		lsm::Options options;
 		options.db_path = path;
 		options.sync_wal = false;

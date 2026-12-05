@@ -322,6 +322,7 @@ namespace {
             lsm::Options opt = BaseOptions(dir);
             EnableAllP1(&opt);
             opt.sync_wal = true;   // 关键: sync=1 时写缓冲必须在每批 Sync 前排空
+            opt.wal_sync_interval_us = 0;   // 严格每批落盘（库默认已改预算 10ms）
             lsm::DB db(opt);
             // 循环: 4000 条写入，每批走 缓冲→排空→FlushFileBuffers/fdatasync。
             for (int i = 0; i < N; ++i) db.Put(Key(i), Val(i));
@@ -332,6 +333,7 @@ namespace {
             lsm::Options opt = BaseOptions(dir);
             EnableAllP1(&opt);
             opt.sync_wal = true;
+            opt.wal_sync_interval_us = 0;   // 严格每批落盘（与写入段同口径）
             lsm::DB db(opt);
             std::string got;
             bool ok = true;

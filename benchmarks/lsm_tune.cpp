@@ -554,7 +554,7 @@ static lsm::Options MakeBaseOptions(const Config& cfg, uint64_t ram_bytes) {
     lsm::Options opt;
     opt.sync_wal = cfg.sync_wal != 0;
     // --- bench_mt 同口径覆盖（括号为库默认）---
-    opt.memtable_entries = 35000;                          // 默认 100000
+    // memtable 用库默认 16MiB/100000（遗留 35000 覆盖已清理，库默认已调优）。
     opt.max_file_size = 16ull * 1024 * 1024;               // 默认 2MiB
     opt.max_bytes_for_level_base = 256ull * 1024 * 1024;   // 默认 64MiB
     opt.block_restart_interval = 8;                        // 默认 16

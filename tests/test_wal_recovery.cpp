@@ -337,6 +337,7 @@ namespace {
             lsm::Options opt;
             opt.db_path = dir.generic_string();
             opt.sync_wal = true;                 // 每条落盘，便于精确构造尾部损坏
+            opt.wal_sync_interval_us = 0;        // 严格每批落盘（库默认已改预算 10ms）
             opt.memtable_bytes = 64ull * 1024 * 1024;  // 大表，避免轮转/flush
             lsm::DB db(opt);
             for (int i = 0; i < N; ++i) db.Put(Key(i), Val(i));
@@ -397,6 +398,7 @@ namespace {
             lsm::Options opt;
             opt.db_path = dir.generic_string();
             opt.sync_wal = true;
+            opt.wal_sync_interval_us = 0;   // 严格每批落盘（库默认已改预算 10ms）
             opt.memtable_bytes = 64ull * 1024 * 1024;
             lsm::DB db(opt);
             for (int i = 0; i < N; ++i) db.Put(Key(i), Val(i));
@@ -456,6 +458,7 @@ namespace {
             lsm::Options opt;
             opt.db_path = dir.generic_string();
             opt.sync_wal = true;
+            opt.wal_sync_interval_us = 0;   // 严格每批落盘（库默认已改预算 10ms）
             opt.memtable_bytes = 64ull * 1024 * 1024;
             lsm::DB db(opt);
             for (int i = 0; i < N; ++i) db.Put(Key(i), Val(i));

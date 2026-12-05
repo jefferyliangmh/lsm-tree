@@ -182,6 +182,7 @@ namespace {
             test::ScopedFileSystemOverride guard(&injected);
             lsm::Options opt = BaseOptions(dir);
             opt.sync_wal = true;
+            opt.wal_sync_interval_us = 0;   // 严格每批 fsync（故障注入精确命中）
             lsm::DB db(opt);
             plan->Arm(test::FaultPoint::kSync, ".log");
             lsm::WriteOptions wo;   // sync=false
@@ -197,6 +198,7 @@ namespace {
         {
             lsm::Options opt = BaseOptions(dir);
             opt.sync_wal = true;
+            opt.wal_sync_interval_us = 0;   // 严格每批 fsync（与写入段同口径）
             lsm::DB db(opt);
             lsm::WriteOptions wo;   // sync=false：全局口径仍强制 fsync
             Check(db.Put(Key(1), Val(1), wo).ok(), "case3 重开后写入服务恢复");

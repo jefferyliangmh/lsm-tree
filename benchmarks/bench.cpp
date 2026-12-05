@@ -162,9 +162,8 @@ int main(int argc, char** argv) {
         opt.wal_bytes_per_sync = static_cast<size_t>(std::strtoull(bytes, nullptr, 10));
     opt.level0_trigger = 4;                    // 与默认一致：L0 达 4 个文件触发 compaction
 
-    // ★ 关键：500K puts / 35000 ≈ 15 次 Flush → 15+ 个 SST
-    opt.memtable_entries = 35000;              // 默认 100000；调小让轮转/flush 真实发生
-    opt.memtable_bytes = 4ull * 1024 * 1024;   // 4MB
+    // memtable 用库默认 16MiB/100000 条（2026-12-05 清理遗留 4MiB/35000 覆盖，
+    // 库默认已调优；500K puts / 100000 ≈ 5 次轮转，仍有 flush/compaction 发生）。
 
     opt.max_file_size = 16ull * 1024 * 1024;   // 默认 2MiB；放大到 16MiB，减少碎文件、贴近生产 SST 尺寸
     opt.max_bytes_for_level_base = 256ull * 1024 * 1024;  // 默认 64MiB；L1 容量 256MiB，容纳全部数据
