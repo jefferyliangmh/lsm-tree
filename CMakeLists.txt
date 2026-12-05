@@ -346,6 +346,11 @@ add_executable(lsm_bench_flush_breakdown benchmarks/bench_flush_breakdown.cpp)
 target_link_libraries(lsm_bench_flush_breakdown PRIVATE lsm)
 set_platform_options(lsm_bench_flush_breakdown)
 
+# 慢态根因探测基准：连续大容量持久写逐窗口吞吐/Sync 耗时曲线，
+# 区分 SSD 缓存耗尽/GC 导致的设备慢态与软件缺陷。
+add_executable(lsm_bench_slow_state benchmarks/bench_slow_state.cpp)
+set_platform_options(lsm_bench_slow_state)
+
 # 本机磁盘物理写入性能基准（绕开引擎，直接平台文件 API）：顺序追加吞吐、
 # 持久顺序写、fsync 延迟分布、多线程并发持久写。为写性能逼近物理上限提供参照。
 add_executable(lsm_bench_disk_raw benchmarks/bench_disk_raw.cpp)

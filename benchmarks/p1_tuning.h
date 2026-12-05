@@ -115,6 +115,25 @@ namespace bench {
             EnvNum("LSM_COMPACT_PARALLEL", opt->max_parallel_compactions));
         opt->background_write_rate = static_cast<uint64_t>(
             EnvNum("LSM_BG_RATE", opt->background_write_rate));
+        // ---- 写放大治理 / DownForce 决策旋钮（仅基准）----
+        // LSM_POLICY: 0=leveled 1=size-tiered 2=hybrid（未设保持现值）。
+        if (const char* v = std::getenv("LSM_POLICY")) {
+            const unsigned long p = std::strtoul(v, nullptr, 10);
+            if (p <= 2) opt->compaction_style = static_cast<lsm::CompactionStyle>(p);
+        }
+        // LSM_LEVEL_BASE: L1 目标容量（字节）；LSM_LEVEL_MULT: 层间倍数×10
+        //（如 100=10.0，避免浮点环境变量解析）。
+        opt->max_bytes_for_level_base = static_cast<size_t>(
+            EnvNum("LSM_LEVEL_BASE", opt->max_bytes_for_level_base));
+        if (const char* v = std::getenv("LSM_LEVEL_MULT")) {
+            const unsigned long m = std::strtoul(v, nullptr, 10);
+            if (m >= 10) opt->max_bytes_for_level_multiplier = static_cast<double>(m) / 10.0;
+        }
+        // LSM_TIERED_FANOUT: tiered 扇出；LSM_MAX_FILE: 单 SST 上限字节。
+        opt->tiered_fanout = static_cast<int>(
+            EnvNum("LSM_TIERED_FANOUT", opt->tiered_fanout));
+        opt->max_file_size = static_cast<size_t>(
+            EnvNum("LSM_MAX_FILE", opt->max_file_size));
     }
 
     // 功能: 返回当前模式名（打印口径标识）：LSM_P1=1 → "P1-ALL-ON"，

@@ -22,6 +22,7 @@
 //   策略/执行对象无内部可变状态，Run 由 compaction 线程调用（默认单线程）。
 // ============================================================================
 #pragma once
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -62,6 +63,16 @@ namespace lsm {
         virtual std::vector<Input> PickCompaction(const Version& version,
             const Options& opt, int max_tasks = 1) = 0;
         virtual std::string Name() const = 0;   // 策略名（日志/诊断用）
+
+        // ---- DownForce 决策观测（纯计数，不参与调度）----
+        // 背景: C.1 多任务要求文件集互不相交；相邻层任务天然共享文件
+        //（Ln 种子 + Ln+1 重叠），被 intersects 拦截即丧失跨层并行机会。
+        // 拦截率高 → 跨层流水线（DownForce 方向）有收益空间；低 → 不做。
+        // 线程安全: relaxed 原子，可并发累加/读取。
+        // 候选任务计数（仅 max_tasks>1 的 Ln 扫描段，每个超容量层一次）。
+        virtual uint64_t ConflictCandidates() const { return 0; }
+        // 因与已选任务文件集相交而被拦截的候选数。
+        virtual uint64_t ConflictBlocked() const { return 0; }
     };
 
     // Leveled 策略：L0 文件数达 level0_trigger 优先归并；否则自 L1 起找
@@ -74,6 +85,12 @@ namespace lsm {
         std::vector<Input> PickCompaction(const Version& version,
             const Options& opt, int max_tasks = 1) override;
         std::string Name() const override { return "leveled"; }
+        uint64_t ConflictCandidates() const override {
+            return conflict_candidates_.load(std::memory_order_relaxed);
+        }
+        uint64_t ConflictBlocked() const override {
+            return conflict_blocked_.load(std::memory_order_relaxed);
+        }
 
         friend class HybridPolicy;   // Hybrid 复用 BuildL0/BuildLevel 决策
 
@@ -104,6 +121,10 @@ namespace lsm {
         static size_t TargetLevelSize(int level, const Options& opt);
         // 功能: 求一组文件的总字节数。纯函数，可并发。
         static size_t TotalSize(const std::vector<Version::FileMeta>& files);
+
+        // DownForce 决策观测计数（见基类说明；mutable 因 PickCompaction const）。
+        mutable std::atomic<uint64_t> conflict_candidates_{ 0 };
+        mutable std::atomic<uint64_t> conflict_blocked_{ 0 };
     };
 
     // 同层文件允许 key 重叠。达到 fanout 后把该层全部文件归并后晋升到下一层，
@@ -128,6 +149,17 @@ namespace lsm {
         std::vector<Input> PickCompaction(const Version& version,
             const Options& opt, int max_tasks = 1) override;
         std::string Name() const override { return "hybrid"; }
+        uint64_t ConflictCandidates() const override {
+            return conflict_candidates_.load(std::memory_order_relaxed);
+        }
+        uint64_t ConflictBlocked() const override {
+            return conflict_blocked_.load(std::memory_order_relaxed);
+        }
+
+    private:
+        // DownForce 决策观测计数（与 LeveledPolicy 同口径）。
+        mutable std::atomic<uint64_t> conflict_candidates_{ 0 };
+        mutable std::atomic<uint64_t> conflict_blocked_{ 0 };
     };
 
     // 功能: 按配置枚举创建策略（kSizeTiered/kHybrid/其余含未知值→kLeveled）。

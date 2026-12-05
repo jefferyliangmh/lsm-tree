@@ -1,0 +1,35 @@
+=== slow-state probe: total=2048MiB chunk=64MiB block=1024KiB (persist every chunk) ===
+  [  0] cum=   64MiB win=  210.4MB/s sync=  201.28ms
+  [  1] cum=  128MiB win=  178.3MB/s sync=  249.63ms
+  [  2] cum=  192MiB win=  197.4MB/s sync=  247.26ms
+  [  3] cum=  256MiB win=  174.0MB/s sync=  280.30ms
+  [  4] cum=  320MiB win=  224.8MB/s sync=  199.82ms
+  [  5] cum=  384MiB win=  234.2MB/s sync=  190.38ms
+  [  6] cum=  448MiB win=  240.3MB/s sync=  186.80ms
+  [  7] cum=  512MiB win=  241.4MB/s sync=  194.87ms
+  [  8] cum=  576MiB win=  231.2MB/s sync=  209.42ms
+  [  9] cum=  640MiB win=  222.6MB/s sync=  212.64ms
+  [ 10] cum=  704MiB win=  233.1MB/s sync=  186.18ms
+  [ 11] cum=  768MiB win=  247.6MB/s sync=  189.68ms
+  [ 12] cum=  832MiB win=  256.5MB/s sync=  178.75ms
+  [ 13] cum=  896MiB win=  259.6MB/s sync=  173.89ms
+  [ 14] cum=  960MiB win=  257.0MB/s sync=  183.16ms
+  [ 15] cum= 1024MiB win=  254.3MB/s sync=  185.68ms
+  [ 16] cum= 1088MiB win=  248.3MB/s sync=  178.52ms
+  [ 17] cum= 1152MiB win=  238.4MB/s sync=  197.14ms
+  [ 18] cum= 1216MiB win=  260.8MB/s sync=  184.63ms
+  [ 19] cum= 1280MiB win=  252.1MB/s sync=  191.57ms
+  [ 20] cum= 1344MiB win=  266.7MB/s sync=  182.77ms
+  [ 21] cum= 1408MiB win=  281.1MB/s sync=  178.43ms
+  [ 22] cum= 1472MiB win=  230.4MB/s sync=  218.33ms
+  [ 23] cum= 1536MiB win=  270.6MB/s sync=  183.96ms
+  [ 24] cum= 1600MiB win=  269.1MB/s sync=  184.27ms
+  [ 25] cum= 1664MiB win=  276.5MB/s sync=  181.86ms
+  [ 26] cum= 1728MiB win=  280.1MB/s sync=  177.59ms
+  [ 27] cum= 1792MiB win=  281.0MB/s sync=  175.67ms
+  [ 28] cum= 1856MiB win=  261.0MB/s sync=  184.14ms
+  [ 29] cum= 1920MiB win=  273.2MB/s sync=  184.75ms
+  [ 30] cum= 1984MiB win=  259.5MB/s sync=  181.15ms
+  [ 31] cum= 2048MiB win=  278.3MB/s sync=  183.05ms
+[summary] first_half=228.9MB/s second_half=264.2MB/s ratio=1.15 max_sync=280.3ms
+[verdict] no major decay in this window

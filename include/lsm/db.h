@@ -118,6 +118,15 @@ namespace lsm {
         //（L0 全量下推，超触发部分都要经 L0→L1 重写）+ Σ Ln 超出目标容量字节。
         // 与 write_stops 正相关（soak 验证）；持续上涨预示即将写停。
         uint64_t pending_compaction_bytes = 0;
+        // DownForce 决策观测：多任务挑选时候选数与因跨层文件相交被拦截数。
+        // 拦截率 = blocked/candidates；高拦截率说明跨层并行被文件冲突锁死。
+        uint64_t compaction_conflict_candidates = 0;
+        uint64_t compaction_conflict_blocked = 0;
+        // 按目标层分解的归并产出（字节，下标=目标层号）——写放大治理依据：
+        // 哪一层贡献了最多重写字节。尺寸 = max_levels。
+        std::vector<uint64_t> compaction_output_by_level;
+        // 按目标层分解的归并任务数（次，下标=目标层号）。
+        std::vector<uint64_t> compaction_tasks_by_level;
     };
 
     // LSM-Tree KV 引擎。同一 db_path 进程间（LOCK 文件）+ 进程内（路径登记）
@@ -547,6 +556,11 @@ namespace lsm {
             std::atomic<uint64_t> flush_bytes{ 0 };           // flush 输出字节（字节）
             std::atomic<uint64_t> compaction_input_bytes{ 0 };   // 归并输入字节（字节）
             std::atomic<uint64_t> compaction_output_bytes{ 0 };  // 归并输出字节（字节）
+            // 按目标层分解的归并产出/任务数（写放大治理观测）。固定 16 槽
+            //（max_levels 默认 7；越界层号钳到末槽，纯观测不影响正确性）。
+            static constexpr size_t kLevelStatSlots = 16;
+            std::atomic<uint64_t> compaction_output_by_level[kLevelStatSlots]{};
+            std::atomic<uint64_t> compaction_tasks_by_level[kLevelStatSlots]{};
             std::atomic<uint64_t> overlap_events{ 0 };        // flush/compaction 重叠事件（次）
         };
         mutable AtomicStats stats_;               // ★ mutable：GetStats() const 只读快照需要

@@ -485,7 +485,13 @@ namespace lsm {
             size_t target = TargetLevelSize(level, opt);
             if (size > target && !v.levels[level].empty()) {
                 Input in = BuildLevelCompaction(v, level);
-                if (in.input_file_numbers.empty() || intersects(in)) continue;
+                if (in.input_file_numbers.empty()) continue;
+                // DownForce 决策观测：候选与拦截计数（纯观测，不改决策）。
+                conflict_candidates_.fetch_add(1, std::memory_order_relaxed);
+                if (intersects(in)) {
+                    conflict_blocked_.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 for (uint64_t n : in.input_file_numbers) claimed.insert(n);
                 result.push_back(std::move(in));
                 if (static_cast<int>(result.size()) >= max_tasks) break;
@@ -573,10 +579,15 @@ namespace lsm {
 
         // C.1: 已选任务占用文件号集合（跨层不相交守卫）。
         std::unordered_set<uint64_t> claimed;
-        auto try_add = [&claimed, &result, max_tasks](Input in) {
+        auto try_add = [this, &claimed, &result, max_tasks](Input in) {
             if (in.input_file_numbers.empty()) return false;
+            // DownForce 决策观测：候选与拦截计数（纯观测，不改决策）。
+            conflict_candidates_.fetch_add(1, std::memory_order_relaxed);
             for (uint64_t n : in.input_file_numbers)
-                if (claimed.count(n)) return false;
+                if (claimed.count(n)) {
+                    conflict_blocked_.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
             for (uint64_t n : in.input_file_numbers) claimed.insert(n);
             result.push_back(std::move(in));
             return static_cast<int>(result.size()) >= max_tasks;

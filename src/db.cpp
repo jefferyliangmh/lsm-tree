@@ -2209,6 +2209,12 @@ namespace lsm {
         uint64_t output_bytes = 0;
         for (const auto& output : job->outputs) output_bytes += output.file_size;
         stats_.compaction_output_bytes.fetch_add(output_bytes, std::memory_order_relaxed);
+        // 写放大治理观测：按目标层分解产出字节与任务数（越界钳到末槽）。
+        const size_t slot = std::min<size_t>(
+            static_cast<size_t>(std::max(0, job->input.to_level)),
+            AtomicStats::kLevelStatSlots - 1);
+        stats_.compaction_output_by_level[slot].fetch_add(output_bytes, std::memory_order_relaxed);
+        stats_.compaction_tasks_by_level[slot].fetch_add(1, std::memory_order_relaxed);
     }
 
     // C.1: 提交段——SyncDir → 打开输出 reader → LogAndApply → 清理旧 SST。
@@ -2606,6 +2612,19 @@ namespace lsm {
         s.flush_bytes = stats_.flush_bytes.load(std::memory_order_relaxed);
         s.compaction_input_bytes = stats_.compaction_input_bytes.load(std::memory_order_relaxed);
         s.compaction_output_bytes = stats_.compaction_output_bytes.load(std::memory_order_relaxed);
+        // DownForce 决策观测 + 写放大分层分解（纯观测）。
+        if (policy_) {
+            s.compaction_conflict_candidates = policy_->ConflictCandidates();
+            s.compaction_conflict_blocked = policy_->ConflictBlocked();
+        }
+        s.compaction_output_by_level.resize(AtomicStats::kLevelStatSlots);
+        s.compaction_tasks_by_level.resize(AtomicStats::kLevelStatSlots);
+        for (size_t i = 0; i < AtomicStats::kLevelStatSlots; ++i) {
+            s.compaction_output_by_level[i] =
+                stats_.compaction_output_by_level[i].load(std::memory_order_relaxed);
+            s.compaction_tasks_by_level[i] =
+                stats_.compaction_tasks_by_level[i].load(std::memory_order_relaxed);
+        }
         s.block_reads = EngineCounters::block_reads.load(std::memory_order_relaxed);
         s.block_read_bytes = EngineCounters::block_read_bytes.load(std::memory_order_relaxed);
         s.block_cache_hits = EngineCounters::block_cache_hits.load(std::memory_order_relaxed);

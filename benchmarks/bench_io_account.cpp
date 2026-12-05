@@ -71,6 +71,15 @@ int main(int argc, char** argv) {
     opt.db_path = root.string();
     opt.sync_wal = false;               // 判断口径：sync=off 基准
     opt.collect_write_path_stats = true;   // 分段占比（轮转成本量化，段复用决策依据）
+    // ★ 与 bench_mt.cpp 完全同一组基准覆盖参数（逐项同值，杜绝口径漂移）：
+    opt.level0_trigger = 4;
+    opt.memtable_entries = 35000;
+    opt.memtable_bytes = 4ull * 1024 * 1024;
+    opt.max_file_size = 16ull * 1024 * 1024;
+    opt.max_bytes_for_level_base = 256ull * 1024 * 1024;
+    opt.block_cache_capacity = 512ull * 1024 * 1024;
+    opt.block_cache_shard_bits = 8;
+    opt.block_restart_interval = 8;
     // 与 lsm_bench_mt 完全同一注入函数：未设环境变量时保持库默认，
     // 设了则两基准同一语义（杜绝测试项参数口径不一致）。
     bench::ApplyP1Tuning(&opt);
@@ -155,6 +164,21 @@ int main(int argc, char** argv) {
     std::printf("[meta]   flushes=%llu compactions=%llu slowdowns=%llu stops=%llu\n",
         (unsigned long long)stats.flushes, (unsigned long long)stats.compactions,
         (unsigned long long)stats.write_slowdowns, (unsigned long long)stats.write_stops);
+    // DownForce 决策数据：跨层冲突拦截率（仅 max_tasks>1 时有候选）。
+    std::printf("[conflict] candidates=%llu blocked=%llu rate=%.1f%%\n",
+        (unsigned long long)stats.compaction_conflict_candidates,
+        (unsigned long long)stats.compaction_conflict_blocked,
+        stats.compaction_conflict_candidates > 0
+            ? 100.0 * stats.compaction_conflict_blocked / stats.compaction_conflict_candidates : 0.0);
+    // 写放大分层分解：各目标层产出字节与任务数。
+    std::printf("[wa-by-level]");
+    for (size_t i = 0; i < stats.compaction_output_by_level.size(); ++i) {
+        if (stats.compaction_tasks_by_level[i] == 0) continue;
+        std::printf(" L%zu=%.1fMB/%llu次", i,
+            stats.compaction_output_by_level[i] / MB,
+            (unsigned long long)stats.compaction_tasks_by_level[i]);
+    }
+    std::printf("\n");
     {
         const auto& wp = stats.write_path;
         const uint64_t sum = wp.capacity_wait_ns + wp.write_lock_wait_ns +

@@ -170,9 +170,14 @@ namespace lsm {
         // 避免 flush 正常、队列只是停在 2 时每个 Put 都付 1ms。0 = 关闭 slowdown 档。
         // stop 档不受 L0 影响。
         size_t      immutable_slowdown_threshold = 2;
-        // 背压 stop 阈值（个 immutable）。默认 4：队列长度 ≥ 该值时写者阻塞等待
-        // flush 腾位（memtable_cv_，50ms 周期复查）。必须 ≥ slowdown 且 > 0（构造校验）。
-        size_t      immutable_stop_threshold = 4;
+        // 背压 stop 阈值（个 immutable）。默认 8：队列长度 ≥ 该值时写者阻塞等待
+        // flush 腾位（memtable_cv_ 即时唤醒）。必须 ≥ slowdown 且 > 0（构造校验）。
+        // 4→8 依据（2026-12-05 实测，docs/DownForce决策与写放大治理实测.md）：
+        // 16MiB memtable 下 stop=4 遇瞬时 I/O 抖动触发 287 次停写（慢轮 131k
+        // ops/s）；stop=8 五轮 stops 0-24、无慢轮（中位 398k vs 396k，方差
+        // 131-453k → 366-408k）。小 memtable（4MiB）下 8 与 4 打平，无副作用。
+        // 内存代价上界：多 4 张冻结表 × memtable_bytes（默认 16MiB → +64MiB）。
+        size_t      immutable_stop_threshold = 8;
         // slowdown 档的短睡时长（毫秒）。默认 1。compaction backlog 触发的减速
         // 也用它。越大限流越狠、写延迟越高。
         uint32_t    write_slowdown_delay_ms = 1;
