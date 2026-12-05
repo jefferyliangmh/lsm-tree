@@ -1152,6 +1152,9 @@ namespace lsm {
         // stop 停等循环: 队列满则反复 wait_for；50ms 超时是防丢通知的兜底
         // 轮询周期（魔数：经验值，非磁盘格式），谓词含关闭/不确定逃生口，
         // 终止于容量恢复或错误状态。
+        // 注：wait_for 带谓词在 notify_all 时即时唤醒，50ms 仅在丢通知时生效。
+        // 实测（lat_planb）把兜底缩到 1ms 对写 max 无收益（max 主因是 flush
+        // 本身耗时，非轮询粒度），且导致 write_stops 重复计数膨胀，故维持 50ms。
         while (!below_stop()) {
             stats_.write_stops.fetch_add(1, std::memory_order_relaxed);
             memtable_cv_.wait_for(lk, std::chrono::milliseconds(50), below_stop);
