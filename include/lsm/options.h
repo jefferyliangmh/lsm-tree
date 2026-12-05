@@ -219,8 +219,15 @@ namespace lsm {
         // 写密集且资源充裕可经 LSM_PAR_FLUSH 调到 2~4（docs/写性能逼近物理上限-分析.md）。
         // 开关：LSM_PAR_FLUSH=1 回退串行；LSM_P1=1 置 4。
         int         flush_threads = 1;
-        // compaction 池线程数（个）。默认 1，须 ≥ 1（构造校验）。同一 DB 同一
-        // 时刻仍只跑一个 compaction（compaction_mu_ 串行），多线程暂无额外收益。
+        // C.1：同一轮 compaction 允许并行执行的任务数上限（个）。默认 1 =
+        // 严格串行（既有行为，可回退）。>1 且 compaction_threads>1 时，策略
+        // 返回的多个文件集互不相交任务在池内并行归并（Run 阶段锁外），
+        // MANIFEST 提交仍串行（LogAndApply 内部 mu_）。in-flight 文件占用
+        // 标记防跨轮重复选择；前台 Compact 排空与后台并行工单互斥。
+        // 开关：LSM_COMPACT_PARALLEL=<n>（基准）。
+        int         max_parallel_compactions = 1;
+        // compaction 池线程数（个）。默认 1，须 ≥ 1（构造校验）。
+        // max_parallel_compactions>1 时本值决定真实并行度（建议两者一致）。
         int         compaction_threads = 1;
         // compaction 排队（含正在执行）达到该值时，写路径额外减速。默认 2，
         // 须 > 0（构造校验）。防归并积压导致层数/文件数失控。

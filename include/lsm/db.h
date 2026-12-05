@@ -32,6 +32,7 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #include "lsm/block_cache.h"
 #include "lsm/compaction.h"
@@ -306,6 +307,29 @@ namespace lsm {
         // 注意: LogAndApply 失败时保留输入输出文件（防误删已提交数据）。
         // 线程安全: 调用方须持 compaction_mu_。
         Status DoCompaction(const CompactionPolicy::Input& input);
+
+        // C.1 并行归并任务：Prepare 在 compaction_mu_ 内收集输入 reader/快照，
+        // Run 在锁外执行（多任务可并行），Commit 重新持 compaction_mu_ 串行提交。
+        struct CompactionJob {
+            CompactionPolicy::Input input;                  // 策略选定的任务
+            std::vector<std::shared_ptr<TableReader>> readers;  // 输入读取器（保活）
+            std::unordered_map<uint64_t, int> input_levels; // 输入文件号→所在层（提交 DeleteFile 用）
+            Options build_opt;                              // 目标层建表选项
+            std::vector<VersionEdit::FileMeta> outputs;     // Run 产物（待提交）
+            uint64_t input_bytes = 0;                       // 输入字节（统计）
+            Status status;                                  // Run 结果
+        };
+        // 功能: 收集输入 reader、注入活跃快照、派生建表选项（不执行归并）。
+        // 线程安全: 调用方须持 compaction_mu_（读版本与快照注册表）。
+        Status PrepareCompactionJob(const CompactionPolicy::Input& input, CompactionJob* job);
+        // 功能: 锁外执行归并（compaction_io_->Run）。多任务文件集互不相交，
+        //   可并行；取号回调内部短持 file_number_mu_，block cache 自身线程安全。
+        // 线程安全: 不持 compaction_mu_；job 为本任务私有。
+        void RunCompactionJob(CompactionJob* job);
+        // 功能: SyncDir → 打开输出 reader → LogAndApply → 逐出缓存并删旧文件。
+        // 注意: LogAndApply 失败保留输入输出（防误删已提交数据）。
+        // 线程安全: 调用方须持 compaction_mu_（MANIFEST 提交串行）。
+        Status CommitCompactionJob(CompactionJob* job);
         // C5: 采样 hybrid 读写比。hybrid_ratio_window>0 且窗口增量样本 ≥64
         //   时用短窗口增量比（负载转型及时响应），否则回退全生命周期累计比。
         //   每次采样推进窗口基线。线程安全: 调用方须持 compaction_mu_。

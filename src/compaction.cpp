@@ -436,14 +436,17 @@ namespace lsm {
     // 参数: v 版本快照；opt 触发阈值与层容量配置。
     // 返回: 0 或 1 个输入描述。线程安全: 只读 v；调度线程调用。
     std::vector<CompactionPolicy::Input> LeveledPolicy::PickCompaction(
-        const Version& v, const Options& opt) {
+        const Version& v, const Options& opt, int max_tasks) {
         std::vector<Input> result;
         if (v.levels.empty()) return result;
+        if (max_tasks < 1) max_tasks = 1;
 
         // 分支: L0 堆得明显高于触发线时，先把最新的一批合成一个仍留在 L0 的文件，
         // 避免一次 L0→L1 吞进几十个文件。降到触发线附近再做全量 L0→L1。
         // 全量下推不能改成「只拿最老的几个」：随机键下 L0 互相重叠，漏掉较新的
         // 文件会让旧值进入 L1、新值留在 L0，读序颠倒。
+        // L0 任务吞全部 L0 + L1 重叠，与任何 Ln 任务都可能共享文件——
+        // 选中 L0 任务即独占本轮（不与其他任务并行）。
         if (v.levels[0].size() >= static_cast<size_t>(opt.level0_trigger)) {
             const size_t intra_at = static_cast<size_t>(std::max(opt.level0_trigger * 2, 4));
             if (!opt.disable_intra_l0 && v.levels[0].size() >= intra_at) {
@@ -465,14 +468,27 @@ namespace lsm {
             return result;
         }
 
-        // 循环: 自 L1 起逐层比较实际容量与目标容量，首个超标层即选中；
-        // 终止条件：找到超标层提前返回，或扫到倒数第二层（末层无下家）。
+        // C.1: 已选任务占用的文件号集合——后续任务必须与之完全不相交，
+        // 否则两个归并会同时删/读同一文件（提交竞态 + 数据损坏）。
+        std::unordered_set<uint64_t> claimed;
+        auto intersects = [&claimed](const Input& in) {
+            for (uint64_t n : in.input_file_numbers)
+                if (claimed.count(n)) return true;
+            return false;
+        };
+
+        // 循环: 自 L1 起逐层比较实际容量与目标容量。max_tasks=1 时首个超标层
+        // 即返回（既有行为）；>1 时继续扫更深层，收集文件集互不相交的多任务。
+        // 相邻层任务可能共享文件（Ln 种子 + Ln+1 重叠），intersects 守卫拦截。
         for (int level = 1; level + 1 < static_cast<int>(v.levels.size()); ++level) {
             size_t size = TotalSize(v.levels[level]);
             size_t target = TargetLevelSize(level, opt);
             if (size > target && !v.levels[level].empty()) {
-                result.push_back(BuildLevelCompaction(v, level));
-                return result;
+                Input in = BuildLevelCompaction(v, level);
+                if (in.input_file_numbers.empty() || intersects(in)) continue;
+                for (uint64_t n : in.input_file_numbers) claimed.insert(n);
+                result.push_back(std::move(in));
+                if (static_cast<int>(result.size()) >= max_tasks) break;
             }
         }
         return result;
@@ -482,17 +498,27 @@ namespace lsm {
     //       的层，整层归并（含最后一层的原地归并）。
     // 线程安全: 只读 v；调度线程调用。
     std::vector<CompactionPolicy::Input> TieredPolicy::PickCompaction(
-        const Version& v, const Options& opt) {
+        const Version& v, const Options& opt, int max_tasks) {
         std::vector<Input> result;
-        // 循环: 浅层优先扫描；首个文件数达标层即选中返回。
+        if (max_tasks < 1) max_tasks = 1;
+        // C.1: 已选任务占用文件号——tiered 整层归并只含本层文件，跨层天然
+        // 不相交；仍用集合守卫兜底（防 BuildTiered 未来纳入下层文件）。
+        std::unordered_set<uint64_t> claimed;
+        // 循环: 浅层优先扫描；max_tasks=1 首个达标层即返回（既有行为），
+        // >1 继续收集文件集互不相交的更深层任务。
         // C0.2: 最底层可能被重写守卫拦截（返回空输入）——跳过继续扫，
         // 不得把空任务返回给调度方（空任务会白跑一轮且掩盖其他层需求）。
         for (int level = 0; level < static_cast<int>(v.levels.size()); ++level) {
             if (v.levels[level].size() >= TieredTrigger(level, opt)) {
                 Input in = BuildTiered(v, level, opt);
                 if (in.input_file_numbers.empty()) continue;
+                bool overlap = false;
+                for (uint64_t n : in.input_file_numbers)
+                    if (claimed.count(n)) { overlap = true; break; }
+                if (overlap) continue;
+                for (uint64_t n : in.input_file_numbers) claimed.insert(n);
                 result.push_back(std::move(in));
-                return result;
+                if (static_cast<int>(result.size()) >= max_tasks) break;
             }
         }
         return result;
@@ -507,9 +533,10 @@ namespace lsm {
     //   与本策略选择无关（读正确性不依赖策略一致性）。
     // 线程安全: 只读 v；调度线程调用。
     std::vector<CompactionPolicy::Input> HybridPolicy::PickCompaction(
-        const Version& v, const Options& opt) {
+        const Version& v, const Options& opt, int max_tasks) {
         std::vector<Input> result;
         if (v.levels.empty()) return result;
+        if (max_tasks < 1) max_tasks = 1;
         const bool write_heavy =
             opt.observed_write_read_ratio >= opt.hybrid_write_heavy_ratio;
         // use_tiered: 该层是否走 tiered 路径（写密集且属年轻层）。
@@ -518,6 +545,7 @@ namespace lsm {
         };
 
         // 分支: L0 触发最优先；按 use_tiered 分派整层归并或全量 L0 归并。
+        // L0 任务与任何 Ln 任务可能共享文件 → 独占本轮（不并行）。
         if (v.levels[0].size() >= static_cast<size_t>(std::max(1, opt.level0_trigger))) {
             if (use_tiered(0)) result.push_back(BuildTiered(v, 0, opt));
             else {
@@ -543,15 +571,26 @@ namespace lsm {
             return result;
         }
 
-        // 循环: 中间层逐层判定——tiered 层看文件数、leveled 层看容量，
-        // 首个达标即选中返回。
+        // C.1: 已选任务占用文件号集合（跨层不相交守卫）。
+        std::unordered_set<uint64_t> claimed;
+        auto try_add = [&claimed, &result, max_tasks](Input in) {
+            if (in.input_file_numbers.empty()) return false;
+            for (uint64_t n : in.input_file_numbers)
+                if (claimed.count(n)) return false;
+            for (uint64_t n : in.input_file_numbers) claimed.insert(n);
+            result.push_back(std::move(in));
+            return static_cast<int>(result.size()) >= max_tasks;
+        };
+
+        // 循环: 中间层逐层判定——tiered 层看文件数、leveled 层看容量。
+        // max_tasks=1 首个达标即返回（既有行为）；>1 收集互不相交多任务。
         for (int level = 1; level + 1 < static_cast<int>(v.levels.size()); ++level) {
             if (use_tiered(level) &&
                 v.levels[level].size() >= TieredTrigger(level, opt)) {
                 Input in = BuildTiered(v, level, opt);
                 if (!in.input_file_numbers.empty()) {
-                    result.push_back(std::move(in));
-                    return result;
+                    if (try_add(std::move(in))) return result;
+                    continue;   // 已选中该层 tiered 任务，不再做容量判定
                 }
                 // C0.2: 被重写守卫拦截 → 落到下方容量判定继续扫描。
             }
@@ -559,8 +598,7 @@ namespace lsm {
             const size_t target = LeveledPolicy::TargetLevelSize(level, opt);
             if (size > target && !v.levels[level].empty()) {
                 LeveledPolicy leveled;
-                result.push_back(leveled.BuildLevelCompaction(v, level));
-                return result;
+                if (try_add(leveled.BuildLevelCompaction(v, level))) return result;
             }
         }
 
@@ -568,9 +606,10 @@ namespace lsm {
         // C0.2: 重写守卫拦截时返回空输入，不入结果。
         const int last = static_cast<int>(v.levels.size()) - 1;
         if (last > 0 && use_tiered(last) &&
-            v.levels[last].size() >= TieredTrigger(last, opt)) {
+            v.levels[last].size() >= TieredTrigger(last, opt) &&
+            static_cast<int>(result.size()) < max_tasks) {
             Input in = BuildTiered(v, last, opt);
-            if (!in.input_file_numbers.empty()) result.push_back(std::move(in));
+            if (!in.input_file_numbers.empty()) try_add(std::move(in));
         }
         return result;
     }

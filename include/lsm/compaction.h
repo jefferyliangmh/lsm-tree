@@ -55,10 +55,12 @@ namespace lsm {
         };
 
         // 功能: 依据当前版本与配置挑选归并任务；返回空表示无需 compaction。
-        // 参数: version 已发布的不可变版本（只读）。返回: 任务列表（当前实现至多 1 个）。
+        // 参数: version 已发布的不可变版本（只读）；max_tasks 任务数上限
+        //   （C.1，默认 1=既有单任务行为；>1 时返回文件集互不相交的多任务）。
+        // 返回: 任务列表（≤ max_tasks 个）。
         // 线程安全: const 决策，可并发；由后台调度线程调用。
         virtual std::vector<Input> PickCompaction(const Version& version,
-            const Options& opt) = 0;
+            const Options& opt, int max_tasks = 1) = 0;
         virtual std::string Name() const = 0;   // 策略名（日志/诊断用）
     };
 
@@ -66,10 +68,11 @@ namespace lsm {
     // 容量超过 TargetLevelSize 的层，选最老文件为种子向下一层归并。
     class LeveledPolicy : public CompactionPolicy {
     public:
-        // 功能: 挑选一个 leveled 归并任务（L0 优先，其次首个超容量层）。
+        // 功能: 挑选 leveled 归并任务（L0 优先，其次超容量层）。max_tasks>1
+        //   时继续扫描更深层，收集文件集互不相交的多任务（C.1 并行归并）。
         // 线程安全: const 决策，可并发。
         std::vector<Input> PickCompaction(const Version& version,
-            const Options& opt) override;
+            const Options& opt, int max_tasks = 1) override;
         std::string Name() const override { return "leveled"; }
 
         friend class HybridPolicy;   // Hybrid 复用 BuildL0/BuildLevel 决策
@@ -111,7 +114,7 @@ namespace lsm {
         //   min(tiered_fanout, level0_trigger) 且 ≥2，其余层为 fanout）。
         //   最底层晋升目标为自身（原地归并）。线程安全: const 决策，可并发。
         std::vector<Input> PickCompaction(const Version& version,
-            const Options& opt) override;
+            const Options& opt, int max_tasks = 1) override;
         std::string Name() const override { return "size-tiered"; }
     };
 
@@ -123,7 +126,7 @@ namespace lsm {
         //   视为写密集）逐层分派 tiered / leveled 决策；最底层也可触发 tiered 原地归并。
         // 线程安全: const 决策，可并发。
         std::vector<Input> PickCompaction(const Version& version,
-            const Options& opt) override;
+            const Options& opt, int max_tasks = 1) override;
         std::string Name() const override { return "hybrid"; }
     };
 

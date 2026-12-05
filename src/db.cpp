@@ -1886,9 +1886,20 @@ namespace lsm {
         if (read_only_) return Status::IOError("database is read-only");
         if (versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
+        // C.1: 后台工单在并行 Run 段会临时放掉 compaction_mu_，前台若此时
+        // 拿锁排空会与后台提交交错。先等后台在途工单整体结束（inflight 归零）
+        // 再持锁；拿锁后复查，防等待期间又有新工单投出。
+        while (compaction_inflight_.load(std::memory_order_acquire))
+            std::this_thread::yield();
         // C2: compaction_mu_ 持有时长计时（前台排空全程）。
         TimedCompactionLock lk(compaction_mu_, stats_.compaction_lock_hold_ns,
             opt_.collect_write_path_stats);
+        while (compaction_inflight_.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> wait_lk(compaction_mu_, std::defer_lock);
+            wait_lk.unlock();
+            std::this_thread::yield();
+            wait_lk.lock();
+        }
         Status st = CompactLocked();
         compaction_pending_.store(false, std::memory_order_release);
         return st;
@@ -1947,17 +1958,75 @@ namespace lsm {
             auto current = versions_.Current();
             const size_t l0_before = (current && !current->levels.empty())
                 ? current->levels[0].size() : 0;
-            auto inputs = policy_->PickCompaction(*current, pick_opt);
+            // C.1: max_parallel_compactions>1 且池线程足够时挑选多个文件集
+            // 互不相交的任务并行归并；否则单任务（既有行为）。
+            const int max_tasks = (opt_.max_parallel_compactions > 1 &&
+                opt_.compaction_threads > 1)
+                ? std::min(opt_.max_parallel_compactions, opt_.compaction_threads) : 1;
+            auto inputs = policy_->PickCompaction(*current, pick_opt, max_tasks);
             if (inputs.empty()) break;
 
-            // 循环意图: 本轮选出的每个归并任务依次执行（L0 任务必须取全部
-            // 重叠文件一起归并，由策略保证）；失败即停。
             bool intra_l0 = false;
-            for (auto& in : inputs) {
+            for (const auto& in : inputs)
                 if (in.from_level == 0 && in.to_level == 0) intra_l0 = true;
-                auto st = DoCompaction(in);
+
+            if (inputs.size() == 1) {
+                // 单任务：顺序 Prepare→Run→Commit（持锁），与拆分前一致。
+                auto st = DoCompaction(inputs[0]);
                 if (!st.ok()) return st;
                 stats_.compactions.fetch_add(1, std::memory_order_relaxed);
+            }
+            else {
+                // C.1 多任务并行：先在锁内逐个 Prepare（收集 reader/快照，
+                // 文件集互不相交由策略保证），再放锁并行 Run，最后重新持锁
+                // 逐个 Commit（MANIFEST 提交串行）。trivial move 任务无 Run
+                // 阶段，直接在 Commit 段处理（此处统一走 DoCompaction）。
+                std::vector<CompactionJob> jobs(inputs.size());
+                std::vector<bool> is_trivial(inputs.size(), false);
+                bool prepare_failed = false;
+                Status prepare_err;
+                for (size_t i = 0; i < inputs.size(); ++i) {
+                    if (inputs[i].trivial_move) { is_trivial[i] = true; continue; }
+                    Status pst = PrepareCompactionJob(inputs[i], &jobs[i]);
+                    if (!pst.ok()) { prepare_failed = true; prepare_err = pst; break; }
+                }
+                if (prepare_failed) return prepare_err;
+
+                // 放锁并行 Run（仅非 trivial 任务）。compaction_mu_ 由调用方
+                // 持有，此处用 defer_lock 守卫接管所有权后 unlock，让多个 Run
+                // 真正并发；join 后重新 lock，守卫析构恰好解锁一次（不会与
+                // 调用方的 TimedCompactionLock 双重解锁）。Run 只读输入 reader
+                // （shared_ptr 保活）+ 写各自输出文件，互不干扰。
+                {
+                    std::unique_lock<std::mutex> parallel_lk(compaction_mu_, std::defer_lock);
+                    parallel_lk.unlock();
+                    std::vector<std::thread> runners;
+                    for (size_t i = 0; i < jobs.size(); ++i) {
+                        if (is_trivial[i]) continue;
+                        runners.emplace_back([this, &jobs, i] { RunCompactionJob(&jobs[i]); });
+                    }
+                    for (auto& t : runners) t.join();
+                    parallel_lk.lock();
+                }
+
+                // 重新持锁逐个提交（串行）+ trivial move。任一 Run 失败则
+                // 跳过其提交（输出已由 Run 清理），但继续提交其余成功任务。
+                Status first_err;
+                for (size_t i = 0; i < inputs.size(); ++i) {
+                    Status st;
+                    if (is_trivial[i]) {
+                        st = DoCompaction(inputs[i]);
+                    }
+                    else if (!jobs[i].status.ok()) {
+                        st = jobs[i].status;   // Run 失败，不提交
+                    }
+                    else {
+                        st = CommitCompactionJob(&jobs[i]);
+                    }
+                    if (st.ok()) stats_.compactions.fetch_add(1, std::memory_order_relaxed);
+                    else if (first_err.ok()) first_err = st;
+                }
+                if (!first_err.ok()) return first_err;
             }
             {
                 auto after = versions_.Current();
@@ -2024,30 +2093,42 @@ namespace lsm {
             return Status::OK();
         }
 
+        // C.1: 常规归并拆为 Prepare（持锁收集）→ Run（锁外执行）→ Commit
+        // （持锁提交）三段。单任务路径在此顺序调用，行为与拆分前逐句一致；
+        // 多任务并行路径由 CompactLocked 分别调度三段。
+        CompactionJob job;
+        Status st = PrepareCompactionJob(input, &job);
+        if (!st.ok()) return st;
+        RunCompactionJob(&job);
+        if (!job.status.ok()) return job.status;
+        return CommitCompactionJob(&job);
+    }
+
+    // C.1: 准备段——建文件号索引、收集输入 reader、注入活跃快照、派生建表
+    // 选项。不执行归并 I/O。调用方持 compaction_mu_（读版本与快照注册表）。
+    Status DB::PrepareCompactionJob(const CompactionPolicy::Input& input, CompactionJob* job) {
+        auto current = versions_.Current();
+        job->input = input;
+        // B.3: 注入活跃快照列表（升序瞬时拷贝）——归并须保留每个快照可见
+        // 的最新版本（含墓碑）。无快照时列表为空，丢弃判定退化为原逻辑。
+        job->input.active_snapshots = snapshots_->Sorted();
+        job->build_opt = TableBuildOptions(input.to_level);
+
         // P1 4.5：一次遍历版本的所有层，建 文件号 → (reader, size, level) 索引。
-        // 原实现对每个输入文件做三次 O(files×levels) 嵌套扫描
-        // （收 reader / 累加 input_bytes / 构造 DeleteFile），此处合并为
-        // 一次建索引 + 按输入号查表。文件号在版本内唯一，语义不变。
         struct InputFileInfo {
             std::shared_ptr<TableReader> reader;
             uint64_t size;
             int level;
         };
         std::unordered_map<uint64_t, InputFileInfo> input_index;
-        // 预留 2 倍桶数降低哈希冲突（经验系数，非格式常量）。
         input_index.reserve(input.input_file_numbers.size() * 2);
-        // 双层循环意图: 全版本仅遍历这一次，把所有文件登记进索引；
-        // 终止于层/文件耗尽。此后三处使用（reader/size/DeleteFile）均 O(1) 查表。
         for (int lvl = 0; lvl < static_cast<int>(current->levels.size()); ++lvl) {
             for (const auto& f : current->levels[lvl]) {
                 input_index.emplace(f.number, InputFileInfo{ f.reader, f.file_size, lvl });
             }
         }
-
-        // 收集 reader（从 Version 里拿，不再重新打开）
-        std::vector<std::shared_ptr<TableReader>> readers;
-        readers.reserve(input.input_file_numbers.size());
-        uint64_t input_bytes = 0;
+        job->readers.reserve(input.input_file_numbers.size());
+        job->input_bytes = 0;
         // 循环意图: 按输入号查表取 reader 并累计输入字节；查不到说明
         // 版本与策略输入不一致（错误分支），拒绝执行而不是静默漏文件。
         for (uint64_t num : input.input_file_numbers) {
@@ -2058,52 +2139,48 @@ namespace lsm {
                     (unsigned long long)num);
                 return Status::IOError("input SST not in version");
             }
-            readers.push_back(it->second.reader);
-            input_bytes += it->second.size;
+            job->readers.push_back(it->second.reader);
+            job->input_levels[num] = it->second.level;
+            job->input_bytes += it->second.size;
         }
+        return Status::OK();
+    }
 
-        // 输出 SST 的构建选项按目标层取 bloom 档位（深层 bits 更少）。
-        const Options build_opt = TableBuildOptions(input.to_level);
-        // allocate: 归并过程中按需领输出文件号的回调（小锁，只护取号）。
+    // C.1: 执行段——锁外跑 compaction_io_->Run。多任务文件集互不相交可并行；
+    // 取号回调内部短持 file_number_mu_，block cache 自身线程安全。
+    void DB::RunCompactionJob(CompactionJob* job) {
         auto allocate = [this](uint64_t* number) -> Status {
             std::lock_guard number_lock(file_number_mu_);
             return versions_.NewFileNumber(number);
         };
-        // Run: 多路归并输入，每个 user key 只保留最新版本；墓碑在最底层
-        // 归并时丢弃、非底层保留（下层可能还有旧值）。输出按 max_file_size
-        // （默认 2MiB）切分；pipelined 实现读下一块与写上一块重叠。
-        // B.3: 注入活跃快照列表（升序瞬时拷贝）——归并须保留每个快照可见
-        // 的最新版本（含墓碑），否则快照读会读到更旧值或旧值复活。
-        // 无快照时列表为空，丢弃判定退化为原逻辑（输出逐字节一致，有守护）。
-        // 局部副本: input 为 const 引用（策略产物），不回填。
-        CompactionPolicy::Input run_input = input;
-        run_input.active_snapshots = snapshots_->Sorted();
-        std::vector<VersionEdit::FileMeta> outputs;
-        Status st = compaction_io_->Run(run_input, readers, opt_.db_path, allocate,
-            build_opt, &outputs);
-        if (!st.ok()) {
+        job->status = compaction_io_->Run(job->input, job->readers, opt_.db_path,
+            allocate, job->build_opt, &job->outputs);
+        if (!job->status.ok()) {
             std::fprintf(stderr, "[DoCompaction] Run failed: %s\n",
-                st.ToString().c_str());
-            return st;
+                job->status.ToString().c_str());
+            return;
         }
-        stats_.compaction_input_bytes.fetch_add(input_bytes, std::memory_order_relaxed);
+        stats_.compaction_input_bytes.fetch_add(job->input_bytes, std::memory_order_relaxed);
         uint64_t output_bytes = 0;
-        for (const auto& output : outputs) output_bytes += output.file_size;
+        for (const auto& output : job->outputs) output_bytes += output.file_size;
         stats_.compaction_output_bytes.fetch_add(output_bytes, std::memory_order_relaxed);
+    }
 
+    // C.1: 提交段——SyncDir → 打开输出 reader → LogAndApply → 清理旧 SST。
+    // 调用方持 compaction_mu_（MANIFEST 提交串行）。失败保留输入输出由恢复裁决。
+    Status DB::CommitCompactionJob(CompactionJob* job) {
+        const auto& input = job->input;
+        auto& outputs = job->outputs;
         // 关键: 提交前先 SyncDir 固化输出文件目录项；失败则删全部输出回滚
         // （尚未提交，输入文件仍在版本中，删除输出是安全的）。
-        st = FileSystem::Default()->SyncDir(opt_.db_path);
+        Status st = FileSystem::Default()->SyncDir(opt_.db_path);
         if (!st.ok()) {
             for (const auto& output : outputs)
                 (void)FileSystem::Default()->DeleteFile(opt_.db_path + "/" +
                     std::to_string(output.file_number) + ".sst");
             return st;
         }
-
-        // 打开输出 reader
-        // 循环意图: 逐个打开输出 SST 供新版本使用；任一失败删全部输出回滚
-        // （仍未提交，安全）。reader 挂到 Version 后读者无需再开文件。
+        // 打开输出 reader（任一失败删全部输出回滚，仍未提交，安全）。
         std::vector<std::shared_ptr<TableReader>> out_readers;
         for (auto& m : outputs) {
             std::string path = opt_.db_path + "/" +
@@ -2120,44 +2197,26 @@ namespace lsm {
             }
             out_readers.push_back(std::move(r));
         }
-
-        // 构造 VersionEdit（P1 4.5：直接查前面建好的索引，不再嵌套扫描）
-        // 一次编辑同时"删输入 + 加输出"，LogAndApply 原子安装：读者要么看到
-        // 归并前布局、要么看到归并后布局，不会看到中间态。
+        // 一次编辑同时"删输入 + 加输出"，LogAndApply 原子安装。
         VersionEdit edit;
         for (uint64_t num : input.input_file_numbers) {
-            auto it = input_index.find(num);
-            if (it != input_index.end())
-                edit.DeleteFile(it->second.level, num);
+            auto it = job->input_levels.find(num);
+            if (it != job->input_levels.end())
+                edit.DeleteFile(it->second, num);
         }
         for (auto& m : outputs) {
-            // C3 tag6：输出文件末序号 = 实际写入记录的最大 seq（Run 内统计）。
             edit.AddFile(input.to_level, m.file_number,
                 m.smallest_ikey, m.largest_ikey, m.file_size, m.last_sequence);
         }
         edit.SetLastSequence(seq_.load(std::memory_order_relaxed));
-
-        // ★ LogAndApply，失败则回滚所有输出 SST
         st = versions_.LogAndApply(&edit, out_readers);
         if (!st.ok()) {
-            // 错误分支: MANIFEST 写入失败时可能已部分落盘（提交状态不确定），
-            // 此时删文件反而可能删掉恢复需要的数据——输入输出都保留，
-            // 由下次打开的恢复流程按 MANIFEST 实际内容裁决。
             std::fprintf(stderr,
                 "[DoCompaction] LogAndApply FAILED (L%d→L%d); preserving inputs and outputs: %s\n",
                 input.from_level, input.to_level, st.ToString().c_str());
             return st;
         }
-
-        //std::fprintf(stderr,
-        //    "[DoCompaction] OK L%d→L%d: inputs=%zu, outputs=%zu\n",
-        //    input.from_level, input.to_level,
-        //    input.input_file_numbers.size(), outputs.size());
-
-        // 清理旧 SST
-        // 循环意图: 新版本已安装，输入文件退出历史舞台——先逐出其在
-        // block cache 中的缓存块（防占内存），再删文件。删除失败只告警
-        // 不影响正确性（下次打开时按版本清单仍可识别孤儿文件）。
+        // 清理旧 SST：先逐出缓存块再删文件；删除失败只告警（孤儿可被恢复识别）。
         for (uint64_t num : input.input_file_numbers) {
             if (block_cache_) block_cache_->EvictFile(num);
             Status delete_status = FileSystem::Default()->DeleteFile(
@@ -2166,7 +2225,6 @@ namespace lsm {
                 std::fprintf(stderr, "[DoCompaction] obsolete SST cleanup failed: %s\n",
                     delete_status.ToString().c_str());
         }
-
         return Status::OK();
     }
 

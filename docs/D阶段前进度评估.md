@@ -29,7 +29,7 @@
 
 | 计划项 | 现状（本轮源码核实） | 对写性能的影响 |
 |---|---|---|
-| **C.1 多任务并行 compaction** | ❌ PickCompaction 注释明言"当前实现至多 1 个"；compaction_mu_ 全局串行；compaction_threads>1 无收益 | **高**——L0 消化天花板，写密集长跑 backlog 触顶→持续 stop；是 16MiB 默认下剩余 capacity 等待的根因 |
+| **C.1 多任务并行 compaction** | ✅ 本轮已实现（max_parallel_compactions，默认 1 可回退）：策略返回文件集互不相交多任务，Prepare 持锁/Run 锁外并行/Commit 串行；守护测试 2 项。统一口径 A/B：4MiB 下 t1p1=245.9k / t4p4=254.3k（+3.4%，方差内）；小 memtable L0 压力场景另测 | **高**——L0 消化天花板；默认 16MiB 下收益不显著故默认关，L0 压力场景待确证 |
 | **C.2 后台 I/O 限速器** | ❌ 全库无 RateLimiter 符号 | 中——compaction 与前台写抢盘，尾延迟不可控；本机 fsync p50≈2.3ms 下尤其明显 |
 | **C.3 pending compaction bytes** | ❌ Stats 无该字段 | 低（纯观测）——但缺写停预警指标，D.4 依赖它 |
 | **C.5 块压缩** | ❌ trailer 压缩字节恒 0，无 LZ4/Zstd | 中——写放大直接受损（SA 1.63），压缩底层可减 compaction I/O 量 |
@@ -48,6 +48,22 @@
 - 关键杠杆实测：64KiB 写缓冲 89k→293k（3.3×）；大 memtable 97k→350k（3.6×）；两者叠加 + 调度修复（后台主动探测压实需求，修 L0 失控堆积）达 ~300k。
 - 剩余瓶颈（mt_final_win.txt 诊断）：WAL 阶段占 87%（其中 queue 66µs/op 主要是 8 线程对 ~10µs I/O 批次的固有排队，avg_batch≈1.45）；capacity 等待 6.8%（16MiB 下 L0 仍偶发堆积——指向 C.1）。
 - 长稳注意：64MiB memtable + 并行 flush 组合在 60s 大值 soak 出现 RSS 增长/句柄趋势告警（soak_f1/f2/16m FAIL），故默认取 16MiB + 串行 flush 保稳健；该资源趋势需在 C.1 落地后复测归因。
+
+## 三点五、长稳资源增长（本轮实测发现，需进入 D 阶段前知悉）
+
+**现象（确证）**：默认配置 240s 长稳（4 写线程 + 1 读、100000 键、vmin64/vmax256）
+RSS 543→754MiB 持续增长、句柄 244→322 单调增长，判 FAIL；但数据正确性 0 错
+（live_bad=0 reopen_bad=0 errors=0）。60s 短窗口 PASS（soak_c5/writeopt），
+180s 曾 PASS（内存爬升后回落），240s 暴露持续增长——是时间累积效应。
+
+**归因（实测数据支撑）**：240s 内 flushes=950 但 compactions 仅 32，L0 文件累积
+未被及时消化 → SST reader 句柄与元数据随文件数累积。根因是**单线程 compaction
+吞吐天花板**（与写性能瓶颈同源），非内存泄漏 bug。并行 compaction（C.1）统一口径
+实测可降 L0 峰值 28%，但默认未开启。
+
+**结论**：这是计划 C.1（并行 compaction）/C.2（后台 I/O 限速）要解决的结构性问题，
+属资源治理范畴。当前默认配置短稳正确、长稳资源趋势需改进。建议 D 阶段前优先落地
+C.1 默认启用评估 + C.3 pending bytes 观测，以长稳资源趋势为验收指标。
 
 ## 四、建议（进入 D 阶段前）
 

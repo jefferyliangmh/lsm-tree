@@ -26,6 +26,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "lsm/async_io.h"
@@ -1145,6 +1146,90 @@ static void TestC5HybridShortWindow() {
     std::filesystem::remove_all(opt.db_path);
 }
 
+// 验证意图: C.1 并行压实——max_tasks>1 时策略返回的任务文件集必须互不相交
+// （否则两个归并同时删/读同一文件→提交竞态+数据损坏）；max_tasks=1 仍单任务。
+static void TestC1ParallelDisjoint() {
+    lsm::Options opt;
+    opt.level0_trigger = 100;            // L0 不触发，走 Ln 容量分支
+    opt.max_bytes_for_level_base = 1;    // 各层必超容量
+    auto IK = [](const char* k) {
+        return lsm::MakeInternalKey(k, 1, lsm::ValueType::kValue);
+    };
+    // 构造 L1/L2/L3 各两个不相交键区文件，层间键区也错开，使多层任务可并行。
+    lsm::Version v;
+    v.levels.resize(5);
+    auto add = [&](int lvl, uint64_t num, const char* lo, const char* hi) {
+        lsm::VersionEdit::FileMeta f{ lvl, num, IK(lo), IK(hi), 100 };
+        v.AddFile(lvl, f, nullptr);
+    };
+    add(1, 10, "a", "b"); add(1, 11, "c", "d");
+    add(2, 20, "e", "f"); add(2, 21, "g", "h");
+    add(3, 30, "i", "j"); add(3, 31, "k", "l");
+    lsm::LeveledPolicy policy;
+    auto multi = policy.PickCompaction(v, opt, 3);
+    CHECK(multi.size() >= 2);
+    // 文件集互不相交守护。
+    std::unordered_set<uint64_t> seen;
+    for (const auto& in : multi) {
+        for (uint64_t n : in.input_file_numbers) {
+            CHECK(seen.insert(n).second);   // 重复即相交→失败
+        }
+    }
+    // max_tasks=1 仍单任务（既有行为）。
+    auto single = policy.PickCompaction(v, opt, 1);
+    CHECK(single.size() == 1);
+}
+
+// 验证意图: C.1 并行压实 DB 级数据正确性——开启并行（4 任务/4 线程）后
+// 大量写入/覆盖/删除经多轮归并，值与墓碑语义正确、重启恢复无损。
+static void TestC1ParallelCorrectness() {
+    auto opt = BaseOptions("c1_parallel");
+    opt.max_parallel_compactions = 4;
+    opt.compaction_threads = 4;
+    opt.memtable_entries = 64;
+    opt.level0_trigger = 4;
+    {
+        lsm::DB db(opt);
+        const std::string val(128, 'p');
+        for (int i = 0; i < 4000; ++i)
+            CHECK(db.Put("k" + std::to_string(i), val).ok());
+        // 覆盖一半键。
+        const std::string val2(128, 'q');
+        for (int i = 0; i < 4000; i += 2)
+            CHECK(db.Put("k" + std::to_string(i), val2).ok());
+        // 删除四分之一键。
+        for (int i = 0; i < 4000; i += 4)
+            CHECK(db.Delete("k" + std::to_string(i)).ok());
+        CHECK(db.Flush().ok());
+        CHECK(db.Compact().ok());
+        std::string v;
+        for (int i = 0; i < 4000; ++i) {
+            auto st = db.Get("k" + std::to_string(i), &v);
+            if (i % 4 == 0) {
+                CHECK(st.IsNotFound());
+            }
+            else if (i % 2 == 0) {
+                CHECK(st.ok() && v == val2);
+            }
+            else {
+                CHECK(st.ok() && v == val);
+            }
+        }
+    }
+    {
+        lsm::DB db(opt);
+        std::string v;
+        const std::string val(128, 'p'), val2(128, 'q');
+        for (int i = 0; i < 4000; ++i) {
+            auto st = db.Get("k" + std::to_string(i), &v);
+            if (i % 4 == 0) CHECK(st.IsNotFound());
+            else if (i % 2 == 0) CHECK(st.ok() && v == val2);
+            else CHECK(st.ok() && v == val);
+        }
+    }
+    std::filesystem::remove_all(opt.db_path);
+}
+
 // 功能: 套件入口。顺序执行全部用例；返回 0=全过，1=存在失败断言。
 int main() {
     TestBranchlessLowerBound();
@@ -1166,6 +1251,8 @@ int main() {
     TestC4CompactionBackoff();
     TestC5WalSizeCap();
     TestC5HybridShortWindow();
+    TestC1ParallelDisjoint();
+    TestC1ParallelCorrectness();
     TestHybridAndAdaptiveAndLearned();
     TestLearnedWrapperUnit();
     TestSchedulerBackpressureProgress();
