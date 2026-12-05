@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
     opt.sync_wal = false;               // 判断口径：sync=off 基准
     opt.collect_write_path_stats = true;   // 分段占比（轮转成本量化，段复用决策依据）
     // ★ 与 bench_mt.cpp 完全同一组基准覆盖参数（逐项同值，杜绝口径漂移）：
-    // memtable 用库默认 16MiB/100000（遗留 4MiB 覆盖已清理，同 bench_mt 注释）。
+    // memtable 用库默认 64MiB/400000 条。
     opt.level0_trigger = 4;
     opt.max_file_size = 16ull * 1024 * 1024;
     opt.max_bytes_for_level_base = 256ull * 1024 * 1024;

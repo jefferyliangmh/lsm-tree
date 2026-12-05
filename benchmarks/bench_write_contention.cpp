@@ -66,7 +66,7 @@ static std::string FreshPath(const char* n) {
 static void RunBench(int threads, bool sync, int ops_per_thread) {
     lsm::Options opt;
     opt.db_path = FreshPath("wc");
-    // 关键: 阈值调到 1000 万条 / 1GiB（默认 10 万条 / 4MiB），远超本测试
+    // 关键: 阈值调到 1000 万条 / 1GiB（默认 40 万条 / 64MiB），远超本测试
     // 最大 16 万条写入 → 全程零轮转/零 flush/零背压，测的是纯 WAL 写路径。
     opt.memtable_entries = 10'000'000;
     opt.memtable_bytes = 1ull * 1024 * 1024 * 1024;

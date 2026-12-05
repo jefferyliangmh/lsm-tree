@@ -80,19 +80,23 @@ namespace lsm {
     struct Options {
         // 数据库目录。默认 "./lsm_db"。LOCK/WAL/SST/MANIFEST 都放这里。
         std::string db_path = "./lsm_db";
-        // memtable 字节预算（字节）。默认 16MiB；达到即触发轮转。越大写放大越低、
-        // 恢复重放越久。也参与 memtable_shards=0 时的分片数自适应。
-        // 写性能关键：小 memtable（旧默认 4MiB）→ flush 过频 → L0 产出速率超过
-        // compaction 消化速率 → L0 堆积触发背压，写者大量时间等容量。
-        // 实测增大 memtable 配合 spin/并行 flush 写吞吐提升约 3×（8 线程
-        // sync=off，docs/写性能逼近物理上限-分析.md）。取 16MiB 平衡写吞吐与
-        // 内存峰值（64MiB 在 4 路并行 flush + 大值长稳下 RSS 峰值过高）；
-        // 内存充裕的写密集场景可经 lsm_tune/LSM_MEMTABLE_BYTES 调到 64MiB。
-        size_t      memtable_bytes = 16ull * 1024 * 1024;
-        // memtable 条数上限（条）。默认 100000；与字节预算任一达到即轮转
-        //（基准测试常用 entries=35000 提前触发）。条数阈值防止小值大键场景
-        // 字节预算迟迟不到、单表过大拖慢迭代与恢复。
-        size_t      memtable_entries = 100000;
+        // memtable 字节预算（字节）。默认 64MiB；达到即触发轮转。越大写放大越低、
+        // 恢复重放越久。也参与 memtable_shards=0 时的分片数自适应（封顶 16 片，
+        // 16MiB 与 64MiB 都是 16 片，分片数不变）。
+        // 写性能关键：小 memtable → flush 过频 → L0 堆积触发背压。
+        // 2026-12-05 本机持续写 A/B（2 线程，sync=off，其余默认）：
+        //   16MiB  4KiB 380MB/s（slowdown 127）、64KiB 403MB/s（stop 7 / slowdown 340）
+        //   32MiB  4KiB 395MB/s、64KiB 470MB/s，增益不够
+        //   64MiB  4KiB 574MB/s（slowdown 5）、64KiB 879MB/s（stop 0 / slowdown 0）
+        // 同期否掉：flush_threads=2、hybrid/tiered、SST 16MiB、后台限速 400MB/s、
+        // stop 阈值改回 4（64KiB 从 879 掉到 610，停写次数上升）。
+        // 内存上界：活跃表 64MiB + 最多 immutable_stop_threshold(8) 张冻结表。
+        // 不要再叠 4 路并行 flush——历史上 64MiB + 并行 flush 的长稳 RSS 会涨。
+        size_t      memtable_bytes = 64ull * 1024 * 1024;
+        // memtable 条数上限（条）。默认 400000，与 64MiB 预算成比例
+        //（旧 100000 配 16MiB）。小值场景按条数先轮转；若不跟着放大，
+        // 字节预算放到 64MiB 也用不满。与字节预算任一达到即轮转。
+        size_t      memtable_entries = 400000;
         // Bloom 初始位宽（bit/key）。默认 10 ≈ 1% 假阳性率。越大读放大越低、
         // 过滤器内存越高。自适应策略以此为调参起点。
         int         bloom_bits_per_key = 10;
@@ -190,7 +194,9 @@ namespace lsm {
         // 16MiB memtable 下 stop=4 遇瞬时 I/O 抖动触发 287 次停写（慢轮 131k
         // ops/s）；stop=8 五轮 stops 0-24、无慢轮（中位 398k vs 396k，方差
         // 131-453k → 366-408k）。小 memtable（4MiB）下 8 与 4 打平，无副作用。
-        // 内存代价上界：多 4 张冻结表 × memtable_bytes（默认 16MiB → +64MiB）。
+        // 内存代价上界：最多 immutable_stop_threshold 张冻结表 × memtable_bytes
+        //（默认 8 × 64MiB）。stop 改回 4 会在 64MiB 表上重新把 64KiB 持续写
+        // 从约 879MB/s 打到 610MB/s，故保持 8。
         size_t      immutable_stop_threshold = 8;
         // slowdown 档的短睡时长（毫秒）。默认 1。compaction backlog 触发的减速
         // 也用它。越大限流越狠、写延迟越高。

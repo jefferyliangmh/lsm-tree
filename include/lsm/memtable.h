@@ -83,7 +83,7 @@ namespace lsm {
                 return NormalizeShards(opt.memtable_shards);
             constexpr size_t kMinShardBytes = 512 * 1024;  // 每分片最小预算（字节）
             size_t budget = opt.memtable_bytes > 0 ? opt.memtable_bytes
-                : (16ull * 1024 * 1024);
+                : (64ull * 1024 * 1024);
             int max_by_bytes = static_cast<int>(budget / kMinShardBytes);
             if (max_by_bytes < 1) max_by_bytes = 1;
             if (max_by_bytes > kMaxShards) max_by_bytes = kMaxShards;

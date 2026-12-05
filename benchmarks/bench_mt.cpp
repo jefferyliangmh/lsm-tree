@@ -204,10 +204,8 @@ int main(int argc, char** argv) {
     opt.db_path = path.string();
     opt.sync_wal = sync_wal_arg != 0;
     opt.level0_trigger = 4;                    // 同默认：L0 满 4 文件触发 compaction
-    // memtable 用库默认 16MiB/100000 条（2026-12-05 清理遗留 4MiB/35000 覆盖：
-    // 库默认已调优，实测 16MiB 比 4MiB 中位 +42% 且 p99 降 40%，
-    // docs/DownForce决策与写放大治理实测.md）。需要小表口径时经
-    // LSM_MEMTABLE_BYTES/LSM_MEMTABLE_ENTRIES 显式注入。
+    // memtable 用库默认 64MiB/400000 条。持续写 A/B：16MiB 时 4KiB 约 380MB/s、
+    // 64KiB 约 403MB/s；64MiB 时分别约 574MB/s、879MB/s，且停写/减速次数下降。
     opt.max_file_size = 16ull * 1024 * 1024;   // 默认 2MiB → 16MiB：减少碎 SST
     opt.max_bytes_for_level_base = 256ull * 1024 * 1024;  // 默认 64MiB → 256MiB
     opt.block_cache_capacity = 512ull * 1024 * 1024;      // 默认 64MiB → 512MiB：热读走缓存

@@ -781,7 +781,7 @@ namespace lsm {
                 // 完成前缀吸收进快照水位（乱序批由挂起集合补发）。
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 // 轮转阈值: 条数 >= memtable_entries 或字节 >= memtable_bytes
-                //（默认 4MiB；bench 覆盖 entries=35000）。任一命中即触发轮转。
+                //（默认 400000 条 / 64MiB）。任一命中即触发轮转。
                 // C5: WAL 代际字节达 max_wal_bytes 也触发——限制崩溃重放体量。
                 need_flush = mutable_mem_->Size() >= opt_.memtable_entries ||
                     mutable_mem_->Bytes() >= opt_.memtable_bytes ||
