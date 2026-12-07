@@ -1408,8 +1408,8 @@ static void TestC6DbIterator() {
         }
 
         // 快照迭代一致性：取快照后写入/删除，迭代仍见快照时刻数据。
-        const lsm::Snapshot* snap = db.GetSnapshot();
-        std::unique_ptr<lsm::DBIterator> sit(db.NewIterator(snap));
+        auto snap = db.GetSnapshot();
+        std::unique_ptr<lsm::DBIterator> sit(db.NewIterator(snap.get()));
         CHECK(db.Put("k0", "after_snap").ok());
         CHECK(db.Put("new_key_after", "x").ok());
         int snap_count = 0;
@@ -1425,7 +1425,6 @@ static void TestC6DbIterator() {
         CHECK(!saw_new);
         CHECK(!saw_k0_after);
         CHECK(snap_count == scanned);
-        db.ReleaseSnapshot(snap);
     }
     CleanupDir(opt.db_path);
 }

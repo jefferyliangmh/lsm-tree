@@ -111,7 +111,7 @@ void TestInterleavedOperations() {
     opt.sync_wal = false;
 
     lsm::DB db(opt);
-    db.SetMergeOperator("append", std::make_shared<lsm::StringAppendOperator>());
+    db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
 
     // 1. Put key_a = "hello"
     Check(db.Put("key_a", "hello").ok(), "Put key_a=hello");
@@ -186,7 +186,7 @@ void TestRecovery() {
         opt.db_path = FreshPath("lsm_vtype_recovery");
         opt.sync_wal = false;
         lsm::DB db(opt);
-        db.SetMergeOperator("append", std::make_shared<lsm::StringAppendOperator>());
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
 
         db.Put("persist_key", "base_value");
         db.Merge("persist_key", "_merged");
@@ -204,7 +204,7 @@ void TestRecovery() {
         opt.db_path = FreshPath("lsm_vtype_recovery");
         opt.sync_wal = false;
         lsm::DB db(opt);
-        db.SetMergeOperator("append", std::make_shared<lsm::StringAppendOperator>());
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
 
         {
             std::string val;

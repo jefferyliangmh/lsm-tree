@@ -13,7 +13,7 @@
 //           return true;
 //       }
 //   };
-//   db->SetMergeOperator("counter", std::make_shared<CounterMerge>());
+//   db->SetMergeOperator(std::make_shared<CounterMerge>());
 //   db->Merge("key", EncodeCounter(1));  // 累加 1
 
 #pragma once

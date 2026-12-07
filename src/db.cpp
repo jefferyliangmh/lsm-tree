@@ -714,10 +714,8 @@ namespace lsm {
         return WriteInternal(batch.entries, false);
     }
 
-    void DB::SetMergeOperator(const char* name,
-        std::shared_ptr<MergeOperator> op) {
+    void DB::SetMergeOperator(std::shared_ptr<MergeOperator> op) {
         merge_op_ = std::move(op);
-        (void)name;
     }
 
     // 功能: P1-8 批量提交入口：整批一次 WAL 组提交，批内序列号连续，
@@ -1531,13 +1529,9 @@ namespace lsm {
     // 竞态安全: 快照 seq=S 之后的 compaction 恒保留「当前最新版」与
     // 「seq<=各活跃快照的边界版」，S 的可见版本必在其中；Run 期间新建
     // 快照的 seq 更大，其可见版本即最新版，无需与归并加锁耦合。
-    const Snapshot* DB::GetSnapshot() {
-        return new Snapshot(snapshots_, completed_seq_.load(std::memory_order_acquire));
-    }
-
-    // B.3: 显式释放快照（等价 delete；析构即从注册表注销）。nullptr 无操作。
-    void DB::ReleaseSnapshot(const Snapshot* snap) {
-        delete snap;
+    std::shared_ptr<const Snapshot> DB::GetSnapshot() {
+        return std::shared_ptr<const Snapshot>(
+            new Snapshot(snapshots_, completed_seq_.load(std::memory_order_acquire)));
     }
 
     // 计划 C.6: DB 级归并迭代器工厂。取读视图（Ref 由迭代器接管，析构 Unref）；

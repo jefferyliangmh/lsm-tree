@@ -168,21 +168,22 @@ namespace lsm {
         // B.2 按批 sync 重载（语义同 Put 重载）。
         Status Delete(const std::string& key, const WriteOptions& wo);
         // Range Delete: 删除 [begin_key, end_key) 区间内所有 key。
-        // 实现: 在 DB 层维护 range tombstone 列表，读路径检查 key 是否被覆盖。
-        // WAL 中以 kDeletion + value=end_key 编码（不修改 ValueType 枚举和 SST 格式）。
-        // compaction 时被 range tombstone 完全覆盖的旧版本会被丢弃。
+        // 实现: WAL 中以 RecordType::kRangeDeletion 编码（key=begin, value=end），
+        //   存入 memtable meta 区（range tombstone），flush 时写 SST meta block；
+        //   读路径经 MetaIsCoveredByRangeTombstone 检查覆盖。compaction 时被
+        //   range tombstone 完全覆盖的旧版本会被丢弃。
         // 线程安全: 可并发，同 Put 路径（write_mu_ 共享锁 + WAL 组提交）。
         Status DeleteRange(const std::string& begin_key, const std::string& end_key);
         // Merge: 对 key 追加一个 merge operand（累加语义由 MergeOperator 定义）。
-        // 实现: WAL 中以 kValue + value 带 magic 前缀 \xFD 编码（不修改 ValueType
-        //   枚举和 SST 格式）。DB 层维护 per-key operand 列表，读路径收集所有
-        //   operand + 基础值后调用 MergeOperator::FullMerge。
+        // 实现: WAL 中以 RecordType::kMerge 编码（key=用户键, value=operand），
+        //   存入 memtable meta 区（merge operand），flush 时写 SST meta block；
+        //   读路径收集基础值 + 全部 operand 后调用 MergeOperator::FullMerge。
         // 线程安全: 可并发，同 Put 路径。
         // 前提: 已调用 SetMergeOperator 设置 merge 操作符，否则返回 InvalidArgument。
         Status Merge(const std::string& key, const std::string& value);
         // 设置 merge 操作符（影响后续 Merge 调用和读路径合并行为）。
         // 必须在打开后、首次 Merge 前调用。
-        void SetMergeOperator(const char* name, std::shared_ptr<MergeOperator> op);
+        void SetMergeOperator(std::shared_ptr<MergeOperator> op);
         // 整批一次 WAL 组提交：N 条记录只付一次锁/排队/批 I/O 开销。
         // 批内序列号连续递增，磁盘上的 WAL 与逐条 Put/Delete 完全一致。
         // 背压按整批判定一次；批要么全部可见、要么全部不可见。
@@ -215,16 +216,14 @@ namespace lsm {
         Status Get(const std::string& key, std::string* value, const Snapshot* snap);
         // B.3 功能: 取一个读快照——固定当前已连续完成的序列水位（C0.1：
         // 水位以下的所有序列号均已完成 memtable 插入）并登记注册表。
-        // 返回: 快照句柄（调用方拥有，delete 或 ReleaseSnapshot 释放；
-        //   句柄析构自动注销，RAII 防泄漏）。线程安全: 可并发。
+        // 返回: RAII 快照句柄（shared_ptr），析构自动从注册表注销、防泄漏；
+        //   无需手动释放，切勿 delete（Snapshot 对象由 shared_ptr 管理）。
+        // 线程安全: 可并发。
         // 注意: 快照仅进程内有效（不写盘）；重开库后旧句柄不得再用于读。
         //   长期持有快照会阻止 compaction 回收对应旧版本（空间放大），
         //   用完尽快释放；GetStats().active_snapshots 可观测活跃数。
-        const Snapshot* GetSnapshot();
-        // B.3 功能: 显式释放快照（等价 delete snap；析构即从注册表注销）。
-        // 参数: snap 本库 GetSnapshot 返回的句柄；nullptr 无操作。
-        // 线程安全: 可并发；同一句柄只能释放一次（重复释放是未定义行为）。
-        void ReleaseSnapshot(const Snapshot* snap);
+        // 用法: auto snap = db.GetSnapshot(); db.Get(k, &v, snap.get());
+        std::shared_ptr<const Snapshot> GetSnapshot();
         // 功能: 强制把活跃 memtable 轮转成 immutable 并刷完整个队列（同步阻塞）。
         // 原理: RotateMemtable 后持 flush_mu_ 循环 flush，直到队列空。
         // 返回: OK / 轮转或 flush 的错误。线程安全: 可并发（flush_mu_ 串行化）。

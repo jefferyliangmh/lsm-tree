@@ -2,7 +2,7 @@
 // 文件: tests/test_snapshot.cpp
 // 模块: 读快照专项验证（lsm_snapshot_test，生产化 B.3）
 //
-// 契约（DB::GetSnapshot / Get(key,value,snap) / ReleaseSnapshot）:
+// 契约（DB::GetSnapshot 返回 shared_ptr 句柄，自动释放 / Get(key,value,snap)）:
 //   ① 快照 = 创建瞬间已提交序列号；快照读只看 seq <= 快照值 的最新记录；
 //   ② 快照期间的写入/删除/flush/compaction 不改变快照读结果（compaction
 //      按注册表保留被每个活跃快照引用的旧版本，含被覆盖的墓碑）；
@@ -98,17 +98,17 @@ namespace {
 
     // 功能: 断言点查命中且值等于期望。
     void ExpectValue(lsm::DB& db, const std::string& key,
-        const std::string& want, const lsm::Snapshot* snap, const char* what) {
+        const std::string& want, const std::shared_ptr<const lsm::Snapshot>& snap, const char* what) {
         std::string got;
-        auto st = snap ? db.Get(key, &got, snap) : db.Get(key, &got);
+        auto st = snap ? db.Get(key, &got, snap.get()) : db.Get(key, &got);
         Check(st.ok() && got == want, what);
     }
 
     // 功能: 断言点查返回 NotFound（不存在或墓碑）。
     void ExpectNotFound(lsm::DB& db, const std::string& key,
-        const lsm::Snapshot* snap, const char* what) {
+        const std::shared_ptr<const lsm::Snapshot>& snap, const char* what) {
         std::string got;
-        auto st = snap ? db.Get(key, &got, snap) : db.Get(key, &got);
+        auto st = snap ? db.Get(key, &got, snap.get()) : db.Get(key, &got);
         Check(st.IsNotFound(), what);
     }
 
@@ -186,7 +186,7 @@ namespace {
         lsm::DB db(OptFor(dir));
 
         Check(db.Put(Key(1), Val(1)).ok(), "case1 写 v1");
-        const lsm::Snapshot* s1 = db.GetSnapshot();
+        auto s1 = db.GetSnapshot();
         Check(s1 != nullptr, "case1 取快照成功");
         Check(db.GetStats().active_snapshots == 1, "case1 活跃快照计数=1");
         Check(db.Put(Key(1), Val(2)).ok(), "case1 写 v2");
@@ -198,7 +198,7 @@ namespace {
         Check(db.Get(Key(1), &a, nullptr).ok() && db.Get(Key(1), &b).ok() && a == b,
             "case1 nullptr 快照等价两参 Get");
 
-        db.ReleaseSnapshot(s1);
+        s1.reset();
         Check(db.GetStats().active_snapshots == 0, "case1 释放后计数归零");
         ExpectValue(db, Key(1), Val(2), nullptr, "case1 释放后当前读仍 v2");
     }
@@ -213,7 +213,7 @@ namespace {
         lsm::DB db(OptFor(dir));
 
         Check(db.Put(Key(1), Val(1)).ok(), "case2 写 v1");
-        const lsm::Snapshot* s1 = db.GetSnapshot();
+        auto s1 = db.GetSnapshot();
         Check(db.Delete(Key(1)).ok(), "case2 删除");
         ExpectValue(db, Key(1), Val(1), s1, "case2 删除后快照仍见旧值");
         ExpectNotFound(db, Key(1), nullptr, "case2 删除后当前读 NotFound");
@@ -222,7 +222,6 @@ namespace {
         Check(db.Compact().ok(), "case2 Compact");
         ExpectValue(db, Key(1), Val(1), s1, "case2 Flush+Compact 后快照仍见旧值");
         ExpectNotFound(db, Key(1), nullptr, "case2 Flush+Compact 后当前读 NotFound");
-        db.ReleaseSnapshot(s1);
     }
 
     // ------------------------------------------------------------------------
@@ -235,14 +234,13 @@ namespace {
         lsm::DB db(OptFor(dir));
 
         Check(db.Put(Key(1), Val(1)).ok(), "case3 写 v1");
-        const lsm::Snapshot* s1 = db.GetSnapshot();
+        auto s1 = db.GetSnapshot();
         Check(db.Put(Key(1), Val(2)).ok(), "case3 写 v2");
         Check(db.Flush().ok(), "case3 Flush（v1/v2 进 SST）");
         Check(db.Compact().ok(), "case3 Compact（归并保留快照可见版）");
         // 数据已全部落 SST，memtable 空——快照读必须靠 SST 探测命中 v1。
         ExpectValue(db, Key(1), Val(1), s1, "case3 SST 内快照读见 v1");
         ExpectValue(db, Key(1), Val(2), nullptr, "case3 SST 内当前读见 v2");
-        db.ReleaseSnapshot(s1);
     }
 
     // ------------------------------------------------------------------------
@@ -258,9 +256,9 @@ namespace {
         lsm::DB db(OptFor(dir));
 
         Check(db.Put(Key(1), Val(1)).ok(), "case4 写 v1");
-        const lsm::Snapshot* s1 = db.GetSnapshot();
+        auto s1 = db.GetSnapshot();
         Check(db.Put(Key(1), Val(2)).ok(), "case4 写 v2");
-        const lsm::Snapshot* s2 = db.GetSnapshot();
+        auto s2 = db.GetSnapshot();
         Check(db.Put(Key(1), Val(3)).ok(), "case4 写 v3");
         Check(db.Flush().ok(), "case4 Flush");
         Check(db.Compact().ok(), "case4 Compact（最底层）");
@@ -272,11 +270,9 @@ namespace {
 
         // 释放较新快照 S2 后再 Compact：v2 不再被任何快照需要，可回收；
         // S1 仍需 v1，当前读仍需 v3。
-        db.ReleaseSnapshot(s2);
         Check(db.Compact().ok(), "case4 释放S2后再 Compact");
         ExpectValue(db, Key(1), Val(1), s1, "case4 释放S2后 S1 仍见 v1");
         ExpectValue(db, Key(1), Val(3), nullptr, "case4 释放S2后当前读仍 v3");
-        db.ReleaseSnapshot(s1);
     }
 
     // ------------------------------------------------------------------------
@@ -300,10 +296,10 @@ namespace {
         lsm::DB db(OptFor(dir));
 
         // 阶段A: 墓碑被快照覆盖（S2 取在 Delete 之后，seq >= 墓碑 seq）。
-        const lsm::Snapshot* s1 = db.GetSnapshot();          // key 尚不存在
+        auto s1 = db.GetSnapshot();          // key 尚不存在
         Check(db.Put(Key(1), Val(1)).ok(), "case5A 写 k");
         Check(db.Delete(Key(1)).ok(), "case5A 删 k");
-        const lsm::Snapshot* s2 = db.GetSnapshot();          // 删除已提交，S2 可见墓碑
+        auto s2 = db.GetSnapshot();          // 删除已提交，S2 可见墓碑
         Check(db.Flush().ok(), "case5A Flush");
         Check(db.Compact().ok(), "case5A Compact（最底层）");
         ExpectNotFound(db, Key(1), s2, "case5A 快照S2 见 NotFound（墓碑保留）");
@@ -312,7 +308,7 @@ namespace {
 
         // 阶段B: 最新墓碑遮蔽更早快照的保留旧值（防复活反例）。
         Check(db.Put(Key(2), Val(2)).ok(), "case5B 写 v_old");
-        const lsm::Snapshot* s_early = db.GetSnapshot();      // 见 v_old
+        auto s_early = db.GetSnapshot();      // 见 v_old
         Check(db.Delete(Key(2)).ok(), "case5B 删（最新墓碑）");
         Check(db.Flush().ok(), "case5B Flush");
         Check(db.Compact().ok(), "case5B Compact（最底层）");
@@ -326,9 +322,9 @@ namespace {
         //   文件区间 [key0, key3] 与 L1 既有 k1/k2 文件重叠，干净切割把
         //   它们一并纳入归并；无快照 + 最底层 → 墓碑与旧值全部丢弃。
         //   断言只看新产出文件（未参与归并的旧文件按设计原样保留）。
-        db.ReleaseSnapshot(s1);
-        db.ReleaseSnapshot(s2);
-        db.ReleaseSnapshot(s_early);
+        s1.reset();
+        s2.reset();
+        s_early.reset();
         Check(db.GetStats().active_snapshots == 0, "case5C 快照全部释放");
         const std::vector<fs::path> baseline = ListSstFiles(dir);
         Check(db.Put(Key(0), Val(0)).ok(), "case5C 写左界 key");
@@ -357,22 +353,22 @@ namespace {
 
         Check(db.GetStats().active_snapshots == 0, "case6 初始计数=0");
         {
-            // unique_ptr 包裹：离开作用域析构即注销（RAII）。
-            std::unique_ptr<const lsm::Snapshot> guard(db.GetSnapshot());
+            // shared_ptr 包裹：离开作用域析构即注销（RAII）。
+            auto guard = db.GetSnapshot();
             Check(db.GetStats().active_snapshots == 1, "case6 作用域内计数=1");
             Check(db.Put(Key(1), Val(2)).ok(), "case6 作用域内写 v2");
-            ExpectValue(db, Key(1), Val(1), guard.get(), "case6 作用域内快照见 v1");
+            ExpectValue(db, Key(1), Val(1), guard, "case6 作用域内快照见 v1");
         }
         Check(db.GetStats().active_snapshots == 0, "case6 析构后计数归零（RAII）");
 
         // 同 seq 多快照：连续取两个（其间无写入，seq 相同），multiset 允许重复。
-        const lsm::Snapshot* a = db.GetSnapshot();
-        const lsm::Snapshot* b = db.GetSnapshot();
+        auto a = db.GetSnapshot();
+        auto b = db.GetSnapshot();
         Check(db.GetStats().active_snapshots == 2, "case6 同 seq 两快照计数=2");
         Check(a->Sequence() == b->Sequence(), "case6 同 seq 快照序列号相等");
-        db.ReleaseSnapshot(a);
+        a.reset();
         Check(db.GetStats().active_snapshots == 1, "case6 释放一个后计数=1");
-        db.ReleaseSnapshot(b);
+        b.reset();
         Check(db.GetStats().active_snapshots == 0, "case6 全部释放后计数=0");
     }
 
@@ -387,19 +383,17 @@ namespace {
         {
             lsm::DB db(OptFor(dir));
             Check(db.Put(Key(1), Val(1)).ok(), "case7 写 v1");
-            const lsm::Snapshot* s1 = db.GetSnapshot();
+            auto s1 = db.GetSnapshot();
             Check(db.Put(Key(1), Val(2)).ok(), "case7 写 v2");
             ExpectValue(db, Key(1), Val(1), s1, "case7 重开前快照见 v1");
             Check(db.Flush().ok(), "case7 Flush 固化");
-            db.ReleaseSnapshot(s1);   // 重开前释放（进程内句柄不跨实例）
         }
         {
             lsm::DB db(OptFor(dir));   // 重开
             ExpectValue(db, Key(1), Val(2), nullptr, "case7 重开后当前读见 v2");
-            const lsm::Snapshot* s2 = db.GetSnapshot();
+            auto s2 = db.GetSnapshot();
             Check(s2 != nullptr, "case7 重开后可取新快照");
             ExpectValue(db, Key(1), Val(2), s2, "case7 新快照见 v2");
-            db.ReleaseSnapshot(s2);
         }
     }
 
@@ -416,12 +410,12 @@ namespace {
             Check(db.Flush().ok(), "case8 建库 Flush");
         }
         auto ro = lsm::DB::OpenReadOnly(OptFor(dir));
-        const lsm::Snapshot* s = ro->GetSnapshot();
+        auto s = ro->GetSnapshot();
         Check(s != nullptr, "case8 只读实例取快照成功");
         ExpectValue(*ro, Key(5), Val(5), s, "case8 只读快照读命中");
         ExpectValue(*ro, Key(5), Val(5), nullptr, "case8 只读当前读命中");
         Check(ro->GetStats().active_snapshots == 1, "case8 只读实例快照计数=1");
-        ro->ReleaseSnapshot(s);
+        s.reset();
         Check(ro->GetStats().active_snapshots == 0, "case8 只读释放后计数=0");
     }
 
@@ -471,30 +465,28 @@ namespace {
         uint64_t prev_seq = 0;
         // 写者运行期间反复取快照: 每个快照两遍全键扫描必须逐键一致。
         for (int round = 0; round < 10; ++round) {
-            const lsm::Snapshot* s = db.GetSnapshot();
+            auto s = db.GetSnapshot();
             if (s->Sequence() < prev_seq) monotonic_ok = false;
             prev_seq = s->Sequence();
             for (int i = 0; i < kTotal; ++i) {
-                auto st1 = db.Get(Key(i), &v1, s);
-                auto st2 = db.Get(Key(i), &v2, s);
+                auto st1 = db.Get(Key(i), &v1, s.get());
+                auto st2 = db.Get(Key(i), &v2, s.get());
                 if (st1.ToString() != st2.ToString() || (st1.ok() && v1 != v2))
                     immutable_ok = false;
             }
-            db.ReleaseSnapshot(s);
         }
         for (auto& t : writers) t.join();
         Check(write_errors.load() == 0, "case9 并发写全部成功");
         Check(monotonic_ok, "case9 快照序号单调不回退");
         Check(immutable_ok, "case9 同一快照两遍扫描逐键一致（无空洞）");
-        const lsm::Snapshot* fin = db.GetSnapshot();
+        auto fin = db.GetSnapshot();
         bool all_visible = true;
         for (int i = 0; i < kTotal; ++i) {
             std::string got;
-            auto st = db.Get(Key(i), &got, fin);
+            auto st = db.Get(Key(i), &got, fin.get());
             if (!st.ok() || got != Val(i)) all_visible = false;
         }
         Check(all_visible, "case9 写者结束后终快照 2000 键全可见");
-        db.ReleaseSnapshot(fin);
     }
 
     // ------------------------------------------------------------------------
@@ -528,23 +520,21 @@ namespace {
         bool monotonic_ok = true;
         uint64_t prev_seq = 0;
         for (int round = 0; round < 20; ++round) {
-            const lsm::Snapshot* s = db.GetSnapshot();
+            auto s = db.GetSnapshot();
             if (s->Sequence() < prev_seq) monotonic_ok = false;
             prev_seq = s->Sequence();
-            db.ReleaseSnapshot(s);
         }
         for (auto& t : writers) t.join();
         Check(write_errors.load() == 0, "case10 并发写全部成功");
         Check(monotonic_ok, "case10 快照序号单调不回退");
-        const lsm::Snapshot* fin = db.GetSnapshot();
+        auto fin = db.GetSnapshot();
         bool all_visible = true;
         for (int i = 0; i < kTotal; ++i) {
             std::string got;
-            auto st = db.Get(Key(i), &got, fin);
+            auto st = db.Get(Key(i), &got, fin.get());
             if (!st.ok() || got != Val(i)) all_visible = false;
         }
         Check(all_visible, "case10 静止后终快照 4000 键全可见（水位追平）");
-        db.ReleaseSnapshot(fin);
     }
 
 }  // namespace

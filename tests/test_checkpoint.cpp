@@ -458,13 +458,12 @@ namespace {
         {
             lsm::DB cdb(OptFor(ckpt));
             CheckKeys(cdb, 25, "case8 复制检查点全键一致");
-            const lsm::Snapshot* snap = cdb.GetSnapshot();
+            auto snap = cdb.GetSnapshot();
             Check(cdb.Put(Key(0), "changed").ok(), "case8 检查点改写");
             Check(cdb.Flush().ok(), "case8 检查点 Flush");
             std::string got;
-            auto st = cdb.Get(Key(0), &got, snap);
+            auto st = cdb.Get(Key(0), &got, snap.get());
             Check(st.ok() && got == Val(0), "case8 检查点快照读旧值");
-            cdb.ReleaseSnapshot(snap);
             CheckKeyVal(cdb, Key(0), "changed", "case8 当前读见新值");
         }
     }
