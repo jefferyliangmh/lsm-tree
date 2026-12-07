@@ -24,6 +24,7 @@
 #include "lsm/memtable.h"
 #include "lsm/sstable.h"
 #include "lsm/version_set.h"
+#include "lsm/util/rcu.h"
 
 namespace lsm {
 
@@ -43,6 +44,11 @@ namespace lsm {
         bool Unref() const {
             return refs.fetch_sub(1, std::memory_order_acq_rel) == 1;
         }
+        // 功能: 读当前引用计数（供 RcuManager::PurgeObsolete 判断是否归零）。
+        // acquire 读与 Unref 的 acq_rel 递减配对。
+        int RefCount() const {
+            return refs.load(std::memory_order_acquire);
+        }
 
         // Meta 快路径: 所有 memtable + SST 中 range tombstone / merge operand 的总计数。
         // 0 = 无 meta 数据，读路径跳过 IsCoveredByRangeTombstone / TryMerge 检查。
@@ -52,44 +58,9 @@ namespace lsm {
     };
 
     // ============================================================================
-    // VersionManager：受互斥锁保护的读视图获取与延迟释放
-    //
-    // current_sv_ 的读取和 Ref 必须在同一临界区中完成，避免 Install/PurgeObsolete
-    // 在指针取得后、引用增加前释放对象。读者用完视图后调用 Unref。
+    // VersionManager：RCU 风格的读视图管理（实现已提取到 util::RcuManager<T>，
+    // 见 include/lsm/util/rcu.h）。类型别名保持原命名，调用方无需改动。
     // ============================================================================
-    class VersionManager {
-    public:
-        // 功能: 创建初始空视图并持有 owner 引用，版本号置 1。
-        VersionManager();
-        // 注意: 调用方必须保证所有线程已停止访问；释放当前视图与全部待回收视图。
-        ~VersionManager();
-
-        // 功能: 获取当前读视图并增加引用（读者用完必须 Unref）。
-        // 原理: 「取指针 + Ref」在同一 mu_ 临界区内完成，防止与 Install/
-        //   PurgeObsolete 竞争导致对象在两步之间被释放。
-        // 返回: 已 Ref 的视图指针，之后可无锁读。线程安全: 内部持 mu_，可并发。
-        SuperVersion* GetReadView();
-        // 功能: 安装新视图（内部为其加 owner 引用），版本号 +1（release 发布）；
-        //   旧视图释放 owner 引用并转入 pending_free_ 延迟回收。
-        // 线程安全: 内部持 mu_；由写路径（rotate/flush/compaction 提交）调用。
-        void Install(SuperVersion* new_sv);
-        // 功能: 扫描 pending_free_，delete 引用已归零的旧视图。
-        // 原理: acquire 读 refs 与 Unref 的 acq_rel 配对，确保读者全部退出后
-        //   才回收；仍在用的视图跳过留待下轮。线程安全: 内部持 mu_。
-        void PurgeObsolete();
-
-        // 当前视图版本号（单调递增，Install 一次 +1）。
-        // acquire 读：与 Install 的 release 写配对，保证看到版本号的线程
-        // 也能看到该版本对应的全部发布内容。无锁，可并发。
-        uint64_t CurrentVersionNumber() const {
-            return current_version_number_.load(std::memory_order_acquire);
-        }
-
-    private:
-        std::mutex mu_;          // 保护 current_sv_ 切换与 pending_free_ 增删
-        SuperVersion* current_sv_ = nullptr;   // 当前视图；读写均须持 mu_
-        std::atomic<uint64_t> current_version_number_{ 0 };  // 版本号；release 写/acquire 读
-        std::vector<SuperVersion*> pending_free_;  // 待回收旧视图；受 mu_ 保护
-    };
+    using VersionManager = util::RcuManager<SuperVersion>;
 
 } // namespace lsm
