@@ -1609,6 +1609,12 @@ namespace lsm {
         return std::unique_ptr<DBIterator>(new DBIterator(sv, seq));
     }
 
+    std::unique_ptr<DBIterator> DB::NewPrefixIterator(const std::string& prefix) {
+        SuperVersion* sv = impl_->version_mgr_.GetReadView();
+        const uint64_t seq = impl_->completed_seq_.load(std::memory_order_acquire);
+        return std::unique_ptr<DBIterator>(new DBIterator(sv, seq, prefix));
+    }
+
     // 功能: 写前背压闸门，三级压力判定：
     //       ① stop: immutable 数 >= immutable_stop_threshold（默认 4）→ 停等
     //          flush 腾位；② slowdown: >= immutable_slowdown_threshold（默认 2，

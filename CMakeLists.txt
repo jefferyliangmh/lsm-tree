@@ -405,6 +405,12 @@ target_link_libraries(lsm_compaction_filter_test PRIVATE lsm)
 set_platform_options(lsm_compaction_filter_test)
 add_test(NAME compaction_filter COMMAND lsm_compaction_filter_test)
 
+# 前缀迭代器测试
+add_executable(lsm_prefix_iterator_test tests/test_prefix_iterator.cpp)
+target_link_libraries(lsm_prefix_iterator_test PRIVATE lsm)
+set_platform_options(lsm_prefix_iterator_test)
+add_test(NAME prefix_iterator COMMAND lsm_prefix_iterator_test)
+
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
 target_link_libraries(lsm_ops_test PRIVATE lsm)

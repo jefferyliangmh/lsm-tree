@@ -18,8 +18,8 @@
 
 namespace lsm {
 
-    DBIterator::DBIterator(SuperVersion* sv, uint64_t snapshot_seq)
-        : sv_(sv), snapshot_seq_(snapshot_seq) {
+    DBIterator::DBIterator(SuperVersion* sv, uint64_t snapshot_seq, std::string prefix)
+        : sv_(sv), snapshot_seq_(snapshot_seq), prefix_(std::move(prefix)) {
         BuildSources();
         SeekInternal(Slice());
     }
@@ -149,6 +149,8 @@ namespace lsm {
             }
             if (!any) return;   // 全部耗尽
             const Slice min_uk(min_buf);
+            // 前缀模式：min_uk 越过前缀范围（key 升序，一旦越过不会回来）→ 终止。
+            if (!InPrefix(min_uk)) return;
 
             // 按优先级找该 key 的可见最新版本。
             bool found_value = false;

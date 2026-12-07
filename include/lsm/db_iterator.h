@@ -19,6 +19,7 @@
 //     优化，首版统一线性推进保证正确；跳表/flat 源天然有序）。
 // 线程安全: 单迭代器仅一个线程使用；不同迭代器可并发。
 // ============================================================================
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -33,7 +34,9 @@ namespace lsm {
     public:
         // 功能: 从读视图构造归并迭代器（调用方保证 sv 已 Ref；本类接管引用，
         //   析构 Unref）。snapshot_seq = 可见性上界（含）。
-        DBIterator(SuperVersion* sv, uint64_t snapshot_seq);
+        //   prefix 非空 = 前缀模式：只遍历以 prefix 开头的 user key，越过前缀
+        //   范围自动停止（Valid()=false），供前缀扫描避免扫全库。
+        DBIterator(SuperVersion* sv, uint64_t snapshot_seq, std::string prefix = {});
         ~DBIterator();
         DBIterator(const DBIterator&) = delete;
         DBIterator& operator=(const DBIterator&) = delete;
@@ -79,9 +82,16 @@ namespace lsm {
         void SeekInternal(const Slice& target);
         // 从各源当前游标归并出下一个可见 user key（跳过旧版本/墓碑/超快照）。
         void Advance();
+        // 前缀模式判断：key 是否以 prefix_ 开头（prefix_ 空 = 全量，恒真）。
+        bool InPrefix(const Slice& key) const noexcept {
+            return prefix_.empty() ||
+                (key.size() >= prefix_.size() &&
+                    std::memcmp(key.data(), prefix_.data(), prefix_.size()) == 0);
+        }
 
         SuperVersion* sv_;                 // 持有的读视图（析构 Unref）
         uint64_t snapshot_seq_;            // 可见性上界
+        std::string prefix_;               // 前缀模式的前缀（空 = 全量遍历）
         std::vector<std::unique_ptr<Source>> sources_;  // 按优先级新→旧
         std::string user_key_;             // 当前可见 user key（稳定存储）
         std::string value_;                // 当前可见 value（稳定存储）
