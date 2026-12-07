@@ -188,6 +188,12 @@ namespace lsm {
         // 跨平台: Windows 用 CreateFileMapping+MapViewOfFile，Linux/POSIX 用 mmap。
         // 禁用(false)时回退到 pread(Linux)/ReadFile(Windows)。
         bool        use_mmap_reads = true;
+        // 是否对 SST 文件使用 Direct I/O 读取（绕过 OS page cache）。默认 false。
+        // 适用: 一次性大范围扫描（compaction 大文件归并）避免污染 OS page cache。
+        // 与 use_mmap_reads 互斥：两者同时为 true 时 mmap 优先（mmap 语义即用 page cache）。
+        // 读按扇区对齐（4096），对齐失败静默回退 pread/ReadFile。
+        // 跨平台: Windows FILE_FLAG_NO_BUFFERING，Linux O_DIRECT。
+        bool        use_direct_io_reads = false;
 
         // 单个 SST 目标大小上限（字节）。默认 2MiB；compaction 输出按它切分。
         // 越小文件越多、元数据越大；越大单文件归并 I/O 越重。

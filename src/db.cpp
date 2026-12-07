@@ -1989,7 +1989,8 @@ namespace lsm {
         if (!st.ok()) { cleanup_output(); return st; }
         st = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
         if (!st.ok()) { cleanup_output(); return st; }
-        auto reader = TableReader::Open(path, impl_->block_cache_, impl_->opt_.use_mmap_reads);
+        auto reader = TableReader::Open(path, impl_->block_cache_, impl_->opt_.use_mmap_reads,
+            impl_->opt_.use_direct_io_reads);
         if (!reader) {
             cleanup_output();
             return Status::IOError("cannot open flushed SST: " + path);
@@ -2851,7 +2852,8 @@ namespace lsm {
         for (auto& m : outputs) {
             std::string path = impl_->opt_.db_path + "/" +
                 std::to_string(m.file_number) + ".sst";
-            auto r = TableReader::Open(path, impl_->block_cache_, impl_->opt_.use_mmap_reads);
+            auto r = TableReader::Open(path, impl_->block_cache_, impl_->opt_.use_mmap_reads,
+                impl_->opt_.use_direct_io_reads);
             if (!r) {
                 std::fprintf(stderr,
                     "[DoCompaction] cannot reopen output SST %s\n", path.c_str());

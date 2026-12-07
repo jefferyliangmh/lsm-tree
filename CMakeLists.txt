@@ -417,6 +417,12 @@ target_link_libraries(lsm_write_buffer_test PRIVATE lsm)
 set_platform_options(lsm_write_buffer_test)
 add_test(NAME write_buffer COMMAND lsm_write_buffer_test)
 
+# Direct I/O 读路径测试
+add_executable(lsm_direct_io_test tests/test_direct_io.cpp)
+target_link_libraries(lsm_direct_io_test PRIVATE lsm)
+set_platform_options(lsm_direct_io_test)
+add_test(NAME direct_io COMMAND lsm_direct_io_test)
+
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
 target_link_libraries(lsm_ops_test PRIVATE lsm)

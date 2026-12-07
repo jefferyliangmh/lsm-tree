@@ -163,6 +163,116 @@ private:
 #endif
 };
 
+// Direct I/O 随机访问文件——绕过 OS page cache。
+// Windows: FILE_FLAG_NO_BUFFERING；Linux: O_DIRECT。
+// 读按扇区对齐（kAlign=4096）：偏移向下对齐、大小向上对齐，读后拷贝到 scratch。
+// 打开失败或对齐缓冲分配失败时 Valid()=false，调用方回退普通 pread/ReadFile。
+class DirectIORandomAccessFile : public RandomAccessFile {
+public:
+    static constexpr size_t kAlign = 4096;
+
+    DirectIORandomAccessFile(const std::string& path, uint64_t file_size)
+        : file_size_(file_size) {
+#ifdef _WIN32
+        handle_ = ::CreateFileA(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) { handle_ = nullptr; return; }
+#else
+        fd_ = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+        if (fd_ < 0) { fd_ = -1; return; }
+#endif
+    }
+
+    ~DirectIORandomAccessFile() override {
+#ifdef _WIN32
+        if (handle_) ::CloseHandle(handle_);
+#else
+        if (fd_ >= 0) ::close(fd_);
+#endif
+        if (buf_) FreeAlign(buf_);
+    }
+
+    DirectIORandomAccessFile(const DirectIORandomAccessFile&) = delete;
+    DirectIORandomAccessFile& operator=(const DirectIORandomAccessFile&) = delete;
+
+    Status Read(uint64_t offset, size_t n, Slice* result, char* scratch) const override {
+        if (!handle_valid()) return Status::IOError("direct io not initialized");
+        if (offset >= file_size_) { *result = Slice(); return Status::OK(); }
+        if (n > file_size_ - offset) n = static_cast<size_t>(file_size_ - offset);
+        if (n == 0) { *result = Slice(); return Status::OK(); }
+        // 对齐区间 [align_off, align_end)，end 对齐到 kAlign 但不超过文件尾。
+        const uint64_t align_off = offset / kAlign * kAlign;
+        uint64_t align_end = (offset + n + kAlign - 1) / kAlign * kAlign;
+        if (align_end > file_size_) align_end = (file_size_ + kAlign - 1) / kAlign * kAlign;
+        const size_t align_n = static_cast<size_t>(align_end - align_off);
+        // 对齐缓冲按需增长（复用，避免每读一次分配）。
+        if (align_n > buf_cap_) {
+            if (buf_) FreeAlign(buf_);
+            buf_ = AllocAlign(align_n, kAlign);
+            if (!buf_) return Status::IOError("direct io buffer alloc failed");
+            buf_cap_ = align_n;
+        }
+        size_t got = 0;
+#ifdef _WIN32
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(align_off);
+        ov.OffsetHigh = static_cast<DWORD>(align_off >> 32);
+        DWORD read = 0;
+        if (!::ReadFile(handle_, buf_, static_cast<DWORD>(align_n), &read, &ov))
+            return Status::IOError("direct io ReadFile failed");
+        got = read;
+#else
+        ssize_t r = ::pread(fd_, buf_, align_n, static_cast<off_t>(align_off));
+        if (r < 0) return Status::IOError("direct io pread failed");
+        got = static_cast<size_t>(r);
+#endif
+        const size_t skip = static_cast<size_t>(offset - align_off);
+        const size_t copy = got > skip ? std::min(n, got - skip) : 0;
+        std::memcpy(scratch, buf_ + skip, copy);
+        *result = Slice(scratch, copy);
+        return Status::OK();
+    }
+
+    uint64_t Size() const override { return file_size_; }
+    void* NativeHandle() const override { return nullptr; }  // 不支持异步 I/O
+    bool Valid() const { return handle_valid(); }
+
+private:
+    bool handle_valid() const noexcept {
+#ifdef _WIN32
+        return handle_ != nullptr;
+#else
+        return fd_ >= 0;
+#endif
+    }
+    static char* AllocAlign(size_t size, size_t align) {
+#ifdef _WIN32
+        return static_cast<char*>(::_aligned_malloc(size, align));
+#else
+        void* p = nullptr;
+        if (::posix_memalign(&p, align, size) != 0) return nullptr;
+        return static_cast<char*>(p);
+#endif
+    }
+    static void FreeAlign(char* p) {
+#ifdef _WIN32
+        ::_aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
+
+    mutable char* buf_ = nullptr;      // 对齐读缓冲
+    mutable size_t buf_cap_ = 0;       // 缓冲容量
+    uint64_t file_size_;
+#ifdef _WIN32
+    HANDLE handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
 
     // 防溢出的范围检查
     // 功能: 判断 [off, off+size) 是否落在 [0, limit] 内。
@@ -488,7 +598,7 @@ private:
     // 线程安全: 打开期单线程；返回后所有读接口 const 可并发。
     std::shared_ptr<TableReader> TableReader::Open(
         const std::string& path, std::shared_ptr<ShardedLRUCache> cache,
-        bool use_mmap) {
+        bool use_mmap, bool use_direct_io) {
         uint64_t file_number = ParseFileNumberFromPath(path);
 
         auto r = std::shared_ptr<TableReader>(
@@ -508,6 +618,15 @@ private:
                 r->file_ = std::move(mmap_file);
             }
             // mmap 失败: 保持原始 file_ 不变，静默回退
+        }
+        // Direct I/O：use_mmap=false 时启用（mmap 优先），绕过 OS page cache。
+        // 打开/对齐失败回退到原始文件。
+        else if (use_direct_io && r->file_size_ > 0) {
+            auto dio_file = std::make_unique<DirectIORandomAccessFile>(
+                path, r->file_size_);
+            if (dio_file->Valid()) {
+                r->file_ = std::move(dio_file);
+            }
         }
 
         if (!r->ParseMeta()) return nullptr;

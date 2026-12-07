@@ -172,7 +172,8 @@ namespace lsm {
         static std::shared_ptr<TableReader> Open(
             const std::string& path,
             std::shared_ptr<ShardedLRUCache> cache,
-            bool use_mmap = false);
+            bool use_mmap = false,
+            bool use_direct_io = false);
 
         // ========================================================================
         // OpenBatch：批量并行打开，用于 VersionSet::Recover
