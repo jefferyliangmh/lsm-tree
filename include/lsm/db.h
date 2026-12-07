@@ -201,14 +201,14 @@ namespace lsm {
         // 线程安全: 可并发，读路径不拿写锁（仅 GetReadView 短暂持视图管理锁）。
         Status Get(const std::string& key, std::string* value);
         // MultiGet: 批量点查——一次获取多个 key，共享一次 SuperVersion ref/unref，
-        // 减少 GetReadView 的锁开销。results 大小必须与 keys 相同。
-        // 每个 results[i] 对应 keys[i] 的查询结果（OK/NotFound/IOError）。
+        // 减少 GetReadView 的锁开销。返回与 keys 等长的结果向量（RVO 零拷贝），
+        // results[i] 对应 keys[i] 的查询结果（OK/NotFound/IOError）。
         // 线程安全: 可并发，与 Get 相同的读路径，仅共享视图获取。
-        void MultiGet(const std::vector<std::string>& keys,
-            std::vector<std::pair<Status, std::string>>* results);
+        std::vector<std::pair<Status, std::string>> MultiGet(
+            const std::vector<std::string>& keys);
         // 快照版 MultiGet：在指定快照一致性视图下批量点查。
-        void MultiGet(const std::vector<std::string>& keys,
-            std::vector<std::pair<Status, std::string>>* results, const Snapshot* snap);
+        std::vector<std::pair<Status, std::string>> MultiGet(
+            const std::vector<std::string>& keys, const Snapshot* snap);
         // B.3 快照读重载：在指定快照的一致性视图下点查（只看 seq <= 快照值
         // 的最新记录）。snap=nullptr 与两参版完全同路径（acquire 取当前 seq）。
         // 快照期间写入/删除/flush/compaction 均不影响快照读结果（compaction
@@ -239,9 +239,9 @@ namespace lsm {
         // 计划 C.6: 创建 DB 级归并迭代器（全库 user key 升序范围扫描）。
         // snap 非空时按快照序列号读（一致性扫描）；nullptr 取当前连续完成
         // 水位（创建瞬间的已提交视图）。迭代器持有读视图引用，遍历期间
-        // flush/compaction 不阻塞。调用方 delete 释放（或 unique_ptr 持有）。
+        // flush/compaction 不阻塞。返回 RAII 句柄（unique_ptr），析构自动释放。
         // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
-        DBIterator* NewIterator(const Snapshot* snap = nullptr);
+        std::unique_ptr<DBIterator> NewIterator(const Snapshot* snap = nullptr);
         // ★ B.4 功能: 创建一致性检查点——把当前全部已确认写入固化后的库状态
         //   （SST + MANIFEST + CURRENT + 空 WAL 占位）落进独立目录 dir，
         //   检查点可被 DB/OpenReadOnly 独立打开，与主库此后的一切写删/归并/

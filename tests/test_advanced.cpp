@@ -1382,7 +1382,7 @@ static void TestC6DbIterator() {
             CHECK(db.Delete("k" + std::to_string(i)).ok());
 
         // 全量扫描与 Get 对照。
-        std::unique_ptr<lsm::DBIterator> it(db.NewIterator());
+        auto it = db.NewIterator();
         int scanned = 0;
         std::string last_key;
         while (it->Valid()) {
@@ -1409,7 +1409,7 @@ static void TestC6DbIterator() {
 
         // 快照迭代一致性：取快照后写入/删除，迭代仍见快照时刻数据。
         auto snap = db.GetSnapshot();
-        std::unique_ptr<lsm::DBIterator> sit(db.NewIterator(snap.get()));
+        auto sit = db.NewIterator(snap.get());
         CHECK(db.Put("k0", "after_snap").ok());
         CHECK(db.Put("new_key_after", "x").ok());
         int snap_count = 0;

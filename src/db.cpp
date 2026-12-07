@@ -1006,10 +1006,10 @@ namespace lsm {
     //   3. L0 批量 Bloom 预过滤——所有 key 一次性检查所有 L0 文件 Bloom
     //      （已有 BloomMayContain 接口，逐 key 在 MultiGetAtSequence 中复用）
     // 批量上限 32（超过收益微弱，参考 RocksDB MAX_BATCH_SIZE=32）
-    void DB::MultiGet(const std::vector<std::string>& keys,
-        std::vector<std::pair<Status, std::string>>* results, const Snapshot* snap) {
-        results->resize(keys.size());
-        if (keys.empty()) return;
+    std::vector<std::pair<Status, std::string>> DB::MultiGet(
+        const std::vector<std::string>& keys, const Snapshot* snap) {
+        std::vector<std::pair<Status, std::string>> results(keys.size());
+        if (keys.empty()) return results;
         const uint64_t snap_seq = snap ? snap->Sequence()
             : seq_.load(std::memory_order_acquire);
 
@@ -1026,15 +1026,16 @@ namespace lsm {
             std::string val;
             Status st;
             MultiGetAtSequence(sv, keys[idx], &val, &st, snap_seq);
-            (*results)[idx] = { st, st.ok() ? std::move(val) : std::string{} };
+            results[idx] = { st, st.ok() ? std::move(val) : std::string{} };
             stats_.gets.fetch_add(1, std::memory_order_relaxed);
         }
         sv->Unref();
+        return results;
     }
 
-    void DB::MultiGet(const std::vector<std::string>& keys,
-        std::vector<std::pair<Status, std::string>>* results) {
-        MultiGet(keys, results, nullptr);
+    std::vector<std::pair<Status, std::string>> DB::MultiGet(
+        const std::vector<std::string>& keys) {
+        return MultiGet(keys, nullptr);
     }
 
     // B.3: 两参 Get 与快照 Get 的共用主体——唯一差别是快照序列号来源。
@@ -1538,11 +1539,11 @@ namespace lsm {
     // 快照序列号：显式 snap 用其固定值，否则取当前连续完成水位（与 GetSnapshot
     // 同源，保证「创建瞬间已提交」语义）。迭代器遍历期间 flush/compaction
     // 换版不回收本视图（引用保活）。
-    DBIterator* DB::NewIterator(const Snapshot* snap) {
+    std::unique_ptr<DBIterator> DB::NewIterator(const Snapshot* snap) {
         SuperVersion* sv = version_mgr_.GetReadView();
         const uint64_t seq = snap ? snap->Sequence()
             : completed_seq_.load(std::memory_order_acquire);
-        return new DBIterator(sv, seq);
+        return std::unique_ptr<DBIterator>(new DBIterator(sv, seq));
     }
 
     // 功能: 写前背压闸门，三级压力判定：
