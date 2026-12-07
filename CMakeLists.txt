@@ -75,6 +75,7 @@ add_library(lsm STATIC
     src/metrics.cpp
     src/scheduler.cpp
     src/sstable.cpp
+    src/util/thread_pool.cpp
     src/version.cpp
     src/version_edit.cpp
     src/version_set.cpp
