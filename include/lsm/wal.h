@@ -251,7 +251,7 @@ namespace lsm {
         std::mutex              sync_mu_;
         std::condition_variable sync_cv_;
         std::atomic<bool>       stop_sync_{ false };
-        std::thread             sync_thread_;
+        std::jthread           sync_thread_;
         std::atomic<uint64_t>   unsynced_bytes_{ 0 };
         std::string             segment_stem_;
         uint32_t                segment_index_ = 0;

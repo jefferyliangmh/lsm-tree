@@ -186,7 +186,7 @@ namespace lsm {
         if (budget_mode_)
             // 异常兜底：线程函数逃逸异常会直接 std::terminate。记粘性错误
             //（后续 FlushBatch/Sync 会上报）并停线程，写路径退化为报错而非崩溃。
-            sync_thread_ = std::thread([this] {
+            sync_thread_ = std::jthread([this] {
                 try { SyncLoop(); }
                 catch (const std::exception& e) {
                     last_error_ = Status::IOError(std::string("WAL sync loop exception: ") + e.what());
@@ -783,7 +783,13 @@ namespace lsm {
         int idle_slices = 0;
         lk.unlock();
         while (std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::microseconds(1));
+            // 自旋约 1µs 替代 sleep_for：Windows 上 sleep_for(1µs) 的实际调度
+            // 粒度约 1ms，会让「连续两片 ≈2µs 无新票号即停止」的判据失效、
+            // 聚批窗口被拉长到毫秒级。pause 自旋既让出流水线又不睡进内核，
+            // 1µs 片的时间语义成立，且期间写者仍可持 mu_ 入队。
+            const auto slice_end = std::chrono::steady_clock::now() +
+                std::chrono::microseconds(1);
+            while (std::chrono::steady_clock::now() < slice_end) LSM_CPU_PAUSE();
             lk.lock();
             const uint64_t now_ticket = next_ticket_;
             lk.unlock();

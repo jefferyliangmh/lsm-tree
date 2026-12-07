@@ -594,7 +594,7 @@ namespace lsm {
         std::atomic<bool> shutdown_{ false };             // 关闭标志；析构 release 置位，各处 acquire 读后拒写/退循环
         std::mutex background_mu_;                        // 后台循环 cv 等待配套锁
         std::condition_variable background_cv_;           // ScheduleFlush/析构唤醒后台循环
-        std::thread bg_;                                  // 后台守护线程（BackgroundLoop）；析构先 join 它
+        std::jthread bg_;                                 // 后台守护线程（BackgroundLoop）；jthread 析构自动 join 兜底
         std::mutex compaction_mu_;                        // 同一 DB 同时只跑一个 compaction（前台 Compact 与后台共用）
         std::atomic<bool> compaction_pending_{ false };   // 归并待办标志；release 置位 / acquire 读，任务体开头清位
         std::atomic<bool> flush_pending_{ false };        // flush 待办标志；后台循环每轮清位

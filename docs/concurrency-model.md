@@ -35,3 +35,38 @@
 - immutable 队列：慢路径等待 / 停止写入，避免无限堆积 memtable。
 - compaction backlog：队列加上正在执行的任务达到 `max_compaction_backlog` 时再减速。
 - 同一 DB 不并行两份会选中同一 SST 的 compaction。多线程只用来和 flush、前台写重叠。
+
+## 锁序与同步契约
+
+新增锁或跨锁嵌套前必须对照本节，禁止引入逆序嵌套（死锁）。
+
+| 锁 | 保护对象 | 类型 |
+| --- | --- | --- |
+| `rotate_mu_` | 轮转串行化 | mutex |
+| `write_mu_` | 写路径共享 / 轮转指针替换独占 | shared_mutex |
+| `memtable_mu_` | immutable 队列与指针 | mutex |
+| `flush_mu_` | flush 串行 | mutex |
+| `compaction_mu_` | compaction 串行 | mutex |
+| `background_mu_` | 后台巡检循环 | mutex |
+| `file_number_mu_` | 文件号分配 | mutex |
+| `watermark_mu_` | 快照水位 | mutex |
+| WAL `mu_` | 组提交队列/票号/水位 | mutex |
+| WAL `io_mu_` | WAL 文件 Append/Sync | mutex |
+| WAL `sync_mu_` | 预算刷盘线程 | mutex |
+| memtable `shard_mu_[h]` | 跳表分片写 | mutex |
+| memtable `meta_mu_` | meta 区（range tombstone/merge） | mutex |
+| VersionManager `mu_` | 读视图切换与延迟回收 | mutex |
+
+已确认的嵌套顺序（**禁止逆序**）：
+
+- WAL：`mu_` → `io_mu_`（`SealActiveSegment`/`Reset`，注释明确；`FlushBatch` 只在 `mu_` 外锁 `io_mu_`）。
+- DB 写：`write_mu_`(shared) → `memtable_mu_`（慢路径 Add）。
+- DB 轮转：`rotate_mu_` → `write_mu_`(unique) → `memtable_mu_`（指针替换段）。
+- DB 后台：`background_mu_` → `memtable_mu_`（BackgroundLoop）。
+- DB compaction：`compaction_mu_` → `flush_mu_`（若嵌套，必须此序）。
+
+隔离原则（避免跨锁嵌套）：
+
+- WAL `io_mu_`/`sync_mu_` 与组提交 `mu_` 分离：fsync 期间不堵入队。
+- 各分片 `shard_mu_[h]` 之间互不嵌套。
+- ThreadPool `mu_` 与上述所有锁隔离：无界队列 + 持锁者投单不会反等队列。

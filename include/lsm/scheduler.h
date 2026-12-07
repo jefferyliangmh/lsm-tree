@@ -90,7 +90,7 @@ namespace lsm {
         mutable std::mutex mu_;                     // 保护 queue_/stopping_；mutable 供 const 查询加锁
         std::condition_variable cv_;                // 任务到达/停止时唤醒工作者
         std::queue<std::function<void()>> queue_;   // 待执行任务 FIFO；受 mu_ 保护
-        std::vector<std::thread> threads_;          // 工作线程表；构造后仅 Shutdown 清理
+        std::vector<std::jthread> threads_;         // 工作线程表（jthread：析构自动 request_stop+join 兜底）
         bool stopping_ = false;                     // 停止位；受 mu_ 保护，置位后 Submit 拒绝
         std::atomic<uint64_t> completed_{ 0 };      // 已完成任务数（次）；relaxed，纯统计
         // queue_.size() 的原子镜像：入队 +1、出队 -1，均在 mu_ 内更新。

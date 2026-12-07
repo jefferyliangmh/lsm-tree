@@ -515,7 +515,7 @@ namespace lsm {
         if (!read_only_) {
             scheduler_ = std::make_unique<BackgroundScheduler>(
                 opt_.flush_threads, opt_.compaction_threads);
-            bg_ = std::thread([this] { BackgroundLoop(); });
+            bg_ = std::jthread([this] { BackgroundLoop(); });
 
             // 构造完全成功才登记；中途抛异常时不登记，由栈上 CtorLockGuard 释放文件锁。
             {
