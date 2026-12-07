@@ -898,14 +898,20 @@ namespace lsm {
             if (new_user_key || snapshot_kept) {
                 // 分支: 值记录 → 写入并维护输出区间边界。
                 if (c.Type() == ValueType::kValue) {
-                    if (!out_has_entry) {
-                        out_smallest.assign(c.Key().data(), c.Key().size());
-                        out_has_entry = true;
+                    // Compaction Filter：仅对最新版本（new_user_key）裁决，
+                    // 返回 true = 丢弃（不写入输出）。旧版本（snapshot_kept）不触碰。
+                    const bool filtered = new_user_key && opt.compaction_filter &&
+                        opt.compaction_filter->Filter(input.to_level, uk, c.Value());
+                    if (!filtered) {
+                        if (!out_has_entry) {
+                            out_smallest.assign(c.Key().data(), c.Key().size());
+                            out_has_entry = true;
+                        }
+                        out_largest.assign(c.Key().data(), c.Key().size());
+                        if (cur_seq > out_max_seq) out_max_seq = cur_seq;  // C3
+                        builder->Add(c.Key(), c.Value());
+                        ++total_written;
                     }
-                    out_largest.assign(c.Key().data(), c.Key().size());
-                    if (cur_seq > out_max_seq) out_max_seq = cur_seq;  // C3
-                    builder->Add(c.Key(), c.Value());
-                    ++total_written;
                 }
                 // 分支: 删除标记——非最底层保留继续下传；最底层存在任何活跃
                 // 快照即保守保留（见上方规则 ③），无快照时丢弃（原逻辑）。

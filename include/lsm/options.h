@@ -17,7 +17,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
+#include "lsm/compaction_filter.h"
 #include "lsm/compression.h"
 #include "lsm/logger.h"
 
@@ -302,6 +304,10 @@ namespace lsm {
         // compaction 读阶段用 AsyncIOBackend 预取数据块，再与归并重叠。
         // 默认 true（PipelinedCompactionIO）；false 走 SyncCompactionIO 逐块同步读。
         bool        pipelined_compaction_io = true;
+        // Compaction Filter：compaction 时对每个 user key 的最新版本做丢弃/保留
+        // 裁决（TTL 过期、敏感数据清除、逻辑删除下沉等）。默认空 = 不过滤。
+        // shared_ptr 共享，实现须无状态、线程安全（compaction 可多线程并发调用）。
+        std::shared_ptr<CompactionFilter> compaction_filter;
 
         // --- 阶段 4：compaction 归并效率（默认开启；关闭时与改造前逐字节一致） ---
         // 开启后归并主循环用 min-heap 做 k 路选择（O(log k) 取代 O(k) 线性扫描），

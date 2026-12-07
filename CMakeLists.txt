@@ -399,6 +399,12 @@ target_link_libraries(lsm_value_type_test PRIVATE lsm)
 set_platform_options(lsm_value_type_test)
 add_test(NAME value_type_semantics COMMAND lsm_value_type_test)
 
+# Compaction Filter / TTL 丢弃裁决测试
+add_executable(lsm_compaction_filter_test tests/test_compaction_filter.cpp)
+target_link_libraries(lsm_compaction_filter_test PRIVATE lsm)
+set_platform_options(lsm_compaction_filter_test)
+add_test(NAME compaction_filter COMMAND lsm_compaction_filter_test)
+
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
 target_link_libraries(lsm_ops_test PRIVATE lsm)
