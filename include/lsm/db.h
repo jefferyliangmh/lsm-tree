@@ -233,9 +233,7 @@ namespace lsm {
         Status Compact();
         // 计划 C.2: 运行期调整后台 SST 写限速（字节/秒；0=不限速）。
         // 只影响 flush/compaction 输出，不影响 WAL 前台写。可并发。
-        void SetBackgroundWriteRate(uint64_t bytes_per_sec) {
-            rate_limiter_.SetRate(bytes_per_sec);
-        }
+        void SetBackgroundWriteRate(uint64_t bytes_per_sec);
         // 计划 C.6: 创建 DB 级归并迭代器（全库 user key 升序范围扫描）。
         // snap 非空时按快照序列号读（一致性扫描）；nullptr 取当前连续完成
         // 水位（创建瞬间的已提交视图）。迭代器持有读视图引用，遍历期间
@@ -259,7 +257,7 @@ namespace lsm {
         Status CreateCheckpoint(const std::string& dir);
         // 用当前假阳性窗口调整后续 SSTable 的 bloom bits。后台循环也会调用。
         // 原理: FilterPolicy::Tune 按窗口 fpr ±1 bit（standard 策略为空操作），
-        // 结果写 filter_telemetry_->tuned_bits（relaxed），建表时消费。
+        // 结果写 impl_->filter_telemetry_->tuned_bits（relaxed），建表时消费。
         // 线程安全: 可并发（后台与手动同时调只影响调参节奏，无正确性问题）。
         void RetuneFilter();
 
@@ -277,21 +275,14 @@ namespace lsm {
         // 返回: OK 且 *value 填文本；未知属性名返回 InvalidArgument。
         // 线程安全: const 可并发（内部走 GetStats 同一快照口径）。
         Status GetProperty(const std::string& name, std::string* value) const;
-        std::string CompactionPolicyName() const { return policy_->Name(); }  // compaction 策略名（构造后不变）
-        std::string MemTableTypeName() const { return lsm::MemTableTypeName(opt_.memtable_type); }  // memtable 实现名
+        std::string CompactionPolicyName() const;  // compaction 策略名（构造后不变）
+        std::string MemTableTypeName() const;      // memtable 实现名
         // 过滤器实现名；policy 未建时按配置枚举回退。只读，可并发。
-        std::string FilterKindName() const {
-            return filter_policy_ ? filter_policy_->Name() : lsm::FilterKindName(opt_.filter_kind);
-        }
+        std::string FilterKindName() const;
         // compaction I/O 模式名（pipelined/sync）；未建时返回空串。只读，可并发。
-        std::string CompactionIOName() const {
-            return compaction_io_ ? compaction_io_->Name() : std::string{};
-        }
+        std::string CompactionIOName() const;
         // 当前自适应 bloom 位宽（bit/key）；无遥测时回落配置初值。relaxed 只读。
-        int TunedBloomBits() const {
-            return filter_telemetry_ ? filter_telemetry_->tuned_bits.load(std::memory_order_relaxed)
-                                     : opt_.bloom_bits_per_key;
-        }
+        int TunedBloomBits() const;
 
     private:
         // C2 计时守卫：compaction_mu_ 持有时长（临界区全程）。覆盖工单/
@@ -395,8 +386,8 @@ namespace lsm {
         // 功能: 置 flush_pending + 唤醒后台循环 + 直接尝试投递 flush 任务。可并发。
         void   ScheduleFlush();
         // 功能: PickCompaction → DoCompaction；每轮在局部 Options 副本上刷新
-        // observed_write_read_ratio 并发布新 SuperVersion（opt_ 本体只读，
-        // 避免与 flush 线程整拷 opt_ 竞争）。
+        // observed_write_read_ratio 并发布新 SuperVersion（impl_->opt_ 本体只读，
+        // 避免与 flush 线程整拷 impl_->opt_ 竞争）。
         // C0.2: drain=true 循环到策略选不出任务（前台 Compact/析构收尾用）；
         // drain=false 只做一轮即返回（后台工单用），剩余工作经 pending 续投
         // 与后台巡检分轮消化，避免单个工单长时间独占 compaction_mu_。
@@ -404,7 +395,7 @@ namespace lsm {
         // owner: 持锁计时守卫。C.1 并行 Run 段经 owner->lk 放/回锁——
         //   所有权始终单一（修复双重解锁 UB，见 TimedCompactionLock 注释）。
         Status CompactLocked(TimedCompactionLock* owner, bool drain = true);
-        // 功能: 执行一次归并：建文件号索引（4.5）→ compaction_io_->Run 归并
+        // 功能: 执行一次归并：建文件号索引（4.5）→ impl_->compaction_io_->Run 归并
         // 输出 → SyncDir → 打开输出 reader → LogAndApply → 逐出缓存并删旧文件。
         // 注意: LogAndApply 失败时保留输入输出文件（防误删已提交数据）。
         // 线程安全: 调用方须持 compaction_mu_。
@@ -424,7 +415,7 @@ namespace lsm {
         // 功能: 收集输入 reader、注入活跃快照、派生建表选项（不执行归并）。
         // 线程安全: 调用方须持 compaction_mu_（读版本与快照注册表）。
         Status PrepareCompactionJob(const CompactionPolicy::Input& input, CompactionJob* job);
-        // 功能: 锁外执行归并（compaction_io_->Run）。多任务文件集互不相交，
+        // 功能: 锁外执行归并（impl_->compaction_io_->Run）。多任务文件集互不相交，
         //   可并行；取号回调内部短持 file_number_mu_，block cache 自身线程安全。
         // 线程安全: 不持 compaction_mu_；job 为本任务私有。
         void RunCompactionJob(CompactionJob* job);
@@ -490,33 +481,10 @@ namespace lsm {
         // 线程安全: 可并发；watermark_mu_ 短临界区，与 memtable_mu_/write_mu_ 独立。
         void   CompleteSequenceRange(uint64_t first, uint64_t last);
 
-        // ★ 成员声明顺序即构造顺序：block_cache_ 必须在 versions_ 之前
-        // B.6 只读标志：构造期确定后不变。true 时写接口全部拒绝、析构跳过
-        // final flush/compact；声明在 opt_ 之前保证初始化列表顺序合法。
-        const bool read_only_ = false;
-        Options opt_;                             // 配置副本；构造后严格只读（观测读写比经 CompactLocked 内局部副本传给策略，不回填 opt_）
-        // 全局已完成最大序列号（并发批乱序完成取最大者，可能覆盖在途号段）。
-        // 写侧在 CompleteSequenceRange 内 release store，读侧普通 Get 用
-        // acquire load（5.5 配对）；MANIFEST LastSequence 与轮转亦用此值。
-        // 快照取数源见 completed_seq_（C0.1）。
-        std::atomic<uint64_t> seq_{ 0 };
-        // C0.1: 连续完成水位——<= 该值的所有序列号其 memtable 插入均已完成
-        //（或失败记为已消耗）。GetSnapshot 以此为源（acquire，与
-        // CompleteSequenceRange 的 release 配对）：快照不覆盖在途号段，
-        // 杜绝「快照覆盖了尚未插完的批」导致的内容随时间变化（空洞）。
-        std::atomic<uint64_t> completed_seq_{ 0 };
-        std::mutex watermark_mu_;                  // 保护 next_expected_/completed_ranges_，串行化水位推进
-        uint64_t next_expected_ = 1;               // 尚未被水位吸收的最小序列号（水位 = next_expected_-1）
-        // 挂起的已完成区间（first, last），按 first 升序。只保留与水位不连续的
-        // 区间，通常为空或少数在途批。用 vector 而不是 map：并发完成时每条
-        // 写入都可能挂一个区间，map 节点分配会变成写路径上的堆分配。
-        // 区间互不重叠（WAL 分配串行），在途批数量级等于写线程数。
-        std::vector<std::pair<uint64_t, uint64_t>> completed_ranges_;
-
-        // B.3: 活跃读快照注册表（shared_ptr 共享给每个 Snapshot 句柄，
-        // 句柄晚于 DB 析构也不悬空）。compaction 经 Sorted() 取升序快照
-        // 列表做版本保留判定；GetStats 经 Count() 暴露活跃快照数。
-        std::shared_ptr<SnapshotRegistry> snapshots_ = std::make_shared<SnapshotRegistry>();
+        // Pimpl：实现细节（全部成员变量与内部状态）隐藏在 Impl 中，公共头
+        // 不暴露 mutex/atomic/内部类实例，改动实现不触发用户重新编译。
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
 
     public:
         // 功能: immutable 已达 slowdown 阈值时，是否还要短睡。
@@ -546,66 +514,6 @@ namespace lsm {
         }
 
     private:
-        mutable std::mutex memtable_mu_;          // 保护 mutable_mem_/immutable_mems_/log number；★ mutable：GetStats() const 需要
-        std::shared_ptr<MemTable> mutable_mem_;   // 活跃 memtable；指针替换受 memtable_mu_ + write_mu_ 独占双重保护
-        std::vector<ImmutableMemTable> immutable_mems_;  // 冻结表 FIFO 队列（旧→新）；受 memtable_mu_ 保护，只从队首弹出
-        // immutable_mems_.size() 的原子镜像，供背压快路径无锁读。
-        // 只在 memtable_mu_ 内随队列增删同步更新。
-        // 写 release / 读 acquire：确保读者看到计数时队列内容已可见。
-        std::atomic<size_t> immutable_count_{ 0 };
-        // Merge Operator: per-key 的合并算子。
-        // range tombstone 和 merge operand 存储在 memtable/SST 的 meta block 中，
-        // 不再使用 DB 层列表（range_tombstones_/merge_operands_ 已移除）。
-        std::shared_ptr<MergeOperator> merge_op_;
-        // Version L0 文件数的原子镜像，供背压快路径无锁读。
-        // 只在 PublishSuperVersionLocked 里随新版本发布（release），
-        // 写路径 acquire 读。避免每个 Put 调用 VersionSet::Current()（那会拿版本锁）。
-        std::atomic<size_t> l0_file_count_{ 0 };
-        uint64_t mutable_log_number_ = 0;         // 活跃 memtable 对应的最低 WAL 代际；受 memtable_mu_ 保护
-        uint64_t current_wal_number_ = 0;         // 当前 WAL 文件代际号；受 memtable_mu_ 保护
-
-        // 写者持共享锁并发写；轮转的指针替换段持独占锁（跳表快路径 Add
-        // 不持 memtable_mu_，靠独占期无写者保证 shared_ptr 赋值安全）。
-        mutable std::shared_mutex write_mu_;
-        // P1-6：串行化「轮转 I/O」本身，避免多个写者同时各建一个 WAL。
-        // 持有它时不持 write_mu_，因此不阻塞正常写入。
-        std::mutex rotate_mu_;
-        std::mutex flush_mu_;                     // 串行化 flush 提交（前台 Flush 与后台任务共用）；保证 WAL 代际单调
-        std::mutex file_number_mu_;               // 串行化 NewFileNumber（MANIFEST 预留号段的领取）
-        std::condition_variable memtable_cv_;     // flush 弹队列/轮转后 notify_all，唤醒 stop 档写者（配 memtable_mu_）
-
-        std::unique_ptr<WAL> wal_;                // 活跃 WAL；指针替换在 write_mu_ 独占 + memtable_mu_ 内；Append 自身线程安全
-
-        std::shared_ptr<ShardedLRUCache> block_cache_;   // 分片 LRU 块缓存；★ 在 versions_ 之前（其构造引用它）
-        VersionSet versions_;                             // 版本集 + MANIFEST；★ 用初始化列表构造；内部自带 mu_
-        VersionManager version_mgr_;                      // SuperVersion 读视图管理（短暂持锁取视图 + 引用计数延迟释放）
-
-        std::unique_ptr<CompactionPolicy> policy_;        // 选文件策略（leveled/tiered/hybrid）；构造后不变，方法只读可并发
-        std::unique_ptr<CompactionIO> compaction_io_;     // 归并 I/O 执行器（pipelined/sync）；仅 compaction_mu_ 内调用
-        // C.2: 后台写限速器（flush/compaction 共享；0=不限速）。生命周期覆盖
-        // 全部 TableBuilder（成员先于后台线程构造、后于其析构）。
-        RateLimiter rate_limiter_{ 0 };
-        std::unique_ptr<FilterPolicy> filter_policy_;     // 过滤器策略（位宽按层倾斜 + Tune）；无状态方法可并发
-        std::shared_ptr<FilterTelemetry> filter_telemetry_;  // 过滤器遥测；与各 TableReader 共享，字段全 atomic relaxed
-
-        // scheduler_ 必须在 bg_ 之前声明：析构时先 join bg_，再拆线程池。
-        std::unique_ptr<BackgroundScheduler> scheduler_;  // flush/compaction 双线程池；Submit 可并发
-        std::atomic<bool> shutdown_{ false };             // 关闭标志；析构 release 置位，各处 acquire 读后拒写/退循环
-        std::mutex background_mu_;                        // 后台循环 cv 等待配套锁
-        std::condition_variable background_cv_;           // ScheduleFlush/析构唤醒后台循环
-        std::jthread bg_;                                 // 后台守护线程（BackgroundLoop）；jthread 析构自动 join 兜底
-        std::mutex compaction_mu_;                        // 同一 DB 同时只跑一个 compaction（前台 Compact 与后台共用）
-        std::atomic<bool> compaction_pending_{ false };   // 归并待办标志；release 置位 / acquire 读，任务体开头清位
-        std::atomic<bool> flush_pending_{ false };        // flush 待办标志；后台循环每轮清位
-        std::atomic<bool> flush_inflight_{ false };       // flush 任务单在途闸门；CAS acq_rel 抢占，完成 release 复位
-        std::atomic<bool> compaction_inflight_{ false };  // compaction 任务单在途闸门；同上；背压快路径读它计在途数
-        // 上一轮 L0 内部合并没有减少文件数。下一轮改走全量 L0→L1，
-        // 否则 max_file_size 切出来的输出不少于输入时会永远重写。
-        std::atomic<bool> intra_l0_unproductive_{ false };
-        std::atomic<int64_t> flush_retry_not_before_ms_{ 0 };  // flush 失败重试冷却截止（steady_clock 毫秒）；release 写 / acquire 读
-        // C4: compaction 失败重试冷却截止（同 flush 先例）。失败后 bg_interval_ms
-        // 窗口内拒绝投单，避免盘错/损坏时后台高频空转重试；窗口过后由巡检拉起。
-        std::atomic<int64_t> compaction_retry_not_before_ms_{ 0 };
 
         // D.1: 事件日志分发——logger 回调优先，其次 log_path 文件，皆空回退
         //   stderr（保持改造前行为）。仅事件点调用，热路径零开销。线程安全。
@@ -613,15 +521,6 @@ namespace lsm {
         // D.3: 后台错误通知——记 ERROR 日志 + 调 background_error_handler（若设）。
         //   回调契约：内部禁止再入 DB 写接口。不改变 commit_state_uncertain 保护态。
         void NotifyBackgroundError(const Status& st) const;
-        // D.1: 文件 logger（log_path 非空且无回调时构造）；mutable 因 LogEvent const。
-        mutable std::unique_ptr<FileLogger> file_logger_;
-        // C5: hybrid 短窗口观测基线（上次采样时的累计 puts/gets）。仅
-        // compaction_mu_ 持有者读写（CompactLocked/CompactionWorkerBody），
-        // 用普通成员即可；窗口增量 = 当前累计 - 基线。
-        uint64_t ratio_window_puts_ = 0;
-        uint64_t ratio_window_gets_ = 0;
-        std::atomic<int> flush_running_{ 0 };             // 正在执行的 flush 数（个）；acq_rel 增减，用于统计 I/O 重叠
-        std::atomic<int> compaction_running_{ 0 };        // 正在执行的 compaction 数（个）；同上
 
         // 原子计数集合。全部 relaxed fetch_add/load：纯观测量，不承载数据
         // 同步；热路径开销一条 lock add。字段含义与 Stats/WritePathStats 对应。
@@ -663,19 +562,7 @@ namespace lsm {
             std::atomic<uint64_t> compaction_tasks_by_level[kLevelStatSlots]{};
             std::atomic<uint64_t> overlap_events{ 0 };        // flush/compaction 重叠事件（次）
         };
-        mutable AtomicStats stats_;               // ★ mutable：GetStats() const 只读快照需要
 
-        // ★ db_path/LOCK 的进程间互斥句柄（POSIX 是编码后的 fd，Windows 是 HANDLE）。
-        // 构造时获取、析构时释放，保证同一个目录只有一个 DB 实例在写。
-        void* lock_handle_ = nullptr;
-
-        // ★ 同进程重复打开防护。POSIX fcntl 与 Windows LockFileEx 的语义不同：
-        // 前者按进程记账，同进程第二个 fd 会直接拿到锁；后者按句柄记账，会失败。
-        // 为了让两个平台行为一致（都拒绝重复打开），在进程内再登记一份路径。
-        // 只在构造成功后置位、析构开头复位；构造中途抛异常时不置位，
-        // 由栈上对象的析构释放已取得的文件锁。
-        bool lock_registered_ = false;  // 是否已登记进程内路径表；仅构造/析构线程访问
-        std::string lock_key_;          // 规范化后的目录键（Windows 统一小写正斜杠）；构造后不变
     };
 
 } // namespace lsm
