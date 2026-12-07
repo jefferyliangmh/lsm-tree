@@ -14,8 +14,9 @@
 //     共享，快照句柄晚于 DB 析构也不会访问悬空对象。
 //   - 快照仅进程内有效：不写 WAL/MANIFEST，重开库后全部失效（磁盘格式零变化）。
 // 性能相关: 无活跃快照时 compaction 拿到空列表，保留判定零开销退化为原逻辑。
-// 注意事项: 快照句柄由调用方持有并 delete（或 DB::ReleaseSnapshot）；
-//   应在 DB 析构前释放全部快照（注册表本身不会悬空，但读快照需要活着的 DB）。
+// 注意事项: DB::GetSnapshot 返回 shared_ptr<const Snapshot>，析构自动注销、
+//   防泄漏；切勿 delete 句柄指针（Snapshot 对象由 shared_ptr 管理，delete 会
+//   导致双重释放）。读快照需要活着的 DB，应在 DB 析构前释放全部快照。
 // ============================================================================
 #pragma once
 #include <cstdint>
@@ -64,8 +65,8 @@ namespace lsm {
 
     // 读快照句柄：创建时固定序列号，析构自动注销（防泄漏）。
     // 不可拷贝/不可移动：句柄身份唯一，避免重复注销。
-    // 用法: const Snapshot* s = db.GetSnapshot(); ... db.Get(k, &v, s);
-    //       db.ReleaseSnapshot(s);（等价 delete s，析构即注销）。
+    // 用法: auto s = db.GetSnapshot(); ... db.Get(k, &v, s.get());
+    //       s 析构自动注销（RAII）；切勿 delete s.get()。
     class Snapshot {
     public:
         // 功能: 构造并登记到注册表。参数: registry 共享注册表；seq 快照序列号。
