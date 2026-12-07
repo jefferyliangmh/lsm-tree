@@ -79,6 +79,7 @@ add_library(lsm STATIC
     src/version_edit.cpp
     src/version_set.cpp
     src/wal.cpp
+    src/wal_recover.cpp
     src/crc32c_hw_sse42.cpp
     src/hash_avx2_msvc.cpp
     src/compare_avx2_msvc.cpp
