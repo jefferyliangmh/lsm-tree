@@ -215,6 +215,11 @@ namespace lsm {
         //（默认 8 × 64MiB）。stop 改回 4 会在 64MiB 表上重新把 64KiB 持续写
         // 从约 879MB/s 打到 610MB/s，故保持 8。
         size_t      immutable_stop_threshold = 8;
+        // 全局 memtable 内存预算（字节）：所有 immutable 冻结表的总字节达到该值时，
+        // 写路径 stop 停等 flush（与 immutable_stop_threshold 数量档并行，先到先触发）。
+        // 0 = 不限（仅按数量档背压）。默认 0（保持既有行为）。
+        // 用途: 生产环境兜底防 OOM——多实例/大 memtable 下按字节硬上限约束内存。
+        size_t      write_buffer_size = 0;
         // slowdown 档的短睡时长（毫秒）。默认 1。compaction backlog 触发的减速
         // 也用它。越大限流越狠、写延迟越高。
         uint32_t    write_slowdown_delay_ms = 1;

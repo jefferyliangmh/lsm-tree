@@ -411,6 +411,12 @@ target_link_libraries(lsm_prefix_iterator_test PRIVATE lsm)
 set_platform_options(lsm_prefix_iterator_test)
 add_test(NAME prefix_iterator COMMAND lsm_prefix_iterator_test)
 
+# 全局 memtable 内存预算（write_buffer_size）测试
+add_executable(lsm_write_buffer_test tests/test_write_buffer.cpp)
+target_link_libraries(lsm_write_buffer_test PRIVATE lsm)
+set_platform_options(lsm_write_buffer_test)
+add_test(NAME write_buffer COMMAND lsm_write_buffer_test)
+
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
 target_link_libraries(lsm_ops_test PRIVATE lsm)

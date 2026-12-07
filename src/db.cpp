@@ -201,6 +201,9 @@ namespace lsm {
         std::shared_ptr<MemTable> mutable_mem_;
         std::vector<ImmutableMemTable> immutable_mems_;
         std::atomic<size_t> immutable_count_{ 0 };
+        // immutable_mems_ 总字节的原子镜像（供 write_buffer_size 字节预算无锁读）。
+        // 只在 memtable_mu_ 内随队列增删同步更新，写 release/读 acquire。
+        std::atomic<uint64_t> immutable_bytes_{ 0 };
         std::shared_ptr<MergeOperator> merge_op_;
         std::atomic<size_t> l0_file_count_{ 0 };
         uint64_t mutable_log_number_ = 0;
@@ -1645,7 +1648,10 @@ namespace lsm {
             // acquire 与队列增删处的 release 配对：读到计数即读到对应队列状态。
             const size_t imm = impl_->immutable_count_.load(std::memory_order_acquire);
             const size_t l0_files = impl_->l0_file_count_.load(std::memory_order_acquire);
-            const bool stop = imm >= impl_->opt_.immutable_stop_threshold;
+            const bool stop = imm >= impl_->opt_.immutable_stop_threshold ||
+                (impl_->opt_.write_buffer_size > 0 &&
+                    impl_->immutable_bytes_.load(std::memory_order_acquire) >=
+                    impl_->opt_.write_buffer_size);
             const bool slowdown = ShouldApplyWriteSlowdown(imm, l0_files,
                 impl_->opt_.immutable_slowdown_threshold, impl_->opt_.level0_trigger);
             bool backlog_pressure = false;
@@ -1665,7 +1671,11 @@ namespace lsm {
         // 慢路径: 持 impl_->memtable_mu_ 读真实队列，条件变量等待 flush 弹出通知。
         std::unique_lock lk(impl_->memtable_mu_);
         const auto below_stop = [this] {
-            return impl_->immutable_mems_.size() < impl_->opt_.immutable_stop_threshold ||
+            const bool bytes_below = impl_->opt_.write_buffer_size == 0 ||
+                impl_->immutable_bytes_.load(std::memory_order_acquire) <
+                impl_->opt_.write_buffer_size;
+            return (impl_->immutable_mems_.size() < impl_->opt_.immutable_stop_threshold &&
+                    bytes_below) ||
                 impl_->shutdown_.load(std::memory_order_acquire) ||
                 impl_->versions_.CommitStateUncertain();
         };
@@ -1843,6 +1853,8 @@ namespace lsm {
                 impl_->opt_.collect_write_path_stats ? SteadyNowMs() : 0 });
             // release 发布计数镜像，与背压快路径的 acquire 读配对（P1-5）。
             impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+            // 字节镜像同步累加（write_buffer_size 字节预算无锁读）。
+            impl_->immutable_bytes_.fetch_add(old->Bytes(), std::memory_order_release);
             size_t queue_size = impl_->immutable_mems_.size();
             size_t peak = impl_->stats_.immutable_memtables_peak.load(std::memory_order_relaxed);
             // CAS 循环: 只在刷新历史峰值时竞争；失败说明别人已写入更大值
@@ -2065,6 +2077,7 @@ namespace lsm {
             impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
             // release 同步原子镜像（P1-5 背压快路径据此放行写者）。
             impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+            impl_->immutable_bytes_.fetch_sub(pending.memtable->Bytes(), std::memory_order_release);
             PublishSuperVersionLocked();
         }
         // 队列变短，唤醒 stop/slowdown 中的写者。
@@ -2254,6 +2267,7 @@ namespace lsm {
                 }
                 impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
                 impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+                impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
                 PublishSuperVersionLocked();
             }
             impl_->memtable_cv_.notify_all();
