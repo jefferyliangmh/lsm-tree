@@ -115,6 +115,24 @@ namespace bench {
             EnvNum("LSM_COMPACT_PARALLEL", opt->max_parallel_compactions));
         opt->background_write_rate = static_cast<uint64_t>(
             EnvNum("LSM_BG_RATE", opt->background_write_rate));
+        // C.5: 压缩配置环境变量（基准/调参用）。
+        // LSM_COMPRESSION: none/lz4/zstd（未设保持现值，默认 none）。
+        // LSM_BOTTOM_COMPRESSION: none/lz4/zstd（最底层压缩，配合 LSM_USE_BOTTOM_COMPRESSION=1）。
+        // LSM_USE_BOTTOM_COMPRESSION: 1=启用分层压缩（底层用 bottommost_compression）。
+        if (const char* v = std::getenv("LSM_COMPRESSION")) {
+            std::string s(v);
+            if (s == "lz4") opt->compression = lsm::CompressionType::kLZ4;
+            else if (s == "zstd") opt->compression = lsm::CompressionType::kZstd;
+            else if (s == "none") opt->compression = lsm::CompressionType::kNone;
+        }
+        if (const char* v = std::getenv("LSM_BOTTOM_COMPRESSION")) {
+            std::string s(v);
+            if (s == "lz4") opt->bottommost_compression = lsm::CompressionType::kLZ4;
+            else if (s == "zstd") opt->bottommost_compression = lsm::CompressionType::kZstd;
+            else if (s == "none") opt->bottommost_compression = lsm::CompressionType::kNone;
+        }
+        opt->use_bottommost_compression = (EnvNum("LSM_USE_BOTTOM_COMPRESSION",
+            opt->use_bottommost_compression ? 1 : 0) != 0);
         // ---- 写放大治理 / DownForce 决策旋钮（仅基准）----
         // LSM_POLICY: 0=leveled 1=size-tiered 2=hybrid（未设保持现值）。
         if (const char* v = std::getenv("LSM_POLICY")) {

@@ -302,6 +302,10 @@ namespace lsm {
             num("max_wal_bytes", static_cast<double>(opt.max_wal_bytes));
             num("max_parallel_compactions", opt.max_parallel_compactions);
             num("background_write_rate", static_cast<double>(opt.background_write_rate));
+            // C.5: 压缩配置序列化（字符串名，与 CompressionTypeName 一致）。
+            str("compression", CompressionTypeName(opt.compression));
+            str("bottommost_compression", CompressionTypeName(opt.bottommost_compression));
+            boolean("use_bottommost_compression", opt.use_bottommost_compression);
             boolean("sync_wal", opt.sync_wal);
             num("wal_sync_interval_us", opt.wal_sync_interval_us);
             num("wal_bytes_per_sync", static_cast<double>(opt.wal_bytes_per_sync));
@@ -403,6 +407,20 @@ namespace lsm {
             set_size("max_wal_bytes", &opt->max_wal_bytes);
             set_int("max_parallel_compactions", &opt->max_parallel_compactions);
             set_u64("background_write_rate", &opt->background_write_rate);
+            // C.5: 压缩配置反序列化（字符串名 → 枚举）。
+            if (detail::GetString(m, "compression", &str)) {
+                if (str == "lz4") opt->compression = CompressionType::kLZ4;
+                else if (str == "zstd") opt->compression = CompressionType::kZstd;
+                else if (str == "none") opt->compression = CompressionType::kNone;
+                else { if (error) *error = "unknown compression: " + str; return false; }
+            }
+            if (detail::GetString(m, "bottommost_compression", &str)) {
+                if (str == "lz4") opt->bottommost_compression = CompressionType::kLZ4;
+                else if (str == "zstd") opt->bottommost_compression = CompressionType::kZstd;
+                else if (str == "none") opt->bottommost_compression = CompressionType::kNone;
+                else { if (error) *error = "unknown bottommost_compression: " + str; return false; }
+            }
+            set_bool("use_bottommost_compression", &opt->use_bottommost_compression);
             set_bool("sync_wal", &opt->sync_wal);
             set_u32("wal_sync_interval_us", &opt->wal_sync_interval_us);
             set_size("wal_bytes_per_sync", &opt->wal_bytes_per_sync);

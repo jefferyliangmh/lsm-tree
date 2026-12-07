@@ -43,6 +43,12 @@ namespace lsm {
         bool Unref() const {
             return refs.fetch_sub(1, std::memory_order_acq_rel) == 1;
         }
+
+        // Meta 快路径: 所有 memtable + SST 中 range tombstone / merge operand 的总计数。
+        // 0 = 无 meta 数据，读路径跳过 IsCoveredByRangeTombstone / TryMerge 检查。
+        // 发布 SuperVersion 时计算（publish 前 release），读路径 acquire 读。
+        std::atomic<size_t> meta_range_tombstone_count{ 0 };
+        std::atomic<size_t> meta_merge_operand_count{ 0 };
     };
 
     // ============================================================================

@@ -163,6 +163,8 @@ namespace lsm {
 
         FileMeta m{ f.file_number, f.smallest_ikey, f.largest_ikey, f.file_size,
                    std::move(reader), f.last_sequence };
+        // Meta block 快路径: 从 reader 的 meta_off_ 推断 has_meta
+        if (m.reader) m.has_meta = m.reader->HasMeta();
         levels[level].push_back(std::move(m));
     }
 

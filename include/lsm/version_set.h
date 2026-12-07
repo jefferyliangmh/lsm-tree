@@ -51,6 +51,9 @@ namespace lsm {
             // C3：文件内最大序列号（MANIFEST tag6；0=旧格式未记录）。
             // L0「最老 N 个」选取按它排数据年龄；读路径不依赖。
             uint64_t last_sequence = 0;
+            // Meta block 快路径: true = SST 含 range tombstone 或 merge operand。
+            // 读路径据此跳过无 meta 的 SST，避免无效 EnsureMetaLoaded 调用。
+            bool has_meta = false;
         };
         // 各层文件列表：L0 按文件号降序（新→旧），Ln 按 smallest_ikey 升序。
         // 发布后不可变；构建期仅 LogAndApply 持 mu_ 的单线程修改。

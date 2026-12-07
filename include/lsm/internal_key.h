@@ -64,10 +64,26 @@ inline int LSM_CountTrailingZeros32(uint32_t x) {
 
 namespace lsm {
 
-    // 记录类型：kDeletion=墓碑，kValue=正常值。
-    // 取值参与 internal_key 尾部 tag 与排序（type 降序），磁盘格式，禁止改动
-    // （有逐字节回归守护）。
-    enum class ValueType : uint8_t { kDeletion = 0, kValue = 1 };
+    // 记录类型枚举（internal key tag 的 type 字段，磁盘格式）。
+    // tag 格式: (seq << 8) | ValueType，大端存储，8 字节。seq 占高 56 位，type 占低 8 位。
+    // 排序规则: user_key 升序 → seq 降序 → type 降序（CompareInternal）。
+    //
+    // 取值说明（type 降序排列，值大者排前）:
+    //   kValue       =1  正常值
+    //   kDeletion    =0  单 key 删除墓碑
+    //
+    // 注意: merge operand 与 range tombstone 不进 internal key 序列，而是通过
+    //   独立的 meta block 存储（见 meta_block.h 的 MetaType），因此 ValueType
+    //   只保留 data block per-key 排序所需的两个值，磁盘格式（tag 布局）不变。
+    //   写路径（WAL/WriteBatch）的记录类型用独立的 RecordType（见 write_batch.h）。
+    //
+    //   0xFE 用作哨兵值 kMaxValueType（调试/边界检查），0xFF 保留不用（避免与
+    //   kWalV2Flag=0x80 外层头标志位混淆——外层头在 WAL 中独立于 payload type）。
+    enum class ValueType : uint8_t {
+        kDeletion       = 0,    // 单 key 删除墓碑
+        kValue          = 1,    // 正常值
+        kMaxValueType   = 0xFE, // 哨兵值（调试/边界检查）
+    };
 
     // 序列号上限（tag 高 56 位全 1）。B.3：SST 点查的「无快照」默认探测值；
     // 实际写入的 seq 恒小于此值，故以它构造的探测键排在该 user key 全部

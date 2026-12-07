@@ -328,7 +328,7 @@ static void TestWalGroupCommit() {
             ts.emplace_back([&, t] {
             for (int i = 0; i < N; ++i)
                 wal.Append("k" + std::to_string(t) + "_" + std::to_string(i),
-                    "v", lsm::ValueType::kValue);
+                    "v", lsm::RecordType::kValue);
                 });
         for (auto& th : ts) th.join();
         auto recs = wal.Recover();
@@ -387,7 +387,7 @@ static void TestWalResetDuringWrites() {
                     std::this_thread::yield();
                 for (int i = 0; i < N; ++i) {
                     if (!wal.Append("k" + std::to_string(t) + "_" +
-                        std::to_string(i), "v", lsm::ValueType::kValue).ok())
+                        std::to_string(i), "v", lsm::RecordType::kValue).ok())
                         append_failures.fetch_add(1, std::memory_order_relaxed);
                 }
             });
@@ -405,7 +405,7 @@ static void TestWalResetDuringWrites() {
         CHECK(append_failures.load(std::memory_order_relaxed) == 0);
         // 最终 Reset 后只写 1 条 → Recover 应恰好 1 条（旧内容已清空）。
         CHECK(wal.Reset().ok());
-        CHECK(wal.Append("after", "reset", lsm::ValueType::kValue).ok());
+        CHECK(wal.Append("after", "reset", lsm::RecordType::kValue).ok());
         auto recs = wal.Recover();
         CHECK(recs.size() == 1);
         if (recs.size() == 1) {
@@ -1299,9 +1299,9 @@ static void TestWalTruncatedTailKeepsOnlyCompleteRecords() {
     {
         lsm::WAL wal(path, false, 40);   // 起始 seq=40（非 1，验证外部起点）
         uint64_t first_sequence = 0, second_sequence = 0;
-        CHECK(wal.Append("a", "one", lsm::ValueType::kValue,
+        CHECK(wal.Append("a", "one", lsm::RecordType::kValue,
             &first_sequence).ok());
-        CHECK(wal.Append("b", "two", lsm::ValueType::kValue,
+        CHECK(wal.Append("b", "two", lsm::RecordType::kValue,
             &second_sequence).ok());
         CHECK(first_sequence == 40);
         CHECK(second_sequence == 41);
@@ -1325,7 +1325,7 @@ static void TestWalTruncatedTailKeepsOnlyCompleteRecords() {
         }
         // 续写: 新记录 seq 必须是 42（截断残尾后从正确位置续接）。
         uint64_t next_sequence = 0;
-        CHECK(wal.Append("c", "three", lsm::ValueType::kValue,
+        CHECK(wal.Append("c", "three", lsm::RecordType::kValue,
             &next_sequence).ok());
         CHECK(next_sequence == 42);
     }
@@ -1346,7 +1346,7 @@ static void TestWalChecksumCorruptionIsReported() {
     std::string path = FreshPath("wal_corrupt_crc");
     {
         lsm::WAL wal(path, false);
-        CHECK(wal.Append("crc_key", "crc_value", lsm::ValueType::kValue).ok());
+        CHECK(wal.Append("crc_key", "crc_value", lsm::RecordType::kValue).ok());
     }
     {
         std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
@@ -1528,7 +1528,7 @@ static void TestDurableWalGenerationRestart() {
         CHECK(wal.OpenStatus().ok());
         uint64_t appended_sequence = 0;
         CHECK(wal.Append("wal-replay-key", "replayed-value",
-            lsm::ValueType::kValue, &appended_sequence).ok());
+            lsm::RecordType::kValue, &appended_sequence).ok());
         CHECK(appended_sequence == last_sequence + 1);
     }
     {

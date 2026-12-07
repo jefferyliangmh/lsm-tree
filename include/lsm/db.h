@@ -43,6 +43,7 @@
 #include "lsm/options.h"
 #include "lsm/filter_policy.h"
 #include "lsm/metrics.h"
+#include "lsm/merge_operator.h"
 #include "lsm/scheduler.h"
 #include "lsm/snapshot.h"
 #include "lsm/sstable.h"
@@ -166,6 +167,22 @@ namespace lsm {
         Status Delete(const std::string& key);
         // B.2 按批 sync 重载（语义同 Put 重载）。
         Status Delete(const std::string& key, const WriteOptions& wo);
+        // Range Delete: 删除 [begin_key, end_key) 区间内所有 key。
+        // 实现: 在 DB 层维护 range tombstone 列表，读路径检查 key 是否被覆盖。
+        // WAL 中以 kDeletion + value=end_key 编码（不修改 ValueType 枚举和 SST 格式）。
+        // compaction 时被 range tombstone 完全覆盖的旧版本会被丢弃。
+        // 线程安全: 可并发，同 Put 路径（write_mu_ 共享锁 + WAL 组提交）。
+        Status DeleteRange(const std::string& begin_key, const std::string& end_key);
+        // Merge: 对 key 追加一个 merge operand（累加语义由 MergeOperator 定义）。
+        // 实现: WAL 中以 kValue + value 带 magic 前缀 \xFD 编码（不修改 ValueType
+        //   枚举和 SST 格式）。DB 层维护 per-key operand 列表，读路径收集所有
+        //   operand + 基础值后调用 MergeOperator::FullMerge。
+        // 线程安全: 可并发，同 Put 路径。
+        // 前提: 已调用 SetMergeOperator 设置 merge 操作符，否则返回 InvalidArgument。
+        Status Merge(const std::string& key, const std::string& value);
+        // 设置 merge 操作符（影响后续 Merge 调用和读路径合并行为）。
+        // 必须在打开后、首次 Merge 前调用。
+        void SetMergeOperator(const char* name, std::shared_ptr<MergeOperator> op);
         // 整批一次 WAL 组提交：N 条记录只付一次锁/排队/批 I/O 开销。
         // 批内序列号连续递增，磁盘上的 WAL 与逐条 Put/Delete 完全一致。
         // 背压按整批判定一次；批要么全部可见、要么全部不可见。
@@ -182,6 +199,15 @@ namespace lsm {
         // 返回: OK 命中 / NotFound 不存在或墓碑 / IOError 读盘失败。
         // 线程安全: 可并发，读路径不拿写锁（仅 GetReadView 短暂持视图管理锁）。
         Status Get(const std::string& key, std::string* value);
+        // MultiGet: 批量点查——一次获取多个 key，共享一次 SuperVersion ref/unref，
+        // 减少 GetReadView 的锁开销。results 大小必须与 keys 相同。
+        // 每个 results[i] 对应 keys[i] 的查询结果（OK/NotFound/IOError）。
+        // 线程安全: 可并发，与 Get 相同的读路径，仅共享视图获取。
+        void MultiGet(const std::vector<std::string>& keys,
+            std::vector<std::pair<Status, std::string>>* results);
+        // 快照版 MultiGet：在指定快照一致性视图下批量点查。
+        void MultiGet(const std::vector<std::string>& keys,
+            std::vector<std::pair<Status, std::string>>* results, const Snapshot* snap);
         // B.3 快照读重载：在指定快照的一致性视图下点查（只看 seq <= 快照值
         // 的最新记录）。snap=nullptr 与两参版完全同路径（acquire 取当前 seq）。
         // 快照期间写入/删除/flush/compaction 均不影响快照读结果（compaction
@@ -439,6 +465,22 @@ namespace lsm {
         // MVCC 点查（memtable 与 SST 都过滤 seq <= snap_seq）。可并发。
         Status GetAtSequence(const std::string& key, std::string* value,
             uint64_t snap_seq);
+        // MultiGet 内部主体: 共享 SuperVersion 的批量点查。
+        // 调用方须已通过 GetReadView 获取 sv 并在结束后 Unref。
+        // 单 key 查找逻辑与 GetAtSequence 一致，但跳过 GetReadView/Unref。
+        void MultiGetAtSequence(SuperVersion* sv, const std::string& key,
+            std::string* value, Status* status, uint64_t snap_seq);
+        // Range Delete 辅助: 检查 key 是否被某个 seq <= snap_seq 的 range tombstone 覆盖。
+        // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）。
+        bool IsCoveredByRangeTombstone(SuperVersion* sv, const std::string& key,
+            uint64_t snap_seq) const;
+        // Merge Operator 辅助: 检查 key 是否有 seq <= snap_seq 的 merge operand。
+        // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）。
+        // 如果有，收集所有 operand + 基础值（base_value 来自 memtable/SST 查找的
+        //   最近 Put），调用 MergeOperator::FullMerge 计算最终值。
+        bool TryMerge(SuperVersion* sv, const std::string& key, uint64_t snap_seq,
+            bool has_base, const std::string& base_value,
+            std::string* out_value) const;
         // 功能: 用当前 mem/imm/version 组合新建 SuperVersion 并 Install 给
         // version_mgr_（旧视图延迟到无读者时释放）。
         // 线程安全: 名字中 Locked 指调用方须持 memtable_mu_（构造后/轮转/flush 路径）。
@@ -512,6 +554,10 @@ namespace lsm {
         // 只在 memtable_mu_ 内随队列增删同步更新。
         // 写 release / 读 acquire：确保读者看到计数时队列内容已可见。
         std::atomic<size_t> immutable_count_{ 0 };
+        // Merge Operator: per-key 的合并算子。
+        // range tombstone 和 merge operand 存储在 memtable/SST 的 meta block 中，
+        // 不再使用 DB 层列表（range_tombstones_/merge_operands_ 已移除）。
+        std::shared_ptr<MergeOperator> merge_op_;
         // Version L0 文件数的原子镜像，供背压快路径无锁读。
         // 只在 PublishSuperVersionLocked 里随新版本发布（release），
         // 写路径 acquire 读。避免每个 Put 调用 VersionSet::Current()（那会拿版本锁）。

@@ -51,7 +51,7 @@ int main() {
             Check(wal.OpenStatus().ok(), "budget wal opens");
             for (int i = 0; i < 2000; ++i) {
                 const lsm::Status st = wal.Append(
-                    "k" + std::to_string(i), "v", lsm::ValueType::kValue);
+                    "k" + std::to_string(i), "v", lsm::RecordType::kValue);
                 if (!st.ok()) {
                     Check(false, st.ToString().c_str());
                     break;
@@ -75,7 +75,7 @@ int main() {
             lsm::WAL wal(path, true, 1, true, tuning);
             for (int i = 0; i < 2000; ++i) {
                 const lsm::Status st = wal.Append(
-                    "k" + std::to_string(i), "v", lsm::ValueType::kValue);
+                    "k" + std::to_string(i), "v", lsm::RecordType::kValue);
                 if (!st.ok()) {
                     Check(false, "strict append");
                     break;
@@ -140,7 +140,7 @@ int main() {
                 for (int i = 0; i < kEach; ++i) {
                     const lsm::Status st = wal.Append(
                         "t" + std::to_string(index) + "_" + std::to_string(i),
-                        "v", lsm::ValueType::kValue);
+                        "v", lsm::RecordType::kValue);
                     if (!st.ok())
                         std::fprintf(stderr, "group append: %s\n", st.ToString().c_str());
                 }
@@ -174,7 +174,7 @@ int main() {
             Check(wal.OpenStatus().ok(), "segment wal opens");
             for (int i = 0; i < kCount; ++i) {
                 const lsm::Status st = wal.Append("k" + std::to_string(i),
-                    std::string(80, 'x'), lsm::ValueType::kValue);
+                    std::string(80, 'x'), lsm::RecordType::kValue);
                 if (!st.ok()) {
                     Check(false, "segment append");
                     break;
@@ -255,7 +255,7 @@ int main() {
                     for (int i = 0; i < kEach; ++i) {
                         const lsm::Status st = wal.Append(
                             "r" + std::to_string(t) + "_" + std::to_string(i),
-                            "v", lsm::ValueType::kValue);
+                            "v", lsm::RecordType::kValue);
                         if (!st.ok()) failures.fetch_add(1, std::memory_order_relaxed);
                     }
                 });
@@ -277,7 +277,7 @@ int main() {
             Check(writer.OpenStatus().ok(), "leftover segment writer opens");
             for (int i = 0; i < 3; ++i) {
                 const lsm::Status st = writer.Append(
-                    "old" + std::to_string(i), "kept", lsm::ValueType::kValue);
+                    "old" + std::to_string(i), "kept", lsm::RecordType::kValue);
                 if (!st.ok()) { Check(false, "leftover append"); break; }
             }
         }
@@ -291,7 +291,7 @@ int main() {
             Check(wal.OpenStatus().ok(), "leftover base wal opens");
             for (int i = 0; i < 10; ++i) {
                 const lsm::Status st = wal.Append("n" + std::to_string(i),
-                    std::string(80, 'y'), lsm::ValueType::kValue);
+                    std::string(80, 'y'), lsm::RecordType::kValue);
                 if (!st.ok()) { Check(false, "leftover base append"); break; }
             }
             // 确定性修复（2026-12-05）：固定睡 100ms 在慢态机器上不足以

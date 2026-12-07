@@ -7,7 +7,7 @@
 // 设计要点（磁盘格式，禁止改动，test_p1 逐字节守护）:
 //   - 文件布局: [DataBlock 0..N-1][Bloom Block][Index Block][Footer 44B]
 //     每个 DataBlock 尾随 kBlockTrailerSize=5 字节 trailer：
-//     1B 压缩类型（恒 0，不支持压缩）+ 4B crc32c（小端）。
+//     1B 压缩类型（0=不压缩,1=LZ4,2=Zstd）+ 4B crc32c（小端）。
 //     Index 每项: u32 klen | u64 block_offset | u64 block_size | ikey。
 //     Footer 44B: u64 index_off | index_size | bloom_off | bloom_size |
 //     u32 kSSTMagic=0x4c534d53（ASCII "LSMS" 小端）| 8B 保留区（写端清零）。
@@ -38,7 +38,131 @@
 #include <cstring>
 #include <limits>
 
+// ============================================================================
+// mmap 随机访问文件——跨平台实现
+// Windows: CreateFileMapping + MapViewOfFile
+// Linux/POSIX: mmap + madvise(MADV_RANDOM)
+// 用途: SST 文件内存映射读取，OS page cache 自动管理，访问无系统调用开销。
+// ============================================================================
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#else
+#  include <sys/mman.h>
+#  include <sys/stat.h>
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
+
 namespace lsm {
+
+// mmap 包装类: 实现 RandomAccessFile 接口，Read 从映射区域 memcpy 到 scratch。
+// 虽然有 memcpy，但省了 pread/ReadFile 系统调用——对 cache miss 小块读取，
+// 系统调用开销(~1-3µs)远大于 memcpy 64B(~5ns)。
+// 对 cache hit 场景（OS page cache 已有数据），mmap 访问是纯用户态内存操作。
+class MmapRandomAccessFile : public RandomAccessFile {
+public:
+    MmapRandomAccessFile(const std::string& path, uint64_t file_size)
+        : file_size_(file_size) {
+#ifdef _WIN32
+        // Windows: 打开文件句柄 → CreateFileMapping → MapViewOfFile
+        // FILE_SHARE_DELETE: 允许 compaction 删除仍被 mmap 引用的 SST 文件
+        //   （Windows 10 1607+ 支持；旧版本忽略此标志，回退到延迟删除）
+        handle_ = ::CreateFileA(path.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) { handle_ = nullptr; return; }
+        map_handle_ = ::CreateFileMappingA(handle_, nullptr, PAGE_READONLY,
+            0, 0, nullptr);
+        if (!map_handle_) {
+            ::CloseHandle(handle_);
+            handle_ = nullptr;
+            return;
+        }
+        base_ = static_cast<const char*>(
+            ::MapViewOfFile(map_handle_, FILE_MAP_READ, 0, 0, 0));
+        if (!base_) {
+            ::CloseHandle(map_handle_);
+            ::CloseHandle(handle_);
+            handle_ = nullptr;
+            map_handle_ = nullptr;
+        }
+#else
+        // Linux/POSIX: open → fstat → mmap
+        fd_ = ::open(path.c_str(), O_RDONLY);
+        if (fd_ < 0) { fd_ = -1; return; }
+        if (file_size == 0) {
+            struct stat st;
+            if (::fstat(fd_, &st) == 0) file_size_ = st.st_size;
+        }
+        if (file_size_ > 0) {
+            base_ = static_cast<const char*>(
+                ::mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fd_, 0));
+            if (base_ == MAP_FAILED) {
+                base_ = nullptr;
+                ::close(fd_);
+                fd_ = -1;
+                return;
+            }
+            // 随机访问模式: 不要预读，减少 page fault 时的多余预读
+            ::madvise(reinterpret_cast<void*>(const_cast<char*>(base_)),
+                file_size_, MADV_RANDOM);
+        }
+#endif
+    }
+
+    ~MmapRandomAccessFile() override {
+#ifdef _WIN32
+        if (base_) ::UnmapViewOfFile(base_);
+        if (map_handle_) ::CloseHandle(map_handle_);
+        if (handle_) ::CloseHandle(handle_);
+#else
+        if (base_) ::munmap(const_cast<char*>(base_), file_size_);
+        if (fd_ >= 0) ::close(fd_);
+#endif
+    }
+
+    // 不可拷贝（持有 OS 资源）
+    MmapRandomAccessFile(const MmapRandomAccessFile&) = delete;
+    MmapRandomAccessFile& operator=(const MmapRandomAccessFile&) = delete;
+
+    Status Read(uint64_t offset, size_t n, Slice* result,
+        char* scratch) const override {
+        if (!base_) return Status::IOError("mmap not initialized");
+        // 防溢出：与 InRange 同一口径，用减法比较避免 offset+n 回绕绕过校验。
+        if (offset > file_size_) {
+            n = 0;
+        } else if (n > file_size_ - offset) {
+            n = static_cast<size_t>(file_size_ - offset);
+        }
+        if (n == 0) { *result = Slice(); return Status::OK(); }
+        // 从映射区域拷贝到 scratch（保持接口兼容）
+        // 对 OS page cache 命中的块，这是纯内存操作无系统调用
+        std::memcpy(scratch, base_ + offset, n);
+        *result = Slice(scratch, n);
+        return Status::OK();
+    }
+
+    uint64_t Size() const override { return file_size_; }
+
+    // 返回原生句柄（mmap 文件不需要异步 I/O，返回 nullptr）
+    void* NativeHandle() const override { return nullptr; }
+
+    bool Valid() const { return base_ != nullptr; }
+
+private:
+    const char* base_ = nullptr;
+    uint64_t file_size_;
+#ifdef _WIN32
+    HANDLE handle_ = nullptr;
+    HANDLE map_handle_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
+};
+
 
     // 防溢出的范围检查
     // 功能: 判断 [off, off+size) 是否落在 [0, limit] 内。
@@ -76,7 +200,8 @@ namespace lsm {
     TableBuilder::TableBuilder(const std::string& path, const Options& opt)
         : path_(path), opt_(opt),
         data_block_(opt.block_restart_interval),
-        bloom_(opt.bloom_bits_per_key) {
+        bloom_(opt.bloom_bits_per_key),
+        compression_(opt.compression) {   // C.5: 从 Options 取压缩类型
         Status st = FileSystem::Default()->NewWritableFile(path, &file_);
         if (!st.ok()) { error_ = st; return; }
         // P1-1：开启写缓冲后，块体 + 5 字节 trailer 等小写入先在用户态聚合，
@@ -97,6 +222,15 @@ namespace lsm {
     // 参数: ikey 完整 internal key（≥8 字节）；value 值或删除标记载荷。
     // 返回: 无；错误累积到 error_（粘滞），后续 Add 全部空操作。
     // 线程安全: 仅构建线程单线程调用。
+    void TableBuilder::AddRangeTombstone(const std::string& begin,
+        const std::string& end, uint64_t seq) {
+        meta_.AddRangeTombstone({ begin, end, seq });
+    }
+    void TableBuilder::AddMergeOperand(const std::string& key,
+        const std::string& operand, uint64_t seq) {
+        meta_.AddMergeOperand({ key, operand, seq });
+    }
+
     void TableBuilder::Add(const Slice& ikey, const Slice& value) {
         // 分支: 文件未开或此前已出错 → 粘滞错误态，不再写任何字节。
         if (!file_ || !error_.ok()) return;
@@ -133,9 +267,15 @@ namespace lsm {
 
     // 功能: 把当前块缓冲定型为「块体 + 5B trailer」写到文件当前偏移，
     //       登记索引项后重置缓冲。
-    // 原理: trailer = 1B 压缩类型(恒 0) + 4B crc32c（磁盘格式，禁止改动，
-    //   test_p1 逐字节守护）；读端据此校验块完整性。索引项记录块首 key 与
-    //   BlockHandle{offset,size}，size 不含 trailer。
+    // 原理: trailer = 1B 压缩类型(0=不压缩,1=LZ4,2=Zstd) + 4B crc32c
+    //   （磁盘格式禁止改动，test_p1 逐字节守护）。C.5: 若 compression_≠kNone，
+    //   先对 raw 块体压缩，压缩获利（compressed.size < raw.size）则写压缩
+    //   字节+对应类型；不获利或库缺失回退 type=0 写原始字节，trailer[0]=0
+    //   与既有格式逐字节一致。CRC 覆盖落盘字节（压缩后或原始），与 trailer
+    //   语义一致。索引项的 BlockHandle.size 记录落盘块体字节数（压缩后），
+    //   读端据此分配读缓冲；原始大小仅在解压时需要，由解压器自描述或按
+    //   压缩格式内部长度字段推导（LZ4/Zstd 均不需要外部传入原始大小即可解压）。
+    //   但为安全起见，type=0 时 size 即原始大小，解压路径直接拷贝。
     // 返回: OK 或 I/O 错误。线程安全: 仅构建线程调用。
     // 注意: 空块直接 OK（Finish 末尾调用时可能没有余量）。
     Status TableBuilder::FlushDataBlock() {
@@ -143,21 +283,37 @@ namespace lsm {
         if (!file_) return Status::IOError("table file not open");
 
         Slice raw = data_block_.Finish();
-        BlockHandle h;      // 本块句柄：offset 为文件字节偏移，size 为块体字节数
-        h.offset = offset_;
-        h.size = raw.size();
 
-        // C.2: 后台写限速——按块体+trailer 字节申请配额（空 limiter 零开销）。
-        if (rate_limiter_) rate_limiter_->Request(raw.size() + kBlockTrailerSize);
-        Status st = file_->AppendAt(raw, offset_);
+        // C.5: 按配置尝试压缩块体。CompressBlock 内部判定获利与否：
+        //   获利 → 返回压缩类型，body 指向压缩后字节；
+        //   不获利/库缺失/kNone → 返回 kNone，body = 原始字节（逐字节回退）。
+        std::string compressed_body;
+        CompressionType actual_type = CompressBlock(raw, compression_, &compressed_body);
+        // actual_type == kNone 时 compressed_body 即原始块体副本；
+        // 否则 compressed_body 为压缩后字节（size < raw.size()）。
+        const char* body_ptr = (actual_type == CompressionType::kNone)
+            ? raw.data() : compressed_body.data();
+        size_t body_size = (actual_type == CompressionType::kNone)
+            ? raw.size() : compressed_body.size();
+
+        BlockHandle h;      // 本块句柄：offset 为文件字节偏移，size 为落盘块体字节数
+        h.offset = offset_;
+        h.size = body_size;
+
+        // C.2: 后台写限速——按落盘块体+trailer 字节申请配额（空 limiter 零开销）。
+        if (rate_limiter_) rate_limiter_->Request(body_size + kBlockTrailerSize);
+        Status st = file_->AppendAt(Slice(body_ptr, body_size), offset_);
         if (!st.ok()) return st;
-        offset_ += raw.size();
+        offset_ += body_size;
 
         // 关键: trailer 布局固定 1B 类型 + 4B crc32c（kBlockTrailerSize=5，
-        // 磁盘格式，禁止改动，test_p1 逐字节守护）。类型 0 = 未压缩。
+        // 磁盘格式禁止改动，test_p1 逐字节守护）。
+        // C.5: trailer[0] = actual_type（0=不压缩,1=LZ4,2=Zstd）。
+        //   默认 kNone 时 trailer[0]=0，与既有格式逐字节一致。
+        //   CRC 覆盖落盘块体字节（压缩后或原始），读端校验同一字节序列。
         char trailer[kBlockTrailerSize];
-        trailer[0] = 0;
-        uint32_t crc = CRC32C::Compute(raw.data(), raw.size());
+        trailer[0] = static_cast<char>(actual_type);
+        uint32_t crc = CRC32C::Compute(body_ptr, body_size);
         std::memcpy(trailer + 1, &crc, 4);
         st = file_->AppendAt(Slice(trailer, kBlockTrailerSize), offset_);
         if (!st.ok()) return st;
@@ -227,6 +383,21 @@ namespace lsm {
                     bloom_key_offsets_);
             }
         }
+
+        // Meta block（在 Bloom 之前写入）: range tombstone + merge operand
+        // 利用 Footer 保留区 8B 存 meta_off(u32) + meta_size(u32)。
+        // 旧文件保留区全零 → meta_off=0 → 无 meta block，向后兼容。
+        uint32_t meta_off = 0;
+        uint32_t meta_size = 0;
+        if (!meta_.Empty()) {
+            std::string meta_data = meta_.Finish();
+            meta_off = static_cast<uint32_t>(offset_);
+            meta_size = static_cast<uint32_t>(meta_data.size());
+            st = file_->AppendAt(Slice(meta_data), offset_);
+            if (!st.ok()) return st;
+            offset_ += meta_data.size();
+        }
+
         uint64_t bloom_off = offset_;
         uint64_t bloom_size = bloom_data.size();
         // 分支: 非空才落盘；空 Bloom 时 bloom_size=0，读端跳过加载。
@@ -256,17 +427,19 @@ namespace lsm {
 
         // Footer（44B，磁盘格式，禁止改动，test_p1 逐字节守护）
         // kSSTMagic=0x4c534d53：文件身份魔数，读端据此识别/拒损。
+        // [0..35]  index_off(8) | index_size(8) | bloom_off(8) | bloom_size(8) | magic(4)
+        // [36..43] 保留区: meta_off(4) + meta_size(4)
+        //           旧文件全零 → meta_off=0 = 无 meta block（向后兼容）
         uint32_t magic = kSSTMagic;
-        // ★ footer 共 44 字节，但只写入前 36 字节（4 个 u64 + magic）。
-        // 尾部 8 字节是保留区，必须显式清零：栈上残留值会让同样内容的 SST
-        // 产出不同字节，既破坏可复现性，也让校验/去重/字节比对无法进行。
-        // 读取端只解析前 36 字节，清零不改变磁盘格式的语义。
         char footer[44] = {};
         std::memcpy(footer, &index_off, 8);
         std::memcpy(footer + 8, &index_size, 8);
         std::memcpy(footer + 16, &bloom_off, 8);
         std::memcpy(footer + 24, &bloom_size, 8);
         std::memcpy(footer + 32, &magic, 4);
+        // 保留区: meta block 指针（小端 u32）
+        std::memcpy(footer + 36, &meta_off, 4);
+        std::memcpy(footer + 40, &meta_size, 4);
         st = file_->AppendAt(Slice(footer, 44), offset_);
         if (!st.ok()) return st;
         offset_ += 44;
@@ -314,7 +487,8 @@ namespace lsm {
     //   为空则每次读盘）。返回: 读取器；打开失败/格式损坏返回 nullptr。
     // 线程安全: 打开期单线程；返回后所有读接口 const 可并发。
     std::shared_ptr<TableReader> TableReader::Open(
-        const std::string& path, std::shared_ptr<ShardedLRUCache> cache) {
+        const std::string& path, std::shared_ptr<ShardedLRUCache> cache,
+        bool use_mmap) {
         uint64_t file_number = ParseFileNumberFromPath(path);
 
         auto r = std::shared_ptr<TableReader>(
@@ -324,6 +498,17 @@ namespace lsm {
         if (!st.ok()) return nullptr;
 
         r->file_size_ = r->file_->Size();
+
+        // mmap 优化: 如果 use_mmap=true，用 MmapRandomAccessFile 包装替换原始文件。
+        // mmap 失败时回退到原始文件（pread/ReadFile），不报错。
+        if (use_mmap && r->file_size_ > 0) {
+            auto mmap_file = std::make_unique<MmapRandomAccessFile>(
+                path, r->file_size_);
+            if (mmap_file->Valid()) {
+                r->file_ = std::move(mmap_file);
+            }
+            // mmap 失败: 保持原始 file_ 不变，静默回退
+        }
 
         if (!r->ParseMeta()) return nullptr;
         return r;
@@ -359,6 +544,16 @@ namespace lsm {
         // 关键: magic=kSSTMagic（0x4c534d53，磁盘格式禁改）识别文件身份，
         // 不符即非本引擎 SST 或已损坏。
         if (magic != kSSTMagic) return false;
+
+        // Meta block 指针（Footer 保留区 [36..43]）
+        // 旧文件保留区全零 → meta_off=0 = 无 meta block（向后兼容）
+        std::memcpy(&meta_off_, footer + 36, 4);
+        std::memcpy(&meta_size_, footer + 40, 4);
+        // meta 区间校验（与 index/bloom 同一口径）: meta_off=0 表示无 meta block
+        //（保留区全零，此时 meta_size 必须同为 0）；否则区间必须完整落在文件内，
+        // 防损坏 footer 的 meta 指针导致越界读或按 meta_size 分配巨量内存（OOM）。
+        if ((meta_off_ == 0) != (meta_size_ == 0)) return false;
+        if (meta_off_ != 0 && !InRange(meta_off_, meta_size_, file_size_)) return false;
 
         // 分支: 元数据区间必须完整落在文件内（防损坏偏移导致越界读）。
         if (!InRange(index_off, index_size, file_size_)) return false;
@@ -446,8 +641,9 @@ namespace lsm {
             }
         }
 
-        // 慢路径: cache 未命中 → 一次读块体+trailer（kBlockTrailerSize=5，
+        // 慢路径: cache 未命中 → 一次读落盘块体+trailer（kBlockTrailerSize=5，
         // 磁盘格式禁改，test_p1 逐字节守护）。
+        // C.5: h.size 为落盘块体字节数（压缩后），读 h.size+5 字节。
         std::string data(h.size + kBlockTrailerSize, '\0');
         Slice result;
         Status st = file_->Read(h.offset, data.size(), &result, data.data());
@@ -455,12 +651,14 @@ namespace lsm {
         // 分支: 短读 = 文件截断，判损坏。
         if (result.size() != data.size())
             return Status::Corruption("truncated data block: " + path_);
-        // 分支: trailer 首字节为压缩类型，本引擎恒 0（不支持压缩）。
-        if (data[h.size] != 0)
-            return Status::Corruption("unsupported data block compression: " + path_);
 
-        // 关键: crc32c 校验块体（trailer 后 4 字节为存盘校验和），
-        // 不符即损坏，绝不把坏块放进 cache。
+        // C.5: trailer 首字节为压缩类型（0=不压缩,1=LZ4,2=Zstd）。
+        //   读取类型后按类型分派：kNone 直接用落盘字节；kLZ4/kZstd 解压。
+        CompressionType ctype = static_cast<CompressionType>(
+            static_cast<uint8_t>(data[h.size]));
+
+        // 关键: crc32c 校验落盘块体（trailer 后 4 字节为存盘校验和），
+        // 覆盖压缩后字节（与写端一致），不符即损坏，绝不把坏块放进 cache。
         uint32_t stored_crc;
         std::memcpy(&stored_crc, data.data() + h.size + 1, 4);
         uint32_t actual_crc = CRC32C::Compute(data.data(), h.size);
@@ -470,7 +668,25 @@ namespace lsm {
         EngineCounters::block_reads.fetch_add(1, std::memory_order_relaxed);
         EngineCounters::block_read_bytes.fetch_add(data.size(), std::memory_order_relaxed);
 
-        data.resize(h.size);  // 剥掉 trailer，只缓存/构造块体
+        // C.5: 解压——kNone 时直接用落盘字节（h.size 即原始大小，行为与
+        //   既有完全一致）；kLZ4/kZstd 调 DecompressBlock 解压到 block_body。
+        //   解压失败（库缺失/格式损坏）返回 Corruption。
+        std::string block_body;
+        if (ctype == CompressionType::kNone) {
+            // 不压缩: 直接取落盘块体（行为与既有完全一致）。
+            block_body.assign(data.data(), h.size);
+        } else {
+            // 压缩块: 解压。expected_size 无法从 handle 获知（h.size 是压缩后
+            //   大小），LZ4/Zstd 解压器从压缩流内部推导原始大小。
+            //   内置 LZ4 解压器需要 expected_size，但标准 LZ4 block 格式不
+            //   自带原始大小——此处用渐进策略：先按压缩比的保守上界分配，
+            //   解压器返回实际大小。
+            Status dec_st = DecompressBlock(
+                Slice(data.data(), h.size), ctype, 0, &block_body);
+            if (!dec_st.ok()) return dec_st;
+        }
+
+        data = std::move(block_body);  // 块体（解压后或原始），用于缓存/构造
         if (cache_) {
             // 5.4：ReadBlock 立即要读该块，eager=true 同锁构造并返回句柄，
             // 省去二次哈希 + 二次加锁的 Lookup。预取路径则用默认惰性模式。
@@ -518,6 +734,16 @@ namespace lsm {
     // 注意: 返回的是本文件内快照可见的最新版本；跨文件新旧裁决由上层
     //   （DB::Get 按 L0 新→旧 / 层序）完成。多版本保留（B.3 compaction）
     //   使同一 user key 的记录可能跨块切分，候选块未命中时逐块补查后续块。
+    // 功能: 记录一次 Bloom 拒绝到遥测计数器（lookups + bloom_rejects）。
+    // 用途: L0 预过滤路径中 Bloom 拒绝的文件不进入 Get()，通过此方法
+    //   递增计数器保持统计口径一致。
+    void TableReader::RecordBloomReject() const {
+        if (telemetry_) {
+            telemetry_->lookups.fetch_add(1, std::memory_order_relaxed);
+            telemetry_->bloom_rejects.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     TableReader::Result TableReader::Get(const Slice& user_key,
         uint64_t snapshot_seq) const {
         Result res;
@@ -641,6 +867,46 @@ namespace lsm {
 
         // kWindow: 单批异步请求数上界（32），限制在途 I/O 与缓冲内存。
         constexpr size_t kWindow = 32;
+
+        // mmap 文件路径: NativeHandle()==nullptr 表示 mmap 文件（无原生句柄
+        // 供异步 I/O 后端使用）。改用同步 Read（从映射区域 memcpy）逐块预取。
+        // 这保持了预取计数器正确性和测试兼容性。
+        if (file_->NativeHandle() == nullptr) {
+            for (auto& item : pending) {
+                Slice result;
+                Status rs = file_->Read(item.handle.offset,
+                    item.handle.size + kBlockTrailerSize, &result, item.buf.data());
+                if (!rs.ok() || result.size() != item.handle.size + kBlockTrailerSize)
+                    continue;
+                // CRC 校验（与 ReadBlock 一致：CRC32C::Compute + memcpy）
+                const char* data = result.data();
+                const CompressionType ctype = static_cast<CompressionType>(
+                    static_cast<uint8_t>(data[item.handle.size]));
+                uint32_t stored_crc = 0;
+                std::memcpy(&stored_crc, data + item.handle.size + 1, 4);
+                const uint32_t actual_crc = CRC32C::Compute(data, item.handle.size);
+                if (stored_crc != actual_crc) continue;
+                // 压缩块解压后入缓存
+                std::string block_body;
+                if (ctype == CompressionType::kNone) {
+                    block_body.assign(data, item.handle.size);
+                } else {
+                    Status dec_st = DecompressBlock(
+                        Slice(data, item.handle.size), ctype, 0, &block_body);
+                    if (!dec_st.ok()) continue;
+                }
+                // 入缓存（惰性：原始字节，eager=false）
+                if (cache_) {
+                    ShardedLRUCache::CacheKey ck{ file_number_, item.handle.offset };
+                    cache_->Insert(ck, std::move(block_body), false);
+                }
+                EngineCounters::prefetch_blocks.fetch_add(1, std::memory_order_relaxed);
+                EngineCounters::prefetch_bytes.fetch_add(item.buf.size(),
+                    std::memory_order_relaxed);
+            }
+            return Status::OK();
+        }
+
         // 循环: 按窗口分批预取；每轮 Submit 一批 → Wait 全部完成 →
         // 逐块校验入缓存；扫完全部待取块终止。
         for (size_t start = 0; start < pending.size(); start += kWindow) {
@@ -753,6 +1019,9 @@ namespace lsm {
 
         // C4: 私有预取缓冲命中 → 直接取走已校验块体（预取时已验 trailer/CRC），
         // 免一次磁盘读；消费即移除，缓冲随扫描推进收敛到空。
+        // C.5: 预取缓冲只缓存落盘块体（不含 trailer），压缩类型信息丢失。
+        //   预取命中后需额外读 1 字节 trailer 判断是否压缩——压缩块则回退
+        //   ReadBlock（走 cache 解压路径），不消费预取缓冲。
         bool from_prefetch = false;
         if (r_->private_prefetch_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(r_->prefetch_mu_);
@@ -763,30 +1032,61 @@ namespace lsm {
                 from_prefetch = true;
             }
         }
-        if (!from_prefetch) {
-            // 一次读块体+trailer 并逐项校验（与 ReadBlock 同一套格式约束）。
+
+        // C.5: 获取压缩类型。预取命中时单独读 1 字节 trailer 首字节；
+        //   同步读取时从 buf_ 的 trailer 区直接取（CRC 校验同此一次完成）。
+        //   type=0（不压缩）走原有路径直接解析 restart 数组；
+        //   type≠0 压缩块解压后再解析。
+        CompressionType ctype = CompressionType::kNone;
+        if (from_prefetch) {
+            // 预取命中: 额外读 1 字节 trailer 首字节（压缩类型）。
+            //   预取时已校验 CRC，此处只取类型字节。
+            char type_byte = 0;
+            Slice tb;
+            Status ts = r_->file_->Read(h.offset + h.size, 1, &tb, &type_byte);
+            if (!ts.ok() || tb.size() != 1) {
+                status_ = Status::Corruption("truncated block trailer: " + r_->path_);
+                return false;
+            }
+            ctype = static_cast<CompressionType>(static_cast<uint8_t>(type_byte));
+            if (ctype != CompressionType::kNone) {
+                // 压缩块回退 ReadBlock: 预取缓冲的压缩字节无法直接解析，
+                //   ReadBlock 内部解压后返回已解压 Block。compaction 场景
+                //   每块只读一次，走 cache 不影响性能（不存在热块被挤出）。
+                std::shared_ptr<Block> blk;
+                Status rs = r_->ReadBlock(h, &blk);
+                if (!rs.ok()) { status_ = rs; return false; }
+                // 从 Block 内部提取块体字节到 buf_（复用既有解析路径）。
+                buf_.assign(blk->data_ptr(), blk->size());
+            }
+        } else {
+            // 同步读取: 一次读块体+trailer 并逐项校验（与 ReadBlock 同格式约束）。
             buf_.resize(h.size + kBlockTrailerSize);
             Slice result;
             Status st = r_->file_->Read(h.offset, buf_.size(), &result, buf_.data());
-            if (!st.ok()) {
-                status_ = st;
-                return false;
-            }
+            if (!st.ok()) { status_ = st; return false; }
             if (result.size() != buf_.size()) {
                 status_ = Status::Corruption("truncated data block: " + r_->path_);
                 return false;
             }
-            if (buf_[h.size] != 0) {
-                status_ = Status::Corruption("unsupported data block compression: " + r_->path_);
-                return false;
-            }
+            // C.5: trailer 首字节 = 压缩类型（0/1/2）。
+            ctype = static_cast<CompressionType>(static_cast<uint8_t>(buf_[h.size]));
+            // CRC 校验覆盖落盘块体（压缩后或原始），与写端一致。
             uint32_t stored_crc;
             std::memcpy(&stored_crc, buf_.data() + h.size + 1, 4);
             if (stored_crc != CRC32C::Compute(buf_.data(), h.size)) {
                 status_ = Status::Corruption("data block checksum mismatch: " + r_->path_);
                 return false;
             }
-            buf_.resize(h.size);  // 剥掉 trailer，buf_ 只留块体
+            buf_.resize(h.size);  // 剥掉 trailer，buf_ 只留落盘块体
+            if (ctype != CompressionType::kNone) {
+                // 压缩块: 解压到 buf_ 再解析 restart 数组。
+                std::string decompressed;
+                Status ds = DecompressBlock(
+                    Slice(buf_.data(), h.size), ctype, 0, &decompressed);
+                if (!ds.ok()) { status_ = ds; return false; }
+                buf_ = std::move(decompressed);
+            }
         }
 
         // 块尾 4B 为 restart 点个数；据此反推记录区上界 restarts_offset_。
@@ -926,6 +1226,7 @@ namespace lsm {
             uint64_t file_size = 0;
             uint64_t index_off = 0, index_size = 0;
             uint64_t bloom_off = 0, bloom_size = 0;
+            uint32_t meta_off = 0, meta_size = 0;   // meta block 指针（Footer 保留区）
             std::string payload_buf;
         };
         std::vector<Ctx> ctxs(paths.size());
@@ -1079,7 +1380,12 @@ namespace lsm {
                 std::memcpy(&ctxs[i].bloom_off, f + 16, 8);
                 std::memcpy(&ctxs[i].bloom_size, f + 24, 8);
                 std::memcpy(&magic, f + 32, 4);
+                // Meta block 指针（Footer 保留区 [36..43]）
+                std::memcpy(&ctxs[i].meta_off, f + 36, 4);
+                std::memcpy(&ctxs[i].meta_size, f + 40, 4);
                 if (magic != kSSTMagic ||
+                    (ctxs[i].meta_off == 0) != (ctxs[i].meta_size == 0) ||
+                    (ctxs[i].meta_off != 0 && !InRange(ctxs[i].meta_off, ctxs[i].meta_size, ctxs[i].file_size)) ||
                     !InRange(ctxs[i].index_off, ctxs[i].index_size, ctxs[i].file_size) ||
                     !InRange(ctxs[i].bloom_off, ctxs[i].bloom_size, ctxs[i].file_size))
                     return Status::Corruption("invalid SST footer: " + paths[i]);
@@ -1134,6 +1440,8 @@ namespace lsm {
                 tr->bloom_size_ = ctxs[i].bloom_size;
                 tr->data_end_ = std::min<uint64_t>(ctxs[i].bloom_off,
                     ctxs[i].file_size);
+                tr->meta_off_ = ctxs[i].meta_off;
+                tr->meta_size_ = ctxs[i].meta_size;
 
                 if (!tr->InitFromPayload(ctxs[i].payload_buf, payload_starts[i],
                     ctxs[i].bloom_off, ctxs[i].bloom_size,
@@ -1211,6 +1519,57 @@ namespace lsm {
 
         num_entries_ = index_.size();
         return true;
+    }
+
+    // Meta block 懒加载: 首次查询时读取并解析
+    void TableReader::EnsureMetaLoaded() {
+        if (meta_reader_) return;
+        if (meta_off_ == 0) return;
+        // 读取 meta block 字节
+        // Read 可能返回指向内部缓冲（如 mmap）的 Slice，也可能写入 scratch。
+        // 两种情况都要处理: 如果 result 指向 scratch 之外，需要拷贝到 meta_buf_。
+        Slice result;
+        meta_buf_ = std::string(meta_size_, '\0');
+        Status st = file_->Read(meta_off_, meta_size_, &result, meta_buf_.data());
+        if (!st.ok() || result.size() != meta_size_) {
+            meta_buf_.clear();
+            return;
+        }
+        if (result.data() != meta_buf_.data()) {
+            std::memcpy(meta_buf_.data(), result.data(), meta_size_);
+        }
+        meta_reader_ = std::make_unique<MetaBlockReader>(
+            Slice(meta_buf_.data(), meta_size_));
+        if (!meta_reader_->Valid()) {
+            meta_reader_.reset();
+            meta_buf_.clear();
+        }
+    }
+
+    bool TableReader::MetaIsCoveredByRangeTombstone(const Slice& key,
+        uint64_t snap_seq) {
+        EnsureMetaLoaded();
+        if (!meta_reader_) return false;
+        return meta_reader_->IsCoveredByRangeTombstone(key, snap_seq);
+    }
+
+    bool TableReader::MetaCollectMergeOperands(const Slice& user_key,
+        uint64_t snap_seq, std::vector<std::string>* out) {
+        EnsureMetaLoaded();
+        if (!meta_reader_) return false;
+        return meta_reader_->CollectMergeOperands(user_key, snap_seq, out);
+    }
+
+    const std::vector<RangeTombstone>* TableReader::MetaRangeTombstones() {
+        EnsureMetaLoaded();
+        if (!meta_reader_) return nullptr;
+        return &meta_reader_->RangeTombstones();
+    }
+
+    const std::vector<MergeOperand>* TableReader::MetaMergeOperands() {
+        EnsureMetaLoaded();
+        if (!meta_reader_) return nullptr;
+        return &meta_reader_->MergeOperands();
     }
 
 } // namespace lsm

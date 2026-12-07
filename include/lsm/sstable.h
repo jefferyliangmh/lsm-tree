@@ -30,8 +30,10 @@
 #include "lsm/block.h"
 #include "lsm/block_cache.h"
 #include "lsm/bloom.h"
+#include "lsm/compression.h"
 #include "lsm/env.h"
 #include "lsm/internal_key.h"
+#include "lsm/meta_block.h"
 #include "lsm/options.h"
 #include "lsm/slice.h"
 #include "lsm/status.h"
@@ -51,7 +53,11 @@ namespace lsm {
     //                        u64 bloom_off | u64 bloom_size | u32 magic
     //
     // 每个 DataBlock 尾部有 5 字节 trailer：
-    //   u8 compression_type(恒 0) | u32 crc32c
+    //   u8 compression_type(0=不压缩,1=LZ4,2=Zstd) | u32 crc32c
+    //
+    // C.5: compression_type 由 TableBuilder 按 Options::compression 决定写入；
+    //   CRC 覆盖压缩后字节（trailer 保护的始终是落盘字节）。默认 kNone 时
+    //   trailer[0]=0，与既有格式逐字节一致。旧文件 type=0 继续可读。
     //
     // Footer 共 44 字节：前 36 字节为上述 4 个 u64 + magic，尾部 8 字节保留区
     // （写入端显式清零保证字节可复现，读取端只解析前 36 字节）。
@@ -82,6 +88,11 @@ namespace lsm {
         // builder（DB 成员 rate_limiter_ 先于全部 builder 存活）。
         void SetRateLimiter(RateLimiter* limiter) noexcept { rate_limiter_ = limiter; }
 
+        // 计划 C.5: 设置本表数据块压缩类型。须在 Add 前设置；每次块落盘
+        // 时对块体尝试压缩，压缩获利则写压缩类型+压缩字节，否则回退 type=0。
+        // 默认 kNone（不压缩，与既有格式逐字节一致）。
+        void SetCompression(CompressionType type) noexcept { compression_ = type; }
+
         // 功能: 追加一条 (内部键, 值)；键必须按 CompareInternal 序非递减传入。
         // 原理: 写入当前数据块并累积 user_key 供 Bloom 批量哈希；块估算大小
         //   达 block_size 即 FlushDataBlock。ikey 长度 <8 记 InvalidArgument。
@@ -106,6 +117,11 @@ namespace lsm {
         size_t   NumEntries() const noexcept { return entries_; }   // 已写入条目数
         uint64_t ApproxSize() const noexcept { return offset_; }    // 已写字节数（含 trailer）
 
+        // Meta block: range tombstone 和 merge operand 的独立存储。
+        // 调用方在 Finish 前添加 meta 记录，Finish 时写入 SST。
+        void AddRangeTombstone(const std::string& begin, const std::string& end, uint64_t seq);
+        void AddMergeOperand(const std::string& key, const std::string& operand, uint64_t seq);
+
     private:
         // 索引项：每个数据块一条（首键 + 块位置）。
         struct IndexEntry {
@@ -121,6 +137,7 @@ namespace lsm {
         Options                       opt_;        // 配置副本（构造后不变）
         std::unique_ptr<WritableFile> file_;       // 输出句柄（可能被写缓冲装饰）
         RateLimiter*                  rate_limiter_ = nullptr;  // C.2 后台写限速（可空）
+        CompressionType               compression_ = CompressionType::kNone;  // C.5 块压缩类型
 
         BlockBuilder                  data_block_; // 当前数据块构建器
         std::string                   pending_first_key_;  // 当前块首键（索引用）
@@ -131,6 +148,8 @@ namespace lsm {
         BloomBuilder                  bloom_;      // Bloom 构建器（收集哈希）
         std::string                   bloom_key_buffer_;   // 全部 user_key 连续字节
         std::vector<std::pair<size_t, size_t>> bloom_key_offsets_;  // 各 key 的 (偏移,长度)
+
+        MetaBlockBuilder              meta_;       // Meta block: range tombstone + merge operand
 
         uint64_t                      offset_ = 0;     // 当前文件写偏移（字节）
         size_t                        entries_ = 0;    // 已写入条目数
@@ -152,7 +171,8 @@ namespace lsm {
         // 返回: 成功返回共享读取器；打开失败或格式损坏返回 nullptr。
         static std::shared_ptr<TableReader> Open(
             const std::string& path,
-            std::shared_ptr<ShardedLRUCache> cache);
+            std::shared_ptr<ShardedLRUCache> cache,
+            bool use_mmap = false);
 
         // ========================================================================
         // OpenBatch：批量并行打开，用于 VersionSet::Recover
@@ -193,6 +213,26 @@ namespace lsm {
         // 线程安全: const，可多线程并发；遥测计数为 relaxed 原子加。
         Result Get(const Slice& user_key,
             uint64_t snapshot_seq = kMaxSequenceNumber) const;
+
+        // 功能: 仅检查 Bloom 过滤器是否可能包含该 key（不做 I/O）。
+        // 原理: 调用 BloomFilter::MightContain，返回 false 表示 key 一定不在
+        //   本表中（零假阴性），返回 true 表示可能存在（需进一步 I/O 确认）。
+        //   空过滤器返回 true（保守放行）。
+        // 用途: L0 并发 Bloom 预过滤——先并行检查所有 L0 文件的 Bloom，
+        //   过滤出候选集，再只对候选集做 I/O，避免 Bloom 拒绝的文件阻塞 I/O 路径。
+        // 遥测: 不更新遥测——遥测由 Get() 内部统一更新。Bloom 拒绝的文件
+        //   不进入 Get()，其遥测由 RecordBloomReject() 递增。
+        // 线程安全: const 方法，Bloom 构造后不可变，可多线程并发调用。
+        bool BloomMayContain(const Slice& user_key) const {
+            if (bloom_.Empty()) return true;
+            return bloom_.MightContain(user_key);
+        }
+
+        // 功能: 记录一次 Bloom 拒绝到遥测计数器。
+        // 用途: L0 预过滤路径中，Bloom 拒绝的文件不进入 Get()，但需要
+        //   递增 lookups 和 bloom_rejects 计数器以保持统计口径一致。
+        // 实现在 sstable.cpp（FilterTelemetry 完整定义在 metrics.h）。
+        void RecordBloomReject() const;
 
         // 把尚未缓存的数据块通过 AsyncIOBackend 批量预读。
         // 单个块失败不会使整个预取失败；Submit/Wait 失败则返回错误。
@@ -268,7 +308,23 @@ namespace lsm {
         uint64_t FileNumber() const noexcept { return file_number_; }  // 文件号（缓存键成分）
         const std::string& Path() const noexcept { return path_; }     // 文件路径
 
+        // Meta block 快路径: true = SST 含 meta block（range tombstone 或 merge operand）
+        bool HasMeta() const noexcept { return meta_off_ != 0; }
+
+        // Meta block 查询接口（懒加载，首次调用时读取并解析）
+        // 检查 key 是否被 seq <= snap_seq 的 range tombstone 覆盖
+        bool MetaIsCoveredByRangeTombstone(const Slice& key, uint64_t snap_seq);
+        // 收集 user_key 的所有 seq <= snap_seq 的 merge operand
+        bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq,
+            std::vector<std::string>* out);
+        // 获取 meta block 中的所有 range tombstone（供 compaction 归并）
+        const std::vector<RangeTombstone>* MetaRangeTombstones();
+        // 获取 meta block 中的所有 merge operand（供 compaction 归并）
+        const std::vector<MergeOperand>* MetaMergeOperands();
+
     private:
+        // Meta block 懒加载: 首次查询时读取并解析
+        void EnsureMetaLoaded();
         // 索引项：块首键 + 块位置（与 TableBuilder::IndexEntry 对应）。
         struct IndexEntry {
             std::string ikey;      // 块首内部键（FindIndexPos 按 user key 二分）
@@ -337,6 +393,12 @@ namespace lsm {
         uint64_t                data_end_ = 0;    // 数据区末尾偏移（=bloom_off，块越界校验用）
         uint64_t                num_entries_ = 0; // 索引项数（=数据块个数，见 NumEntries 注释）
         FilterTelemetry*        telemetry_ = nullptr;  // 遥测（裸指针，外部持有生命周期）
+
+        // Meta block: range tombstone + merge operand（独立于 data block）
+        uint32_t                meta_off_ = 0;    // Meta block 偏移（0=无，旧文件兼容）
+        uint32_t                meta_size_ = 0;   // Meta block 字节数
+        std::string             meta_buf_;        // Meta block 原始字节（EnsureMetaLoaded 填充）
+        std::unique_ptr<MetaBlockReader> meta_reader_;  // 解析后的 meta block（懒加载）
     };
 
 } // namespace lsm

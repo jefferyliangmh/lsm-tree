@@ -36,10 +36,12 @@
 #include "lsm/compaction.h"
 #include "lsm/async_io.h"
 #include "lsm/internal_key.h"
+#include "lsm/sstable.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <queue>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -731,6 +733,37 @@ namespace lsm {
                 builder.reset();
                 Status st = FileSystem::Default()->DeleteFile(out_path);
                 return st.IsNotFound() ? Status::OK() : st;
+            }
+            // 归并输入 SST 的 meta block 到输出 SST:
+            // range tombstone 和 merge operand 需要从输入文件传递到输出文件。
+            // 收集所有输入 SST 的 meta 数据，合并后写入当前 builder。
+            {
+                std::vector<RangeTombstone> all_rts;
+                std::vector<MergeOperand> all_mos;
+                for (const auto& reader : readers) {
+                    if (!reader) continue;
+                    const auto* rts = reader->MetaRangeTombstones();
+                    if (rts) all_rts.insert(all_rts.end(), rts->begin(), rts->end());
+                    const auto* mos = reader->MetaMergeOperands();
+                    if (mos) all_mos.insert(all_mos.end(), mos->begin(), mos->end());
+                }
+                if (!all_rts.empty()) {
+                    std::sort(all_rts.begin(), all_rts.end(),
+                        [](const RangeTombstone& a, const RangeTombstone& b) {
+                            return a.begin_key < b.begin_key;
+                        });
+                    for (const auto& rt : all_rts)
+                        builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                }
+                if (!all_mos.empty()) {
+                    std::sort(all_mos.begin(), all_mos.end(),
+                        [](const MergeOperand& a, const MergeOperand& b) {
+                            if (a.user_key != b.user_key) return a.user_key < b.user_key;
+                            return a.seq > b.seq;
+                        });
+                    for (const auto& mo : all_mos)
+                        builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                }
             }
             Status st = builder->Finish();
             if (!st.ok()) return st;

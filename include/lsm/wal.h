@@ -27,9 +27,9 @@ namespace lsm {
     // payload：u8 marker | u8 version | u8 type | u64 seq | u32 klen | u32 vlen | key | value
     //
     // GroupCommit：
-    //   - 每个写者领取票号。小记录在锁内编码；payload ≥ 1KiB 的记录在锁外
-    //     编码，再按票号顺序把字节接进 active_buf_（append_ticket_）。
-    //     这样大值的 CRC 可以并行，WAL 字节顺序仍与序列号一致。
+    //   - 每个写者领取票号后在锁外编码（CRC + 字节拼装移出 mu_ 临界区），
+    //     再按票号顺序把字节接进 active_buf_（append_ticket_）。这样 CRC
+    //     可并行，WAL 字节顺序仍与序列号一致。
     //   - 第一个到达者成为 Leader，取走已经接好的整批做一次 Append + 可选 Sync。
     //     只发布 append_ticket_ 以前的票号，锁外还在编码的写者不算进这批。
     //   - Leader 完成后推进 flushed_ticket_ = batch_max_ticket
@@ -47,7 +47,7 @@ namespace lsm {
         // 恢复重放用的一条逻辑记录（已从磁盘字节解码）。
         struct Record {
             uint64_t    sequence = 0;   // 全局序列号：决定同 key 多版本的新旧
-            ValueType   type;           // 值类型（写入/删除墓碑，见 internal_key.h）
+            RecordType  type;           // 写记录类型（见 write_batch.h 的 RecordType）
             std::string key;            // 用户键
             std::string value;          // 值；墓碑时为空
         };
@@ -104,7 +104,7 @@ namespace lsm {
         // sequence 非空时返回本条分配到的全局序列号。
         // sync=true 时本条强制返回前 fsync——即使开了预算刷盘也不降级
         // （预算只放宽全局 sync 的等待方式，不削弱显式要求）；默认 false 跟随全局。
-        Status Append(const std::string& key, const std::string& value, ValueType type,
+        Status Append(const std::string& key, const std::string& value, RecordType type,
             uint64_t* sequence = nullptr, bool sync = false);
 
         // 整批一次入队、一个票号、一次 I/O。批内序列号连续递增，
@@ -169,7 +169,7 @@ namespace lsm {
             std::unique_ptr<WritableFile> raw);
         std::string SegmentPath(uint32_t index) const;
         // 就地把一条 v2 记录编码进 buf 末尾（先占 8 字节头，回填 len/crc）。
-        static void EncodeRecord(std::string* buf, uint64_t sequence, ValueType type,
+        static void EncodeRecord(std::string* buf, uint64_t sequence, RecordType type,
             const std::string& key, const std::string& value);
         // 等到 append_ticket_ == my_ticket。调用前必须持有 lk，返回时仍持有。
         // 已经轮到自己则立即返回；否则先放开锁 pause 自旋，再睡到条件变量上。
@@ -179,9 +179,15 @@ namespace lsm {
         // 入队 + 组提交主循环。record 为空表示走就地编码路径。
         // sync=本次写入是否要求强制 fsync（入队时 OR 进 pending_sync_）。
         Status AppendInternal(const std::string& key, const std::string& value,
-            ValueType type, uint64_t* sequence, bool sync);
+            RecordType type, uint64_t* sequence, bool sync);
         // 在 mu_ 内把刷盘/失败水位发布到原子镜像，并唤醒等待者。
         void PublishProgress();
+        // 编码路径按需 notify：只在有 cv waiter 时才 notify_all，
+        // 避免每条记录无条件唤醒所有 follower（8线程下每条 ~7 次无效唤醒）。
+        void NotifyCvIfWaiters() {
+            if (cv_waiters_.load(std::memory_order_relaxed) > 0)
+                cv_.notify_all();
+        }
 
         std::string path_;                    // WAL 文件路径
         std::unique_ptr<WritableFile> file_;  // 追加写句柄（可套缓冲装饰器）
@@ -215,6 +221,7 @@ namespace lsm {
         bool        leader_active_ = false;  // 是否有 leader 正在 mu_ 外刷盘
         bool        gathering_ = false;      // leader 已放开锁，正在等跟随者入队
         std::atomic<int> writers_in_{ 0 };   // 正停在 Append/AppendBatch 里的写者数
+        std::atomic<int> cv_waiters_{ 0 };   // 正睡在 cv_ 上的写者数（编码路径按需 notify）
         uint64_t    next_ticket_ = 0;        // 下一个可领取的票号（单调递增）
         // 下一条允许把编码字节接进 active_buf_/pending_ 的票号。
         // 大记录的编码在锁外进行，故它会暂时落后于 next_ticket_。

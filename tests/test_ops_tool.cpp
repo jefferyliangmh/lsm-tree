@@ -62,6 +62,12 @@ static Out Run(const std::string& bin, const std::vector<std::string>& args) {
     cmd += " > ";
     cmd += Quote(out.string());
     cmd += " 2>&1";
+#ifdef _WIN32
+    // cmd.exe /c 的引号剥离规则：命令含多个引号且以引号开头时，cmd 会剥离
+    // 首尾各一个引号，破坏带引号的 exe 路径（报 ERROR_INVALID_NAME=123）。
+    // 整体再包一层引号，让 cmd 剥离外层、保留内层，与 POSIX shell 行为对齐。
+    cmd = "\"" + cmd + "\"";
+#endif
     Out r;
     r.code = ExitOf(std::system(cmd.c_str()));
     std::ifstream in(out);

@@ -30,6 +30,7 @@
 #include "lsm/arena.h"
 #include "lsm/flat_memtable.h"
 #include "lsm/internal_key.h"
+#include "lsm/meta_block.h"
 #include "lsm/options.h"
 #include "lsm/skiplist.h"
 
@@ -95,6 +96,62 @@ namespace lsm {
 
         MemTableType type() const noexcept { return type_; }          // 实现类型（构造后不变）
         int num_shards() const noexcept { return num_shards_; }        // 跳表分片数（构造后不变）
+
+        // Meta 区域: range tombstone 和 merge operand 的存储
+        // 不进入 data 序列（不调用 Add），不影响 CompareInternal 排序
+        void AddRangeTombstone(const std::string& begin, const std::string& end,
+            uint64_t seq) {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            meta_range_tombstones_.push_back({ begin, end, seq });
+        }
+        void AddMergeOperand(const std::string& key, const std::string& operand,
+            uint64_t seq) {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            // Delete 时清除该 key 的旧 operand（重置 merge 链）
+            meta_merge_operands_.push_back({ key, operand, seq });
+        }
+        void ClearMergeOperands(const std::string& key) {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            meta_merge_operands_.erase(
+                std::remove_if(meta_merge_operands_.begin(),
+                    meta_merge_operands_.end(),
+                    [&](const MergeOperand& mo) { return mo.user_key == key; }),
+                meta_merge_operands_.end());
+        }
+        // 检查 key 是否被 seq <= snap_seq 的 range tombstone 覆盖
+        bool MetaIsCoveredByRangeTombstone(const Slice& key,
+            uint64_t snap_seq) const {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            for (const auto& rt : meta_range_tombstones_) {
+                if (rt.seq > snap_seq) continue;
+                if (rt.Covers(key)) return true;
+            }
+            return false;
+        }
+        // 收集 user_key 的所有 seq <= snap_seq 的 merge operand
+        bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq,
+            std::vector<std::string>* out) const {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            bool found = false;
+            for (const auto& mo : meta_merge_operands_) {
+                if (mo.seq > snap_seq) continue;
+                if (mo.user_key != user_key) continue;
+                out->push_back(mo.operand);
+                found = true;
+            }
+            return found;
+        }
+        // 获取 meta 数据（供 flush 写入 SST meta block）
+        void GetMetaForFlush(std::vector<RangeTombstone>* rts,
+            std::vector<MergeOperand>* mos) const {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            *rts = meta_range_tombstones_;
+            *mos = meta_merge_operands_;
+        }
+        bool HasMeta() const {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            return !meta_range_tombstones_.empty() || !meta_merge_operands_.empty();
+        }
         // Add 是否内部自带并发保护：跳表路径 true（分片锁）；flat 路径 false，
         // 须由上层 DB::memtable_mu_ 串行化写者。
         bool IsThreadSafeAdd() const noexcept {
@@ -313,6 +370,11 @@ namespace lsm {
 
     private:
         friend class Iterator;
+
+        // Meta 区域: range tombstone + merge operand（独立于 data 序列）
+        mutable std::mutex meta_mu_;
+        std::vector<RangeTombstone> meta_range_tombstones_;
+        std::vector<MergeOperand>   meta_merge_operands_;
 
         // 分片数规整：向上取 2 的幂并封顶 kMaxShards，保证位与取模合法。
         static int NormalizeShards(int shards) {

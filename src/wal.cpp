@@ -27,6 +27,14 @@
 #include <thread>
 #include <utility>
 
+// Windows.h（经 port.h/env.h 间接包含）把 DeleteFile 宏展开为 DeleteFileA/W，
+// 与 FileSystem::DeleteFile 方法名冲突。此处取消宏定义，恢复方法名。
+#ifdef _WIN32
+#ifdef DeleteFile
+#undef DeleteFile
+#endif
+#endif
+
 namespace lsm {
 
     namespace {
@@ -207,7 +215,7 @@ namespace lsm {
     // 与「payload string → record string → 批拼接 string」三段式相比，
     // 少了 2 次堆分配和 2 次全量 memcpy；产出的字节序列完全相同。
     // ============================================================================
-    void WAL::EncodeRecord(std::string* buf, uint64_t sequence, ValueType type,
+    void WAL::EncodeRecord(std::string* buf, uint64_t sequence, RecordType type,
         const std::string& key, const std::string& value) {
         const size_t payload_size = kV2HeaderSize + key.size() + value.size();
         const size_t begin = buf->size();
@@ -253,13 +261,17 @@ namespace lsm {
             }
             lk.lock();
             if (append_ticket_.load(std::memory_order_relaxed) == my_ticket) return;
+            // ★ 标记 cv waiter：编码路径只在 cv_waiters_>0 时才 notify，
+            //   避免每条记录都无条件 cv_.notify_all（8线程下 ~7 次无效唤醒/条）。
+            cv_waiters_.fetch_add(1, std::memory_order_relaxed);
             cv_.wait(lk);
+            cv_waiters_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
 
     // 单条写入：直接委托 AppendInternal（与整批共用组提交协议）。
     Status WAL::Append(const std::string& key, const std::string& value,
-        ValueType type, uint64_t* sequence, bool sync) {
+        RecordType type, uint64_t* sequence, bool sync) {
         return AppendInternal(key, value, type, sequence, sync);
     }
 
@@ -296,11 +308,11 @@ namespace lsm {
         // 按批 sync：本批要求强制 fsync 则 OR 进待刷盘标志（mu_ 内，线程安全）。
         pending_sync_ |= sync;
 
-        // 就地编码：小记录在锁内直接写入（领票时通常已经轮到自己，
-        // 不再多一次解锁）。达到 kParallelEncodeBytes 的记录把 CRC/拷贝
-        // 移出锁，锁里只按票号把字节接上，大值写入才能和别的线程重叠。
-        // 磁盘字节与全部在锁内编码逐字节相同。
-        constexpr size_t kParallelEncodeBytes = 1024;
+        // 就地编码：CRC/字节拼装在锁外完成——kParallelEncodeBytes=0 让所有
+        // 记录走锁外路径（8线程下 wal_mutex_wait=112%/wal_queue_wait=282%，
+        // 锁内编码是瓶颈），锁里只按票号把字节接进 active_buf_（短临界区）。
+        // 磁盘字节与全部在锁内编码逐字节相同。阈值调回 >0 时锁内分支恢复生效。
+        constexpr size_t kParallelEncodeBytes = 0;
         size_t batch_bytes = 0;
         for (const auto& e : entries)
             batch_bytes += kV2HeaderSize + e.key.size() + e.value.size();
@@ -315,7 +327,7 @@ namespace lsm {
             active_buf_.append(combined);
             pending_records_ += entries.size();
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
-            cv_.notify_all();
+            NotifyCvIfWaiters();
         }
         else if (tuning_.direct_encode) {
             WaitAppendTurn(lk, my_ticket);
@@ -324,7 +336,7 @@ namespace lsm {
                 EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
             pending_records_ += entries.size();
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
-            cv_.notify_all();
+            NotifyCvIfWaiters();
         }
         else {
             // legacy 编码路径：逐条编码再拼接成 combined，输出字节与就地路径相同。
@@ -442,11 +454,30 @@ namespace lsm {
                 // ★ 仅 spin 路径要求排空才返回（spin 等待者不抢 leader 位）。
                 // cv 路径下 PublishProgress 已 notify_all，跟随者会醒来接手，
                 // 自己的票号发布即可返回，避免 leader 串行独揽刷盘。
+                //
+                // ★★ 连续 leader 优化（cv 路径）: leader 完成 I/O 后如果队列
+                // 非空且自己票号已 flush，继续带队刷下一批而非立即返回。
+                // 原逻辑: leader 完成后立即返回，follower 被 notify 唤醒后
+                //   经历 OS 调度延迟(~1-10µs) + 重新竞争锁 + 接手 leader 位，
+                //   导致 queue 等待 ~11µs（占写路径 44%）。
+                // 改后: leader 连续带队，follower 在 leader 做 I/O 期间入队后
+                //   保持 cv_.wait 睡眠，票号被 leader 的 PublishProgress 发布后
+                //   醒来发现已 flush 直接返回（第 386 行出口），无唤醒→竞争开销。
+                //   饿死安全: leader 票号已 flush 后 continue 回到循环顶，
+                //   如果队列空则第 385-388 行直接返回，新写者自然接手。
                 const bool drained = tuning_.direct_encode
                     ? active_buf_.empty() : pending_.empty();
-                if (drained || !spin_path) {
+                if (drained) {
                     if (my_ticket < flushed_ticket_) { return Status::OK(); }
                     if (my_ticket < failed_ticket_)  return last_error_;
+                }
+                // spin 路径: drained 已上面处理，走到这里说明队列非空，continue 继续
+                // cv 路径: 票号已 flush 即返回（让新 leader 接手），
+                //          否则继续带队（连续 leader 优化）
+                if (!spin_path) {
+                    if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                    if (my_ticket < failed_ticket_)  return last_error_;
+                    // 票号未 flush: 队列非空时继续带队，跳过 follower 唤醒延迟
                 }
                 continue;
             }
@@ -476,7 +507,7 @@ namespace lsm {
     }
 
     Status WAL::AppendInternal(const std::string& key, const std::string& value,
-        ValueType type, uint64_t* sequence, bool sync) {
+        RecordType type, uint64_t* sequence, bool sync) {
         if (sequence) *sequence = 0;
         if (key.size() > (std::numeric_limits<uint32_t>::max)() ||
             value.size() > (std::numeric_limits<uint32_t>::max)())
@@ -499,10 +530,11 @@ namespace lsm {
         const uint64_t my_ticket = next_ticket_++;
         // 按批 sync：本次要求强制 fsync 则 OR 进待刷盘标志（mu_ 内，线程安全）。
         pending_sync_ |= sync;
-        // 小记录留在锁内编码：领票后通常已经轮到自己，再解锁自旋只会更慢。
-        // 单条 payload ≥ 1KiB 时才把 CRC/拷贝移出锁，让大值写入互相重叠。
+        // 小记录也走锁外编码：8线程下 mu_ 锁竞争严重（mutex_wait=112%），
+        // 锁内编码小记录（CRC+append）延长持锁时间。阈值降为 0 让所有记录
+        // 走锁外编码，mu_ 只用于 append 已编码字节（短临界区）。
         // 磁盘字节与锁内编码逐字节相同。
-        if (tuning_.direct_encode && payload_size >= 1024) {
+        if (tuning_.direct_encode && payload_size >= 0) {
             lk.unlock();
             std::string& record = WalEncodeBuf();
             EncodeRecord(&record, assigned_sequence, type, key, value);
@@ -511,14 +543,14 @@ namespace lsm {
             active_buf_.append(record);
             ++pending_records_;
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
-            cv_.notify_all();
+            NotifyCvIfWaiters();
         }
         else if (tuning_.direct_encode) {
             WaitAppendTurn(lk, my_ticket);
             EncodeRecord(&active_buf_, assigned_sequence, type, key, value);
             ++pending_records_;
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
-            cv_.notify_all();
+            NotifyCvIfWaiters();
         }
         else {
             std::string payload;
@@ -729,6 +761,15 @@ namespace lsm {
     // C1 自适应聚批：不再固定睡满 group_commit_us——按 1µs 片轮询队列，
     // 连续两片（≈2µs）无新票号即认为到达流停了，立刻带队刷盘；上限仍是
     // group_commit_us。高并发下聚批效果不变，稀疏并发下不再白付全额窗口。
+    //
+    // ★ 聚批仅在 sync_ || pending_sync_ 时触发——sync_wal=false 时不聚批。
+    //   原因: sync_wal=false 时不需要 fsync，leader 不需要等待更多写者聚合。
+    //   若放宽此条件在 !sync_ 时也聚批，leader 在锁外 sleep_for 轮询期间
+    //   释放 mu_，follower 发现 gathering_=true && leader_active_=false，
+    //   既不能接手 leader 也不能被聚批，只能 cv_.wait 睡眠等待。
+    //   高并发下 sleep_for 实际调度延迟达数毫秒，大量 follower 堆积在 cv wait，
+    //   导致读写路径全面阻塞（实测读吞吐从 800k 暴跌到 8066 ops/s，
+    //   p99 从 22µs 飙到 3700µs）。
     void WAL::MaybeGather(std::unique_lock<std::mutex>& lk, uint64_t my_ticket) {
         if (budget_mode_ || tuning_.group_commit_us == 0) return;
         if (gathering_ || leader_active_) return;
@@ -1164,10 +1205,10 @@ namespace lsm {
                     parse_error = Status::Corruption("invalid WAL v2 record header");
                 } else {
                     const uint8_t type = static_cast<uint8_t>(payload[2]);
-                    if (type > static_cast<uint8_t>(ValueType::kValue)) {
+                    if (type > static_cast<uint8_t>(RecordType::kRangeDeletion)) {
                         parse_error = Status::Corruption("invalid WAL value type");
                     } else {
-                        record.type = static_cast<ValueType>(type);
+                        record.type = static_cast<RecordType>(type);
                         record.sequence = GetU64LE(payload + 3);
                         const uint32_t key_length = GetU32LE(payload + 11);
                         const uint32_t value_length = GetU32LE(payload + 15);
@@ -1190,7 +1231,7 @@ namespace lsm {
                     parse_error = Status::Corruption("invalid legacy WAL record");
                 } else {
                     const uint8_t type = static_cast<uint8_t>(payload[0]);
-                    if (type > static_cast<uint8_t>(ValueType::kValue)) {
+                    if (type > static_cast<uint8_t>(RecordType::kValue)) {
                         parse_error = Status::Corruption("invalid legacy WAL value type");
                     } else {
                         uint32_t key_length = 0, value_length = 0;
@@ -1203,7 +1244,7 @@ namespace lsm {
                         } else {
                             record.sequence = ++sequence_cursor;
                             last_record_sequence = record.sequence;
-                            record.type = static_cast<ValueType>(type);
+                            record.type = static_cast<RecordType>(type);
                             record.key.assign(payload + 9, key_length);
                             record.value.assign(payload + 9 + key_length, value_length);
                             record_ok = true;

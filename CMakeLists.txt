@@ -69,6 +69,7 @@ add_library(lsm STATIC
     src/block.cpp
     src/block_cache.cpp
     src/compaction.cpp
+    src/compression.cpp
     src/db.cpp
     src/db_iterator.cpp
     src/metrics.cpp
@@ -92,6 +93,71 @@ target_include_directories(lsm PUBLIC
 # A.6: 命名空间别名——源码内嵌（add_subdirectory）与 find_package 导入
 # 两种集成方式统一写 lsm::lsm，下游 CMake 无需区分来源。
 add_library(lsm::lsm ALIAS lsm)
+
+# ============================================================================
+# C.5: 压缩库自动检测（liblz4 / libzstd）
+#
+# 设计: 用 find_package/find_library 检测系统是否安装了 liblz4 / libzstd。
+#   找到则定义 LSM_HAS_LZ4 / LSM_HAS_ZSTD 编译宏并链接对应库——原生库内部
+#   利用 AVX2/BMI2/SSE4.2 等 CPU 硬件特性做极致优化（liblz4 的 SIMD match
+#   finder + wildcopy；libzstd 的 FSE 熵编码 + binary tree match finder）。
+#   缺失时 LZ4 走内置高性能实现（不依赖外部库），Zstd 回退不压缩。
+#   压缩功能默认可用（内置 LZ4），不因库缺失而阻断构建。
+# ============================================================================
+option(LSM_ENABLE_LZ4 "Enable native liblz4 (falls back to built-in if not found)" ON)
+option(LSM_ENABLE_ZSTD "Enable native libzstd (falls back to no-compression if not found)" ON)
+# 后台 compaction/flush 诊断日志（[BG-DIAG]/[COMPACT-DIAG]/[PURGE-DIAG]）：
+# 开发期定位调度冻结用，默认关闭（Release 不再无条件打印到 stderr）。
+option(LSM_BG_DIAG "Enable background compaction/flush diagnostic logging" OFF)
+if(LSM_BG_DIAG)
+    target_compile_definitions(lsm PRIVATE LSM_BG_DIAG)
+endif()
+
+if(LSM_ENABLE_LZ4)
+    find_package(lz4 CONFIG QUIET)
+    if(lz4_FOUND)
+        target_link_libraries(lsm PRIVATE lz4::lz4)
+        target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
+        message(STATUS "C.5: liblz4 found (native SIMD-accelerated LZ4 enabled)")
+    else()
+        find_path(LZ4_INCLUDE_DIR lz4.h)
+        find_library(LZ4_LIBRARY NAMES lz4 liblz4)
+        if(LZ4_INCLUDE_DIR AND LZ4_LIBRARY)
+            target_include_directories(lsm PRIVATE ${LZ4_INCLUDE_DIR})
+            target_link_libraries(lsm PRIVATE ${LZ4_LIBRARY})
+            target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
+            message(STATUS "C.5: liblz4 found via find_library (native LZ4 enabled)")
+        else()
+            message(STATUS "C.5: liblz4 not found: using built-in high-performance LZ4 (SIMD-friendly)")
+        endif()
+    endif()
+endif()
+
+if(LSM_ENABLE_ZSTD)
+    find_package(zstd CONFIG QUIET)
+    if(zstd_FOUND)
+        if(TARGET zstd::libzstd)
+            target_link_libraries(lsm PRIVATE zstd::libzstd)
+        elseif(TARGET zstd::libzstd_shared)
+            target_link_libraries(lsm PRIVATE zstd::libzstd_shared)
+        elseif(TARGET zstd::libzstd_static)
+            target_link_libraries(lsm PRIVATE zstd::libzstd_static)
+        endif()
+        target_compile_definitions(lsm PRIVATE LSM_HAS_ZSTD)
+        message(STATUS "C.5: libzstd found (native Zstd with FSE+tANS entropy coding enabled)")
+    else()
+        find_path(ZSTD_INCLUDE_DIR zstd.h)
+        find_library(ZSTD_LIBRARY NAMES zstd libzstd)
+        if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
+            target_include_directories(lsm PRIVATE ${ZSTD_INCLUDE_DIR})
+            target_link_libraries(lsm PRIVATE ${ZSTD_LIBRARY})
+            target_compile_definitions(lsm PRIVATE LSM_HAS_ZSTD)
+            message(STATUS "C.5: libzstd found via find_library (native Zstd enabled)")
+        else()
+            message(STATUS "C.5: libzstd not found: Zstd compression disabled (LZ4 still available)")
+        endif()
+    endif()
+endif()
 
 # ============================================================================
 # 平台相关源文件：唯一的平台判断点
@@ -298,6 +364,17 @@ add_executable(lsm_bench_mt benchmarks/bench_mt.cpp)
 target_link_libraries(lsm_bench_mt PRIVATE lsm)
 set_platform_options(lsm_bench_mt)
 
+# A/B 对比基准：本库 vs RocksDB（需 RocksDB 已构建）。
+add_executable(lsm_bench_ab benchmarks/bench_ab_rocksdb.cpp)
+target_link_libraries(lsm_bench_ab PRIVATE lsm)
+target_include_directories(lsm_bench_ab PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../rocksdb/include")
+target_link_directories(lsm_bench_ab PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../rocksdb/build/Release")
+target_link_libraries(lsm_bench_ab PRIVATE rocksdb)
+if(WIN32)
+    target_link_libraries(lsm_bench_ab PRIVATE rpcrt4 shlwapi)
+endif()
+set_platform_options(lsm_bench_ab)
+
 # CRC32C 软硬件吞吐对比。
 add_executable(lsm_crc32c_bench benchmarks/bench_crc32c.cpp)
 target_link_libraries(lsm_crc32c_bench PRIVATE lsm)
@@ -314,6 +391,12 @@ target_link_libraries(lsm_test_advanced PRIVATE lsm)
 set_platform_options(lsm_test_advanced)
 
 add_test(NAME advanced COMMAND lsm_test_advanced)
+
+# ValueType 枚举扩展后的排序语义守护测试
+add_executable(lsm_value_type_test tests/test_value_type_semantics.cpp)
+target_link_libraries(lsm_value_type_test PRIVATE lsm)
+set_platform_options(lsm_value_type_test)
+add_test(NAME value_type_semantics COMMAND lsm_value_type_test)
 
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
