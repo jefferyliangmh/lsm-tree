@@ -937,11 +937,12 @@ private:
             return res;
         }
 
-        // 命中: 取值并从 internal key 尾部 tag 解出类型（值/删除标记）。
+        // 命中: 取值并从 internal key 尾部 tag 解出类型（值/删除标记）与序列号。
         res.found = true;
         res.value.assign(found_value.data(), found_value.size());
         uint64_t tag = DecodeFixed64BE(found_key.data() + found_key.size() - 8);
         res.type = static_cast<ValueType>(tag & 0xFF);
+        res.seq = tag >> 8;
         if (telemetry_) telemetry_->found.fetch_add(1, std::memory_order_relaxed);
         return res;
     }
@@ -1665,18 +1666,18 @@ private:
         }
     }
 
-    bool TableReader::MetaIsCoveredByRangeTombstone(const Slice& key,
+    uint64_t TableReader::MetaIsCoveredByRangeTombstone(const Slice& key,
         uint64_t snap_seq) {
         EnsureMetaLoaded();
-        if (!meta_reader_) return false;
+        if (!meta_reader_) return 0;
         return meta_reader_->IsCoveredByRangeTombstone(key, snap_seq);
     }
 
     bool TableReader::MetaCollectMergeOperands(const Slice& user_key,
-        uint64_t snap_seq, std::vector<std::string>* out) {
+        uint64_t snap_seq, uint64_t min_seq, std::vector<std::string>* out) {
         EnsureMetaLoaded();
         if (!meta_reader_) return false;
-        return meta_reader_->CollectMergeOperands(user_key, snap_seq, out);
+        return meta_reader_->CollectMergeOperands(user_key, snap_seq, min_seq, out);
     }
 
     const std::vector<RangeTombstone>* TableReader::MetaRangeTombstones() {

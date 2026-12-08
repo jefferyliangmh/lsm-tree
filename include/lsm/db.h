@@ -464,16 +464,16 @@ namespace lsm {
         // 单 key 查找逻辑与 GetAtSequence 一致，但跳过 GetReadView/Unref。
         void MultiGetAtSequence(SuperVersion* sv, const std::string& key,
             std::string* value, Status* status, uint64_t snap_seq);
-        // Range Delete 辅助: 检查 key 是否被某个 seq <= snap_seq 的 range tombstone 覆盖。
-        // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）。
-        bool IsCoveredByRangeTombstone(SuperVersion* sv, const std::string& key,
+        // Range Delete 辅助: 返回覆盖 key 的最大 seq <= snap_seq 的 range tombstone
+        // 序列号（0 = 无覆盖）。查询 memtable meta 区域 + SST meta block。
+        uint64_t IsCoveredByRangeTombstone(SuperVersion* sv, const std::string& key,
             uint64_t snap_seq) const;
         // Merge Operator 辅助: 检查 key 是否有 seq <= snap_seq 的 merge operand。
         // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）。
         // 如果有，收集所有 operand + 基础值（base_value 来自 memtable/SST 查找的
         //   最近 Put），调用 MergeOperator::FullMerge 计算最终值。
         bool TryMerge(SuperVersion* sv, const std::string& key, uint64_t snap_seq,
-            bool has_base, const std::string& base_value,
+            uint64_t min_seq, bool has_base, const std::string& base_value,
             std::string* out_value) const;
         // 功能: 用当前 mem/imm/version 组合新建 SuperVersion 并 Install 给
         // version_mgr_（旧视图延迟到无读者时释放）。

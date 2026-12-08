@@ -423,6 +423,12 @@ target_link_libraries(lsm_direct_io_test PRIVATE lsm)
 set_platform_options(lsm_direct_io_test)
 add_test(NAME direct_io COMMAND lsm_direct_io_test)
 
+# 模型一致性全面测试（随机增删改查 + 参考模型 + 重启 + 运行期调参）
+add_executable(lsm_model_consistency_test tests/test_model_consistency.cpp)
+target_link_libraries(lsm_model_consistency_test PRIVATE lsm)
+set_platform_options(lsm_model_consistency_test)
+add_test(NAME model_consistency COMMAND lsm_model_consistency_test)
+
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
 target_link_libraries(lsm_ops_test PRIVATE lsm)

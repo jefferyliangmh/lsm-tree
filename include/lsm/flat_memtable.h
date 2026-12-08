@@ -145,11 +145,12 @@ namespace lsm {
             std::array<ShardPtr, kShards> shards;
         };
 
-        // 点查结果：found 是否命中；value 值拷贝；type kValue/kDeletion。
+        // 点查结果：found 是否命中；value 值拷贝；type kValue/kDeletion；seq 命中记录序列号。
         struct Lookup {
             bool        found = false;
             std::string value;
             ValueType   type = ValueType::kValue;
+            uint64_t    seq = 0;
         };
 
         // 构造：发布一个全空快照，保证读者任何时刻 load 都非空。
@@ -243,6 +244,7 @@ namespace lsm {
                 const uint64_t tag = DecodeFixed64BE(key.data() + user_len);  // 高 56 位 seq + 低 8 位 type
                 if ((tag >> 8) > snapshot_seq) continue;  // 防御性再验快照可见性
                 result.found = true;
+                result.seq = tag >> 8;
                 const Slice val = ValueOf(best);
                 result.value.assign(val.data(), val.size());
                 result.type = static_cast<ValueType>(tag & 0xFF);

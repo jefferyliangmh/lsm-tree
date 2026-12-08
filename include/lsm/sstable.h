@@ -200,6 +200,7 @@ namespace lsm {
             bool        found = false;  // 是否命中该 user_key 的最新版本
             std::string value;        // 命中值（墓碑时为空）
             ValueType   type = ValueType::kValue;  // 命中记录类型（值/墓碑）
+            uint64_t    seq = 0;      // 命中记录序列号（供与 range tombstone seq 比较）
         };
 
         // 功能: 在本表点查 user_key 在 snapshot_seq 快照下可见的最新版本。
@@ -314,10 +315,9 @@ namespace lsm {
 
         // Meta block 查询接口（懒加载，首次调用时读取并解析）
         // 检查 key 是否被 seq <= snap_seq 的 range tombstone 覆盖
-        bool MetaIsCoveredByRangeTombstone(const Slice& key, uint64_t snap_seq);
-        // 收集 user_key 的所有 seq <= snap_seq 的 merge operand
-        bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq,
-            std::vector<std::string>* out);
+        uint64_t MetaIsCoveredByRangeTombstone(const Slice& key, uint64_t snap_seq);
+        // 收集 user_key 的所有 min_seq < seq <= snap_seq 的 merge operand
+        bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq, uint64_t min_seq, std::vector<std::string>* out);
         // 获取 meta block 中的所有 range tombstone（供 compaction 归并）
         const std::vector<RangeTombstone>* MetaRangeTombstones();
         // 获取 meta block 中的所有 merge operand（供 compaction 归并）

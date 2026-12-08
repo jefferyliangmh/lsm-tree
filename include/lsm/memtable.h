@@ -118,23 +118,24 @@ namespace lsm {
                     [&](const MergeOperand& mo) { return mo.user_key == key; }),
                 meta_merge_operands_.end());
         }
-        // 检查 key 是否被 seq <= snap_seq 的 range tombstone 覆盖
-        bool MetaIsCoveredByRangeTombstone(const Slice& key,
+        // 返回覆盖 key 的最大 seq <= snap_seq 的 range tombstone 序列号（0 = 无覆盖）
+        uint64_t MetaIsCoveredByRangeTombstone(const Slice& key,
             uint64_t snap_seq) const {
             std::lock_guard<std::mutex> lk(meta_mu_);
+            uint64_t max_seq = 0;
             for (const auto& rt : meta_range_tombstones_) {
                 if (rt.seq > snap_seq) continue;
-                if (rt.Covers(key)) return true;
+                if (rt.Covers(key) && rt.seq > max_seq) max_seq = rt.seq;
             }
-            return false;
+            return max_seq;
         }
-        // 收集 user_key 的所有 seq <= snap_seq 的 merge operand
+        // 收集 user_key 的所有 min_seq < seq <= snap_seq 的 merge operand
         bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq,
-            std::vector<std::string>* out) const {
+            uint64_t min_seq, std::vector<std::string>* out) const {
             std::lock_guard<std::mutex> lk(meta_mu_);
             bool found = false;
             for (const auto& mo : meta_merge_operands_) {
-                if (mo.seq > snap_seq) continue;
+                if (mo.seq > snap_seq || mo.seq <= min_seq) continue;
                 if (mo.user_key != user_key) continue;
                 out->push_back(mo.operand);
                 found = true;
@@ -199,11 +200,13 @@ namespace lsm {
             bytes_.fetch_add(add_bytes, std::memory_order_relaxed);
         }
 
-        // 点查结果：found 是否命中；value 值拷贝；type kValue=存在 / kDeletion=墓碑。
+        // 点查结果：found 是否命中；value 值拷贝；type kValue=存在 / kDeletion=墓碑；
+        // seq 命中记录的序列号（供与 range tombstone 的 seq 比较遮蔽先后）。
         struct Lookup {
             bool        found = false;
             std::string value;
             ValueType   type = ValueType::kValue;
+            uint64_t    seq = 0;
         };
 
         // 功能: MVCC 点查——返回 user_key 在 snapshot_seq 快照下可见的最新记录
@@ -222,6 +225,7 @@ namespace lsm {
                 out.found = r.found;
                 out.value = std::move(r.value);
                 out.type = r.type;
+                out.seq = r.seq;
                 return out;
             }
             Lookup r;
@@ -250,6 +254,7 @@ namespace lsm {
             // 防御性再验可见性：正常路径 FindGE 已保证 seq <= snapshot。
             if ((tag >> 8) > snapshot_seq) return r;
             r.found = true;
+            r.seq = tag >> 8;
             Slice v = n->Value();
             r.value.assign(v.data(), v.size());
             r.type = static_cast<ValueType>(tag & 0xFF);

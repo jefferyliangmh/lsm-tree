@@ -1117,11 +1117,10 @@ namespace lsm {
         const uint64_t snap = snap_seq;
         bool found = false;
         ValueType type = ValueType::kValue;
+        uint64_t found_seq = 0;   // 命中记录的序列号（与 range tombstone seq 比较遮蔽先后）
 
-        // Range Delete 检查: key 被 seq <= snap 的 range tombstone 覆盖 → NotFound
-        if (IsCoveredByRangeTombstone(sv, key, snap)) {
-            return Status::NotFound();
-        }
+        // Range Delete 检查: 取覆盖 key 的最大 tombstone seq（0 = 无覆盖）。
+        const uint64_t tombstone_seq = IsCoveredByRangeTombstone(sv, key, snap);
 
         // try_mem: 在单个 memtable 内按快照 snap 查 key；命中（含墓碑）返回
         // true 终止后续查找。move 出 value 避免一次字符串拷贝。
@@ -1131,6 +1130,7 @@ namespace lsm {
             if (r.found) {
                 found = true;
                 type = r.type;
+                found_seq = r.seq;
                 if (type == ValueType::kValue) *value = std::move(r.value);
                 return true;
             }
@@ -1223,6 +1223,7 @@ namespace lsm {
                     if (r.found) {
                         found = true;
                         type = r.type;
+                        found_seq = r.seq;
                         if (type == ValueType::kValue) *value = std::move(r.value);
                         break;
                     }
@@ -1265,6 +1266,7 @@ namespace lsm {
                             if (r.found) {
                                 found = true;
                                 type = r.type;
+                                found_seq = r.seq;
                                 if (type == ValueType::kValue) *value = std::move(r.value);
                                 break;
                             }
@@ -1301,6 +1303,7 @@ namespace lsm {
                     if (r.found) {
                         found = true;
                         type = r.type;
+                        found_seq = r.seq;
                         if (type == ValueType::kValue) *value = std::move(r.value);
                         break;
                     }
@@ -1313,10 +1316,18 @@ namespace lsm {
         sv->Unref();
         impl_->stats_.gets.fetch_add(1, std::memory_order_relaxed);
         if (!read_status.ok()) return read_status;
+        // Range tombstone 遮蔽：命中记录 seq <= 覆盖它的 range tombstone seq 时，
+        // 该记录被批量删除遮蔽（DeleteRange 后更晚的 Put/Merge 才可见）。
+        if (found && found_seq <= tombstone_seq) {
+            found = false;
+            type = ValueType::kDeletion;
+        }
         if (!found) {
-            // 未找到任何版本: 仍检查 merge operand（可能只有 merge 无 base）
+            // 未找到任何版本: 仍检查 merge operand。若被 range tombstone 覆盖
+            //（tombstone_seq>0），只收集 tombstone 之后的 operand（早于它的已被删除）。
+            const uint64_t merge_min_seq = tombstone_seq;
             std::string merged;
-            if (TryMerge(sv, key, snap, false, "", &merged)) {
+            if (TryMerge(sv, key, snap, merge_min_seq, false, "", &merged)) {
                 *value = std::move(merged);
                 return Status::OK();
             }
@@ -1326,7 +1337,7 @@ namespace lsm {
         // 如果 Delete 之后有 Merge（seq > delete seq），merge 应生效。
         if (type == ValueType::kDeletion) {
             std::string merged;
-            if (TryMerge(sv, key, snap, false, "", &merged)) {
+            if (TryMerge(sv, key, snap, found_seq, false, "", &merged)) {
                 *value = std::move(merged);
                 return Status::OK();
             }
@@ -1335,7 +1346,7 @@ namespace lsm {
         // Merge Operator: 如果 key 有 merge operand，收集并调用 FullMerge
         if (type == ValueType::kValue) {
             std::string merged;
-            if (TryMerge(sv, key, snap, true, *value, &merged)) {
+            if (TryMerge(sv, key, snap, found_seq, true, *value, &merged)) {
                 *value = std::move(merged);
             }
         }
@@ -1350,12 +1361,10 @@ namespace lsm {
         const uint64_t snap = snap_seq;
         bool found = false;
         ValueType type = ValueType::kValue;
+        uint64_t found_seq = 0;   // 命中记录的序列号（与 range tombstone seq 比较遮蔽先后）
 
-        // Range Delete 检查: key 被 seq <= snap 的 range tombstone 覆盖 → NotFound
-        if (IsCoveredByRangeTombstone(sv, key, snap)) {
-            *status = Status::NotFound();
-            return;
-        }
+        // Range Delete 检查: 取覆盖 key 的最大 tombstone seq（0 = 无覆盖）。
+        const uint64_t tombstone_seq = IsCoveredByRangeTombstone(sv, key, snap);
 
         auto try_mem = [&](const std::shared_ptr<MemTable>& m) -> bool {
             if (!m) return false;
@@ -1363,6 +1372,7 @@ namespace lsm {
             if (r.found) {
                 found = true;
                 type = r.type;
+                found_seq = r.seq;
                 if (type == ValueType::kValue) *value = std::move(r.value);
                 return true;
             }
@@ -1403,6 +1413,7 @@ namespace lsm {
                     if (r.found) {
                         found = true;
                         type = r.type;
+                        found_seq = r.seq;
                         if (type == ValueType::kValue) *value = std::move(r.value);
                         break;
                     }
@@ -1430,6 +1441,7 @@ namespace lsm {
                             if (r.found) {
                                 found = true;
                                 type = r.type;
+                                found_seq = r.seq;
                                 if (type == ValueType::kValue) *value = std::move(r.value);
                                 break;
                             }
@@ -1456,6 +1468,7 @@ namespace lsm {
                     if (r.found) {
                         found = true;
                         type = r.type;
+                        found_seq = r.seq;
                         if (type == ValueType::kValue) *value = std::move(r.value);
                         break;
                     }
@@ -1464,10 +1477,17 @@ namespace lsm {
         }
 
         if (!read_status.ok()) { *status = read_status; return; }
+        // Range tombstone 遮蔽：命中记录 seq <= 覆盖它的 range tombstone seq 时被删除。
+        if (found && found_seq <= tombstone_seq) {
+            found = false;
+            type = ValueType::kDeletion;
+        }
         if (!found) {
-            // 未找到任何版本: 仍检查 merge operand（可能只有 merge 无 base）
+            // 未找到任何版本: 仍检查 merge operand。若被 range tombstone 覆盖
+            //（tombstone_seq>0），只收集 tombstone 之后的 operand。
+            const uint64_t merge_min_seq = tombstone_seq;
             std::string merged;
-            if (TryMerge(sv, key, snap, false, "", &merged)) {
+            if (TryMerge(sv, key, snap, merge_min_seq, false, "", &merged)) {
                 *value = std::move(merged);
                 *status = Status::OK();
                 return;
@@ -1478,7 +1498,7 @@ namespace lsm {
         if (type == ValueType::kDeletion) {
             // 墓碑: 仍检查 merge operand（Delete 后 Merge seq 更新则 merge 生效）
             std::string merged;
-            if (TryMerge(sv, key, snap, false, "", &merged)) {
+            if (TryMerge(sv, key, snap, found_seq, false, "", &merged)) {
                 *value = std::move(merged);
                 *status = Status::OK();
                 return;
@@ -1489,7 +1509,7 @@ namespace lsm {
         // Merge Operator: 如果 key 有 merge operand，收集并调用 FullMerge
         if (type == ValueType::kValue) {
             std::string merged;
-            if (TryMerge(sv, key, snap, true, *value, &merged)) {
+            if (TryMerge(sv, key, snap, found_seq, true, *value, &merged)) {
                 *value = std::move(merged);
             }
         }
@@ -1498,7 +1518,7 @@ namespace lsm {
 
     // Range Delete: 检查 key 是否被 range tombstone 覆盖
     // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）
-    bool DB::IsCoveredByRangeTombstone(SuperVersion* sv,
+    uint64_t DB::IsCoveredByRangeTombstone(SuperVersion* sv,
         const std::string& key, uint64_t snap_seq) const {
         // 快路径: SST 无 meta 且 memtable 无 meta 时直接返回
         bool sst_has_meta = sv->meta_range_tombstone_count.load(
@@ -1507,37 +1527,36 @@ namespace lsm {
         if (sv->mutable_mem && sv->mutable_mem->HasMeta()) mem_has_meta = true;
         for (const auto& imm : sv->immutable_mems)
             if (imm && imm->HasMeta()) { mem_has_meta = true; break; }
-        if (!sst_has_meta && !mem_has_meta) return false;
-        // 检查 mutable memtable
+        if (!sst_has_meta && !mem_has_meta) return 0;
+        // 收集覆盖 key 的最大 tombstone seq（跨 mutable/immutable/SST 取最大）。
+        uint64_t max_seq = 0;
         if (sv->mutable_mem) {
-            if (sv->mutable_mem->MetaIsCoveredByRangeTombstone(
-                Slice(key), snap_seq))
-                return true;
+            max_seq = std::max(max_seq,
+                sv->mutable_mem->MetaIsCoveredByRangeTombstone(Slice(key), snap_seq));
         }
-        // 检查 immutable memtable
         for (const auto& imm : sv->immutable_mems) {
-            if (imm && imm->MetaIsCoveredByRangeTombstone(Slice(key), snap_seq))
-                return true;
+            if (imm)
+                max_seq = std::max(max_seq,
+                    imm->MetaIsCoveredByRangeTombstone(Slice(key), snap_seq));
         }
         // 检查 SST 的 meta block: 只检查 has_meta=true 的文件
         for (const auto& level_files : sv->version->levels) {
             for (const auto& f : level_files) {
                 if (f.has_meta && f.reader) {
-                    if (f.reader->MetaIsCoveredByRangeTombstone(
-                        Slice(key), snap_seq))
-                        return true;
+                    max_seq = std::max(max_seq,
+                        f.reader->MetaIsCoveredByRangeTombstone(Slice(key), snap_seq));
                 }
             }
         }
-        return false;
+        return max_seq;
     }
 
     // Merge Operator: 检查 key 是否有 merge operand
     // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）
     // operand 收集顺序: L1+(旧) → L0(中) → immutable → mutable(新)，各层旧→新
     bool DB::TryMerge(SuperVersion* sv, const std::string& key,
-        uint64_t snap_seq, bool has_base, const std::string& base_value,
-        std::string* out_value) const {
+        uint64_t snap_seq, uint64_t min_seq, bool has_base,
+        const std::string& base_value, std::string* out_value) const {
         if (!impl_->merge_op_) return false;
         // 快路径: SST 无 meta 且 memtable 无 meta 时直接返回
         // memtable 的 HasMeta 是动态的（Merge 写入后不触发 SuperVersion 重发布）
@@ -1560,13 +1579,13 @@ namespace lsm {
                     it != levels[level].rend(); ++it) {
                     if (it->has_meta && it->reader)
                         it->reader->MetaCollectMergeOperands(
-                            Slice(key), snap_seq, &sst_operands);
+                            Slice(key), snap_seq, min_seq, &sst_operands);
                 }
             } else {
                 for (const auto& f : levels[level]) {
                     if (f.has_meta && f.reader)
                         f.reader->MetaCollectMergeOperands(
-                            Slice(key), snap_seq, &sst_operands);
+                            Slice(key), snap_seq, min_seq, &sst_operands);
                 }
             }
             // SST 返回 seq 降序（新→旧），反转为旧→新
@@ -1578,12 +1597,12 @@ namespace lsm {
         for (auto it = sv->immutable_mems.rbegin();
             it != sv->immutable_mems.rend(); ++it) {
             if (*it)
-                (*it)->MetaCollectMergeOperands(Slice(key), snap_seq,
+                (*it)->MetaCollectMergeOperands(Slice(key), snap_seq, min_seq,
                     &input.operands);
         }
         if (sv->mutable_mem)
             sv->mutable_mem->MetaCollectMergeOperands(
-                Slice(key), snap_seq, &input.operands);
+                Slice(key), snap_seq, min_seq, &input.operands);
         if (input.operands.empty()) return false;
         return impl_->merge_op_->FullMerge(input, out_value);
     }
@@ -1607,15 +1626,16 @@ namespace lsm {
     // 换版不回收本视图（引用保活）。
     std::unique_ptr<DBIterator> DB::NewIterator(const Snapshot* snap) {
         SuperVersion* sv = impl_->version_mgr_.GetReadView();
+        // 与普通 Get 同口径：取当前最大完成序号（seq_），保证迭代器与点查一致。
         const uint64_t seq = snap ? snap->Sequence()
-            : impl_->completed_seq_.load(std::memory_order_acquire);
-        return std::unique_ptr<DBIterator>(new DBIterator(sv, seq));
+            : impl_->seq_.load(std::memory_order_acquire);
+        return std::unique_ptr<DBIterator>(new DBIterator(sv, seq, {}, impl_->merge_op_.get()));
     }
 
     std::unique_ptr<DBIterator> DB::NewPrefixIterator(const std::string& prefix) {
         SuperVersion* sv = impl_->version_mgr_.GetReadView();
-        const uint64_t seq = impl_->completed_seq_.load(std::memory_order_acquire);
-        return std::unique_ptr<DBIterator>(new DBIterator(sv, seq, prefix));
+        const uint64_t seq = impl_->seq_.load(std::memory_order_acquire);
+        return std::unique_ptr<DBIterator>(new DBIterator(sv, seq, prefix, impl_->merge_op_.get()));
     }
 
     // 功能: 写前背压闸门，三级压力判定：

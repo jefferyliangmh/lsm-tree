@@ -1,0 +1,325 @@
+// ============================================================================
+// 文件: tests/test_model_consistency.cpp
+// 模块: 模型一致性全面验证（对标 RocksDB db_stress 思路）
+// 职责: 用 std::map 参考模型对随机增删改查序列做全量一致性校验，覆盖
+//       compaction、崩溃重启、运行期参数调整，证明「无论多少次操作数据都
+//       正确一致」。
+// ============================================================================
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+
+#include "lsm/db.h"
+#include "lsm/merge_operator.h"
+#include "lsm/options.h"
+
+namespace fs = std::filesystem;
+
+static int g_failures = 0;
+#define CHECK(c, what) do { \
+    if (c) std::printf("[  OK  ] %s\n", what); \
+    else { std::printf("[ FAIL ] %s\n", what); ++g_failures; } \
+    std::fflush(stdout); \
+} while (0)
+
+// 参考模型：std::map 存最终的 key → value（StringAppendOperator 语义）。
+static std::map<std::string, std::string> g_model;
+static std::map<std::string, std::string> g_hist;  // 每个 key 的操作序列（诊断用）
+
+static std::string RandKey(std::mt19937& rng) {
+    // 键集中在较小空间，制造大量重叠/覆盖，充分考验 MVCC/compaction 正确性。
+    const int k = static_cast<int>(rng() % 400);
+    return "key_" + std::to_string(k);
+}
+
+static std::string RandValue(std::mt19937& rng) {
+    const int len = 1 + static_cast<int>(rng() % 32);
+    return std::string(len, static_cast<char>('a' + rng() % 26));
+}
+
+// 纯 Merge 的 key（历史只有 Merge，无 Put/Delete/RangeDelete）：库的迭代器不输出
+//（operand 在 meta 区不进数据序列），改用点查 Get 验证（点查能正确 FullMerge）。
+static bool IsPureMergeKey(const std::string& key) {
+    const std::string& h = g_hist[key];
+    for (char ch : h) if (ch == 'P' || ch == 'D' || ch == 'R') return false;
+    return !h.empty();
+}
+
+// 全量一致性校验：遍历 DB 全部 key，与模型对比（键集 + 值）。
+static void VerifyAll(lsm::DB& db, const char* tag) {
+    std::printf("  [verify] %s\n", tag);
+    // 纯 Merge 的 key 单独用 Get 验证（迭代器不输出 meta 区 operand）。
+    for (const auto& kv : g_model) {
+        if (!IsPureMergeKey(kv.first)) continue;
+        std::string got;
+        auto st = db.Get(kv.first, &got);
+        CHECK(st.ok() && got == kv.second, "纯 Merge key 点查正确");
+    }
+    auto it = db.NewIterator();
+    it->SeekToFirst();
+    std::map<std::string, std::string> actual;
+    while (it->Valid()) {
+        actual[std::string(it->Key().data(), it->Key().size())] =
+            std::string(it->Value().data(), it->Value().size());
+        it->Next();
+    }
+    CHECK(it->status().ok(), "迭代无错误");
+    bool same = true;
+    for (const auto& kv : g_model) {
+        if (IsPureMergeKey(kv.first)) continue;  // 已用 Get 验证
+        auto ait = actual.find(kv.first);
+        if (ait == actual.end() || ait->second != kv.second) { same = false; break; }
+    }
+    if (same) {
+        for (const auto& kv : actual) {
+            if (g_model.find(kv.first) == g_model.end()) { same = false; break; }
+        }
+    }
+    if (!same) {
+        std::printf("  [DIFF] model=%zu actual=%zu\n", g_model.size(), actual.size());
+        int shown = 0;
+        for (const auto& kv : actual) {
+            if (g_model.find(kv.first) == g_model.end()) {
+                std::printf("    [extra] %s = '%s' (len=%zu)\n", kv.first.c_str(),
+                    kv.second.c_str(), kv.second.size());
+                if (++shown >= 4) break;
+            }
+        }
+        shown = 0;
+        for (const auto& kv : g_model) {
+            if (IsPureMergeKey(kv.first)) continue;
+            auto ait = actual.find(kv.first);
+            if (ait == actual.end()) {
+                std::string got;
+                auto gst = db.Get(kv.first, &got);
+                std::printf("    [missing] %s hist=[%s] GetSt=%s got='%s'\n", kv.first.c_str(),
+                    g_hist[kv.first].c_str(), gst.ToString().c_str(), got.c_str());
+                if (++shown >= 4) break;
+            } else if (ait->second != kv.second) {
+                std::printf("    [mismatch] %s got='%s' expect='%s'\n", kv.first.c_str(),
+                    ait->second.c_str(), kv.second.c_str());
+                if (++shown >= 4) break;
+            }
+        }
+    }
+    CHECK(same, "全量一致性（键集+值）");
+}
+
+// 运行期参数调整（不改变正确性，只影响后台行为）。
+static void AdjustRuntime(lsm::DB& db, int step) {
+    db.SetBackgroundWriteRate(step % 2 ? 0 : 64ull * 1024 * 1024);  // 限速开关切换
+    db.RetuneFilter();  // 调 bloom
+}
+
+int main() {
+    try {
+        const fs::path root = fs::temp_directory_path() / "lsm_model_consistency_test";
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::create_directories(root, ec);
+
+        std::mt19937 rng(42);  // 固定种子，可复现
+        const int kTotalOps = 6000;
+        const int kRestartEvery = 2000;
+        const int kVerifyEvery = 500;
+
+        // 最小复现验证：单点 Delete 与 DeleteRange 的正确性。
+        {
+            lsm::Options opt;
+            opt.db_path = (root / "minimal").string();
+            lsm::DB db(opt);
+            std::string v;
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            // Merge 后的 Delete/覆盖正确性。
+            db.Put("km", "base");
+            db.Merge("km", "op");
+            CHECK(db.Get("km", &v).ok() && v == "baseop", "minimal: Put+Merge = baseop");
+            db.Delete("km");
+            CHECK(db.Get("km", &v).IsNotFound(), "minimal: Put+Merge+Delete 后 NotFound");
+            db.Merge("km2", "op2");
+            CHECK(db.Get("km2", &v).ok() && v == "op2", "minimal: 纯 Merge = op2");
+            db.Put("km2", "base2");
+            CHECK(db.Get("km2", &v).ok() && v == "base2", "minimal: Merge+Put = base2（覆盖）");
+            db.Merge("km3", "op3");
+            db.Put("km3", "base3");
+            db.Delete("km3");
+            CHECK(db.Get("km3", &v).IsNotFound(), "minimal: Merge+Put+Delete 后 NotFound");
+            db.Merge("km4", "op4");
+            db.Delete("km4");
+            CHECK(db.Get("km4", &v).IsNotFound(), "minimal: Merge+Delete 后 NotFound");
+            db.Merge("km5", "op5");
+            db.Delete("km5");
+            db.Flush();
+            db.Compact();
+            CHECK(db.Get("km5", &v).IsNotFound(), "minimal: Merge+Delete+Flush+Compact 后 NotFound");
+            db.Merge("km6", "op6");
+            db.Flush();
+            db.Delete("km6");
+            CHECK(db.Get("km6", &v).IsNotFound(), "minimal: Merge+Flush+Delete 后 NotFound");
+            db.Merge("km7", "op7");
+            db.Flush();
+            db.Delete("km7");
+            db.Flush();
+            db.Compact();
+            CHECK(db.Get("km7", &v).IsNotFound(), "minimal: Merge+Flush+Delete+Flush+Compact 后 NotFound");
+            db.Put("k1", "v1");
+            db.Delete("k1");
+            CHECK(db.Get("k1", &v).IsNotFound(), "minimal: Put+Delete 后 NotFound");
+            db.Put("kd1", "vd1");
+            db.Delete("kd1");
+            db.Flush();
+            CHECK(db.Get("kd1", &v).IsNotFound(), "minimal: Put+Delete+Flush 后 NotFound");
+            db.Put("k2", "v2");
+            db.DeleteRange("k2", "k3");
+            CHECK(db.Get("k2", &v).IsNotFound(), "minimal: Put+DeleteRange 后 NotFound");
+            db.DeleteRange("k10", "k20");
+            db.Put("k15", "v15");
+            CHECK(db.Get("k15", &v).ok() && v == "v15", "minimal: DeleteRange 后 Put 可见");
+            // compaction 后 range tombstone 仍应遮蔽（被删 key 不复活）。
+            db.Put("k100", "v100");
+            db.DeleteRange("k100", "k200");
+            db.Flush();
+            db.Compact();
+            CHECK(db.Get("k100", &v).IsNotFound(), "minimal: DeleteRange+Flush+Compact 后 NotFound");
+            // 多个 key + 多个 range tombstone + compaction。
+            db.Put("k300", "v300");
+            db.Put("k320", "v320");
+            db.DeleteRange("k250", "k350");
+            db.Flush();
+            db.Compact();
+            CHECK(db.Get("k300", &v).IsNotFound(), "minimal: 多key多tombstone+compact k300 NotFound");
+            CHECK(db.Get("k320", &v).IsNotFound(), "minimal: 多key多tombstone+compact k320 NotFound");
+            // Merge + DeleteRange + compaction。
+            db.Put("k500", "base");
+            db.Merge("k500", "op");
+            db.DeleteRange("k450", "k550");
+            db.Flush();
+            db.Compact();
+            CHECK(db.Get("k500", &v).IsNotFound(), "minimal: Put+Merge+DeleteRange+compact 后 NotFound");
+        }
+
+        // 跨 restart：Merge + Flush + Delete + Flush + 析构（final compact）+ 重开。
+        {
+            const fs::path r2 = root / "restart_test";
+            fs::remove_all(r2, ec);
+            lsm::Options opt;
+            opt.db_path = r2.string();
+            opt.level0_trigger = 2;
+            opt.memtable_entries = 100;
+            {
+                lsm::DB db(opt);
+                db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+                db.Merge("rkey", "opr");
+                db.Flush();
+                db.Delete("rkey");
+                // 不 Flush：墓碑留在 memtable，析构时 final flush 进 SST。
+            }  // 析构 → final flush + final compact
+            {
+                lsm::DB db(opt);
+                std::string v;
+                auto st = db.Get("rkey", &v);
+                std::printf("  [restart] Get rkey st=%s got='%s'\n", st.ToString().c_str(), v.c_str());
+                CHECK(st.IsNotFound(), "restart: Merge+Flush+Delete+Flush+析构+重开 后 NotFound");
+            }
+            fs::remove_all(r2, ec);
+        }
+
+        for (int restart = 0; restart < 3; ++restart) {
+            lsm::Options opt;
+            opt.db_path = (root / "db").string();
+            opt.level0_trigger = 2;                 // 低阈值触发 compaction
+            opt.memtable_entries = 500;             // 小 memtable，频繁 flush
+            opt.use_mmap_reads = (restart % 2 == 0);  // 交替 mmap/pread 读路径
+            opt.use_direct_io_reads = (restart == 2); // 第三轮用 Direct I/O
+            opt.immutable_stop_threshold = 4;
+            lsm::DB db(opt);
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+
+            const int ops = kTotalOps / 3;  // 每轮 2000 次操作
+            for (int i = 0; i < ops; ++i) {
+                const int op = static_cast<int>(rng() % 100);
+                const std::string key = RandKey(rng);
+                if (op < 45) {  // Put
+                    const std::string v = RandValue(rng);
+                    CHECK(db.Put(key, v).ok(), "Put 成功");
+                    g_model[key] = v;
+                    g_hist[key] += 'P';
+                } else if (op < 60) {  // Delete
+                    CHECK(db.Delete(key).ok(), "Delete 成功");
+                    g_model.erase(key);
+                    g_hist[key] += 'D';
+                } else if (op < 70) {  // DeleteRange
+                    const std::string key2 = RandKey(rng);
+                    if (key != key2) {
+                        const std::string begin = key < key2 ? key : key2;
+                        const std::string end = key < key2 ? key2 : key;
+                        CHECK(db.DeleteRange(begin, end).ok(), "DeleteRange 成功");
+                        for (auto it = g_model.lower_bound(begin); it != g_model.end() &&
+                            it->first < end; ) it = g_model.erase(it);
+                        g_hist[key] += 'R';
+                    }
+                } else if (op < 80) {  // Merge（拼接）
+                    const std::string v = RandValue(rng);
+                    CHECK(db.Merge(key, v).ok(), "Merge 成功");
+                    g_model[key] += v;
+                    g_hist[key] += 'M';
+                } else {  // Get（校验单点）
+                    std::string got;
+                    auto st = db.Get(key, &got);
+                    auto mit = g_model.find(key);
+                    if (mit == g_model.end()) {
+                        const bool nf = st.IsNotFound();
+                        if (!nf) {
+                            std::printf("  [DBG2] i=%d Get key=%s st=%s got='%s' (len=%zu) 但模型已删除 hist=[%s]\n",
+                                i, key.c_str(), st.ToString().c_str(), got.c_str(), got.size(),
+                                g_hist[key].c_str());
+                        }
+                        CHECK(nf, "Get 不存在键返回 NotFound");
+                    } else {
+                        const bool ok = st.ok() && got == mit->second;
+                        if (!ok) {
+                            std::printf("  [DBG] Get key=%s st=%s got='%s' (len=%zu) expect='%s' (len=%zu)\n",
+                                key.c_str(), st.ToString().c_str(), got.c_str(), got.size(),
+                                mit->second.c_str(), mit->second.size());
+                        }
+                        CHECK(ok, "Get 值一致");
+                    }
+                }
+
+                if (i % 100 == 99) {  // 定期 flush/compact
+                    db.Flush();
+                    if (i % 300 == 299) db.Compact();
+                }
+                if (i % 250 == 249) AdjustRuntime(db, i);  // 运行期调参
+                if (i % kVerifyEvery == kVerifyEvery - 1) {
+                    VerifyAll(db, ("轮" + std::to_string(restart) + "步" +
+                        std::to_string(i)).c_str());
+                }
+            }
+            VerifyAll(db, ("轮" + std::to_string(restart) + "末").c_str());
+            // DB 析构（模拟崩溃重启前的关闭）。
+        }
+
+        // 最终：重开校验（跨重启持久化一致）。
+        {
+            lsm::Options opt;
+            opt.db_path = (root / "db").string();
+            lsm::DB db(opt);
+            VerifyAll(db, "最终重开");
+        }
+
+        fs::remove_all(root, ec);
+        if (g_failures) {
+            std::printf("\n[FAIL] %d check(s) failed\n", g_failures);
+            return 1;
+        }
+        std::printf("\n[PASS] model consistency tests\n");
+        return 0;
+    } catch (const std::exception& e) {
+        std::printf("EXCEPTION: %s\n", e.what());
+        return 2;
+    }
+}

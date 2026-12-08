@@ -141,10 +141,10 @@ namespace lsm {
             return merge_operands_;
         }
 
-        // 检查 key 是否被某个 seq <= snap_seq 的 range tombstone 覆盖
-        // range_tombstones_ 按 begin_key 升序，二分查找最后一个 begin_key <= key
-        bool IsCoveredByRangeTombstone(const Slice& key, uint64_t snap_seq) const {
-            if (range_tombstones_.empty()) return false;
+        // 返回覆盖 key 的最大 seq <= snap_seq 的 range tombstone 序列号（0 = 无覆盖）。
+        // range_tombstones_ 按 begin_key 升序，二分查找最后一个 begin_key <= key。
+        uint64_t IsCoveredByRangeTombstone(const Slice& key, uint64_t snap_seq) const {
+            if (range_tombstones_.empty()) return 0;
             // 二分找最后一个 begin_key <= key
             size_t lo = 0, hi = range_tombstones_.size();
             while (lo < hi) {
@@ -154,20 +154,23 @@ namespace lsm {
                 else
                     hi = mid;
             }
-            if (lo == 0) return false;
-            // 从 lo-1 向前检查（可能有多个 begin_key <= key 的 tombstone）
+            if (lo == 0) return 0;
+            // 从 lo-1 向前检查（可能有多个 begin_key <= key 的 tombstone），取最大 seq。
+            uint64_t max_seq = 0;
             for (size_t i = lo; i > 0; --i) {
                 const auto& rt = range_tombstones_[i - 1];
                 if (rt.seq > snap_seq) continue;
-                if (rt.Covers(key)) return true;
+                if (rt.Covers(key) && rt.seq > max_seq) max_seq = rt.seq;
             }
-            return false;
+            return max_seq;
         }
 
-        // 收集 user_key 的所有 seq <= snap_seq 的 merge operand
-        // 返回 true 表示有 operand（out 已填充），false 表示无
+        // 收集 user_key 的所有 min_seq < seq <= snap_seq 的 merge operand。
+        // min_seq = base/deletion 序列号：只收集晚于 base/删除的 operand
+        // （早于 base/删除的 operand 已被覆盖，不参与合并）。
+        // 返回 true 表示有 operand（out 已填充），false 表示无。
         bool CollectMergeOperands(const Slice& user_key, uint64_t snap_seq,
-            std::vector<std::string>* out) const {
+            uint64_t min_seq, std::vector<std::string>* out) const {
             if (merge_operands_.empty()) return false;
             // 二分找第一个 user_key >= key 的位置
             size_t lo = 0, hi = merge_operands_.size();
@@ -182,7 +185,7 @@ namespace lsm {
             for (size_t i = lo; i < merge_operands_.size(); ++i) {
                 const auto& mo = merge_operands_[i];
                 if (Slice(mo.user_key).compare(user_key) != 0) break;
-                if (mo.seq > snap_seq) continue;
+                if (mo.seq > snap_seq || mo.seq <= min_seq) continue;
                 out->push_back(mo.operand);
                 found = true;
             }

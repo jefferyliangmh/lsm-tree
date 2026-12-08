@@ -41,6 +41,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <queue>
+#include <map>
+#include <set>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -713,6 +715,9 @@ namespace lsm {
         std::string last_user_key;   // 上一条已处理记录的 user key（去重判据，复用缓冲）
         bool have_last = false;      // 是否已有上一条记录（首条必视为新 key）
         size_t total_written = 0;    // 已写出记录条数（统计用）
+        // 最底层丢弃墓碑的 key → 墓碑 seq：seq <= 该值的旧 merge operand 也须丢弃
+        //（Delete 已遮蔽），seq > 该值的 operand（墓碑后新 Merge）仍保留。
+        std::map<std::string, uint64_t> dropped_tombstone_keys;
 
         // B.3: 快照保留游标——active_snapshots 升序；snap_idx 指向「尚未被
         // 任何已保留记录覆盖」的最大快照下标+1（初始 = snaps.size()）。
@@ -761,8 +766,12 @@ namespace lsm {
                             if (a.user_key != b.user_key) return a.user_key < b.user_key;
                             return a.seq > b.seq;
                         });
-                    for (const auto& mo : all_mos)
+                    for (const auto& mo : all_mos) {
+                        // 墓碑被丢弃的 key：seq <= 墓碑 seq 的旧 operand 一并丢弃。
+                        auto it = dropped_tombstone_keys.find(mo.user_key);
+                        if (it != dropped_tombstone_keys.end() && mo.seq <= it->second) continue;
                         builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                    }
                 }
             }
             Status st = builder->Finish();
@@ -925,6 +934,12 @@ namespace lsm {
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;  // C3
                         builder->Add(c.Key(), c.Value());
                         ++total_written;
+                    }
+                    else {
+                        // 最底层 + 无快照丢弃墓碑：记录 key→seq，meta 传递时丢弃旧 operand。
+                        std::string uk_str(uk.data(), uk.size());
+                        auto& v = dropped_tombstone_keys[uk_str];
+                        if (cur_seq > v) v = cur_seq;
                     }
                 }
             }
