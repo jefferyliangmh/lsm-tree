@@ -400,8 +400,30 @@ namespace lsm {
                         ? std::chrono::steady_clock::now()
                         : std::chrono::steady_clock::time_point{};
                     st = file_->Append(Slice(buf));
-                    if (st.ok() && (sync_ || need_sync))
-                        st = file_->Sync();
+                    if (st.ok()) {
+                        // 落盘判定（对齐旧 FlushBatch 契约，不可削弱）：
+                        //   need_sync=前缀里有写者显式要求 fsync（WriteOptions.sync），
+                        //     无论预算开关如何都返回前 Sync。
+                        //   sync_ && !budget_mode_：严格模式，每批返回前 Sync。
+                        //   budget_mode_：只排空用户态缓冲进内核（进程崩溃不丢），
+                        //     真正 fsync 由后台 SyncLoop 按间隔/字节封口刷盘。
+                        //   否则（sync_wal=false）：append 进内核即返回，不 Flush 不 Sync。
+                        if (need_sync || (sync_ && !budget_mode_)) {
+                            const auto s0 = collect_write_path_stats_
+                                ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+                            st = file_->Sync();
+                            if (collect_write_path_stats_)
+                                sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
+                            if (st.ok() && budget_mode_)
+                                unsynced_bytes_.store(0, std::memory_order_relaxed);
+                        } else if (budget_mode_) {
+                            // pipeline 下 file_ 无用户态缓冲，Append 已直接进内核，
+                            // 只需累计未刷字节，后台 SyncLoop 按间隔/字节封口 fsync。
+                            unsynced_bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
+                            sync_cv_.notify_one();   // 字节阈值触发时及时封口
+                        }
+                    }
                     if (collect_write_path_stats_)
                         append_io_ns_.fetch_add(NanosSince(a0), std::memory_order_relaxed);
                     if (st.ok()) bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
@@ -1083,17 +1105,28 @@ namespace lsm {
 
     void WAL::SyncFileInPlace() {
         Status st;
+        WritableFile* raw = nullptr;
         {
             std::lock_guard<std::mutex> io(io_mu_);
             if (!file_) return;
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
-            if (st.ok()) st = file_->Sync();
+            raw = file_.get();
+            // Sync 移出 io_mu_：2.4ms 的 fsync 不应阻塞 pipeline 的 Append
+            //（前后台流水线，充分利用磁盘顺序写带宽）。非编号 WAL 不换段，
+            // file_ 在 sync_thread_ 生命周期内稳定，锁外 fsync 安全。
             if (collect_write_path_stats_)
                 sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
-            if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
         }
+        if (st.ok() && raw) {
+            const auto s0 = collect_write_path_stats_
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            st = raw->Sync();
+            if (collect_write_path_stats_)
+                sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
+        }
+        if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
             last_error_ = st;
