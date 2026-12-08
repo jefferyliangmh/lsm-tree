@@ -148,7 +148,6 @@ namespace lsm {
         collect_write_path_stats_(collect_write_path_stats),
         tuning_(tuning),
         next_sequence_(initial_sequence) {
-        batch_flushed_seq_.store(initial_sequence - 1, std::memory_order_relaxed);
         DescribeWalPath(path_, &segment_stem_, &segment_index_, &segment_switch_);
         opened_index_ = segment_index_;
         if (read_only) {
@@ -177,16 +176,6 @@ namespace lsm {
                     stop_sync_.store(true, std::memory_order_release);
                 }
             });
-        if (tuning_.pipeline) {
-            batch_thread_ = std::jthread([this] {
-                try { PipelineLoop(); }
-                catch (const std::exception& e) {
-                    last_error_ = Status::IOError(std::string("WAL pipeline exception: ") + e.what());
-                } catch (...) {
-                    last_error_ = Status::IOError("WAL pipeline unknown exception");
-                }
-            });
-        }
         // 预留批容量，避免前几批反复扩容。
         pending_.reserve(64);
         batch_scratch_.reserve(64);
@@ -198,11 +187,6 @@ namespace lsm {
             sync_cv_.notify_all();
             sync_thread_.join();
         }
-        if (batch_thread_.joinable()) {
-            batch_stop_.store(true, std::memory_order_release);
-            batch_cv_.notify_all();
-            batch_thread_.join();
-        }
     }
 
     // ============================================================================
@@ -213,15 +197,11 @@ namespace lsm {
     // ============================================================================
     void WAL::EncodeRecord(std::string* buf, uint64_t sequence, RecordType type,
         const std::string& key, const std::string& value) {
-        const auto t0 = collect_write_path_stats_
-            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const size_t payload_size = kV2HeaderSize + key.size() + value.size();
         const size_t begin = buf->size();
         // 一次 resize 预留「外层头 8 字节 + payload」，先写 payload 再回填头。
         buf->resize(begin + 8 + payload_size);
         char* p = &(*buf)[begin + 8];
-        const auto t1 = collect_write_path_stats_
-            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         p[0] = static_cast<char>(kWalV2Marker);
         p[1] = static_cast<char>(kWalV2Version);
@@ -237,8 +217,6 @@ namespace lsm {
         if (!key.empty()) std::memcpy(p + kV2HeaderSize, key.data(), key.size());
         if (!value.empty())
             std::memcpy(p + kV2HeaderSize + key.size(), value.data(), value.size());
-        const auto t2 = collect_write_path_stats_
-            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         // CRC 只覆盖 payload（不含外层头）；len 置最高位标记 v2。
         const uint32_t crc = CRC32C::Compute(p, payload_size);
@@ -246,17 +224,6 @@ namespace lsm {
         // 回填外层头。len/crc 本机字节序写入，与 legacy 及 Recover 读法一致。
         std::memcpy(&(*buf)[begin], &length, sizeof(length));
         std::memcpy(&(*buf)[begin + 4], &crc, sizeof(crc));
-        const auto t3 = collect_write_path_stats_
-            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-
-        if (collect_write_path_stats_) {
-            encode_resize_ns_.fetch_add(NanosSince(t0) - NanosSince(t1),
-                std::memory_order_relaxed);
-            encode_copy_ns_.fetch_add(NanosSince(t1) - NanosSince(t2),
-                std::memory_order_relaxed);
-            encode_crc_ns_.fetch_add(NanosSince(t2) - NanosSince(t3),
-                std::memory_order_relaxed);
-        }
     }
 
     // 等到可以按票号把字节接进批缓冲。
@@ -264,8 +231,6 @@ namespace lsm {
     // 前一条还在锁外编码时先放开锁 pause 自旋，避免小记录睡进 futex；
     // 自旋超过约数千次再睡，大记录编码不会空转占满核。
     void WAL::WaitAppendTurn(std::unique_lock<std::mutex>& lk, uint64_t my_ticket) {
-        const auto wt0 = collect_write_path_stats_
-            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         while (append_ticket_.load(std::memory_order_relaxed) != my_ticket) {
             lk.unlock();
             int spins = 0;
@@ -282,180 +247,12 @@ namespace lsm {
             cv_.wait(lk);
             cv_waiters_.fetch_sub(1, std::memory_order_relaxed);
         }
-        if (collect_write_path_stats_)
-            wait_turn_ns_.fetch_add(NanosSince(wt0), std::memory_order_relaxed);
     }
 
     // 单条写入：直接委托 AppendInternal（与整批共用组提交协议）。
     Status WAL::Append(const std::string& key, const std::string& value,
         RecordType type, uint64_t* sequence, bool sync) {
         return AppendInternal(key, value, type, sequence, sync);
-    }
-
-    // ============================================================================
-    // 落盘流水线（PoC 方式）：写者编码后入队，后台单消费者按 seq 排序、攒
-    // 64KB 批量刷盘（写 + 按需 fsync），写者等 done 后读 seq 写 memtable。
-    // 与旧 leader/follower 的关键区别：前后台解耦（写者不抢 io_mu_），
-    // 单消费者顺序写吃满磁盘带宽（PoC 实测 88 MB/s）。
-    // ============================================================================
-    Status WAL::AppendPipeline(const std::string& key, const std::string& value,
-        RecordType type, uint64_t* sequence, bool sync) {
-        const uint64_t seq = next_sequence_.fetch_add(1, std::memory_order_relaxed);
-        if (sequence) *sequence = seq;
-
-        auto* node = new BatchNode();
-        node->seq = seq;
-        node->sync = sync;
-        node->done.store(false, std::memory_order_relaxed);
-        node->ok = false;
-        EncodeRecord(&node->record, seq, type, key, value);
-
-        {
-            std::lock_guard<std::mutex> lk(batch_mu_);
-            batch_pending_.push_back(node);
-            batch_cv_.notify_one();   // 锁内 notify，避免「notify 早于 wait」丢失竞态
-        }
-
-        // 写者等 done（后台已写入 WAL 文件）。sync_wal=true 时后台已 fsync。
-        // 短自旋（pause）+ 长等待 yield：避免忙等抢 CPU 饿死正在编码的其他写者。
-        int spins = 0;
-        for (;;) {
-            if (node->done.load(std::memory_order_acquire)) {
-                const bool ok = node->ok;
-                delete node;
-                return ok ? Status::OK()
-                          : (last_error_.ok() ? Status::IOError("WAL append failed")
-                                              : last_error_);
-            }
-            if (++spins < 4000) port::CpuRelax();
-            else std::this_thread::yield();
-        }
-    }
-
-    void WAL::PipelineLoop() {
-        constexpr size_t kSeg = 65536;   // 64KB：PoC 实测磁盘顺序写峰值点
-        std::vector<BatchNode*> local;
-        std::string buf;
-        buf.reserve(kSeg + 65536);
-
-        for (;;) {
-            {
-                std::unique_lock<std::mutex> lk(batch_mu_);
-                batch_cv_.wait(lk, [&] {
-                    return !batch_pending_.empty() || batch_stop_.load(std::memory_order_relaxed) ||
-                        !batch_hold_.empty();   // hold 有未刷节点也立即处理，避免「写者全等 done、后台死等 pending」的死锁
-                });
-                if (batch_pending_.empty()) {
-                    // 停止：刷空 hold 后退出。
-                    if (batch_hold_.empty()) break;
-                } else {
-                    local.swap(batch_pending_);
-                }
-            }
-
-            if (!local.empty()) {
-                batch_hold_.insert(batch_hold_.end(), local.begin(), local.end());
-                local.clear();
-                std::sort(batch_hold_.begin(), batch_hold_.end(),
-                    [](const BatchNode* a, const BatchNode* b) { return a->seq < b->seq; });
-            }
-
-            // 找连续前缀（从已刷水位 +1 开始），攒到 buf（最多 64KB）。
-            const uint64_t start = batch_flushed_seq_.load(std::memory_order_acquire) + 1;
-            size_t n = 0;
-            bool full = false;
-            buf.clear();
-            for (; n < batch_hold_.size(); ++n) {
-                if (batch_hold_[n]->seq != start + n) break;   // 空洞
-                if (buf.size() + batch_hold_[n]->record.size() > kSeg && n > 0) {
-                    full = true;   // 攒满 64KB，留到下批
-                    break;
-                }
-                buf.append(batch_hold_[n]->record);
-            }
-
-            // 刷盘条件：攒满 64KB，或连续前缀到头（无更多可刷），或正在停止。
-            if (n == 0) continue;                       // 无连续前缀，等空洞补齐
-
-            // 前缀里是否有写者显式要求 fsync（决定是否攒批摊销 fsync）。
-            bool need_sync = false;
-            for (size_t i = 0; i < n; ++i)
-                if (batch_hold_[i]->sync) { need_sync = true; break; }
-            const bool do_sync = sync_ || need_sync;
-
-            // 只在需要 fsync 时攒 64KB（摊销 2.4ms 的 fsync 成本）；不 fsync 时
-            // 立即刷（append 到 page cache 已很快，攒批的等待延迟反而伤吞吐）。
-            if (do_sync && !full && !batch_stop_.load(std::memory_order_relaxed)) {
-                bool pending_empty;
-                {
-                    std::lock_guard<std::mutex> lk(batch_mu_);
-                    pending_empty = batch_pending_.empty();
-                }
-                if (!pending_empty) continue;           // 还没攒满，继续攒批摊销 fsync
-            }
-
-            Status st;
-            {
-                std::lock_guard<std::mutex> io(io_mu_);
-                if (!file_) {
-                    st = Status::IOError("WAL not open");
-                } else {
-                    const auto a0 = collect_write_path_stats_
-                        ? std::chrono::steady_clock::now()
-                        : std::chrono::steady_clock::time_point{};
-                    st = file_->Append(Slice(buf));
-                    if (st.ok()) {
-                        // 落盘判定（对齐旧 FlushBatch 契约，不可削弱）：
-                        //   need_sync=前缀里有写者显式要求 fsync（WriteOptions.sync），
-                        //     无论预算开关如何都返回前 Sync。
-                        //   sync_ && !budget_mode_：严格模式，每批返回前 Sync。
-                        //   budget_mode_：只排空用户态缓冲进内核（进程崩溃不丢），
-                        //     真正 fsync 由后台 SyncLoop 按间隔/字节封口刷盘。
-                        //   否则（sync_wal=false）：append 进内核即返回，不 Flush 不 Sync。
-                        if (need_sync || (sync_ && !budget_mode_)) {
-                            const auto s0 = collect_write_path_stats_
-                                ? std::chrono::steady_clock::now()
-                                : std::chrono::steady_clock::time_point{};
-                            st = file_->Sync();
-                            if (collect_write_path_stats_)
-                                sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
-                            if (st.ok() && budget_mode_)
-                                unsynced_bytes_.store(0, std::memory_order_relaxed);
-                        } else if (budget_mode_) {
-                            // pipeline 下 file_ 无用户态缓冲，Append 已直接进内核，
-                            // 只需累计未刷字节，后台 SyncLoop 按间隔/字节封口 fsync。
-                            unsynced_bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
-                            sync_cv_.notify_one();   // 字节阈值触发时及时封口
-                        }
-                    }
-                    if (collect_write_path_stats_)
-                        append_io_ns_.fetch_add(NanosSince(a0), std::memory_order_relaxed);
-                    if (st.ok()) bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
-                }
-            }
-
-            if (collect_write_path_stats_) {
-                batches_.fetch_add(1, std::memory_order_relaxed);
-                records_.fetch_add(n, std::memory_order_relaxed);
-                const size_t hi = n >= 8 ? 8 : n;
-                batch_size_hist_[hi].fetch_add(1, std::memory_order_relaxed);
-            }
-
-            const uint64_t end = start + n - 1;
-            if (st.ok()) {
-                batch_flushed_seq_.store(end, std::memory_order_release);
-            } else {
-                batch_failed_seq_.store(end, std::memory_order_release);
-                last_error_ = st;
-            }
-            for (size_t i = 0; i < n; ++i) {
-                batch_hold_[i]->ok = st.ok();
-                batch_hold_[i]->done.store(true, std::memory_order_release);
-            }
-            batch_hold_.erase(batch_hold_.begin(), batch_hold_.begin() + n);
-
-            if (!st.ok()) break;
-        }
     }
 
     // 整批写入：一次入队、一个票号、一次 I/O。批内序列号连续递增。
@@ -473,42 +270,6 @@ namespace lsm {
                 return Status::InvalidArgument("WAL key/value is too large");
             if (kV2HeaderSize + e.key.size() + e.value.size() >= kWalV2Flag)
                 return Status::InvalidArgument("WAL record is too large");
-        }
-
-        // pipeline：整批一次入队（seq 连续分配），写者等整批 done 后返回。
-        if (tuning_.pipeline) {
-            const uint64_t first = next_sequence_.fetch_add(entries.size(),
-                std::memory_order_relaxed);
-            if (first_sequence) *first_sequence = first;
-            std::vector<BatchNode*> nodes;
-            nodes.reserve(entries.size());
-            for (size_t i = 0; i < entries.size(); ++i) {
-                auto* node = new BatchNode();
-                node->seq = first + i;
-                node->sync = sync;
-                node->done.store(false, std::memory_order_relaxed);
-                node->ok = false;
-                EncodeRecord(&node->record, first + i, entries[i].type,
-                    entries[i].key, entries[i].value);
-                nodes.push_back(node);
-            }
-            {
-                std::lock_guard<std::mutex> lk(batch_mu_);
-                for (auto* n : nodes) batch_pending_.push_back(n);
-                batch_cv_.notify_one();
-            }
-            for (auto* n : nodes) {
-                int spins = 0;
-                while (!n->done.load(std::memory_order_acquire)) {
-                    if (++spins < 4000) port::CpuRelax();
-                    else std::this_thread::yield();
-                }
-                const bool ok = n->ok;
-                delete n;
-                if (!ok)
-                    return last_error_.ok() ? Status::IOError("WAL append failed") : last_error_;
-            }
-            return Status::OK();
         }
 
         WriterCount writer_count(writers_in_);
@@ -737,11 +498,6 @@ namespace lsm {
         const uint64_t payload_size = kV2HeaderSize + key.size() + value.size();
         if (payload_size >= kWalV2Flag)
             return Status::InvalidArgument("WAL record is too large");
-
-        // 落盘流水线：写者入队 + 后台单消费者 64KB 批量刷盘（开关控制）。
-        if (tuning_.pipeline) {
-            return AppendPipeline(key, value, type, sequence, sync);
-        }
 
         WriterCount writer_count(writers_in_);
         const auto lock_started = collect_write_path_stats_
@@ -1145,28 +901,17 @@ namespace lsm {
 
     void WAL::SyncFileInPlace() {
         Status st;
-        WritableFile* raw = nullptr;
         {
             std::lock_guard<std::mutex> io(io_mu_);
             if (!file_) return;
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
-            raw = file_.get();
-            // Sync 移出 io_mu_：2.4ms 的 fsync 不应阻塞 pipeline 的 Append
-            //（前后台流水线，充分利用磁盘顺序写带宽）。非编号 WAL 不换段，
-            // file_ 在 sync_thread_ 生命周期内稳定，锁外 fsync 安全。
+            if (st.ok()) st = file_->Sync();
             if (collect_write_path_stats_)
                 sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
+            if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
         }
-        if (st.ok() && raw) {
-            const auto s0 = collect_write_path_stats_
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            st = raw->Sync();
-            if (collect_write_path_stats_)
-                sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
-        }
-        if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
             last_error_ = st;
@@ -1364,10 +1109,6 @@ namespace lsm {
         stats.segment_dirs = segment_dirs_.load(std::memory_order_relaxed);
         for (int i = 0; i < 9; ++i)
             stats.batch_size_hist[i] = batch_size_hist_[i].load(std::memory_order_relaxed);
-        stats.encode_resize_ns = encode_resize_ns_.load(std::memory_order_relaxed);
-        stats.encode_copy_ns = encode_copy_ns_.load(std::memory_order_relaxed);
-        stats.encode_crc_ns = encode_crc_ns_.load(std::memory_order_relaxed);
-        stats.wait_turn_ns = wait_turn_ns_.load(std::memory_order_relaxed);
         return stats;
     }
 
@@ -1376,13 +1117,6 @@ namespace lsm {
         uint64_t cur = next_sequence_.load(std::memory_order_relaxed);
         while (cur < sequence &&
             !next_sequence_.compare_exchange_weak(cur, sequence, std::memory_order_relaxed)) {}
-        // pipeline：同步 batch_flushed_seq_ 到 sequence-1，否则新 WAL 后台会等
-        // 「旧 WAL 已刷过的 seq」（last_sequence+1..sealed），形成永久空洞死锁。
-        if (sequence > 0) {
-            uint64_t fs = batch_flushed_seq_.load(std::memory_order_relaxed);
-            if (fs < sequence - 1)
-                batch_flushed_seq_.store(sequence - 1, std::memory_order_release);
-        }
     }
 
     // WAL 轮转：等组提交完全排空（无 leader、两路队列皆空）后重建文件。

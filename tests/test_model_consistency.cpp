@@ -6,7 +6,6 @@
 //       正确一致」。
 // ============================================================================
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -119,13 +118,6 @@ static void AdjustRuntime(lsm::DB& db, int step) {
 
 int main() {
     try {
-        // 环境变量开关：LSM_WAL_PIPELINE=1 时启用落盘流水线，验证其正确性。
-        const bool kPipeline = [] {
-            const char* v = std::getenv("LSM_WAL_PIPELINE");
-            return v && std::string(v) == "1";
-        }();
-        if (kPipeline) std::printf("=== pipeline 落盘流水线已启用 ===\n");
-
         const fs::path root = fs::temp_directory_path() / "lsm_model_consistency_test";
         std::error_code ec;
         fs::remove_all(root, ec);
@@ -140,7 +132,6 @@ int main() {
         {
             lsm::Options opt;
             opt.db_path = (root / "minimal").string();
-            opt.wal_pipeline = kPipeline;
             lsm::DB db(opt);
             std::string v;
             db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
@@ -218,7 +209,6 @@ int main() {
             fs::remove_all(r2, ec);
             lsm::Options opt;
             opt.db_path = r2.string();
-            opt.wal_pipeline = kPipeline;
             opt.level0_trigger = 2;
             opt.memtable_entries = 100;
             {
@@ -242,7 +232,6 @@ int main() {
         for (int restart = 0; restart < 3; ++restart) {
             lsm::Options opt;
             opt.db_path = (root / "db").string();
-            opt.wal_pipeline = kPipeline;
             opt.level0_trigger = 2;                 // 低阈值触发 compaction
             opt.memtable_entries = 500;             // 小 memtable，频繁 flush
             opt.use_mmap_reads = (restart % 2 == 0);  // 交替 mmap/pread 读路径
@@ -320,7 +309,6 @@ int main() {
         {
             lsm::Options opt;
             opt.db_path = (root / "db").string();
-            opt.wal_pipeline = kPipeline;
             lsm::DB db(opt);
             // ★ 重开时必须重新设置 MergeOperator（用户配置不持久化），否则
             //   merge operand 无法合并、Get 返回 NotFound。

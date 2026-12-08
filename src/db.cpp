@@ -93,14 +93,11 @@ namespace lsm {
             // 严格每批 fsync 不叠用户态缓冲（多一次拷贝，对毫秒级落盘没有帮助）。
             // 预算模式才把间隔/字节阈值传下去。sync_wal=false 时清零，避免后台
             // FlushFileBuffers 拖住本来不落盘的写路径。
-            // pipeline 自己攒 64KB 批量写，同样不叠用户态缓冲（避免 Flush 排空开销）。
-            tuning.write_buffer_bytes =
-                (opt.wal_pipeline || (opt.sync_wal && !budget)) ? 0 : opt.write_buffer_bytes;
+            tuning.write_buffer_bytes = (opt.sync_wal && !budget) ? 0 : opt.write_buffer_bytes;
             tuning.sync_interval_us = budget ? opt.wal_sync_interval_us : 0;
             tuning.bytes_per_sync = budget ? opt.wal_bytes_per_sync : 0;
             tuning.group_commit_us = opt.wal_group_commit_us;
             tuning.preallocate_bytes = opt.wal_preallocate_bytes;
-            tuning.pipeline = opt.wal_pipeline;
             return tuning;
         }
 
@@ -3245,10 +3242,6 @@ namespace lsm {
                 s.write_path.wal_batch_hist[i] =
                     impl_->stats_.wal_batch_hist[i].load(std::memory_order_relaxed) +
                     wal_stats.batch_size_hist[i];
-            s.write_path.wal_encode_resize_ns = wal_stats.encode_resize_ns;
-            s.write_path.wal_encode_copy_ns = wal_stats.encode_copy_ns;
-            s.write_path.wal_encode_crc_ns = wal_stats.encode_crc_ns;
-            s.write_path.wal_wait_turn_ns = wal_stats.wait_turn_ns;
         }
         {
             std::lock_guard lk(impl_->memtable_mu_);

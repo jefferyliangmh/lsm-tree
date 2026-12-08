@@ -115,9 +115,6 @@ namespace bench {
             EnvNum("LSM_COMPACT_PARALLEL", opt->max_parallel_compactions));
         opt->background_write_rate = static_cast<uint64_t>(
             EnvNum("LSM_BG_RATE", opt->background_write_rate));
-        // WAL 落盘流水线开关（A/B）：LSM_WAL_PIPELINE=1 启用。
-        if (const char* v = std::getenv("LSM_WAL_PIPELINE"))
-            opt->wal_pipeline = std::string(v) == "1";
         // C.5: 压缩配置环境变量（基准/调参用）。
         // LSM_COMPRESSION: none/lz4/zstd（未设保持现值，默认 none）。
         // LSM_BOTTOM_COMPRESSION: none/lz4/zstd（最底层压缩，配合 LSM_USE_BOTTOM_COMPRESSION=1）。
