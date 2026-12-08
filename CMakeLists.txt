@@ -86,6 +86,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/zstd-1.5.5/lib")
         "${_zstd_root}/compress/*.c"
         "${_zstd_root}/decompress/*.c"
         "${_zstd_root}/dictBuilder/*.c")
+    # x86_64 汇编优化（HUF 解码 fast loop）：仅 UNIX 编译 .S（Windows 无此文件）。
+    if(UNIX)
+        file(GLOB _zstd_asm "${_zstd_root}/decompress/*.S")
+        list(APPEND _zstd_sources ${_zstd_asm})
+        enable_language(ASM)
+    endif()
     list(APPEND LSM_COMPRESSION_SOURCES ${_zstd_sources})
     list(APPEND LSM_COMPRESSION_INCLUDE_DIRS
         "${_zstd_root}" "${_zstd_root}/common" "${_zstd_root}/dictBuilder")

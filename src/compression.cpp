@@ -93,6 +93,9 @@ namespace lsm {
     //   4) hash 用乘法散列（Knuth 常数 2654435761），取高 15 位（32KiB 表），
     //      比取模更快且分布均匀。
 
+// 内置 LZ4 实现仅在未链接原生 liblz4 时编译（原生库路径用 LZ4_compress_HC/
+// LZ4_decompress_safe），避免产生未使用的函数警告。
+#if !defined(LSM_HAS_LZ4)
     namespace {
 
         // ---- hash 表 packed entry 编码 ----
@@ -367,6 +370,7 @@ namespace lsm {
         }
 
     } // anonymous namespace
+#endif // !defined(LSM_HAS_LZ4)
 
     // ---- 公开接口 ----
 

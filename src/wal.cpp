@@ -514,7 +514,7 @@ namespace lsm {
         // 锁内编码小记录（CRC+append）延长持锁时间。阈值降为 0 让所有记录
         // 走锁外编码，mu_ 只用于 append 已编码字节（短临界区）。
         // 磁盘字节与锁内编码逐字节相同。
-        if (tuning_.direct_encode && payload_size >= 0) {
+        if (tuning_.direct_encode) {
             lk.unlock();
             std::string& record = WalEncodeBuf();
             EncodeRecord(&record, assigned_sequence, type, key, value);

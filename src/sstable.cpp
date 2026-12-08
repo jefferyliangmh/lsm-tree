@@ -309,9 +309,9 @@ private:
     //   调用方必须检查 Finish 的返回值而不是假设成功。
     TableBuilder::TableBuilder(const std::string& path, const Options& opt)
         : path_(path), opt_(opt),
+        compression_(opt.compression),   // C.5: 从 Options 取压缩类型
         data_block_(opt.block_restart_interval),
-        bloom_(opt.bloom_bits_per_key),
-        compression_(opt.compression) {   // C.5: 从 Options 取压缩类型
+        bloom_(opt.bloom_bits_per_key) {
         Status st = FileSystem::Default()->NewWritableFile(path, &file_);
         if (!st.ok()) { error_ = st; return; }
         // P1-1：开启写缓冲后，块体 + 5 字节 trailer 等小写入先在用户态聚合，
