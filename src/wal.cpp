@@ -325,7 +325,7 @@ namespace lsm {
                           : (last_error_.ok() ? Status::IOError("WAL append failed")
                                               : last_error_);
             }
-            std::this_thread::yield();
+            port::CpuRelax();   // pause 自旋，不让出 CPU（避免调度延迟）
         }
     }
 
