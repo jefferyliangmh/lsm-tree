@@ -40,7 +40,7 @@ if(UNIX AND NOT APPLE)
     endif()
 endif()
 
-project(lsm_tree_v2 VERSION 2.0.0 LANGUAGES CXX)
+project(lsm_tree_v2 VERSION 2.0.0 LANGUAGES C CXX)
 
 # A.6: 标准安装目录变量（include/lib/bin/cmake 等），install() 与
 # INSTALL_INTERFACE 共用，保证下游 find_package 的路径可 relocate。
@@ -65,6 +65,33 @@ endif()
 # 这些文件不含任何平台 #ifdef，只依赖 lsm/env.h 和 lsm/async_io.h 抽象接口。
 # 平台判断全部集中在下方的 if(WIN32)/elseif(UNIX) 分派中。
 # ============================================================================
+
+# C.5: 内嵌压缩库源文件（third_party，优先使用，构建可复现、无外部依赖）。
+#   系统已安装 liblz4/libzstd 时仍可用 find_package 覆盖（见下方检测逻辑）。
+set(LSM_COMPRESSION_SOURCES "")
+set(LSM_COMPRESSION_INCLUDE_DIRS "")
+set(LSM_HAS_LZ4_LOCAL OFF)
+set(LSM_HAS_ZSTD_LOCAL OFF)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4/lz4.c")
+    list(APPEND LSM_COMPRESSION_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4/lz4.c"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4/lz4hc.c")
+    list(APPEND LSM_COMPRESSION_INCLUDE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/lz4")
+    set(LSM_HAS_LZ4_LOCAL ON)
+endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/zstd-1.5.5/lib")
+    set(_zstd_root "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd/zstd-1.5.5/lib")
+    file(GLOB _zstd_sources
+        "${_zstd_root}/common/*.c"
+        "${_zstd_root}/compress/*.c"
+        "${_zstd_root}/decompress/*.c"
+        "${_zstd_root}/dictBuilder/*.c")
+    list(APPEND LSM_COMPRESSION_SOURCES ${_zstd_sources})
+    list(APPEND LSM_COMPRESSION_INCLUDE_DIRS
+        "${_zstd_root}" "${_zstd_root}/common" "${_zstd_root}/dictBuilder")
+    set(LSM_HAS_ZSTD_LOCAL ON)
+endif()
+
 add_library(lsm STATIC
     src/block.cpp
     src/block_cache.cpp
@@ -83,6 +110,7 @@ add_library(lsm STATIC
     src/crc32c_hw_sse42.cpp
     src/hash_avx2_msvc.cpp
     src/compare_avx2_msvc.cpp
+    ${LSM_COMPRESSION_SOURCES}
 )
 # A.6: BUILD_INTERFACE/INSTALL_INTERFACE 双界面——源码树内用源目录，
 # 安装后下游 find_package 拿到的是安装前缀下的 include（相对路径，可 relocate）。
@@ -120,17 +148,12 @@ if(LSM_ENABLE_LZ4)
         target_link_libraries(lsm PRIVATE lz4::lz4)
         target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
         message(STATUS "C.5: liblz4 found (native SIMD-accelerated LZ4 enabled)")
+    elseif(LSM_HAS_LZ4_LOCAL)
+        target_include_directories(lsm PRIVATE ${LSM_COMPRESSION_INCLUDE_DIRS})
+        target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
+        message(STATUS "C.5: using vendored liblz4 (third_party/lz4)")
     else()
-        find_path(LZ4_INCLUDE_DIR lz4.h)
-        find_library(LZ4_LIBRARY NAMES lz4 liblz4)
-        if(LZ4_INCLUDE_DIR AND LZ4_LIBRARY)
-            target_include_directories(lsm PRIVATE ${LZ4_INCLUDE_DIR})
-            target_link_libraries(lsm PRIVATE ${LZ4_LIBRARY})
-            target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
-            message(STATUS "C.5: liblz4 found via find_library (native LZ4 enabled)")
-        else()
-            message(STATUS "C.5: liblz4 not found: using built-in high-performance LZ4 (SIMD-friendly)")
-        endif()
+        message(STATUS "C.5: liblz4 not found: using built-in high-performance LZ4 (scalar)")
     endif()
 endif()
 
@@ -146,17 +169,12 @@ if(LSM_ENABLE_ZSTD)
         endif()
         target_compile_definitions(lsm PRIVATE LSM_HAS_ZSTD)
         message(STATUS "C.5: libzstd found (native Zstd with FSE+tANS entropy coding enabled)")
+    elseif(LSM_HAS_ZSTD_LOCAL)
+        target_include_directories(lsm PRIVATE ${LSM_COMPRESSION_INCLUDE_DIRS})
+        target_compile_definitions(lsm PRIVATE LSM_HAS_ZSTD)
+        message(STATUS "C.5: using vendored libzstd (third_party/zstd)")
     else()
-        find_path(ZSTD_INCLUDE_DIR zstd.h)
-        find_library(ZSTD_LIBRARY NAMES zstd libzstd)
-        if(ZSTD_INCLUDE_DIR AND ZSTD_LIBRARY)
-            target_include_directories(lsm PRIVATE ${ZSTD_INCLUDE_DIR})
-            target_link_libraries(lsm PRIVATE ${ZSTD_LIBRARY})
-            target_compile_definitions(lsm PRIVATE LSM_HAS_ZSTD)
-            message(STATUS "C.5: libzstd found via find_library (native Zstd enabled)")
-        else()
-            message(STATUS "C.5: libzstd not found: Zstd compression disabled (LZ4 still available)")
-        endif()
+        message(STATUS "C.5: libzstd not found: Zstd compression disabled (LZ4 still available)")
     endif()
 endif()
 

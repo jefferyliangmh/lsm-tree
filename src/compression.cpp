@@ -35,6 +35,7 @@
 
 #ifdef LSM_HAS_LZ4
 #include <lz4.h>
+#include <lz4hc.h>
 #endif
 
 #ifdef LSM_HAS_ZSTD
