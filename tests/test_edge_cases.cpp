@@ -24,9 +24,11 @@ static int g_failures = 0;
 } while (0)
 
 // 计数器 MergeOperator：value 编码为十进制整数，Merge 累加 operand。
-// 同时实现 PartialMerge（两个 operand 合成一个），验证其方法本身。
+// 同时实现 PartialMerge（两个 operand 合成一个），并统计调用次数。
 class CounterMergeOperator : public lsm::MergeOperator {
 public:
+    mutable int partial_calls = 0;   // PartialMerge 调用计数（测试断言用）
+
     bool FullMerge(const MergeInput& in, std::string* out) const override {
         long long total = in.has_base ? std::stoll(in.base_value) : 0;
         for (const auto& op : in.operands) total += std::stoll(op);
@@ -35,6 +37,7 @@ public:
     }
     bool PartialMerge(const std::string& left, const std::string& right,
         std::string* out) const override {
+        ++partial_calls;
         *out = std::to_string(std::stoll(left) + std::stoll(right));
         return true;
     }
@@ -58,18 +61,21 @@ int main() {
             // FullMerge 集成：Put 10 → Merge 5 → Merge 3，最终 18。
             lsm::Options opt;
             opt.db_path = (root / "db1").string();
-            opt.level0_trigger = 2;
+            opt.level0_trigger = 1;   // 1 个 SST 即触发 compaction（便于显式触发）
             opt.memtable_entries = 100;
             lsm::DB db(opt);
-            db.SetMergeOperator(std::make_shared<CounterMergeOperator>());
+            auto op2 = std::make_shared<CounterMergeOperator>();
+            db.SetMergeOperator(op2);
             CHECK(db.Put("k", "10").ok(), "Put 10");
             CHECK(db.Merge("k", "5").ok(), "Merge 5");
             CHECK(db.Merge("k", "3").ok(), "Merge 3");
             std::string v;
             CHECK(db.Get("k", &v).ok() && v == "18", "Put+Merge+Merge = 18");
-            // flush + compaction 后值仍正确（operand 持久化 + 归并传递）。
+            // flush 把两个 operand（5、3）写进 SST，compact 时 PartialMerge 应合并成 8。
             db.Flush();
+            const int calls_before = op2->partial_calls;
             db.Compact();
+            CHECK(op2->partial_calls > calls_before, "compaction 触发 PartialMerge");
             CHECK(db.Get("k", &v).ok() && v == "18", "compaction 后仍 18");
         }
 

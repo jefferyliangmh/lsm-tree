@@ -36,6 +36,7 @@
 #include "lsm/compaction.h"
 #include "lsm/async_io.h"
 #include "lsm/internal_key.h"
+#include "lsm/merge_operator.h"
 #include "lsm/sstable.h"
 
 #include <algorithm>
@@ -668,6 +669,7 @@ namespace lsm {
         const std::string& output_dir,
         const std::function<Status(uint64_t*)>& allocate_file_number,
         const Options& opt,
+        const MergeOperator* merge_op,
         std::vector<VersionEdit::FileMeta>* outputs) {
         outputs->clear();
         // 分支: 无输入文件 → 空归并直接成功；缺分配回调 → 参数错误。
@@ -722,6 +724,10 @@ namespace lsm {
         // 本 map 记录「被丢弃墓碑的 key → 最大墓碑 seq」，meta 传递时按此过滤
         // operand；seq > T 的 operand（墓碑之后新 Merge）仍保留。
         std::map<std::string, uint64_t> dropped_tombstone_keys;
+        // Put 覆盖不变量：归并输出的最新数据区记录（Put/Delete，seq P）会覆盖 seq <= P 的
+        // 旧 operand。无快照最底层（is_bottommost && snaps.empty()）可安全丢弃这些 operand，
+        // 其余场景保守保留（快照读可能需要）。此 map 记录「输出 key → 最新数据区记录 seq」。
+        std::map<std::string, uint64_t> latest_data_seq;
 
         // B.3: 快照保留游标——active_snapshots 升序；snap_idx 指向「尚未被
         // 任何已保留记录覆盖」的最大快照下标+1（初始 = snaps.size()）。
@@ -770,13 +776,67 @@ namespace lsm {
                             if (a.user_key != b.user_key) return a.user_key < b.user_key;
                             return a.seq > b.seq;
                         });
-                    for (const auto& mo : all_mos) {
-                        // 联动不变量：墓碑被丢弃的 key，seq <= 墓碑 seq 的旧 operand 一并丢弃。
-                        auto it = dropped_tombstone_keys.find(mo.user_key);
-                        if (it != dropped_tombstone_keys.end() && mo.seq <= it->second) continue;
-                        // 不变量断言（仅调试构建）：保留的 operand seq 必 > 丢弃的墓碑 seq。
-                        assert(it == dropped_tombstone_keys.end() || mo.seq > it->second);
-                        builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                    // 无快照最底层才可安全丢弃被覆盖的 operand 并做 PartialMerge 合并；
+                    // 其余场景（有活跃快照/非最底层）operand 必须原样保留（快照读可能需要）。
+                    const bool can_drop = input.is_bottommost && snaps.empty();
+                    // 逐 key 处理：过滤被覆盖的 operand + PartialMerge 合并。
+                    for (size_t i = 0; i < all_mos.size(); ) {
+                        const std::string& key = all_mos[i].user_key;
+                        size_t j = i;
+                        while (j < all_mos.size() && all_mos[j].user_key == key) ++j;
+                        // [i, j) 是同 key 的 operand（seq 降序，新→旧）。
+                        // 丢弃下界：最新数据区记录（Put/Delete）与丢弃墓碑的最大 seq，
+                        // seq <= 下界的 operand 已被覆盖/删除，可安全丢弃。
+                        uint64_t drop_below = 0;
+                        if (can_drop) {
+                            auto d = latest_data_seq.find(key);
+                            if (d != latest_data_seq.end()) drop_below = d->second;
+                            auto t = dropped_tombstone_keys.find(key);
+                            if (t != dropped_tombstone_keys.end() && t->second > drop_below)
+                                drop_below = t->second;
+                            // range tombstone 遮蔽：覆盖 key 的 tombstone（seq > operand seq）
+                            // 同样删除旧 operand，一并纳入丢弃下界（与读路径口径一致）。
+                            for (const auto& rt : all_rts) {
+                                if (Slice(rt.begin_key).compare(key) <= 0 &&
+                                    Slice(rt.end_key).compare(key) > 0 &&
+                                    rt.seq > drop_below) {
+                                    drop_below = rt.seq;
+                                }
+                            }
+                        }
+                        std::vector<MergeOperand> kept;
+                        kept.reserve(j - i);
+                        for (size_t k = i; k < j; ++k) {
+                            if (can_drop && all_mos[k].seq <= drop_below) continue;
+                            assert(!can_drop || all_mos[k].seq > drop_below);
+                            kept.push_back(all_mos[k]);
+                        }
+                        if (kept.empty()) { i = j; continue; }
+                        // PartialMerge：仅在 can_drop 时合并（此时 kept 全是最新数据区记录
+                        // 之后的同一链，不会被 Put/Delete 分隔），从最旧向最新两两合并。
+                        if (can_drop && merge_op && kept.size() > 1) {
+                            std::string cur = kept.back().operand;
+                            bool all_merged = true;
+                            for (size_t k = kept.size() - 1; k > 0; --k) {
+                                std::string tmp;
+                                if (merge_op->PartialMerge(cur, kept[k - 1].operand, &tmp)) {
+                                    cur = std::move(tmp);
+                                } else {
+                                    all_merged = false;
+                                    break;
+                                }
+                            }
+                            if (all_merged) {
+                                // 合并后 seq 用最大的（最新），保持 newest-wins 语义。
+                                builder->AddMergeOperand(key, cur, kept.front().seq);
+                                i = j;
+                                continue;
+                            }
+                        }
+                        // 不合并（无 merge_op / PartialMerge 不支持 / 有快照）：原样写（seq 降序）。
+                        for (const auto& mo : kept)
+                            builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                        i = j;
                     }
                 }
             }
@@ -911,6 +971,10 @@ namespace lsm {
                 --snap_idx;
             }
             if (new_user_key || snapshot_kept) {
+                // 记录最新数据区记录 seq（meta 传递时据此丢弃被覆盖的 operand）。
+                if (new_user_key) {
+                    latest_data_seq[std::string(uk.data(), uk.size())] = cur_seq;
+                }
                 // 分支: 值记录 → 写入并维护输出区间边界。
                 if (c.Type() == ValueType::kValue) {
                     // Compaction Filter：仅对最新版本（new_user_key）裁决，
@@ -984,6 +1048,7 @@ namespace lsm {
         const std::string& output_dir,
         const std::function<Status(uint64_t*)>& allocate_file_number,
         const Options& opt,
+        const MergeOperator* merge_op,
         std::vector<VersionEdit::FileMeta>* outputs) {
         // 分支: 有可用异步后端才预取；无后端（平台不支持/未启用）直接
         // 走同步归并，行为与 SyncCompactionIO 完全一致。
@@ -1004,7 +1069,7 @@ namespace lsm {
                 }
             }
         }
-        return sync_.Run(input, readers, output_dir, allocate_file_number, opt, outputs);
+        return sync_.Run(input, readers, output_dir, allocate_file_number, opt, merge_op, outputs);
     }
 
 } // namespace lsm

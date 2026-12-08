@@ -33,6 +33,8 @@
 
 namespace lsm {
 
+    class MergeOperator;
+
     // 策略接口：只做决策（选文件），不做 I/O。实现无可变状态，可并发调用。
     class CompactionPolicy {
     public:
@@ -183,6 +185,7 @@ namespace lsm {
             const std::string& output_dir,
             const std::function<Status(uint64_t*)>& allocate_file_number,
             const Options& opt,
+            const MergeOperator* merge_op,
             std::vector<VersionEdit::FileMeta>* outputs) = 0;
         virtual std::string Name() const = 0;   // 执行器名（日志/诊断用）
         // C.2: 注入后台写限速器（可空=不限速）。默认忽略（自定义执行器可不实现）。
@@ -204,6 +207,7 @@ namespace lsm {
             const std::string& output_dir,
             const std::function<Status(uint64_t*)>& allocate_file_number,
             const Options& opt,
+            const MergeOperator* merge_op,
             std::vector<VersionEdit::FileMeta>* outputs) override;
         std::string Name() const override { return "sync"; }
         // C.2: 注入后台写限速器（可空=不限速）；DB 打开时经基类指针设置一次。
@@ -227,6 +231,7 @@ namespace lsm {
             const std::string& output_dir,
             const std::function<Status(uint64_t*)>& allocate_file_number,
             const Options& opt,
+            const MergeOperator* merge_op,
             std::vector<VersionEdit::FileMeta>* outputs) override;
         std::string Name() const override { return "pipelined-async"; }
         // C.2: 透传限速器给内部同步执行器。

@@ -1220,7 +1220,7 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
                     *number = next_number++;
                     return lsm::Status::OK();
                 },
-                opt, &outputs);
+                opt, nullptr, &outputs);
             // 断言: 报 Corruption、零输出、输入仍在、无半成品 9000.sst。
             CHECK(!status.ok());
             CHECK(status.IsCorruption());
@@ -1276,7 +1276,7 @@ static void TestCompactionPropagatesInputAndOutputErrors() {
                 *number = next_number++;
                 return lsm::Status::OK();
             },
-            opt, &outputs);
+            opt, nullptr, &outputs);
         CHECK(!status.ok());
         CHECK(outputs.empty());
         {

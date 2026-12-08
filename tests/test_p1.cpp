@@ -425,7 +425,7 @@ namespace {
                 };
                 std::vector<lsm::VersionEdit::FileMeta> outputs;
                 lsm::SyncCompactionIO io;
-                auto st = io.Run(input, readers, out_dir.generic_string(), alloc, opt, &outputs);
+                auto st = io.Run(input, readers, out_dir.generic_string(), alloc, opt, nullptr, &outputs);
                 if (!st.ok()) {
                     std::printf("  [diag] heap-merge run failed b=%d m=%d: %s\n",
                         bottommost, mode, st.ToString().c_str());
@@ -543,7 +543,7 @@ namespace {
                 };
                 std::vector<lsm::VersionEdit::FileMeta> outputs;
                 lsm::SyncCompactionIO io;
-                auto st = io.Run(input, readers, out_dir.generic_string(), alloc, opt, &outputs);
+                auto st = io.Run(input, readers, out_dir.generic_string(), alloc, opt, nullptr, &outputs);
                 if (!st.ok()) {
                     Check(false, "no-snapshot compaction run failed");
                     return;

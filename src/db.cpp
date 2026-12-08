@@ -2696,7 +2696,7 @@ namespace lsm {
             return impl_->versions_.NewFileNumber(number);
         };
         job->status = impl_->compaction_io_->Run(job->input, job->readers, impl_->opt_.db_path,
-            allocate, job->build_opt, &job->outputs);
+            allocate, job->build_opt, impl_->merge_op_.get(), &job->outputs);
         if (!job->status.ok()) {
             std::fprintf(stderr, "[DoCompaction] Run failed: %s\n",
                 job->status.ToString().c_str());
