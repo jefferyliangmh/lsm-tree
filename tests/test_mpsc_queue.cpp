@@ -34,12 +34,11 @@ int main() {
             if (n->value != count) { std::printf("[ FAIL ] 顺序错误\n"); ++g_failures; break; }
             ++count;
             auto* next = n->next.load();
-            if (n == last) break;   // last 已成为 head_（sentinel），由队列析构释放
+            if (n == last) break;   // 保留 last（head_），由队列析构释放
             delete n;
             n = next;
         }
         CHECK(count == kN, "单生产者 drain 顺序 + 总数正确");
-        // 不释放 last（它现在是队列 head_），q 析构时统一释放。
     }
 
     // 测试 2：多生产者并发入队（8 线程 × 5 万），无丢失无重复。

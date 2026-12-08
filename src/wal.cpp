@@ -148,6 +148,7 @@ namespace lsm {
         collect_write_path_stats_(collect_write_path_stats),
         tuning_(tuning),
         next_sequence_(initial_sequence) {
+        cas_flushed_seq_.store(initial_sequence - 1, std::memory_order_relaxed);
         DescribeWalPath(path_, &segment_stem_, &segment_index_, &segment_switch_);
         opened_index_ = segment_index_;
         if (read_only) {
@@ -253,6 +254,171 @@ namespace lsm {
     Status WAL::Append(const std::string& key, const std::string& value,
         RecordType type, uint64_t* sequence, bool sync) {
         return AppendInternal(key, value, type, sequence, sync);
+    }
+
+    // ============================================================================
+    // CAS leader 快速路径：写者锁外编码（含 seq）+ 无锁入队 + CAS 竞争 leader
+    // 批量按 seq 排序 append。与旧 leader/follower 的关键区别：无 mu_ 锁、
+    // 无 ticket 顺序等待——写者自己成为 leader 刷盘，无跨线程调度延迟。
+    // ============================================================================
+    Status WAL::AppendCasLeader(const std::string& key, const std::string& value,
+        RecordType type, uint64_t* sequence, bool sync) {
+        const uint64_t seq = next_sequence_.fetch_add(1, std::memory_order_relaxed);
+        if (sequence) *sequence = seq;
+
+        auto* node = new MpscQueue<CasNode>::Node();
+        node->value.seq = seq;
+        node->value.sync = sync;
+        node->value.done.store(false, std::memory_order_relaxed);
+        node->value.ok = false;
+        EncodeRecord(&node->value.record, seq, type, key, value);
+        cas_queue_.Push(node);
+
+        // CAS 竞争 leader：成功者自己批量刷盘（无跨线程调度）。
+        bool expect = false;
+        if (cas_leader_.compare_exchange_strong(expect, true,
+            std::memory_order_acq_rel)) {
+            DrainCas();
+            cas_leader_.store(false, std::memory_order_release);
+            // 复查：清 leader 窗口内可能有新节点入队，重新竞争防漏。
+            for (;;) {
+                if (cas_queue_.IsEmpty() && cas_hold_.empty()) break;
+                bool e = false;
+                if (!cas_leader_.compare_exchange_strong(e, true,
+                    std::memory_order_acq_rel)) break;   // 别的写者已接手
+                DrainCas();
+                cas_leader_.store(false, std::memory_order_release);
+            }
+        }
+
+        // 等 done（短自旋 + 长等待 yield，避免饿死）。
+        // 写者释放引用：ref 归零则 delete（消费者可能已先释放）。
+        int spins = 0;
+        while (!node->value.done.load(std::memory_order_acquire)) {
+            if (++spins < 4000) port::CpuRelax();
+            else std::this_thread::yield();
+        }
+        const bool ok = node->value.ok;
+        if (node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            delete node;
+        return ok ? Status::OK()
+                  : (last_error_.ok() ? Status::IOError("WAL append failed") : last_error_);
+    }
+
+    void WAL::DrainCas() {
+        using QNode = MpscQueue<CasNode>::Node;
+        constexpr size_t kSeg = 65536;   // 64KB：磁盘顺序写峰值点
+        std::string buf;
+        buf.reserve(kSeg + 65536);
+
+        for (;;) {
+            auto [first, last] = cas_queue_.DrainAll();
+            if (first != nullptr) {
+                // 释放旧 head（上一次的 last，写者已读 done 释放其引用）。
+                if (cas_old_head_ != nullptr) {
+                    if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                        delete cas_old_head_;
+                }
+                // 本轮节点消费者持引用 +1。
+                for (auto* n = first; ; ) {
+                    n->value.ref.fetch_add(1, std::memory_order_relaxed);
+                    cas_hold_.push_back(n);
+                    if (n == last) break;
+                    n = n->next.load(std::memory_order_acquire);
+                }
+                cas_old_head_ = last;   // last 成为队列 head_，保留待下次释放
+            }
+
+            std::sort(cas_hold_.begin(), cas_hold_.end(),
+                [](const QNode* a, const QNode* b) { return a->value.seq < b->value.seq; });
+
+            // 找连续前缀（从已刷水位 +1 开始），攒到 buf（最多 64KB）。
+            const uint64_t start = cas_flushed_seq_.load(std::memory_order_acquire) + 1;
+            size_t n = 0;
+            bool full = false;
+            buf.clear();
+            for (; n < cas_hold_.size(); ++n) {
+                if (cas_hold_[n]->value.seq != start + n) break;   // 空洞
+                if (buf.size() + cas_hold_[n]->value.record.size() > kSeg && n > 0) {
+                    full = true;   // 攒满 64KB，留到下批
+                    break;
+                }
+                buf.append(cas_hold_[n]->value.record);
+            }
+
+            if (n == 0) {
+                // 空洞：让出 CPU 等「已取号未入队」的写者补齐，避免忙等饿死。
+                std::this_thread::yield();
+                if (cas_queue_.IsEmpty()) return;   // 队列空，交外层复查
+                continue;                           // 队列非空，继续取
+            }
+
+            bool need_sync = false;
+            for (size_t i = 0; i < n; ++i)
+                if (cas_hold_[i]->value.sync) { need_sync = true; break; }
+
+            // 需要 fsync 且没攒满 64KB 且队列还有节点 → 继续攒批摊销 fsync。
+            if ((sync_ || need_sync) && !full && !cas_queue_.IsEmpty())
+                continue;
+
+            Status st;
+            {
+                std::lock_guard<std::mutex> io(io_mu_);
+                if (!file_) {
+                    st = Status::IOError("WAL not open");
+                } else {
+                    const auto a0 = collect_write_path_stats_
+                        ? std::chrono::steady_clock::now()
+                        : std::chrono::steady_clock::time_point{};
+                    st = file_->Append(Slice(buf));
+                    if (st.ok()) {
+                        if (need_sync || (sync_ && !budget_mode_)) {
+                            const auto s0 = collect_write_path_stats_
+                                ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+                            st = file_->Sync();
+                            if (collect_write_path_stats_)
+                                sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
+                            if (st.ok() && budget_mode_)
+                                unsynced_bytes_.store(0, std::memory_order_relaxed);
+                        } else if (budget_mode_) {
+                            unsynced_bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
+                            sync_cv_.notify_one();
+                        }
+                    }
+                    if (collect_write_path_stats_)
+                        append_io_ns_.fetch_add(NanosSince(a0), std::memory_order_relaxed);
+                    if (st.ok()) bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
+                }
+            }
+
+            if (collect_write_path_stats_) {
+                batches_.fetch_add(1, std::memory_order_relaxed);
+                records_.fetch_add(n, std::memory_order_relaxed);
+                const size_t hi = n >= 8 ? 8 : n;
+                batch_size_hist_[hi].fetch_add(1, std::memory_order_relaxed);
+            }
+
+            const uint64_t end = start + n - 1;
+            if (st.ok()) {
+                cas_flushed_seq_.store(end, std::memory_order_release);
+            } else {
+                cas_failed_seq_.store(end, std::memory_order_release);
+                last_error_ = st;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                cas_hold_[i]->value.ok = st.ok();
+                cas_hold_[i]->value.done.store(true, std::memory_order_release);
+                // 消费者释放引用（cas_old_head_=head_ 保留，下次 drain 释放）。
+                if (cas_hold_[i] != cas_old_head_) {
+                    if (cas_hold_[i]->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                        delete cas_hold_[i];
+                }
+            }
+            cas_hold_.erase(cas_hold_.begin(), cas_hold_.begin() + n);
+
+            return;   // 刷了一次，交外层复查（或继续竞争）
+        }
     }
 
     // 整批写入：一次入队、一个票号、一次 I/O。批内序列号连续递增。
@@ -498,6 +664,11 @@ namespace lsm {
         const uint64_t payload_size = kV2HeaderSize + key.size() + value.size();
         if (payload_size >= kWalV2Flag)
             return Status::InvalidArgument("WAL record is too large");
+
+        // CAS leader 快速路径：无锁入队 + 写者竞争 leader 批量 append。
+        if (tuning_.cas_leader) {
+            return AppendCasLeader(key, value, type, sequence, sync);
+        }
 
         WriterCount writer_count(writers_in_);
         const auto lock_started = collect_write_path_stats_
@@ -1117,6 +1288,12 @@ namespace lsm {
         uint64_t cur = next_sequence_.load(std::memory_order_relaxed);
         while (cur < sequence &&
             !next_sequence_.compare_exchange_weak(cur, sequence, std::memory_order_relaxed)) {}
+        // CAS 快速路径：同步已刷水位到 sequence-1，否则新 WAL 后台等旧 WAL 已刷 seq。
+        if (sequence > 0) {
+            uint64_t fs = cas_flushed_seq_.load(std::memory_order_relaxed);
+            if (fs < sequence - 1)
+                cas_flushed_seq_.store(sequence - 1, std::memory_order_release);
+        }
     }
 
     // WAL 轮转：等组提交完全排空（无 leader、两路队列皆空）后重建文件。

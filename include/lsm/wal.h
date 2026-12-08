@@ -21,6 +21,7 @@
 #include "lsm/status.h"
 #include "lsm/env.h"
 #include "lsm/write_batch.h"
+#include "lsm/mpsc_queue.h"
 
 namespace lsm {
 
@@ -89,6 +90,10 @@ namespace lsm {
             uint32_t group_commit_us = 0;
             // > 0 时按该粒度预分配 WAL 盘区（不改变逻辑长度）。
             size_t   preallocate_bytes = 0;
+            // true 时 WAL 走「无锁 CAS leader + 写者锁外编码 + leader 批量 append」
+            //（A/B 开关 LSM_WAL_CAS，默认关）。写者 fetch_add seq 后编码入队，
+            // CAS 竞争 leader 批量按 seq 排序刷盘，消除 mu_ 锁与 ticket 等待。
+            bool     cas_leader = false;
         };
 
         // 三个构造重载逐级委托到最全版本。sync=true 时每批 Append 后 fsync。
@@ -157,6 +162,18 @@ namespace lsm {
             uint64_t    ticket;   // 票号：刷盘进度以「票号 < 水位」判定完成
         };
 
+        // CAS leader 快速路径的队列节点：一条编码好的记录 + 序列号。
+        struct CasNode {
+            uint64_t    seq = 0;
+            std::string record;   // 编码后的字节（含 CRC + 长度前缀）
+            bool        sync = false;
+            std::atomic<bool> done{ false };
+            bool        ok = false;
+            // 引用计数：写者 new=1，消费者 drain 时 +1；双方释放各 -1，归零 delete。
+            // 避免「写者读 done」与「消费者释放节点」的 use-after-free 竞态。
+            std::atomic<int> ref{ 1 };
+        };
+
         // leader 专用：把整批字节一次 Append + 可选 Sync。在 mu_ 外执行。
         // direct_buf 非空=就地编码路径（字节已拼好）；否则拼接 batch 各记录。
         // batch_sync=本批有写者显式要求 fsync：无条件返回前 Sync；
@@ -181,6 +198,10 @@ namespace lsm {
         void WaitAppendTurn(std::unique_lock<std::mutex>& lk, uint64_t my_ticket);
         // 自旋 + atomic::wait 等待自己的票号被发布。true=已刷盘，false=已失败。
         bool WaitForTicket(uint64_t my_ticket);
+        // CAS leader 快速路径：写者锁外编码 + 无锁入队 + CAS 竞争 leader 批量 append。
+        Status AppendCasLeader(const std::string& key, const std::string& value,
+            RecordType type, uint64_t* sequence, bool sync);
+        void DrainCas();
         // 入队 + 组提交主循环。record 为空表示走就地编码路径。
         // sync=本次写入是否要求强制 fsync（入队时 OR 进 pending_sync_）。
         Status AppendInternal(const std::string& key, const std::string& value,
@@ -213,6 +234,14 @@ namespace lsm {
         // 批次大小直方图：batch_size_hist_[i] = 恰好 i 条的批次数（i=1..7），
         // [8] = 条数 >= 8 的批次数。仅统计开关打开时更新（relaxed）。
         std::atomic<uint64_t> batch_size_hist_[9]{ 0 };
+
+        // CAS leader 快速路径成员（tuning_.cas_leader 开启时使用）。
+        MpscQueue<CasNode> cas_queue_;                  // 无锁队列（多生产者单消费者）
+        std::atomic<bool> cas_leader_{ false };         // leader 标志（写者 CAS 竞争）
+        std::vector<MpscQueue<CasNode>::Node*> cas_hold_;  // leader 本地 pending（按 seq 排序）
+        MpscQueue<CasNode>::Node* cas_old_head_ = nullptr;  // 上一次 drain 的 last（head_，待释放）
+        std::atomic<uint64_t> cas_flushed_seq_{ 0 };    // 已刷连续前缀水位
+        std::atomic<uint64_t> cas_failed_seq_{ 0 };     // 失败水位
 
         // legacy 编码路径的待刷盘队列（mu_ 保护）；就地编码路径不用它。
         std::vector<PendingWrite> pending_;

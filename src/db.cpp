@@ -98,6 +98,7 @@ namespace lsm {
             tuning.bytes_per_sync = budget ? opt.wal_bytes_per_sync : 0;
             tuning.group_commit_us = opt.wal_group_commit_us;
             tuning.preallocate_bytes = opt.wal_preallocate_bytes;
+            tuning.cas_leader = opt.wal_cas;
             return tuning;
         }
 

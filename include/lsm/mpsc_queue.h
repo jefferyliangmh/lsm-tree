@@ -50,7 +50,8 @@ namespace lsm {
 
         // 消费者批量 drain（单线程）：取走 [first, last] 整段。
         // 返回 {first, last}；空队列返回 {nullptr, nullptr}。
-        // 调用方遍历 first→…→last（不含 last->next），处理 value 后释放节点。
+        // head_ = last：last 成为新的消费者头（队列持有，调用方须保留 last
+        // 不释放，下次 drain 的 first 即 last->next）。调用方释放 first..last-1。
         std::pair<Node*, Node*> DrainAll() {
             Node* head = head_;
             Node* cur = head;
