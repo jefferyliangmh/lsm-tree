@@ -392,8 +392,8 @@ set_platform_options(lsm_bench_mt)
 # A/B 对比基准：本库 vs RocksDB（需 RocksDB 已构建）。
 add_executable(lsm_bench_ab benchmarks/bench_ab_rocksdb.cpp)
 target_link_libraries(lsm_bench_ab PRIVATE lsm)
-target_include_directories(lsm_bench_ab PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../rocksdb/include")
-target_link_directories(lsm_bench_ab PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../rocksdb/build/Release")
+target_include_directories(lsm_bench_ab PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/include")
+target_link_directories(lsm_bench_ab PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/build/Release")
 target_link_libraries(lsm_bench_ab PRIVATE rocksdb)
 if(WIN32)
     target_link_libraries(lsm_bench_ab PRIVATE rpcrt4 shlwapi)
@@ -464,6 +464,12 @@ add_executable(lsm_compression_test tests/test_compression.cpp)
 target_link_libraries(lsm_compression_test PRIVATE lsm)
 set_platform_options(lsm_compression_test)
 add_test(NAME compression COMMAND lsm_compression_test)
+
+# MPSC 无锁队列单元测试（WAL 组提交改造前置）
+add_executable(lsm_mpsc_queue_test tests/test_mpsc_queue.cpp)
+target_link_libraries(lsm_mpsc_queue_test PRIVATE lsm)
+set_platform_options(lsm_mpsc_queue_test)
+add_test(NAME mpsc_queue COMMAND lsm_mpsc_queue_test)
 
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)

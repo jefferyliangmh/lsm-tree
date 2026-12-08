@@ -1,0 +1,85 @@
+// ============================================================================
+// 文件: include/lsm/mpsc_queue.h
+// 模块: 多生产者单消费者无锁队列（MPSC）
+// 职责: 提供 WAL 组提交改造用的无锁批量队列——多生产者 CAS 入队，单消费者
+//   批量 drain（一次取走整批），消除「每个写者抢一把全局锁 + 每批 1 条」
+//   的组提交交接开销。
+//
+// 设计要点（无锁队列的注意点，均已处理）:
+//   - 伪共享: Node 用 alignas(64) 按缓存行对齐，生产者各自写自己的节点，
+//     不互相踩同一 cache line；head_/tail_ 分属消费者/生产者侧。
+//   - 内存序: 生产者 next 用 release 发布，消费者用 acquire 读；tail 用
+//     acq_rel 交换，保证「交换 tail → 链接前驱 next」的顺序可见。
+//   - 断链竞态: 生产者在「exchange tail」与「store 前驱 next」之间有一瞬
+//     间隙，消费者遍历到 nullptr 时须区分「真空」与「断链」，断链时 yield
+//     等待前驱 next 被 store（与 Vyukov MPSC 同款处理）。
+//   - 批量 drain: 消费者一次取走 [first, last] 整段，调用方只处理到 last
+//     （不含 last->next），避免把「下一批」节点误吞。
+// 线程安全: Push 多线程安全；DrainAll 仅单消费者调用。
+// ============================================================================
+#pragma once
+#include <atomic>
+#include <thread>
+#include <utility>
+
+namespace lsm {
+
+    template <typename T>
+    class MpscQueue {
+    public:
+        // 队列节点。缓存行对齐避免伪共享。
+        struct alignas(64) Node {
+            std::atomic<Node*> next{ nullptr };
+            T value;
+            Node() = default;
+            explicit Node(T v) : value(std::move(v)) {}
+        };
+
+        MpscQueue() : head_(new Node()) {
+            tail_.store(head_, std::memory_order_relaxed);
+        }
+
+        ~MpscQueue() { delete head_; }  // 仅释放 dummy 头；业务节点由消费者释放
+
+        // 生产者入队（多线程安全）。
+        void Push(Node* node) {
+            node->next.store(nullptr, std::memory_order_relaxed);
+            Node* prev = tail_.exchange(node, std::memory_order_acq_rel);
+            prev->next.store(node, std::memory_order_release);
+        }
+
+        // 消费者批量 drain（单线程）：取走 [first, last] 整段。
+        // 返回 {first, last}；空队列返回 {nullptr, nullptr}。
+        // 调用方遍历 first→…→last（不含 last->next），处理 value 后释放节点。
+        std::pair<Node*, Node*> DrainAll() {
+            Node* head = head_;
+            Node* cur = head;
+            // 遍历到当前 tail，处理「断链」竞态。
+            for (;;) {
+                Node* next = cur->next.load(std::memory_order_acquire);
+                if (next == nullptr) {
+                    if (tail_.load(std::memory_order_acquire) == cur) break;  // 已到末尾
+                    // 断链：生产者已 exchange tail 但尚未 store 前驱 next，短暂等待。
+                    while (cur->next.load(std::memory_order_acquire) == nullptr) {
+                        std::this_thread::yield();
+                    }
+                    continue;
+                }
+                cur = next;
+            }
+            Node* first = head->next.load(std::memory_order_acquire);
+            head_ = cur;
+            return { first, cur };
+        }
+
+        // 是否为空（仅消费者调用，粗略判断）。
+        bool IsEmpty() const {
+            return head_->next.load(std::memory_order_acquire) == nullptr;
+        }
+
+    private:
+        std::atomic<Node*> tail_{ nullptr };  // 生产者侧（原子）
+        Node* head_{ nullptr };               // 消费者侧（单消费者私有，非原子）
+    };
+
+} // namespace lsm

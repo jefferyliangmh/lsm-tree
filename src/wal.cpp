@@ -281,9 +281,9 @@ namespace lsm {
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
         if (!last_error_.ok()) return last_error_;
 
-        const uint64_t first = next_sequence_;
+        const uint64_t first = next_sequence_.fetch_add(entries.size(),
+            std::memory_order_relaxed);
         if (first_sequence) *first_sequence = first;
-        next_sequence_ += entries.size();
         const uint64_t my_ticket = next_ticket_++;
         // 按批 sync：本批要求强制 fsync 则 OR 进待刷盘标志（mu_ 内，线程安全）。
         pending_sync_ |= sync;
@@ -398,6 +398,9 @@ namespace lsm {
                 if (collect_write_path_stats_) {
                     batches_.fetch_add(1, std::memory_order_relaxed);
                     records_.fetch_add(record_count, std::memory_order_relaxed);
+                    // 批次大小直方图：跟踪组提交聚合度（1..7 精确，>=8 归入 8）。
+                    const size_t hi = record_count >= 8 ? 8 : record_count;
+                    batch_size_hist_[hi].fetch_add(1, std::memory_order_relaxed);
                 }
 
                 lk.unlock();
@@ -504,7 +507,8 @@ namespace lsm {
             mutex_wait_ns_.fetch_add(NanosSince(lock_started), std::memory_order_relaxed);
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
         if (!last_error_.ok()) return last_error_;
-        const uint64_t assigned_sequence = next_sequence_++;
+        const uint64_t assigned_sequence = next_sequence_.fetch_add(1,
+            std::memory_order_relaxed);
         if (sequence) *sequence = assigned_sequence;
 
         const uint64_t my_ticket = next_ticket_++;
@@ -601,6 +605,9 @@ namespace lsm {
                 if (collect_write_path_stats_) {
                     batches_.fetch_add(1, std::memory_order_relaxed);
                     records_.fetch_add(record_count, std::memory_order_relaxed);
+                    // 批次大小直方图：跟踪组提交聚合度（1..7 精确，>=8 归入 8）。
+                    const size_t hi = record_count >= 8 ? 8 : record_count;
+                    batch_size_hist_[hi].fetch_add(1, std::memory_order_relaxed);
                 }
 
                 lk.unlock();
@@ -1100,12 +1107,16 @@ namespace lsm {
         stats.batches = batches_.load(std::memory_order_relaxed);
         stats.records = records_.load(std::memory_order_relaxed);
         stats.segment_dirs = segment_dirs_.load(std::memory_order_relaxed);
+        for (int i = 0; i < 9; ++i)
+            stats.batch_size_hist[i] = batch_size_hist_[i].load(std::memory_order_relaxed);
         return stats;
     }
 
     void WAL::SetNextSequence(uint64_t sequence) {
         std::lock_guard lk(mu_);
-        next_sequence_ = std::max(next_sequence_, sequence);
+        uint64_t cur = next_sequence_.load(std::memory_order_relaxed);
+        while (cur < sequence &&
+            !next_sequence_.compare_exchange_weak(cur, sequence, std::memory_order_relaxed)) {}
     }
 
     // WAL 轮转：等组提交完全排空（无 leader、两路队列皆空）后重建文件。

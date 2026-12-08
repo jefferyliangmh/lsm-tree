@@ -72,6 +72,9 @@ namespace lsm {
         uint64_t wal_sync_ns = 0;            // WAL fsync 耗时（ns，全局 sync_wal 或按批 sync 触发才有值）
         uint64_t wal_batches = 0;            // WAL 批次数（批）；records/batches = 平均批聚合度
         uint64_t wal_records = 0;            // WAL 记录数（条）
+        // WAL 批次大小直方图：wal_batch_hist[i] = 恰好 i 条的批次数（i=1..7），
+        // [8] = 条数 >= 8 的批次数。用于跟踪组提交聚合度（确认「每批 1 条」）。
+        uint64_t wal_batch_hist[9] = { 0 };
         uint64_t background_flush_ns = 0;    // 后台 flush 耗时累计（ns）
         uint64_t background_flushes = 0;     // 后台 flush 轮次（次）
         uint64_t flush_mutex_wait_ns = 0;    // 获取 flush_mu_ 的等待累计（ns，C2；前台 Flush/后台工单）
@@ -549,6 +552,8 @@ namespace lsm {
             std::atomic<uint64_t> wal_sync_ns{ 0 };           // WAL fsync（ns，同上）
             std::atomic<uint64_t> wal_batches{ 0 };           // WAL 批次数（批，同上）
             std::atomic<uint64_t> wal_records{ 0 };           // WAL 记录数（条，同上）
+            // WAL 批次大小直方图（已轮转代际累计）：[i]=恰好 i 条的批次数（i=1..7），[8]=>=8。
+            std::atomic<uint64_t> wal_batch_hist[9]{ 0 };
             std::atomic<uint64_t> background_flush_ns{ 0 };   // 后台 flush 耗时（ns）
             std::atomic<uint64_t> background_flushes{ 0 };    // 后台 flush 轮次（次）
             std::atomic<uint64_t> flush_mutex_wait_ns{ 0 };   // flush_mu_ 获取等待（ns，C2）

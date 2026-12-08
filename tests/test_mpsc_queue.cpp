@@ -1,0 +1,137 @@
+// ============================================================================
+// 文件: tests/test_mpsc_queue.cpp
+// 模块: MPSC 无锁队列单元测试
+// 职责: 验证 MpscQueue 的正确性——单生产者顺序、多生产者并发无丢失、
+//   批量 drain 一次取整段、生产者持续入队 + 消费者持续 drain 的压力场景。
+// ============================================================================
+#include <atomic>
+#include <cstdio>
+#include <thread>
+#include <vector>
+
+#include "lsm/mpsc_queue.h"
+
+static int g_failures = 0;
+#define CHECK(c, what) do { \
+    if (c) std::printf("[  OK  ] %s\n", what); \
+    else { std::printf("[ FAIL ] %s\n", what); ++g_failures; } \
+    std::fflush(stdout); \
+} while (0)
+
+int main() {
+    // 测试 1：单生产者，drain 顺序正确。
+    {
+        lsm::MpscQueue<int> q;
+        const int kN = 1000;
+        std::vector<lsm::MpscQueue<int>::Node*> nodes(kN);
+        for (int i = 0; i < kN; ++i) {
+            nodes[i] = new lsm::MpscQueue<int>::Node(i);
+            q.Push(nodes[i]);
+        }
+        auto [first, last] = q.DrainAll();
+        int count = 0;
+        for (auto* n = first; ; ) {
+            if (n->value != count) { std::printf("[ FAIL ] 顺序错误\n"); ++g_failures; break; }
+            ++count;
+            auto* next = n->next.load();
+            if (n == last) break;   // last 已成为 head_（sentinel），由队列析构释放
+            delete n;
+            n = next;
+        }
+        CHECK(count == kN, "单生产者 drain 顺序 + 总数正确");
+        // 不释放 last（它现在是队列 head_），q 析构时统一释放。
+    }
+
+    // 测试 2：多生产者并发入队（8 线程 × 5 万），无丢失无重复。
+    {
+        lsm::MpscQueue<int> q;
+        const int kThreads = 8;
+        const int kPerThread = 50000;
+        std::atomic<bool> start{ false };
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                while (!start.load(std::memory_order_acquire)) {}
+                for (int i = 0; i < kPerThread; ++i)
+                    q.Push(new lsm::MpscQueue<int>::Node(t * kPerThread + i));
+            });
+        }
+        start.store(true, std::memory_order_release);
+        for (auto& th : threads) th.join();
+
+        std::vector<char> seen(static_cast<size_t>(kThreads) * kPerThread, 0);
+        int total = 0;
+        for (;;) {
+            auto [first, last] = q.DrainAll();
+            if (first == nullptr) break;
+            for (auto* n = first; ; ) {
+                if (n->value >= 0 && n->value < kThreads * kPerThread)
+                    seen[static_cast<size_t>(n->value)] = 1;
+                ++total;
+                auto* next = n->next.load();
+                if (n == last) break;   // 保留 last（head_），由队列析构释放
+                delete n;
+                n = next;
+            }
+        }
+        CHECK(total == kThreads * kPerThread, "多生产者并发总数正确");
+        bool all_seen = true;
+        for (char s : seen) if (!s) { all_seen = false; break; }
+        CHECK(all_seen, "多生产者并发无丢失");
+    }
+
+    // 测试 3：生产者持续入队 + 消费者持续 drain（压力）。
+    {
+        lsm::MpscQueue<int> q;
+        const int kProducers = 4;
+        const int kPerProducer = 100000;
+        std::atomic<bool> start{ false };
+        std::atomic<long> produced{ 0 };
+        std::vector<std::thread> producers;
+        for (int t = 0; t < kProducers; ++t) {
+            producers.emplace_back([&, t] {
+                while (!start.load(std::memory_order_acquire)) {}
+                for (int i = 0; i < kPerProducer; ++i) {
+                    q.Push(new lsm::MpscQueue<int>::Node(t * kPerProducer + i));
+                    produced.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+
+        long consumed = 0;
+        // 消费者边生产边消费，直到所有节点被取走。
+        while (consumed < static_cast<long>(kProducers) * kPerProducer) {
+            auto [first, last] = q.DrainAll();
+            if (first == nullptr) {
+                if (produced.load(std::memory_order_relaxed) >=
+                    static_cast<long>(kProducers) * kPerProducer) {
+                    // 生产者已全部入队，但队列可能还有残留，再 drain 一次。
+                    auto [f2, l2] = q.DrainAll();
+                    if (f2 == nullptr) break;
+                    first = f2; last = l2;
+                } else {
+                    std::this_thread::yield();
+                    continue;
+                }
+            }
+            for (auto* n = first; ; ) {
+                auto* saved = n;
+                ++consumed;
+                if (n == last) break;   // 保留 last（head_），由队列析构释放
+                n = n->next.load();
+                delete saved;
+            }
+        }
+        for (auto& th : producers) th.join();
+        CHECK(consumed == static_cast<long>(kProducers) * kPerProducer,
+            "边生产边消费无丢失");
+    }
+
+    if (g_failures) {
+        std::printf("\n[FAIL] %d check(s) failed\n", g_failures);
+        return 1;
+    }
+    std::printf("\n[PASS] mpsc queue tests\n");
+    return 0;
+}

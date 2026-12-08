@@ -1763,6 +1763,9 @@ namespace lsm {
                     std::memory_order_relaxed);
                 impl_->stats_.wal_records.fetch_add(wal_stats.records,
                     std::memory_order_relaxed);
+                for (int i = 0; i < 9; ++i)
+                    impl_->stats_.wal_batch_hist[i].fetch_add(
+                        wal_stats.batch_size_hist[i], std::memory_order_relaxed);
             }
             impl_->wal_ = std::move(new_wal);
             // 发布新读视图：读者从此看到新空表 + 封存队列。
@@ -3235,6 +3238,10 @@ namespace lsm {
                 wal_stats.batches;
             s.write_path.wal_records = impl_->stats_.wal_records.load(std::memory_order_relaxed) +
                 wal_stats.records;
+            for (int i = 0; i < 9; ++i)
+                s.write_path.wal_batch_hist[i] =
+                    impl_->stats_.wal_batch_hist[i].load(std::memory_order_relaxed) +
+                    wal_stats.batch_size_hist[i];
         }
         {
             std::lock_guard lk(impl_->memtable_mu_);

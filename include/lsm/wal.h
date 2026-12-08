@@ -10,6 +10,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -62,6 +63,10 @@ namespace lsm {
             uint64_t batches = 0;         // leader 实际刷盘批次数
             uint64_t records = 0;         // 累计入队记录条数
             uint64_t segment_dirs = 0;    // 预算换段时的目录同步次数（不是每段一次）
+            // 批次大小直方图：hist[i] = 恰好 i 条的批次数（i=1..7），
+            // hist[8] = 条数 >= 8 的批次数。用于跟踪组提交聚合度，确认
+            // 「每批 1 条、批次数 ≈ 记录数」的未聚合现象。
+            uint64_t batch_size_hist[9] = { 0 };
         };
 
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
@@ -205,6 +210,9 @@ namespace lsm {
         std::atomic<uint64_t> sync_ns_{ 0 };
         std::atomic<uint64_t> batches_{ 0 };
         std::atomic<uint64_t> records_{ 0 };
+        // 批次大小直方图：batch_size_hist_[i] = 恰好 i 条的批次数（i=1..7），
+        // [8] = 条数 >= 8 的批次数。仅统计开关打开时更新（relaxed）。
+        std::atomic<uint64_t> batch_size_hist_[9]{ 0 };
 
         // legacy 编码路径的待刷盘队列（mu_ 保护）；就地编码路径不用它。
         std::vector<PendingWrite> pending_;
@@ -233,7 +241,7 @@ namespace lsm {
         uint64_t    failed_ticket_ = 0;      // 已失败水位：票号<它即失败
         Status      last_error_;             // 最近一次刷盘错误（失败者返回它）
         Status      open_status_;            // 打开文件错误
-        uint64_t    next_sequence_ = 1;      // 下一条记录的全局序列号
+        std::atomic<uint64_t> next_sequence_{ 1 };  // 下一条记录的全局序列号（MPSC 无锁分配）
 
         // 无锁等待路径的发布镜像。只在 mu_ 内写，等待者在 mu_ 外读。
         // publish_epoch_ 每完成一批（无论成败）自增，保证失败也能唤醒等待者。

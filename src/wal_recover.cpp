@@ -199,7 +199,10 @@ namespace lsm {
         if (sequence_cursor == (std::numeric_limits<uint64_t>::max)())
             return Status::Corruption("WAL sequence space exhausted");
         // 恢复后把下一序列号抬到已见最大值之后，避免与重放记录冲突。
-        next_sequence_ = std::max(next_sequence_, sequence_cursor + 1);
+        uint64_t cur = next_sequence_.load(std::memory_order_relaxed);
+        while (cur < sequence_cursor + 1 &&
+            !next_sequence_.compare_exchange_weak(cur, sequence_cursor + 1,
+                std::memory_order_relaxed)) {}
         return Status::OK();
     }
 

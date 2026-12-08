@@ -135,6 +135,13 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
         ns_per_op(Delta(before.wal_sync_ns, after.wal_sync_ns)),
         (unsigned long long)batches, (unsigned long long)records,
         batches == 0 ? 0.0 : static_cast<double>(records) / batches);
+    // 批次大小直方图：真实跟踪组提交聚合度（i=1..7 精确，8 表示 >=8）。
+    std::printf("[WAL-HIST]");
+    for (int i = 1; i <= 8; ++i) {
+        std::printf(" %d条=%llu", i,
+            (unsigned long long)Delta(before.wal_batch_hist[i], after.wal_batch_hist[i]));
+    }
+    std::printf("\n");
     std::printf("[BG-FLUSH] count=%llu aggregate=%.3f ms avg=%.3f ms\n",
         (unsigned long long)flushes, flush_ns / 1e6,
         flushes == 0 ? 0.0 : flush_ns / 1e6 / flushes);
