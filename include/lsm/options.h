@@ -211,12 +211,14 @@ namespace lsm {
         // 越大层数越少、写放大越高、读放大越低。
         double      max_bytes_for_level_multiplier = 10.0;
 
-        // 背压 slowdown 阈值（个 immutable）。默认 2：队列长度 ≥ 该值，且 L0
-        // 文件数也达到 max(level0_trigger*2, 4) 时，写入短睡一段时间（至少
-        // write_slowdown_delay_ms，随 L0 加深加到最多 5ms）。L0 还健康时不睡，
-        // 避免 flush 正常、队列只是停在 2 时每个 Put 都付 1ms。0 = 关闭 slowdown 档。
-        // stop 档不受 L0 影响。
-        size_t      immutable_slowdown_threshold = 2;
+        // 背压 slowdown 阈值（个 immutable）。默认 0 = 关闭 slowdown 档。
+        // 依据（2026-12-09 实测，100000 条小 memtable 8 线程）：slowdown 短睡
+        // （L0 堆积时睡 3-5ms）对 L0 堆积无效——compaction 消化一轮需 0.5-1s，
+        // 睡几毫秒追不上，纯空耗写者（794 次短睡 ≈ 2.4s，占写阶段 79%）。
+        // 关闭后写 +34%（525k→703k）、读 +10%（2030k→2240k）——写快让 compaction
+        // 在写后获得下沉 L0 的窗口，读阶段反而更干净。stop 档（真正的容量
+        // 背压，immutable 阻塞等 flush 腾位）不受影响，继续承担背压职责。
+        size_t      immutable_slowdown_threshold = 0;
         // 背压 stop 阈值（个 immutable）。默认 8：队列长度 ≥ 该值时写者阻塞等待
         // flush 腾位（memtable_cv_ 即时唤醒）。必须 ≥ slowdown 且 > 0（构造校验）。
         // 4→8 依据（2026-12-05 实测，docs/DownForce决策与写放大治理实测.md）：

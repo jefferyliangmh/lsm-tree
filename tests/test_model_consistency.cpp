@@ -132,7 +132,24 @@ int main() {
         }();
         if (kSub > 1) std::printf("=== subcompaction=%d 已启用 ===\n", kSub);
 
-        const fs::path root = fs::temp_directory_path() / "lsm_model_consistency_test";
+
+        // 环境变量：LSM_IMM_SLOWDOWN / LSM_IMM_STOP 覆盖背压阈值（小内存表方案验证）。
+
+        const size_t kNoSlow = [] {
+
+            const char* v = std::getenv("LSM_IMM_SLOWDOWN");
+
+            return v ? static_cast<size_t>(std::atoi(v)) : static_cast<size_t>(2);
+
+        }();
+
+        const size_t kStop = [] {
+
+            const char* v = std::getenv("LSM_IMM_STOP");
+
+            return v ? static_cast<size_t>(std::atoi(v)) : static_cast<size_t>(4);
+
+        }();        const fs::path root = fs::temp_directory_path() / "lsm_model_consistency_test";
         std::error_code ec;
         fs::remove_all(root, ec);
         fs::create_directories(root, ec);
@@ -148,6 +165,8 @@ int main() {
             opt.db_path = (root / "minimal").string();
             opt.wal_cas = kCas;
             opt.subcompaction_threads = kSub;
+            opt.immutable_slowdown_threshold = kNoSlow;
+            opt.immutable_stop_threshold = kStop;
             lsm::DB db(opt);
             std::string v;
             db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
@@ -227,6 +246,8 @@ int main() {
             opt.db_path = r2.string();
             opt.wal_cas = kCas;
             opt.subcompaction_threads = kSub;
+            opt.immutable_slowdown_threshold = kNoSlow;
+            opt.immutable_stop_threshold = kStop;
             opt.level0_trigger = 2;
             opt.memtable_entries = 100;
             {
@@ -252,6 +273,8 @@ int main() {
             opt.db_path = (root / "db").string();
             opt.wal_cas = kCas;
             opt.subcompaction_threads = kSub;
+            opt.immutable_slowdown_threshold = kNoSlow;
+            opt.immutable_stop_threshold = kStop;
             opt.level0_trigger = 2;                 // 低阈值触发 compaction
             opt.memtable_entries = 500;             // 小 memtable，频繁 flush
             opt.use_mmap_reads = (restart % 2 == 0);  // 交替 mmap/pread 读路径
@@ -331,6 +354,8 @@ int main() {
             opt.db_path = (root / "db").string();
             opt.wal_cas = kCas;
             opt.subcompaction_threads = kSub;
+            opt.immutable_slowdown_threshold = kNoSlow;
+            opt.immutable_stop_threshold = kStop;
             lsm::DB db(opt);
             // ★ 重开时必须重新设置 MergeOperator（用户配置不持久化），否则
             //   merge operand 无法合并、Get 返回 NotFound。
