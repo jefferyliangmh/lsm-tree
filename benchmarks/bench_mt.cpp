@@ -142,6 +142,12 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
             (unsigned long long)Delta(before.wal_batch_hist[i], after.wal_batch_hist[i]));
     }
     std::printf("\n");
+    // WAL 编码分段耗时（P0 定位用）：resize / 拷贝+头 / CRC。
+    std::printf("[WAL-ENC] resize=%.0f copy=%.0f crc=%.0f wait_turn=%.0f ns/op\n",
+        ns_per_op(Delta(before.wal_encode_resize_ns, after.wal_encode_resize_ns)),
+        ns_per_op(Delta(before.wal_encode_copy_ns, after.wal_encode_copy_ns)),
+        ns_per_op(Delta(before.wal_encode_crc_ns, after.wal_encode_crc_ns)),
+        ns_per_op(Delta(before.wal_wait_turn_ns, after.wal_wait_turn_ns)));
     std::printf("[BG-FLUSH] count=%llu aggregate=%.3f ms avg=%.3f ms\n",
         (unsigned long long)flushes, flush_ns / 1e6,
         flushes == 0 ? 0.0 : flush_ns / 1e6 / flushes);

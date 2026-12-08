@@ -98,6 +98,7 @@ namespace lsm {
             tuning.bytes_per_sync = budget ? opt.wal_bytes_per_sync : 0;
             tuning.group_commit_us = opt.wal_group_commit_us;
             tuning.preallocate_bytes = opt.wal_preallocate_bytes;
+            tuning.pipeline = opt.wal_pipeline;
             return tuning;
         }
 
@@ -3242,6 +3243,10 @@ namespace lsm {
                 s.write_path.wal_batch_hist[i] =
                     impl_->stats_.wal_batch_hist[i].load(std::memory_order_relaxed) +
                     wal_stats.batch_size_hist[i];
+            s.write_path.wal_encode_resize_ns = wal_stats.encode_resize_ns;
+            s.write_path.wal_encode_copy_ns = wal_stats.encode_copy_ns;
+            s.write_path.wal_encode_crc_ns = wal_stats.encode_crc_ns;
+            s.write_path.wal_wait_turn_ns = wal_stats.wait_turn_ns;
         }
         {
             std::lock_guard lk(impl_->memtable_mu_);

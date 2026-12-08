@@ -389,6 +389,10 @@ namespace lsm {
         // 默认 true（无锁快路径，纯收益）。开关：LSM_LOCKFREE_BP=0 回退。
         bool        lock_free_backpressure = true;
 
+        // WAL 落盘流水线：写者入队 + 后台单消费者 64KB 批量刷盘。默认 false
+        //（回退旧 leader/follower）。开关：LSM_WAL_PIPELINE=1。
+        bool        wal_pipeline = false;
+
         // P1-1。SST/WAL 用户态写缓冲字节数。0 = 关闭（每次 Append 直接下发系统调用）。
         // 开启后小写入先在用户态聚合，攒满或 Sync/Finish 时一次下发。
         // 默认 65536（64KiB）：实测把 WAL 队列等待从 54µs/op 降到 ~3µs/op，

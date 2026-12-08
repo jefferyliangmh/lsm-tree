@@ -75,6 +75,11 @@ namespace lsm {
         // WAL 批次大小直方图：wal_batch_hist[i] = 恰好 i 条的批次数（i=1..7），
         // [8] = 条数 >= 8 的批次数。用于跟踪组提交聚合度（确认「每批 1 条」）。
         uint64_t wal_batch_hist[9] = { 0 };
+        // WAL 编码分段耗时（ns）：resize / 拷贝+头 / CRC。
+        uint64_t wal_encode_resize_ns = 0;
+        uint64_t wal_encode_copy_ns = 0;
+        uint64_t wal_encode_crc_ns = 0;
+        uint64_t wal_wait_turn_ns = 0;
         uint64_t background_flush_ns = 0;    // 后台 flush 耗时累计（ns）
         uint64_t background_flushes = 0;     // 后台 flush 轮次（次）
         uint64_t flush_mutex_wait_ns = 0;    // 获取 flush_mu_ 的等待累计（ns，C2；前台 Flush/后台工单）

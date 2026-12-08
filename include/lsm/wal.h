@@ -63,6 +63,11 @@ namespace lsm {
             uint64_t batches = 0;         // leader 实际刷盘批次数
             uint64_t records = 0;         // 累计入队记录条数
             uint64_t segment_dirs = 0;    // 预算换段时的目录同步次数（不是每段一次）
+            // 编码分段耗时（ns）：resize / 拷贝+头 / CRC（统计开关打开时更新）。
+            uint64_t encode_resize_ns = 0;
+            uint64_t encode_copy_ns = 0;
+            uint64_t encode_crc_ns = 0;
+            uint64_t wait_turn_ns = 0;
             // 批次大小直方图：hist[i] = 恰好 i 条的批次数（i=1..7），
             // hist[8] = 条数 >= 8 的批次数。用于跟踪组提交聚合度，确认
             // 「每批 1 条、批次数 ≈ 记录数」的未聚合现象。
@@ -89,6 +94,9 @@ namespace lsm {
             uint32_t group_commit_us = 0;
             // > 0 时按该粒度预分配 WAL 盘区（不改变逻辑长度）。
             size_t   preallocate_bytes = 0;
+            // true 时 WAL 走「写者入队 + 后台单消费者 64KB 批量刷盘」流水线
+            //（A/B 开关 LSM_WAL_PIPELINE，默认关）。正确性优先，性能后验。
+            bool     pipeline = false;
         };
 
         // 三个构造重载逐级委托到最全版本。sync=true 时每批 Append 后 fsync。
@@ -151,6 +159,16 @@ namespace lsm {
         WriteStats GetWriteStats() const noexcept;
 
     private:
+        // 落盘流水线节点：写者编码后无锁入队，后台单消费者按 seq 排序、
+        // 攒 64KB 批量刷盘，写者等 done 后读 seq 写 memtable。
+        struct BatchNode {
+            uint64_t seq = 0;
+            std::string record;   // 写者编码后的记录（含 CRC + 长度前缀）
+            bool sync = false;
+            std::atomic<bool> done{ false };
+            bool ok = false;      // 刷盘是否成功
+        };
+
         // 待刷盘队列元素：一条（或一整批拼接的）编码字节 + 领取的票号。
         struct PendingWrite {
             std::string record;   // 仅 legacy 编码路径使用
@@ -174,13 +192,17 @@ namespace lsm {
             std::unique_ptr<WritableFile> raw);
         std::string SegmentPath(uint32_t index) const;
         // 就地把一条 v2 记录编码进 buf 末尾（先占 8 字节头，回填 len/crc）。
-        static void EncodeRecord(std::string* buf, uint64_t sequence, RecordType type,
+        void EncodeRecord(std::string* buf, uint64_t sequence, RecordType type,
             const std::string& key, const std::string& value);
         // 等到 append_ticket_ == my_ticket。调用前必须持有 lk，返回时仍持有。
         // 已经轮到自己则立即返回；否则先放开锁 pause 自旋，再睡到条件变量上。
         void WaitAppendTurn(std::unique_lock<std::mutex>& lk, uint64_t my_ticket);
         // 自旋 + atomic::wait 等待自己的票号被发布。true=已刷盘，false=已失败。
         bool WaitForTicket(uint64_t my_ticket);
+        // 落盘流水线：写者编码后入队，后台单消费者批量刷盘（PoC 方式）。
+        Status AppendPipeline(const std::string& key, const std::string& value,
+            RecordType type, uint64_t* sequence, bool sync);
+        void PipelineLoop();   // 后台刷盘线程主体
         // 入队 + 组提交主循环。record 为空表示走就地编码路径。
         // sync=本次写入是否要求强制 fsync（入队时 OR 进 pending_sync_）。
         Status AppendInternal(const std::string& key, const std::string& value,
@@ -213,6 +235,24 @@ namespace lsm {
         // 批次大小直方图：batch_size_hist_[i] = 恰好 i 条的批次数（i=1..7），
         // [8] = 条数 >= 8 的批次数。仅统计开关打开时更新（relaxed）。
         std::atomic<uint64_t> batch_size_hist_[9]{ 0 };
+        // 编码分段耗时（ns，仅统计开关打开时更新）：resize / 拷贝+头 / CRC。
+        std::atomic<uint64_t> encode_resize_ns_{ 0 };
+        std::atomic<uint64_t> encode_copy_ns_{ 0 };
+        std::atomic<uint64_t> encode_crc_ns_{ 0 };
+        // WaitAppendTurn 等票号耗时（ns）。
+        std::atomic<uint64_t> wait_turn_ns_{ 0 };
+
+        // 落盘流水线（PoC 方式）：写者编码后入队，后台单消费者按 seq 排序、
+        // 攒 64KB 批量刷盘。写者等 done（sync）或立即返回（预算）。
+        std::mutex batch_mu_;                       // 入队锁（短临界区）
+        std::vector<BatchNode*> batch_pending_;     // 写者刚入队、后台未取走的节点
+        std::vector<BatchNode*> batch_hold_;        // 后台持有、未刷的节点（按 seq 排序）
+        std::condition_variable batch_cv_;          // 写者入队后 notify 后台
+        std::jthread batch_thread_;                 // 后台刷盘线程
+        std::atomic<uint64_t> batch_flushed_seq_{ 0 };  // 已刷连续前缀水位
+        std::atomic<uint64_t> batch_failed_seq_{ 0 };   // 失败水位
+        std::atomic<bool> batch_stop_{ false };     // 停止刷盘线程
+        std::atomic<int> batch_waiters_{ 0 };       // 等 done 的写者数
 
         // legacy 编码路径的待刷盘队列（mu_ 保护）；就地编码路径不用它。
         std::vector<PendingWrite> pending_;

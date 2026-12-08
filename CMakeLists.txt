@@ -471,6 +471,11 @@ target_link_libraries(lsm_mpsc_queue_test PRIVATE lsm)
 set_platform_options(lsm_mpsc_queue_test)
 add_test(NAME mpsc_queue COMMAND lsm_mpsc_queue_test)
 
+add_executable(lsm_wal_pipeline_test tests/test_wal_pipeline.cpp)
+target_link_libraries(lsm_wal_pipeline_test PRIVATE lsm)
+set_platform_options(lsm_wal_pipeline_test)
+add_test(NAME wal_pipeline COMMAND lsm_wal_pipeline_test)
+
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
 target_link_libraries(lsm_ops_test PRIVATE lsm)
@@ -520,6 +525,13 @@ add_executable(lsm_bench_disk_raw benchmarks/bench_disk_raw.cpp)
 set_platform_options(lsm_bench_disk_raw)
 if(MSVC)
     target_compile_definitions(lsm_bench_disk_raw PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
+add_executable(lsm_bench_flush_pipeline benchmarks/bench_flush_pipeline.cpp)
+target_link_libraries(lsm_bench_flush_pipeline PRIVATE lsm)
+set_platform_options(lsm_bench_flush_pipeline)
+if(MSVC)
+    target_compile_definitions(lsm_bench_flush_pipeline PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
 # 本机自动调参工具: 分阶段坐标下降搜索最佳 Options，导出 JSON 推荐配置。
