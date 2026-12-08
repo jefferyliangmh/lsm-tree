@@ -39,6 +39,7 @@
 #include "lsm/sstable.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstdio>
 #include <queue>
 #include <map>
@@ -715,8 +716,11 @@ namespace lsm {
         std::string last_user_key;   // 上一条已处理记录的 user key（去重判据，复用缓冲）
         bool have_last = false;      // 是否已有上一条记录（首条必视为新 key）
         size_t total_written = 0;    // 已写出记录条数（统计用）
-        // 最底层丢弃墓碑的 key → 墓碑 seq：seq <= 该值的旧 merge operand 也须丢弃
-        //（Delete 已遮蔽），seq > 该值的 operand（墓碑后新 Merge）仍保留。
+        // 联动不变量（compaction 原语的核心）：
+        //   归并丢弃墓碑（seq T）时，必须同时丢弃 seq <= T 的旧 merge operand——
+        //   否则墓碑回收后 operand 残留，导致已删除的 key 复活（正确性 bug）。
+        // 本 map 记录「被丢弃墓碑的 key → 最大墓碑 seq」，meta 传递时按此过滤
+        // operand；seq > T 的 operand（墓碑之后新 Merge）仍保留。
         std::map<std::string, uint64_t> dropped_tombstone_keys;
 
         // B.3: 快照保留游标——active_snapshots 升序；snap_idx 指向「尚未被
@@ -767,9 +771,11 @@ namespace lsm {
                             return a.seq > b.seq;
                         });
                     for (const auto& mo : all_mos) {
-                        // 墓碑被丢弃的 key：seq <= 墓碑 seq 的旧 operand 一并丢弃。
+                        // 联动不变量：墓碑被丢弃的 key，seq <= 墓碑 seq 的旧 operand 一并丢弃。
                         auto it = dropped_tombstone_keys.find(mo.user_key);
                         if (it != dropped_tombstone_keys.end() && mo.seq <= it->second) continue;
+                        // 不变量断言（仅调试构建）：保留的 operand seq 必 > 丢弃的墓碑 seq。
+                        assert(it == dropped_tombstone_keys.end() || mo.seq > it->second);
                         builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
                     }
                 }

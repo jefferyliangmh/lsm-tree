@@ -84,8 +84,8 @@ static void VerifyAll(lsm::DB& db, const char* tag) {
         int shown = 0;
         for (const auto& kv : actual) {
             if (g_model.find(kv.first) == g_model.end()) {
-                std::printf("    [extra] %s = '%s' (len=%zu)\n", kv.first.c_str(),
-                    kv.second.c_str(), kv.second.size());
+                std::printf("    [extra] %s = '%s' (len=%zu) hist=[%s]\n", kv.first.c_str(),
+                    kv.second.c_str(), kv.second.size(), g_hist[kv.first].c_str());
                 if (++shown >= 4) break;
             }
         }

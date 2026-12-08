@@ -14,6 +14,8 @@
 // ============================================================================
 #include "lsm/db_iterator.h"
 #include "lsm/merge_operator.h"
+#include "meta_query.h"
+#include "read_primitive.h"
 
 #include <algorithm>
 #include <set>
@@ -275,34 +277,23 @@ namespace lsm {
                 if (!s->Err().ok()) { status_ = s->Err(); return; }
             }
 
-            // Range tombstone 遮蔽：命中记录 seq <= 覆盖它的 range tombstone seq 时被
-            // DeleteRange 删除（与点查 Get 同一口径，保证迭代器遍历与 Get 一致）。
+            // 读原语：遮蔽 + merge 合并（唯一实现，与点查 Get 同口径）。
             const uint64_t rt_seq = RangeTombstoneSeq(min_uk);
-            if ((found_value || tombstone) && found_seq <= rt_seq) {
-                found_value = false;
-                tombstone = true;
+            detail::RecordHit hit;
+            hit.found = found_value || tombstone;
+            hit.type = tombstone ? ValueType::kDeletion : ValueType::kValue;
+            hit.seq = found_seq;
+            hit.value = value_;
+            const auto resolved = detail::ResolveWithMeta(
+                sv_, merge_op_, min_uk, snapshot_seq_, hit, rt_seq);
+            if (resolved.found) {
+                user_key_.assign(min_uk.data(), min_uk.size());
+                value_ = std::move(resolved.value);
             }
-
-            // Merge 处理：收集 operand + FullMerge（与点查 Get 同口径）。
-            // min_seq = max(命中记录 seq, range tombstone seq)：被 tombstone 遮蔽的
-            // operand（seq <= tombstone seq）不收集，只收集 tombstone 之后的新 operand。
-            if (merge_op_) {
-                std::vector<std::string> operands;
-                const uint64_t min_seq = std::max(found_seq, rt_seq);
-                if (CollectMergeOperands(min_uk, min_seq, &operands)) {
-                    MergeOperator::MergeInput in;
-                    in.has_base = found_value;
-                    if (found_value) in.base_value = value_;
-                    in.operands = std::move(operands);
-                    std::string merged;
-                    if (merge_op_->FullMerge(in, &merged)) {
-                        user_key_.assign(min_uk.data(), min_uk.size());
-                        value_ = std::move(merged);
-                        found_value = true;
-                        tombstone = false;
-                    }
-                }
-            }
+            // ★ 同步输出标志：ResolveWithMeta 是纯函数，found_value/tombstone
+            //   必须以 resolved.found 为准（否则被遮蔽的 key 仍按旧 found_value 输出）。
+            found_value = resolved.found;
+            tombstone = !resolved.found;
 
             // 数据区 key 处理完：推进 meta 区游标（若 meta 区同 key 已被处理）。
             if (has_meta && meta_keys_[meta_keys_idx_] == cur_key) ++meta_keys_idx_;
@@ -312,49 +303,16 @@ namespace lsm {
         }
     }
 
-    // 返回覆盖 key 的最大 range tombstone seq（0 = 无覆盖），遍历 mutable/immutable
-    // memtable 的 meta 区 + 各层 SST 的 meta block，与点查 Get 的
-    // IsCoveredByRangeTombstone 同口径。
+    // 返回覆盖 key 的最大 range tombstone seq（0 = 无覆盖）。委托 meta 查询原语。
     uint64_t DBIterator::RangeTombstoneSeq(const Slice& key) const {
-        uint64_t max_seq = 0;
-        if (sv_->mutable_mem)
-            max_seq = std::max(max_seq,
-                sv_->mutable_mem->MetaIsCoveredByRangeTombstone(key, snapshot_seq_));
-        for (const auto& imm : sv_->immutable_mems)
-            if (imm)
-                max_seq = std::max(max_seq,
-                    imm->MetaIsCoveredByRangeTombstone(key, snapshot_seq_));
-        if (sv_->version) {
-            for (const auto& level_files : sv_->version->levels) {
-                for (const auto& f : level_files) {
-                    if (f.has_meta && f.reader)
-                        max_seq = std::max(max_seq,
-                            f.reader->MetaIsCoveredByRangeTombstone(key, snapshot_seq_));
-                }
-            }
-        }
-        return max_seq;
+        return detail::MetaRangeTombstoneSeq(sv_, key, snapshot_seq_);
     }
 
     // 收集 key 的 min_seq < seq <= snapshot_seq_ 的 merge operand（旧→新）。
-    // 遍历 mutable → immutable → 各层 SST 的 meta 区，与点查 Get 的 TryMerge 同口径。
+    // 委托 meta 查询原语（与点查 Get 的 TryMerge 同口径）。
     bool DBIterator::CollectMergeOperands(const Slice& key, uint64_t min_seq,
         std::vector<std::string>* out) const {
-        if (sv_->mutable_mem)
-            sv_->mutable_mem->MetaCollectMergeOperands(key, snapshot_seq_, min_seq, out);
-        for (auto it = sv_->immutable_mems.rbegin();
-            it != sv_->immutable_mems.rend(); ++it) {
-            if (*it) (*it)->MetaCollectMergeOperands(key, snapshot_seq_, min_seq, out);
-        }
-        if (sv_->version) {
-            for (const auto& level_files : sv_->version->levels) {
-                for (const auto& f : level_files) {
-                    if (f.has_meta && f.reader)
-                        f.reader->MetaCollectMergeOperands(key, snapshot_seq_, min_seq, out);
-                }
-            }
-        }
-        return !out->empty();
+        return detail::MetaCollectOperands(sv_, key, snapshot_seq_, min_seq, out);
     }
 
     void DBIterator::Next() {
