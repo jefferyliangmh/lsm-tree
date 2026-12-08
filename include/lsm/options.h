@@ -99,10 +99,13 @@ namespace lsm {
         // memtable 条数上限（条）。默认 400000，与 64MiB 预算成比例
         //（旧 100000 配 16MiB）。小值场景按条数先轮转；若不跟着放大，
         // 字节预算放到 64MiB 也用不满。与字节预算任一达到即轮转。
-        // 活跃 memtable 目标条数（达到即冻结）。实测 80 万最优：CAS 8 线程写
-        // 1574k（+54%）、读 2462k（+8%）、背压全消（slowdown 0/stops 0，40 万时
-        // slowdown 199/stop 16）。太小 → flush 频繁 → immutable 堆积触发背压。
-        size_t      memtable_entries = 800000;
+        // 活跃 memtable 目标条数（达到即冻结）。默认 40 万 ≈ 与 memtable_bytes
+        // 64MB 自洽（每条实际内存约 157 字节：节点头 16 + 跳表指针 ~96 +
+        // key/value；40 万 × 157 ≈ 63MB）。调大（如 80 万）可提升写吞吐
+        // （flush 次数减少），但活跃 memtable 实际内存涨到 ~125MB，immutable
+        // 堆积峰值可达 ~500MB——嵌入式/内存受限场景请改用 memtable_bytes
+        // 限制（如 4-8MB）并保持本值较小。
+        size_t      memtable_entries = 400000;
         // Bloom 初始位宽（bit/key）。默认 10 ≈ 1% 假阳性率。越大读放大越低、
         // 过滤器内存越高。自适应策略以此为调参起点。
         int         bloom_bits_per_key = 10;
