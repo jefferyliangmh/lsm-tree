@@ -106,6 +106,10 @@ namespace lsm {
         std::string prefix_;               // 前缀模式的前缀（空 = 全量遍历）
         const MergeOperator* merge_op_ = nullptr;  // Merge 算子（空 = 不合并）
         std::vector<std::unique_ptr<Source>> sources_;  // 按优先级新→旧
+        // meta 区 operand 的 user_key（去重 + 升序），供迭代器归并时补全
+        // 「数据区无可见记录、但 operand 可见」的 key（纯 Merge 或墓碑在快照之后）。
+        std::vector<std::string> meta_keys_;
+        size_t meta_keys_idx_ = 0;         // 下一个待处理的 meta key 下标
         std::string user_key_;             // 当前可见 user key（稳定存储）
         std::string value_;                // 当前可见 value（稳定存储）
         bool valid_ = false;

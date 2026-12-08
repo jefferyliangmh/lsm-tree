@@ -16,6 +16,7 @@
 #include "lsm/merge_operator.h"
 
 #include <algorithm>
+#include <set>
 
 namespace lsm {
 
@@ -92,6 +93,42 @@ namespace lsm {
             }
         }
         // sources_ 已按优先级升序（新→旧）。
+
+        // 收集 meta 区 operand key（seq <= snapshot_seq_），去重 + 升序，供归并补全
+        // 「数据区无可见记录、但 operand 可见」的 key（纯 Merge 或墓碑在快照之后）。
+        if (merge_op_) {
+            std::set<std::string> keys;
+            auto collect = [&](const std::vector<MergeOperand>& mos) {
+                for (const auto& mo : mos) {
+                    if (mo.seq > snapshot_seq_) continue;
+                    keys.insert(mo.user_key);
+                }
+            };
+            std::vector<RangeTombstone> rts;
+            std::vector<MergeOperand> mos;
+            if (sv_->mutable_mem) {
+                sv_->mutable_mem->GetMetaForFlush(&rts, &mos);
+                collect(mos);
+            }
+            for (const auto& imm : sv_->immutable_mems) {
+                if (!imm) continue;
+                mos.clear();
+                imm->GetMetaForFlush(&rts, &mos);
+                collect(mos);
+            }
+            if (sv_->version) {
+                for (const auto& level_files : sv_->version->levels) {
+                    for (const auto& f : level_files) {
+                        if (f.has_meta && f.reader) {
+                            const auto* pmos = f.reader->MetaMergeOperands();
+                            if (pmos) collect(*pmos);
+                        }
+                    }
+                }
+            }
+            meta_keys_.assign(keys.begin(), keys.end());
+            meta_keys_idx_ = 0;
+        }
     }
 
     // Seek 回退：重建单个源迭代器（从头开始）。宿主指针在 BuildSources 记录，
@@ -127,6 +164,12 @@ namespace lsm {
             }
             if (!s->Err().ok()) { status_ = s->Err(); return; }
         }
+        // 重置 meta 区游标并推进到 >= target（否则 Seek 后沿用旧游标会漏 key）。
+        meta_keys_idx_ = 0;
+        while (meta_keys_idx_ < meta_keys_.size() &&
+            CompareUserKeys(Slice(meta_keys_[meta_keys_idx_]), target) < 0) {
+            ++meta_keys_idx_;
+        }
         Advance();
     }
 
@@ -150,10 +193,52 @@ namespace lsm {
                     any = true;
                 }
             }
-            if (!any) return;   // 全部耗尽
-            const Slice min_uk(min_buf);
+
+            // meta 区下一个 operand key。
+            const bool has_meta = (meta_keys_idx_ < meta_keys_.size());
+            if (!any && !has_meta) return;   // 数据区与 meta 区均耗尽
+
+            // 决定当前 key：数据区 min_uk 与 meta 区 key 取较小者。
+            std::string cur_key;
+            bool from_meta = false;
+            if (!any) {
+                cur_key = meta_keys_[meta_keys_idx_];
+                from_meta = true;
+            }
+            else if (!has_meta) {
+                cur_key = min_buf;
+            }
+            else if (CompareUserKeys(Slice(meta_keys_[meta_keys_idx_]), Slice(min_buf)) < 0) {
+                cur_key = meta_keys_[meta_keys_idx_];
+                from_meta = true;
+            }
+            else {
+                cur_key = min_buf;
+            }
+            const Slice min_uk(cur_key);
             // 前缀模式：min_uk 越过前缀范围（key 升序，一旦越过不会回来）→ 终止。
             if (!InPrefix(min_uk)) return;
+
+            // 纯 operand key（数据区无该 key 记录）：收集 operand + FullMerge 输出。
+            if (from_meta) {
+                ++meta_keys_idx_;
+                if (!merge_op_) continue;
+                const uint64_t rt_seq = RangeTombstoneSeq(min_uk);
+                std::vector<std::string> operands;
+                if (CollectMergeOperands(min_uk, rt_seq, &operands)) {
+                    MergeOperator::MergeInput in;
+                    in.has_base = false;
+                    in.operands = std::move(operands);
+                    std::string merged;
+                    if (merge_op_->FullMerge(in, &merged)) {
+                        user_key_.assign(cur_key);
+                        value_ = std::move(merged);
+                        valid_ = true;
+                        return;
+                    }
+                }
+                continue;  // 无可见 operand（被 tombstone 遮蔽）：继续下一 key。
+            }
 
             // 按优先级找该 key 的可见最新版本。
             bool found_value = false;
@@ -218,6 +303,9 @@ namespace lsm {
                     }
                 }
             }
+
+            // 数据区 key 处理完：推进 meta 区游标（若 meta 区同 key 已被处理）。
+            if (has_meta && meta_keys_[meta_keys_idx_] == cur_key) ++meta_keys_idx_;
 
             if (found_value) { valid_ = true; return; }
             // 墓碑或全超快照：继续下一 user key。

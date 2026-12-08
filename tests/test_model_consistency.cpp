@@ -51,6 +51,7 @@ static bool IsPureMergeKey(const std::string& key) {
 // 全量一致性校验：遍历 DB 全部 key，与模型对比（键集 + 值）。
 static void VerifyAll(lsm::DB& db, const char* tag) {
     std::printf("  [verify] %s\n", tag);
+    db.Flush();  // 强制同步 memtable，消除后台 flush 时序影响。
     // 纯 Merge 的 key 单独用 Get 验证（迭代器不输出 meta 区 operand）。
     for (const auto& kv : g_model) {
         if (!IsPureMergeKey(kv.first)) continue;
@@ -95,8 +96,9 @@ static void VerifyAll(lsm::DB& db, const char* tag) {
             if (ait == actual.end()) {
                 std::string got;
                 auto gst = db.Get(kv.first, &got);
-                std::printf("    [missing] %s hist=[%s] GetSt=%s got='%s'\n", kv.first.c_str(),
-                    g_hist[kv.first].c_str(), gst.ToString().c_str(), got.c_str());
+                std::printf("    [missing] %s hist=[%s] GetSt=%s got='%s' expect='%s'\n",
+                    kv.first.c_str(), g_hist[kv.first].c_str(), gst.ToString().c_str(),
+                    got.c_str(), kv.second.c_str());
                 if (++shown >= 4) break;
             } else if (ait->second != kv.second) {
                 std::printf("    [mismatch] %s got='%s' expect='%s'\n", kv.first.c_str(),
@@ -308,6 +310,9 @@ int main() {
             lsm::Options opt;
             opt.db_path = (root / "db").string();
             lsm::DB db(opt);
+            // ★ 重开时必须重新设置 MergeOperator（用户配置不持久化），否则
+            //   merge operand 无法合并、Get 返回 NotFound。
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
             VerifyAll(db, "最终重开");
         }
 
