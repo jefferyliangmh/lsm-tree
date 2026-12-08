@@ -279,6 +279,10 @@ namespace lsm {
             const Status& status() const noexcept { return status_; }  // 迭代中的首个错误
             // 功能: 前进一条；越过块尾自动加载下一块；到表尾或出错后 Valid=false。
             void Next();
+            // 功能: 定位到第一个 user key >= target 的记录（subcompaction 分段
+            //   起点用）：索引二分定位块 → 加载块 → 块内线性跳过到目标。
+            //   未命中（target 超出表尾）后 Valid=false。
+            void Seek(const Slice& user_key);
 
         private:
             // 功能: 解析下一条 entry（必要时先 LoadBlock），重建前缀压缩键，

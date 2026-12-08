@@ -1300,6 +1300,34 @@ private:
         valid_ = AdvanceEntry();
     }
 
+    // 功能: 定位到第一个 user key >= target 的记录：索引二分（FindIndexPos 找
+    //   最后一个块首 key <= target 的块）→ 加载该块 → 块内线性跳过到目标。
+    //   线性跳过最多扫一块（块内 restart_interval 条量级），subcompaction 每段
+    //   每 reader 一次 Seek，成本可接受；正确性与顺序扫描一致（AdvanceEntry 复用）。
+    void TableReader::Iterator::Seek(const Slice& user_key) {
+        status_ = Status::OK();
+        valid_ = false;
+        if (!r_->file_) {
+            status_ = Status::IOError("SST file is not open: " + r_->path_);
+            return;
+        }
+        if (r_->index_.empty()) return;
+        // 索引二分：找最后一个块首 user key <= target 的块。
+        const size_t idx = r_->FindIndexPos(user_key);
+        if (idx >= r_->index_.size()) return;   // 目标超出表尾
+        // 重置块游标到目标块并加载；失败（损坏）由 status_ 上报。
+        block_idx_ = idx;
+        if (!LoadBlock()) return;
+        // 块内线性跳过到第一个 user key >= target 的记录（AdvanceEntry 跨块）。
+        for (;;) {
+            if (!AdvanceEntry()) return;   // 表尾或损坏（status_ 已置）
+            if (UserKeyOf(Slice(key_)).compare(user_key) >= 0) {
+                valid_ = true;
+                return;
+            }
+        }
+    }
+
     // ============================================================================
     // TableReader::OpenBatch
     //

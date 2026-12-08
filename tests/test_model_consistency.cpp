@@ -125,6 +125,12 @@ int main() {
             return v && std::string(v) == "1";
         }();
         if (kCas) std::printf("=== CAS leader 组提交已启用 ===\n");
+        // 环境变量开关：LSM_SUBCOMPACTION=n 时启用分区并行归并，验证其正确性。
+        const int kSub = [] {
+            const char* v = std::getenv("LSM_SUBCOMPACTION");
+            return v ? std::atoi(v) : 1;
+        }();
+        if (kSub > 1) std::printf("=== subcompaction=%d 已启用 ===\n", kSub);
 
         const fs::path root = fs::temp_directory_path() / "lsm_model_consistency_test";
         std::error_code ec;
@@ -141,6 +147,7 @@ int main() {
             lsm::Options opt;
             opt.db_path = (root / "minimal").string();
             opt.wal_cas = kCas;
+            opt.subcompaction_threads = kSub;
             lsm::DB db(opt);
             std::string v;
             db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
@@ -219,6 +226,7 @@ int main() {
             lsm::Options opt;
             opt.db_path = r2.string();
             opt.wal_cas = kCas;
+            opt.subcompaction_threads = kSub;
             opt.level0_trigger = 2;
             opt.memtable_entries = 100;
             {
@@ -243,6 +251,7 @@ int main() {
             lsm::Options opt;
             opt.db_path = (root / "db").string();
             opt.wal_cas = kCas;
+            opt.subcompaction_threads = kSub;
             opt.level0_trigger = 2;                 // 低阈值触发 compaction
             opt.memtable_entries = 500;             // 小 memtable，频繁 flush
             opt.use_mmap_reads = (restart % 2 == 0);  // 交替 mmap/pread 读路径
@@ -321,6 +330,7 @@ int main() {
             lsm::Options opt;
             opt.db_path = (root / "db").string();
             opt.wal_cas = kCas;
+            opt.subcompaction_threads = kSub;
             lsm::DB db(opt);
             // ★ 重开时必须重新设置 MergeOperator（用户配置不持久化），否则
             //   merge operand 无法合并、Get 返回 NotFound。

@@ -113,6 +113,8 @@ namespace bench {
             EnvNum("LSM_COMPACT_THREADS", opt->compaction_threads));
         opt->max_parallel_compactions = static_cast<int>(
             EnvNum("LSM_COMPACT_PARALLEL", opt->max_parallel_compactions));
+        opt->subcompaction_threads = static_cast<int>(
+            EnvNum("LSM_SUBCOMPACTION", opt->subcompaction_threads));
         opt->background_write_rate = static_cast<uint64_t>(
             EnvNum("LSM_BG_RATE", opt->background_write_rate));
         // WAL 无锁 CAS leader 开关（A/B）：LSM_WAL_CAS=1 启用。

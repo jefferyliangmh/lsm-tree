@@ -215,6 +215,24 @@ namespace lsm {
 
     protected:
         RateLimiter* rate_limiter_ = nullptr;   // C.2 后台写限速（可空）
+        // subcompaction：L0→L1 全量下推按 key 均匀分 N 段、N 线程并行归并
+        //（归并占 compaction 99%+ 耗时，分区并行是 L0→L1 唯一加速手段）。
+        Status RunSubcompaction(const CompactionPolicy::Input& input,
+            const std::vector<std::shared_ptr<TableReader>>& readers,
+            const std::string& output_dir,
+            const std::function<Status(uint64_t*)>& allocate_file_number,
+            const Options& opt,
+            const MergeOperator* merge_op,
+            std::vector<VersionEdit::FileMeta>* outputs);
+        // 单段归并：迭代器 Seek 到 seg_start（空=从头），归并到 seg_end（空=末尾）。
+        Status MergeOneSegment(const CompactionPolicy::Input& input,
+            const std::vector<std::shared_ptr<TableReader>>& readers,
+            const std::string& output_dir,
+            const std::function<Status(uint64_t*)>& allocate_file_number,
+            const Options& opt,
+            const MergeOperator* merge_op,
+            const std::string& seg_start, const std::string& seg_end,
+            std::vector<VersionEdit::FileMeta>* outputs);
     };
 
     // 先用 AsyncIOBackend 把输入 SST 的数据块预取进 block cache，再执行归并。

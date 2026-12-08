@@ -677,6 +677,17 @@ namespace lsm {
         if (!allocate_file_number)
             return Status::InvalidArgument("missing file number allocator");
 
+        // subcompaction：L0→L1 全量下推按 key 均匀分 N 段、N 线程并行归并
+        //（归并占 compaction 99%+ 耗时，分区并行是 L0→L1 唯一加速手段——
+        // L0 文件 key 重叠不能多任务并行，只能分段）。
+        // 阈值：仅输入 reader >= 6（L0 明显堆积）才分区——小 compaction
+        // （几十条记录）分区固定开销（线程创建/采样/Seek）大于并行收益，
+        // 实测 2-3 个 reader 时 subcompaction 反而慢 2-3 倍。
+        if (opt.subcompaction_threads > 1 && readers.size() >= 6) {
+            return RunSubcompaction(input, readers, output_dir, allocate_file_number,
+                opt, merge_op, outputs);
+        }
+
         // Cand: 归并候选——每个输入 SST 一个顺序迭代器（下标即平局裁决序）。
         struct Cand { std::unique_ptr<TableReader::Iterator> it; };
         std::vector<Cand> cands;
@@ -1027,6 +1038,329 @@ namespace lsm {
         }
 
         // 收尾最后一个输出文件；失败同样清理全部已产出文件。
+        Status st = finalize_output();
+        if (!st.ok()) cleanup_outputs();
+        return st;
+    }
+
+    // ============================================================================
+    // Subcompaction：分区并行归并（L0→L1 唯一加速手段——L0 文件 key 重叠，
+    // 不能多任务并行，只能按 key 分段）。
+    // ============================================================================
+    Status SyncCompactionIO::RunSubcompaction(
+        const CompactionPolicy::Input& input,
+        const std::vector<std::shared_ptr<TableReader>>& readers,
+        const std::string& output_dir,
+        const std::function<Status(uint64_t*)>& allocate_file_number,
+        const Options& opt,
+        const MergeOperator* merge_op,
+        std::vector<VersionEdit::FileMeta>* outputs) {
+        const int nsub = std::max(2, std::min(opt.subcompaction_threads, 32));
+        outputs->clear();
+
+        // 1. 边界采样：每个 reader 的首条 user key，排序取 N-1 个等分点。
+        //    分区边界不必是精确等分（性能近似即可），正确性只依赖「每段
+        //    [start,end) 不重不漏地覆盖全局 key 空间」。
+        std::vector<std::string> bounds;
+        for (const auto& r : readers) {
+            if (!r) continue;
+            TableReader::Iterator it(r.get());
+            if (it.Valid() && it.status().ok()) {
+                Slice uk0 = UserKeyOf(it.Key());
+                bounds.push_back(std::string(uk0.data(), uk0.size()));
+            }
+        }
+        if (bounds.empty()) return Status::OK();
+        // meta 预热：TableReader::EnsureMetaLoaded 非线程安全（并发首载写
+        // meta_reader_/meta_buf_），先串行触发加载——并行段 finalize 时
+        // meta_reader_ 已就绪直接返回，避免数据竞争。
+        for (const auto& r : readers) {
+            if (!r) continue;
+            (void)r->MetaRangeTombstones();
+            (void)r->MetaMergeOperands();
+        }
+        std::sort(bounds.begin(), bounds.end());
+        std::vector<std::string> pivots;
+        for (int i = 1; i < nsub; ++i) {
+            size_t at = static_cast<size_t>(bounds.size()) * static_cast<size_t>(i) /
+                static_cast<size_t>(nsub);
+            if (at >= bounds.size()) at = bounds.size() - 1;
+            pivots.push_back(bounds[at]);
+        }
+        pivots.erase(std::unique(pivots.begin(), pivots.end()), pivots.end());
+        if (pivots.empty()) {
+            // 无有效分界（所有 reader 首 key 相同）→ 退化串行。
+            return Run(input, readers, output_dir, allocate_file_number, opt,
+                merge_op, outputs);
+        }
+
+        // 2. 每段并行归并。
+        struct Seg { Status st; std::vector<VersionEdit::FileMeta> metas; };
+        std::vector<Seg> segs(pivots.size() + 1);
+        std::vector<std::thread> ts;
+        for (size_t i = 0; i < segs.size(); ++i) {
+            const std::string seg_start = (i == 0) ? std::string() : pivots[i - 1];
+            const std::string seg_end =
+                (i + 1 == segs.size()) ? std::string() : pivots[i];
+            ts.emplace_back([&, i, seg_start, seg_end] {
+                try {
+                    segs[i].st = MergeOneSegment(input, readers, output_dir,
+                        allocate_file_number, opt, merge_op, seg_start, seg_end,
+                        &segs[i].metas);
+                } catch (const std::exception& e) {
+                    segs[i].st = Status::IOError(
+                        std::string("subcompaction exception: ") + e.what());
+                } catch (...) {
+                    segs[i].st = Status::IOError("subcompaction unknown exception");
+                }
+            });
+        }
+        for (auto& t : ts) t.join();
+        // 3. 按段顺序汇总输出（段间 key 有序，输出可直接按序提交 L1）。
+        for (auto& s : segs) {
+            if (!s.st.ok()) return s.st;
+            for (auto& m : s.metas) outputs->push_back(std::move(m));
+        }
+        return Status::OK();
+    }
+
+    // 单段归并：与 SyncCompactionIO::Run 主循环同构，但迭代器 Seek 到
+    // seg_start（空=从头）、归并到 user key >= seg_end 停止（空=到末尾）。
+    // meta 传递与 Run 一致：finalize 收集「所有输入」的 range tombstone 与
+    // operand（跨段 tombstone 正确遮蔽），本段 dropped_tombstone_keys /
+    // latest_data_seq 只覆盖本段 key（同 key 记录必同段，无跨段丢判定）。
+    Status SyncCompactionIO::MergeOneSegment(
+        const CompactionPolicy::Input& input,
+        const std::vector<std::shared_ptr<TableReader>>& readers,
+        const std::string& output_dir,
+        const std::function<Status(uint64_t*)>& allocate_file_number,
+        const Options& opt,
+        const MergeOperator* merge_op,
+        const std::string& seg_start, const std::string& seg_end,
+        std::vector<VersionEdit::FileMeta>* outputs) {
+        struct Cand { std::unique_ptr<TableReader::Iterator> it; };
+        std::vector<Cand> cands;
+        cands.reserve(readers.size());
+        for (auto& r : readers) {
+            if (!r) continue;
+            cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
+            if (!cands.back().it->status().ok())
+                return cands.back().it->status();
+            if (!seg_start.empty())
+                cands.back().it->Seek(Slice(seg_start));
+        }
+
+        uint64_t out_number = 0;
+        std::string out_path;
+        Status alloc_st = allocate_file_number(&out_number);
+        if (!alloc_st.ok()) return alloc_st;
+        out_path = output_dir + "/" + std::to_string(out_number) + ".sst";
+        auto builder = std::make_unique<TableBuilder>(out_path, opt);
+        builder->SetRateLimiter(rate_limiter_);
+        auto cleanup_outputs = [&] {
+            builder.reset();
+            (void)FileSystem::Default()->DeleteFile(out_path);
+            for (const auto& output : *outputs)
+                (void)FileSystem::Default()->DeleteFile(output_dir + "/" +
+                    std::to_string(output.file_number) + ".sst");
+            outputs->clear();
+        };
+        std::string out_smallest, out_largest;
+        bool out_has_entry = false;
+        uint64_t out_max_seq = 0;
+        std::string last_user_key;
+        bool have_last = false;
+        size_t total_written = 0;
+        std::map<std::string, uint64_t> dropped_tombstone_keys;
+        std::map<std::string, uint64_t> latest_data_seq;
+        const std::vector<uint64_t>& snaps = input.active_snapshots;
+        size_t snap_idx = snaps.size();
+
+        auto finalize_output = [&]() -> Status {
+            if (!out_has_entry) {
+                builder.reset();
+                Status st = FileSystem::Default()->DeleteFile(out_path);
+                return st.IsNotFound() ? Status::OK() : st;
+            }
+            {
+                std::vector<RangeTombstone> all_rts;
+                std::vector<MergeOperand> all_mos;
+                for (const auto& reader : readers) {
+                    if (!reader) continue;
+                    const auto* rts = reader->MetaRangeTombstones();
+                    if (rts) all_rts.insert(all_rts.end(), rts->begin(), rts->end());
+                    const auto* mos = reader->MetaMergeOperands();
+                    if (mos) all_mos.insert(all_mos.end(), mos->begin(), mos->end());
+                }
+                if (!all_rts.empty()) {
+                    std::sort(all_rts.begin(), all_rts.end(),
+                        [](const RangeTombstone& a, const RangeTombstone& b) {
+                            return a.begin_key < b.begin_key;
+                        });
+                    for (const auto& rt : all_rts)
+                        builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                }
+                if (!all_mos.empty()) {
+                    std::sort(all_mos.begin(), all_mos.end(),
+                        [](const MergeOperand& a, const MergeOperand& b) {
+                            if (a.user_key != b.user_key) return a.user_key < b.user_key;
+                            return a.seq > b.seq;
+                        });
+                    const bool can_drop = input.is_bottommost && snaps.empty();
+                    for (size_t i = 0; i < all_mos.size(); ) {
+                        const std::string& key = all_mos[i].user_key;
+                        // 段过滤：operand 只属于覆盖它的段（[seg_start, seg_end)），
+                        // 防止每段重复写同一 operand（重复导致读路径合并出重复值）。
+                        if (!seg_start.empty() && Slice(key).compare(Slice(seg_start)) < 0) {
+                            ++i;
+                            continue;
+                        }
+                        if (!seg_end.empty() && Slice(key).compare(Slice(seg_end)) >= 0) {
+                            ++i;
+                            continue;
+                        }
+                        size_t j = i;
+                        while (j < all_mos.size() && all_mos[j].user_key == key) ++j;
+                        uint64_t drop_below = 0;
+                        if (can_drop) {
+                            auto d = latest_data_seq.find(key);
+                            if (d != latest_data_seq.end()) drop_below = d->second;
+                            auto t = dropped_tombstone_keys.find(key);
+                            if (t != dropped_tombstone_keys.end() && t->second > drop_below)
+                                drop_below = t->second;
+                            for (const auto& rt : all_rts) {
+                                if (Slice(rt.begin_key).compare(key) <= 0 &&
+                                    Slice(rt.end_key).compare(key) > 0 &&
+                                    rt.seq > drop_below)
+                                    drop_below = rt.seq;
+                            }
+                        }
+                        std::vector<MergeOperand> kept;
+                        kept.reserve(j - i);
+                        for (size_t k = i; k < j; ++k) {
+                            if (can_drop && all_mos[k].seq <= drop_below) continue;
+                            kept.push_back(all_mos[k]);
+                        }
+                        if (kept.empty()) { i = j; continue; }
+                        if (can_drop && merge_op && kept.size() > 1) {
+                            std::string cur = kept.back().operand;
+                            bool all_merged = true;
+                            for (size_t k = kept.size() - 1; k > 0; --k) {
+                                std::string tmp;
+                                if (merge_op->PartialMerge(cur, kept[k - 1].operand, &tmp))
+                                    cur = std::move(tmp);
+                                else { all_merged = false; break; }
+                            }
+                            if (all_merged) {
+                                builder->AddMergeOperand(key, cur, kept.front().seq);
+                                i = j;
+                                continue;
+                            }
+                        }
+                        for (const auto& mo : kept)
+                            builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                        i = j;
+                    }
+                }
+            }
+            Status st = builder->Finish();
+            if (!st.ok()) return st;
+            VersionEdit::FileMeta m;
+            m.level = input.to_level;
+            m.file_number = out_number;
+            m.smallest_ikey = out_smallest;
+            m.largest_ikey = out_largest;
+            m.file_size = builder->ApproxSize();
+            m.last_sequence = out_max_seq;
+            m.has_last_sequence = true;
+            outputs->push_back(std::move(m));
+            return Status::OK();
+        };
+
+        // K 路归并（线性扫描版，与 Run 的线性路径同构；段内 reader 数少，
+        // 线性 O(k) 与堆 O(log k) 差异可忽略，保持实现简单）。
+        while (true) {
+            int best = -1;
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (!cands[i].it->Valid()) continue;
+                if (best < 0) { best = static_cast<int>(i); continue; }
+                if (CompareInternal(cands[i].it->Key(), cands[best].it->Key()) < 0)
+                    best = static_cast<int>(i);
+            }
+            if (best < 0) break;
+
+            auto& c = *cands[best].it;
+            // 段终点：user key >= seg_end 的记录属于下一段，停止。
+            if (!seg_end.empty()) {
+                Slice uk = UserKeyOf(c.Key());
+                if (uk.compare(Slice(seg_end)) >= 0) break;
+            }
+            Slice uk = UserKeyOf(c.Key());
+            bool new_user_key = (!have_last ||
+                CompareUserKeys(uk, Slice(last_user_key)) != 0);
+            if (new_user_key) {
+                have_last = true;
+                last_user_key.assign(uk.data(), uk.size());
+                snap_idx = snaps.size();
+                if (builder->ApproxSize() >= opt.max_file_size) {
+                    Status st = finalize_output();
+                    if (!st.ok()) { cleanup_outputs(); return st; }
+                    alloc_st = allocate_file_number(&out_number);
+                    if (!alloc_st.ok()) { cleanup_outputs(); return alloc_st; }
+                    out_path = output_dir + "/" + std::to_string(out_number) + ".sst";
+                    builder = std::make_unique<TableBuilder>(out_path, opt);
+                    builder->SetRateLimiter(rate_limiter_);
+                    out_has_entry = false;
+                    out_max_seq = 0;
+                }
+            }
+            const uint64_t cur_seq = SeqOf(c.Key());
+            bool snapshot_kept = false;
+            while (snap_idx > 0 && snaps[snap_idx - 1] >= cur_seq) {
+                snapshot_kept = true;
+                --snap_idx;
+            }
+            if (new_user_key || snapshot_kept) {
+                if (new_user_key)
+                    latest_data_seq[std::string(uk.data(), uk.size())] = cur_seq;
+                if (c.Type() == ValueType::kValue) {
+                    const bool filtered = new_user_key && opt.compaction_filter &&
+                        opt.compaction_filter->Filter(input.to_level, uk, c.Value());
+                    if (!filtered) {
+                        if (!out_has_entry) {
+                            out_smallest.assign(c.Key().data(), c.Key().size());
+                            out_has_entry = true;
+                        }
+                        out_largest.assign(c.Key().data(), c.Key().size());
+                        if (cur_seq > out_max_seq) out_max_seq = cur_seq;
+                        builder->Add(c.Key(), c.Value());
+                        ++total_written;
+                    }
+                } else {
+                    if (!input.is_bottommost || !snaps.empty()) {
+                        if (!out_has_entry) {
+                            out_smallest.assign(c.Key().data(), c.Key().size());
+                            out_has_entry = true;
+                        }
+                        out_largest.assign(c.Key().data(), c.Key().size());
+                        if (cur_seq > out_max_seq) out_max_seq = cur_seq;
+                        builder->Add(c.Key(), c.Value());
+                        ++total_written;
+                    } else {
+                        std::string uk_str(uk.data(), uk.size());
+                        auto& v = dropped_tombstone_keys[uk_str];
+                        if (cur_seq > v) v = cur_seq;
+                    }
+                }
+            }
+            c.Next();
+            if (!c.status().ok()) {
+                Status st = c.status();
+                cleanup_outputs();
+                return st;
+            }
+        }
+
         Status st = finalize_output();
         if (!st.ok()) cleanup_outputs();
         return st;

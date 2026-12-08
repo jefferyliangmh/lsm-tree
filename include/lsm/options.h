@@ -99,7 +99,10 @@ namespace lsm {
         // memtable 条数上限（条）。默认 400000，与 64MiB 预算成比例
         //（旧 100000 配 16MiB）。小值场景按条数先轮转；若不跟着放大，
         // 字节预算放到 64MiB 也用不满。与字节预算任一达到即轮转。
-        size_t      memtable_entries = 400000;
+        // 活跃 memtable 目标条数（达到即冻结）。实测 80 万最优：CAS 8 线程写
+        // 1574k（+54%）、读 2462k（+8%）、背压全消（slowdown 0/stops 0，40 万时
+        // slowdown 199/stop 16）。太小 → flush 频繁 → immutable 堆积触发背压。
+        size_t      memtable_entries = 800000;
         // Bloom 初始位宽（bit/key）。默认 10 ≈ 1% 假阳性率。越大读放大越低、
         // 过滤器内存越高。自适应策略以此为调参起点。
         int         bloom_bits_per_key = 10;
@@ -390,8 +393,9 @@ namespace lsm {
         bool        lock_free_backpressure = true;
 
         // WAL 无锁 CAS leader 组提交：写者锁外编码 + 无锁入队 + CAS 竞争 leader
-        // 批量 append。默认 false（回退旧 leader/follower）。开关：LSM_WAL_CAS=1。
-        bool        wal_cas = false;
+        // 批量 append。默认 true（实测写 +68%/落盘 +149%、读 -8%、混合 +15%）。
+        // 开关：LSM_WAL_CAS=0 回退旧 leader/follower。
+        bool        wal_cas = true;
 
         // P1-1。SST/WAL 用户态写缓冲字节数。0 = 关闭（每次 Append 直接下发系统调用）。
         // 开启后小写入先在用户态聚合，攒满或 Sync/Finish 时一次下发。

@@ -263,6 +263,12 @@ namespace lsm {
     // ============================================================================
     Status WAL::AppendCasLeader(const std::string& key, const std::string& value,
         RecordType type, uint64_t* sequence, bool sync) {
+        // 粘滞拒写契约（与非 CAS 路径一致）：当前 WAL 已有错误即拒绝，
+        // 直到轮转换新 WAL。加锁读（DrainCas 失败时在锁内写）。
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!last_error_.ok()) return last_error_;
+        }
         const uint64_t seq = next_sequence_.fetch_add(1, std::memory_order_relaxed);
         if (sequence) *sequence = seq;
 
@@ -403,8 +409,16 @@ namespace lsm {
             if (st.ok()) {
                 cas_flushed_seq_.store(end, std::memory_order_release);
             } else {
+                // 失败批也要推进处理水位：DB 层失败后 CompleteSequenceRange
+                // 已把该号段记为消耗（不复用），后续 seq 不能等这个永远
+                // 不会补齐的空洞（否则复查循环死锁）。失败批的字节仍在
+                // WAL（Append 先于 Sync），恢复重放可见属既有语义。
                 cas_failed_seq_.store(end, std::memory_order_release);
-                last_error_ = st;
+                cas_flushed_seq_.store(end, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    last_error_ = st;
+                }
             }
             for (size_t i = 0; i < n; ++i) {
                 cas_hold_[i]->value.ok = st.ok();
@@ -440,6 +454,10 @@ namespace lsm {
 
         // CAS leader：整批一次入队（seq 连续分配），写者等整批 done 后返回。
         if (tuning_.cas_leader) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!last_error_.ok()) return last_error_;
+            }
             using QNode = MpscQueue<CasNode>::Node;
             const uint64_t first = next_sequence_.fetch_add(entries.size(),
                 std::memory_order_relaxed);
