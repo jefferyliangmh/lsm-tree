@@ -429,6 +429,12 @@ target_link_libraries(lsm_model_consistency_test PRIVATE lsm)
 set_platform_options(lsm_model_consistency_test)
 add_test(NAME model_consistency COMMAND lsm_model_consistency_test)
 
+# 边界用例：自定义 MergeOperator + DeleteRange 边界 + 迭代器 Seek 回退
+add_executable(lsm_edge_cases_test tests/test_edge_cases.cpp)
+target_link_libraries(lsm_edge_cases_test PRIVATE lsm)
+set_platform_options(lsm_edge_cases_test)
+add_test(NAME edge_cases COMMAND lsm_edge_cases_test)
+
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
 target_link_libraries(lsm_ops_test PRIVATE lsm)
