@@ -29,6 +29,7 @@
 // RocksDB
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
+#include <rocksdb/table.h>
 
 // 本库
 #include "lsm/db.h"
@@ -130,7 +131,9 @@ static OurResult BenchOur(const BenchParams& p, const std::string& db_path) {
     lsm::Options opt;
     opt.db_path = db_path;
     opt.sync_wal = p.sync_wal;
-    opt.wal_sync_interval_us = 10000;
+    // 公平对齐：sync=false 时关闭预算刷盘（默认 10000µs 会每 10ms 后台 fsync，
+    // 而 RocksDB sync=false 完全不 fsync——两库 sync 语义须一致，否则写对比失真）。
+    opt.wal_sync_interval_us = 0;
     if (p.compaction_threads >= 1) opt.compaction_threads = p.compaction_threads;
     std::unique_ptr<lsm::DB> db;
     try {
@@ -241,8 +244,21 @@ static OurResult BenchRocks(const BenchParams& p, const std::string& db_path) {
     rocksdb::DB* db_ptr = nullptr;
     rocksdb::Options opt;
     opt.create_if_missing = true;
-    opt.IncreaseParallelism();
-    opt.OptimizeLevelStyleCompaction();
+    // 公平对齐本库默认配置（与 BenchOur 的 Options 默认值逐项对应，
+    // 见 include/lsm/options.h），避免默认参数不对称污染对比：
+    //   写缓冲 64MiB、immutable 8 个、L0 触发 4、SST 2MiB、L1 64MiB、
+    //   倍增 10、无压缩、后台 2 作业、块缓存 256MiB。
+    opt.write_buffer_size = 64ull * 1024 * 1024;           // = memtable_bytes
+    opt.max_write_buffer_number = 8;                       // = immutable_stop_threshold
+    opt.level0_file_num_compaction_trigger = 4;            // = level0_trigger
+    opt.target_file_size_base = 2ull * 1024 * 1024;        // = max_file_size
+    opt.max_bytes_for_level_base = 64ull * 1024 * 1024;    // = max_bytes_for_level_base
+    opt.max_bytes_for_level_multiplier = 10;               // = max_bytes_for_level_multiplier
+    opt.compression = rocksdb::kNoCompression;             // = compression=kNone
+    opt.max_background_jobs = 2;                           // = flush_threads(1)+compaction_threads(1)
+    rocksdb::BlockBasedTableOptions table_options;
+    table_options.block_cache = rocksdb::NewLRUCache(256ull * 1024 * 1024);  // = block_cache_capacity=256MiB
+    opt.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table_options));
 
     rocksdb::WriteOptions wo;
     wo.sync = p.sync_wal;
