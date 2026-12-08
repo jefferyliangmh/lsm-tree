@@ -317,6 +317,8 @@ namespace lsm {
         }
 
         // 写者等 done（后台已写入 WAL 文件）。sync_wal=true 时后台已 fsync。
+        // 短自旋（pause）+ 长等待 yield：避免忙等抢 CPU 饿死正在编码的其他写者。
+        int spins = 0;
         for (;;) {
             if (node->done.load(std::memory_order_acquire)) {
                 const bool ok = node->ok;
@@ -325,7 +327,8 @@ namespace lsm {
                           : (last_error_.ok() ? Status::IOError("WAL append failed")
                                               : last_error_);
             }
-            port::CpuRelax();   // pause 自旋，不让出 CPU（避免调度延迟）
+            if (++spins < 4000) port::CpuRelax();
+            else std::this_thread::yield();
         }
     }
 
@@ -339,7 +342,8 @@ namespace lsm {
             {
                 std::unique_lock<std::mutex> lk(batch_mu_);
                 batch_cv_.wait(lk, [&] {
-                    return !batch_pending_.empty() || batch_stop_.load(std::memory_order_relaxed);
+                    return !batch_pending_.empty() || batch_stop_.load(std::memory_order_relaxed) ||
+                        !batch_hold_.empty();   // hold 有未刷节点也立即处理，避免「写者全等 done、后台死等 pending」的死锁
                 });
                 if (batch_pending_.empty()) {
                     // 停止：刷空 hold 后退出。
@@ -469,6 +473,42 @@ namespace lsm {
                 return Status::InvalidArgument("WAL key/value is too large");
             if (kV2HeaderSize + e.key.size() + e.value.size() >= kWalV2Flag)
                 return Status::InvalidArgument("WAL record is too large");
+        }
+
+        // pipeline：整批一次入队（seq 连续分配），写者等整批 done 后返回。
+        if (tuning_.pipeline) {
+            const uint64_t first = next_sequence_.fetch_add(entries.size(),
+                std::memory_order_relaxed);
+            if (first_sequence) *first_sequence = first;
+            std::vector<BatchNode*> nodes;
+            nodes.reserve(entries.size());
+            for (size_t i = 0; i < entries.size(); ++i) {
+                auto* node = new BatchNode();
+                node->seq = first + i;
+                node->sync = sync;
+                node->done.store(false, std::memory_order_relaxed);
+                node->ok = false;
+                EncodeRecord(&node->record, first + i, entries[i].type,
+                    entries[i].key, entries[i].value);
+                nodes.push_back(node);
+            }
+            {
+                std::lock_guard<std::mutex> lk(batch_mu_);
+                for (auto* n : nodes) batch_pending_.push_back(n);
+                batch_cv_.notify_one();
+            }
+            for (auto* n : nodes) {
+                int spins = 0;
+                while (!n->done.load(std::memory_order_acquire)) {
+                    if (++spins < 4000) port::CpuRelax();
+                    else std::this_thread::yield();
+                }
+                const bool ok = n->ok;
+                delete n;
+                if (!ok)
+                    return last_error_.ok() ? Status::IOError("WAL append failed") : last_error_;
+            }
+            return Status::OK();
         }
 
         WriterCount writer_count(writers_in_);
