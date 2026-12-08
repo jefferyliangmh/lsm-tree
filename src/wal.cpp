@@ -438,6 +438,58 @@ namespace lsm {
                 return Status::InvalidArgument("WAL record is too large");
         }
 
+        // CAS leader：整批一次入队（seq 连续分配），写者等整批 done 后返回。
+        if (tuning_.cas_leader) {
+            using QNode = MpscQueue<CasNode>::Node;
+            const uint64_t first = next_sequence_.fetch_add(entries.size(),
+                std::memory_order_relaxed);
+            if (first_sequence) *first_sequence = first;
+            std::vector<QNode*> nodes;
+            nodes.reserve(entries.size());
+            for (size_t i = 0; i < entries.size(); ++i) {
+                auto* node = new QNode();
+                node->value.seq = first + i;
+                node->value.sync = sync;
+                node->value.done.store(false, std::memory_order_relaxed);
+                node->value.ok = false;
+                EncodeRecord(&node->value.record, first + i, entries[i].type,
+                    entries[i].key, entries[i].value);
+                nodes.push_back(node);
+            }
+            for (auto* n : nodes) cas_queue_.Push(n);
+
+            bool expect = false;
+            if (cas_leader_.compare_exchange_strong(expect, true,
+                std::memory_order_acq_rel)) {
+                DrainCas();
+                cas_leader_.store(false, std::memory_order_release);
+                for (;;) {
+                    if (cas_queue_.IsEmpty() && cas_hold_.empty()) break;
+                    bool e = false;
+                    if (!cas_leader_.compare_exchange_strong(e, true,
+                        std::memory_order_acq_rel)) break;
+                    DrainCas();
+                    cas_leader_.store(false, std::memory_order_release);
+                }
+            }
+
+            for (auto* n : nodes) {
+                int spins = 0;
+                while (!n->value.done.load(std::memory_order_acquire)) {
+                    if (++spins < 4000) port::CpuRelax();
+                    else std::this_thread::yield();
+                }
+                if (!n->value.ok) {
+                    if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                        delete n;
+                    return last_error_.ok() ? Status::IOError("WAL append failed") : last_error_;
+                }
+                if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                    delete n;
+            }
+            return Status::OK();
+        }
+
         WriterCount writer_count(writers_in_);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};

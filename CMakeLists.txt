@@ -389,6 +389,10 @@ add_executable(lsm_bench_mt benchmarks/bench_mt.cpp)
 target_link_libraries(lsm_bench_mt PRIVATE lsm)
 set_platform_options(lsm_bench_mt)
 
+add_executable(lsm_bench_wb benchmarks/bench_wb.cpp)
+target_link_libraries(lsm_bench_wb PRIVATE lsm)
+set_platform_options(lsm_bench_wb)
+
 # A/B 对比基准：本库 vs RocksDB（需 RocksDB 已构建）。
 add_executable(lsm_bench_ab benchmarks/bench_ab_rocksdb.cpp)
 target_link_libraries(lsm_bench_ab PRIVATE lsm)
