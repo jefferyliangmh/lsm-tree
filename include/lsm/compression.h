@@ -11,8 +11,9 @@
 //   - CRC 覆盖压缩后字节（与现 trailer 语义一致：trailer 保护落盘字节）。
 //   - 外部库经 CMake option 引入: 找到 liblz4/libzstd 时定义 LSM_HAS_LZ4/
 //     LSM_HAS_ZSTD 编译宏，链接对应库——原生库内部利用 AVX2/BMI2/SSE4.2
-//     等 CPU 硬件特性做极致优化；缺失时 LZ4 走内置高性能实现（SIMD 友好的
-//     hash 策略 + 8 字节块比较 match 扩展 + wildcopy 解压），Zstd 回退不压缩。
+//     等 CPU 硬件特性做极致优化；缺失时 LZ4 走内置高性能实现（标量乘法散列 +
+//     tag 假阳性过滤 + 8 字节块比较扩展 match + wildcopy 解压，依赖编译器自动
+//     向量化而非显式 SIMD 指令），Zstd 回退不压缩。
 //   - 压缩不获利（压缩后 >= 原始大小）时自动回退 type=0，避免浪费空间。
 // 性能相关: 压缩 CPU 开销只在 flush/compaction 建表时发生，不进前台写路径；
 //   读路径解压在 ReadBlock 内，命中缓存后不重复解压。

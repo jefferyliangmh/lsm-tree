@@ -8,11 +8,11 @@
 //   Zstd 回退不压缩。
 //
 // 设计要点:
-//   - 内置 LZ4 实现核心优化:
+//   - 内置 LZ4 实现核心优化（均为标量 + 依赖编译器自动向量化，非显式 SIMD）:
 //     1) 32 位 hash tag 校验: hash 表存 (position << 8 | tag_byte)，
 //        用 tag 字节快速排除大部分假阳性，避免 memcmp 开销。
 //     2) 8 字节块比较扩展 match: 用 memcmp(p1+4, p2+4, 8) 而非逐字节，
-//        编译器自动向量化为 SSE/AVX 指令，match 扩展吞吐提升 4-8x。
+//        步进 8 字节（编译器通常生成标量 64 位 load/cmp，非 SIMD 指令）。
 //     3) 分支预测提示: 热路径用 LIKELY/UNLIKELY 宏标注，引导分支布局。
 //     4) wildcopy 解压: literal/match 拷贝用 8 字节块 memcpy，利用 CPU
 //        store 流水线（非重叠场景）或逐字节回退（重叠场景）。
@@ -87,7 +87,7 @@ namespace lsm {
     //      tag 是 4 字节序列的最高字节——比较 tag 可快速排除 ~99% 假阳性，
     //      仅 tag 匹配时才做完整 memcmp（4 字节），大幅降低 CPU 开销。
     //   2) match 扩展用 8 字节块比较（memcmp(cur+4, ref+4, 8)），
-    //      编译器自动向量化为 SSE2/AVX2 指令。
+    //      编译器内联为 64 位标量 load/cmp（非 SIMD），步进 8 字节比逐字节快。
     //   3) 热路径用 LSM_LIKELY/UNLIKELY 标注分支预测。
     //   4) hash 用乘法散列（Knuth 常数 2654435761），取高 15 位（32KiB 表），
     //      比取模更快且分布均匀。
@@ -202,7 +202,7 @@ namespace lsm {
                 if (std::memcmp(cur, ref, 4) != 0) { src_pos++; continue; }
 
                 // ---- 找到 4 字节匹配，扩展 match 长度 ----
-                // 优化: 用 8 字节块比较扩展（编译器自动向量化）。
+                // 优化: 用 8 字节块比较扩展（标量步进，比逐字节快）。
                 size_t match_len = 4;
                 while (src_pos + match_len + 8 <= src_size &&
                        std::memcmp(cur + match_len, ref + match_len, 8) == 0) {
@@ -280,7 +280,7 @@ namespace lsm {
         // expected = 预期解压大小（0 = 未知，不校验最终大小）。
         // 返回解压后大小，0 表示失败。
         //
-        // 优化: literal 拷贝用 memcpy（编译器可能用 SIMD store）；
+        // 优化: literal 拷贝用 memcpy（编译器内联为标量 load/store）；
         //   match 拷贝分两种——offset >= 8 且不重叠用 8 字节块 wildcopy，
         //   否则逐字节拷贝（处理重叠与短 offset）。
         size_t Lz4DecompressBuiltIn(const char* src, size_t src_size,
@@ -302,7 +302,7 @@ namespace lsm {
                     }
                 }
 
-                // 拷贝 literals（用 memcpy 让编译器向量化）。
+                // 拷贝 literals（memcpy 编译器内联为标量 load/store）。
                 if (lit_len > 0) {
                     if (LSM_UNLIKELY(src_pos + lit_len > src_size)) return 0;
                     if (LSM_UNLIKELY(dst_pos + lit_len > dst_capacity)) return 0;
@@ -339,7 +339,7 @@ namespace lsm {
                 size_t match_src = dst_pos - offset;
                 if (offset >= 8 && match_len >= 8) {
                     // 非重叠 wildcopy: 用 8 字节块 memcpy 批量拷贝，
-                    // 编译器生成 SIMD store 指令，吞吐远高于逐字节。
+                    // 编译器内联为 64 位标量 store，吞吐高于逐字节。
                     size_t chunks = match_len / 8;
                     for (size_t i = 0; i < chunks; ++i) {
                         std::memcpy(dst + dst_pos, dst + match_src + i * 8, 8);

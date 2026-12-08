@@ -435,6 +435,12 @@ target_link_libraries(lsm_edge_cases_test PRIVATE lsm)
 set_platform_options(lsm_edge_cases_test)
 add_test(NAME edge_cases COMMAND lsm_edge_cases_test)
 
+# 块压缩 round-trip：LZ4/Zstd 压缩获利、回退、各尺寸一致性
+add_executable(lsm_compression_test tests/test_compression.cpp)
+target_link_libraries(lsm_compression_test PRIVATE lsm)
+set_platform_options(lsm_compression_test)
+add_test(NAME compression COMMAND lsm_compression_test)
+
 # 运维工具冒烟：status / disk / backup / dump / watch 的退出码和输出。
 add_executable(lsm_ops_test tests/test_ops_tool.cpp)
 target_link_libraries(lsm_ops_test PRIVATE lsm)
