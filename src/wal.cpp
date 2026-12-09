@@ -188,6 +188,21 @@ namespace lsm {
             sync_cv_.notify_all();
             sync_thread_.join();
         }
+        // CAS 队列残留清理：cas_hold_（空洞等待）+ cas_old_head_（队列头保留）
+        // 的消费者引用在此释放，防泄漏（写者已各自释放自己的引用）。
+        // cas_old_head_ 若在 hold 里，hold 循环已释放其引用，不能再减。
+        bool old_in_hold = false;
+        for (auto* n : cas_hold_) {
+            if (n == cas_old_head_) old_in_hold = true;
+            if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                delete n;
+        }
+        cas_hold_.clear();
+        if (cas_old_head_ != nullptr && !old_in_hold) {
+            if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                delete cas_old_head_;
+        }
+        cas_old_head_ = nullptr;
     }
 
     // ============================================================================
@@ -286,12 +301,17 @@ namespace lsm {
             std::memory_order_acq_rel)) {
             DrainCas();
             cas_leader_.store(false, std::memory_order_release);
-            // 复查：清 leader 窗口内可能有新节点入队，重新竞争防漏。
+            // 复查：反复 CAS 成为 leader；IsEmpty()/cas_hold_ 只在持有 leader
+            // 期间访问（head_ 是消费者私有，非 leader 读与 leader 写即数据竞争
+            // ——TSan 实测崩溃根因）。空则退出，非空则继续 drain 防漏。
             for (;;) {
-                if (cas_queue_.IsEmpty() && cas_hold_.empty()) break;
                 bool e = false;
                 if (!cas_leader_.compare_exchange_strong(e, true,
                     std::memory_order_acq_rel)) break;   // 别的写者已接手
+                if (cas_queue_.IsEmpty() && cas_hold_.empty()) {
+                    cas_leader_.store(false, std::memory_order_release);
+                    break;
+                }
                 DrainCas();
                 cas_leader_.store(false, std::memory_order_release);
             }
@@ -320,10 +340,18 @@ namespace lsm {
         for (;;) {
             auto [first, last] = cas_queue_.DrainAll();
             if (first != nullptr) {
-                // 释放旧 head（上一次的 last，写者已读 done 释放其引用）。
+                // 释放旧 head（上一次的 last）。旧 head 若还在 cas_hold_ 里
+                // （上次空洞没刷盘），其消费者引用由刷盘后的「释放非 last」
+                // 释放——这里再减即双重释放，ref 提前归零导致写者读 done
+                // 时节点已被 delete（TSan/ASan 实测 use-after-free）。
                 if (cas_old_head_ != nullptr) {
-                    if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                        delete cas_old_head_;
+                    bool in_hold = false;
+                    for (auto* h : cas_hold_)
+                        if (h == cas_old_head_) { in_hold = true; break; }
+                    if (!in_hold) {
+                        if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                            delete cas_old_head_;
+                    }
                 }
                 // 本轮节点消费者持引用 +1。
                 for (auto* n = first; ; ) {
@@ -481,11 +509,16 @@ namespace lsm {
                 std::memory_order_acq_rel)) {
                 DrainCas();
                 cas_leader_.store(false, std::memory_order_release);
+                // 复查（与 AppendCasLeader 同协议）：IsEmpty/cas_hold_ 仅在
+                // 持有 leader 期间访问，非 leader 读 head_ 即数据竞争。
                 for (;;) {
-                    if (cas_queue_.IsEmpty() && cas_hold_.empty()) break;
                     bool e = false;
                     if (!cas_leader_.compare_exchange_strong(e, true,
                         std::memory_order_acq_rel)) break;
+                    if (cas_queue_.IsEmpty() && cas_hold_.empty()) {
+                        cas_leader_.store(false, std::memory_order_release);
+                        break;
+                    }
                     DrainCas();
                     cas_leader_.store(false, std::memory_order_release);
                 }

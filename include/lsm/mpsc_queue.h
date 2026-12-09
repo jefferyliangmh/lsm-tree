@@ -36,10 +36,14 @@ namespace lsm {
         };
 
         MpscQueue() : head_(new Node()) {
+            initial_dummy_ = head_;
             tail_.store(head_, std::memory_order_relaxed);
         }
 
-        ~MpscQueue() { delete head_; }  // 仅释放 dummy 头；业务节点由消费者释放
+        // 只释放初始哨兵：DrainAll 后 head_ 会指向业务节点（由调用方的
+        // 引用计数协议释放），此时 delete head_ 即双重释放（glibc 报
+        // "corrupted double-linked list"，MSVC 堆不检测故 Windows 未暴露）。
+        ~MpscQueue() { delete initial_dummy_; }
 
         // 生产者入队（多线程安全）。
         void Push(Node* node) {
@@ -81,6 +85,7 @@ namespace lsm {
     private:
         std::atomic<Node*> tail_{ nullptr };  // 生产者侧（原子）
         Node* head_{ nullptr };               // 消费者侧（单消费者私有，非原子）
+        Node* initial_dummy_{ nullptr };      // 初始哨兵（仅析构释放，防双重释放）
     };
 
 } // namespace lsm
