@@ -56,16 +56,19 @@ void CheckHealthyL0DoesNotSleep(bool lock_free) {
     lsm::Options opt;
     opt.db_path = root.string();
     opt.sync_wal = false;
-    opt.memtable_entries = 16;
+    opt.memtable_entries = 256;
     opt.memtable_bytes = 1u << 20;
-    // trigger=128 → gate=256，远高于本场景 L0 峰值（flush 快的环境实测 ~160），
-    // 留足余量防 flaky。原 16（gate=32）在慢磁盘下峰值 ~22 成立；flush 快
-    // 后峰值冲过 160，gate 必须抬高，否则「L0 健康」前提被环境打破。
-    opt.level0_trigger = 128;
+    // trigger=16 → gate=32。修复（2026-12-09）：此前为掩盖「flush 快环境 L0
+    // 峰值冲过 gate」把 trigger 抬到 128 + 关后台巡检（bg_interval_ms=1h），
+    // 结果 L0 要堆积到 128 才压实，32000 条/16 条 = 2000 次 flush 让 L0 无限
+    // 堆积、写者 stop 后 flush 产出跟不上 → 测试卡死（诊断：L0 26→35 持续涨、
+    // next_tasks=0）。正确做法是 stop=4 让写者背压 + 保持低 trigger + 开巡检，
+    // 由 compaction 及时压实 L0 保持健康，而不是抬高门槛掩盖堆积。
+    opt.level0_trigger = 16;
     opt.immutable_slowdown_threshold = 2;
     // stop 收紧到 4：flush 快的环境（WSL/io_uring、修复 CAS 刷盘竞态后写更快）
-    // 下 immutable 不再堆积到 16，写者不背压 → L0 冲过 gate=32（实测 116）
-    // 破坏「L0 健康」前提。收紧后 4 个 immutable 即停写，L0 慢增长回到健康。
+    // 下 immutable 不再堆积到 16，写者不背压 → L0 冲过 gate。收紧后 4 个
+    // immutable 即停写，写者背压让 flush 跟上，L0 慢增长回到健康。
     opt.immutable_stop_threshold = 4;
     opt.write_slowdown_delay_ms = 1;
     opt.max_compaction_backlog = 100000;
@@ -74,16 +77,11 @@ void CheckHealthyL0DoesNotSleep(bool lock_free) {
     // 避免库默认 flush_threads=4 加快 L0 产出干扰「L0 健康」前提。
     opt.flush_threads = 1;
     opt.parallel_flush_builders = 1;
-    // 确定性修复（2026-12-05）：慢态机器（~800 ops/s）下 flush 持续产出
-    // 而 compaction 消化不动，L0 峰值冲过 gate=32（实测 53），slowdowns
-    // 合法超容差 → 用例间歇失败（失败点在 locked/lock-free 间漂移，
-    // 机器态敏感而非代码回归）。本用例语义是「L0 健康时不每 Put 睡 1ms」，
-    // 不是测 compaction 吞吐：抬 L1 容量到 1GiB（本场景 SST 总量 ~1MB，
-    // Ln 永不超容量）+ 关后台巡检（1h），写入期间 compaction 根本不触发，
-    // L0 健康前提在任何机况下确定性成立。析构 final compact 不受影响。
+    // 确定性：抬 L1 容量到 1GiB（本场景 SST 总量 ~1MB，Ln 永不超容量），
+    // 使 L1 不参与 compaction；L0 压实靠默认后台巡检（50ms）及时下沉，
+    // 保持 L0 低于 gate=32。析构 final compact 不受影响。
     opt.max_bytes_for_level_base = 1ull << 30;
-    opt.bg_interval_ms = 3600000;
-    const size_t gate = 256;  // max(level0_trigger * 2, 4)，trigger = 128
+    const size_t gate = 32;  // max(level0_trigger * 2, 4)，trigger = 16
 
     constexpr int kThreads = 8;
     constexpr int kPerThread = 4000;
