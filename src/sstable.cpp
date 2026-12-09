@@ -357,12 +357,21 @@ private:
         }
         data_block_.Add(ikey, value);
 
-        // 分支: 启用 Bloom 时暂存 user key（连续缓冲 + 偏移表），Finish 时
-        // 批量哈希建过滤器；此处不逐条哈希，便于 SIMD 批处理。
+        // 分支: 启用 Bloom 时的 key 处理。
+        //   - kLearnedBloom：LRNB 包装需要整表 user key 连续副本 + spans
+        //     （WrapLearnedBloom 输入），保留累积路径；
+        //   - kStandardBloom / kAdaptiveBloom：逐 key 哈希（HashOne ≡
+        //     HashBatch 单 key 包装，位图逐字节一致）。原实现统一累积
+        //     bloom_key_buffer_（整表 key 副本）+ 每条 push_back，Finish 再
+        //     批量哈希——实测跳 bloom 写吞吐 +13%，即累积开销 > AVX2 批量收益。
         if (opt_.use_bloom) {
-            Slice uk = UserKeyOf(ikey);
-            bloom_key_offsets_.push_back({ bloom_key_buffer_.size(), uk.size() });
-            bloom_key_buffer_.append(uk.data(), uk.size());
+            if (opt_.filter_kind == FilterKind::kLearnedBloom) {
+                Slice uk = UserKeyOf(ikey);
+                bloom_key_offsets_.push_back({ bloom_key_buffer_.size(), uk.size() });
+                bloom_key_buffer_.append(uk.data(), uk.size());
+            } else {
+                bloom_.Add(UserKeyOf(ikey));
+            }
         }
 
         ++entries_;
@@ -465,8 +474,10 @@ private:
         if (!st.ok()) return st;
 
         // Bloom
-        // 分支: 启用且有 key 时批量哈希建过滤器；空表跳过（读端 bloom_.Empty()）。
-        if (opt_.use_bloom && !bloom_key_offsets_.empty()) {
+        // 分支: kLearnedBloom 才需要把累积的 key 副本批量哈希（LRNB 包装
+        //   输入）；standard/adaptive 已在 Add 里逐 key 哈希（bloom_.Add）。
+        if (opt_.use_bloom && opt_.filter_kind == FilterKind::kLearnedBloom &&
+            !bloom_key_offsets_.empty()) {
             size_t n = bloom_key_offsets_.size();
             std::vector<const char*> ptrs(n);
             std::vector<size_t> lens(n);
