@@ -628,22 +628,16 @@ namespace lsm {
         }
 
         // 与单条 Append 共用同一套 leader/follower 协议。
-        //
-        // ★ 滞留防护仅对自旋路径（spin_ns>0）生效：spin/atomic::wait 等待者
-        // 只在票号发布后才返回，不会像 cv 等待者那样醒来抢 leader 位，故 leader
-        // 必须带队排空，否则 I/O 期间挂进来的跟随者记录永久滞留。
-        // cv 路径（spin_ns==0，默认）下 PublishProgress 必 cv_.notify_all()，
-        // 被唤醒的跟随者回到循环顶重新竞争 leader 位带走新记录——票号发布即可
-        // 安全返回。若对 cv 路径也强制排空，会让单个 leader 串行独揽刷盘，
-        // 剥夺跟随者接手机会，批聚合崩溃、写吞吐显著下降（实测 ~15%）。
+        // cv 路径下 PublishProgress 必 cv_.notify_all()，被唤醒的跟随者回到
+        // 循环顶重新竞争 leader 位带走新记录——票号发布即可安全返回。
+        // 若强制排空会让单个 leader 串行独揽刷盘，剥夺跟随者接手机会，
+        // 批聚合崩溃、写吞吐显著下降（实测 ~15%）。
         MaybeGather(lk, my_ticket);
-        const bool spin_path = tuning_.spin_ns > 0;
         while (true) {
             const bool queue_nonempty = tuning_.direct_encode
                 ? !active_buf_.empty() : !pending_.empty();
-            // 循环顶出口：cv 路径（或队列已空）票号已发布即可返回；
-            // spin 路径队列非空时不在此返回，须继续带队/接手（防滞留）。
-            if (!queue_nonempty || !spin_path) {
+            // 循环顶出口：队列已空则按票号判定返回（cv 路径）。
+            if (!queue_nonempty) {
                 if (my_ticket < flushed_ticket_) return Status::OK();
                 if (my_ticket < failed_ticket_)  return last_error_;
             }
@@ -711,51 +705,30 @@ namespace lsm {
                 }
                 PublishProgress();
 
-                // ★ 仅 spin 路径要求排空才返回（spin 等待者不抢 leader 位）。
-                // cv 路径下 PublishProgress 已 notify_all，跟随者会醒来接手，
-                // 自己的票号发布即可返回，避免 leader 串行独揽刷盘。
-                //
-                // ★★ 连续 leader 优化（cv 路径）: leader 完成 I/O 后如果队列
+                // ★ 连续 leader 优化（cv 路径）: leader 完成 I/O 后如果队列
                 // 非空且自己票号已 flush，继续带队刷下一批而非立即返回。
                 // 原逻辑: leader 完成后立即返回，follower 被 notify 唤醒后
                 //   经历 OS 调度延迟(~1-10µs) + 重新竞争锁 + 接手 leader 位，
                 //   导致 queue 等待 ~11µs（占写路径 44%）。
                 // 改后: leader 连续带队，follower 在 leader 做 I/O 期间入队后
                 //   保持 cv_.wait 睡眠，票号被 leader 的 PublishProgress 发布后
-                //   醒来发现已 flush 直接返回（第 386 行出口），无唤醒→竞争开销。
+                //   醒来发现已 flush 直接返回（循环顶出口），无唤醒→竞争开销。
                 //   饿死安全: leader 票号已 flush 后 continue 回到循环顶，
-                //   如果队列空则第 385-388 行直接返回，新写者自然接手。
+                //   如果队列空则循环顶直接返回，新写者自然接手。
                 const bool drained = tuning_.direct_encode
                     ? active_buf_.empty() : pending_.empty();
                 if (drained) {
                     if (my_ticket < flushed_ticket_) { return Status::OK(); }
                     if (my_ticket < failed_ticket_)  return last_error_;
                 }
-                // spin 路径: drained 已上面处理，走到这里说明队列非空，continue 继续
                 // cv 路径: 票号已 flush 即返回（让新 leader 接手），
                 //          否则继续带队（连续 leader 优化）
-                if (!spin_path) {
-                    if (my_ticket < flushed_ticket_) { return Status::OK(); }
-                    if (my_ticket < failed_ticket_)  return last_error_;
-                    // 票号未 flush: 队列非空时继续带队，跳过 follower 唤醒延迟
-                }
+                if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                if (my_ticket < failed_ticket_)  return last_error_;
+                // 票号未 flush: 队列非空时继续带队，跳过 follower 唤醒延迟
                 continue;
             }
 
-            // follower（spin 路径）：释放锁后等票号，不占用组提交锁。
-            if (tuning_.spin_ns > 0) {
-                lk.unlock();
-                const bool ok = WaitForTicket(my_ticket);
-                lk.lock();
-                if (!ok)
-                    return last_error_.ok() ? Status::IOError("WAL append failed") : last_error_;
-                // 自己的票号已发布。spin 路径下若队列非空且此刻没有 leader，
-                // 必须接手带队；已有 leader 在跑则可以安全返回。
-                const bool pending_left = tuning_.direct_encode
-                    ? !active_buf_.empty() : !pending_.empty();
-                if (!pending_left || leader_active_) { return Status::OK(); }
-                continue;
-            }
             // follower（cv 路径）：持锁睡在 cv_ 上，被 notify_all 唤醒后
             // 回到循环顶重新竞争 leader 位（这是 cv 路径批聚合的来源）。
             const auto wait_started = collect_write_path_stats_
@@ -842,17 +815,14 @@ namespace lsm {
             append_ticket_.store(next_ticket_, std::memory_order_release);
         }
 
-        // ★ 与 AppendBatch 相同：滞留防护仅对 spin 路径（spin_ns>0）生效。
-        // cv 路径（默认）下 PublishProgress 必 notify_all，跟随者醒来抢 leader
-        // 位带走新记录，票号发布即可返回；强制排空会让 leader 串行独揽刷盘。
+        // cv 路径下 PublishProgress 必 notify_all，跟随者醒来抢 leader 位带走
+        // 新记录，票号发布即可返回；强制排空会让 leader 串行独揽刷盘。
         MaybeGather(lk, my_ticket);
-        const bool spin_path = tuning_.spin_ns > 0;
         while (true) {
             const bool queue_nonempty = tuning_.direct_encode
                 ? !active_buf_.empty() : !pending_.empty();
-            // 循环顶出口：cv 路径（或队列已空）票号已发布即可返回；
-            // spin 路径队列非空时不在此返回，须继续带队/接手（防滞留）。
-            if (!queue_nonempty || !spin_path) {
+            // 循环顶出口：队列已空则按票号判定返回（cv 路径）。
+            if (!queue_nonempty) {
                 if (my_ticket < flushed_ticket_) { return Status::OK(); }
                 if (my_ticket < failed_ticket_)  return last_error_;
             }
@@ -919,32 +889,12 @@ namespace lsm {
                 }
                 PublishProgress();
 
-                // ★ 与 AppendBatch 相同：仅 spin 路径要求排空才返回；
-                // cv 路径下跟随者会被 notify_all 唤醒接手，票号发布即可返回。
-                const bool drained = tuning_.direct_encode
-                    ? active_buf_.empty() : pending_.empty();
-                if (drained || !spin_path) {
-                    if (my_ticket < flushed_ticket_) { return Status::OK(); }
-                    if (my_ticket < failed_ticket_)  return last_error_;
-                }
+                // 票号已发布即返回（cv 路径）：follower 会被 notify_all 唤醒接手。
+                if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                if (my_ticket < failed_ticket_)  return last_error_;
                 continue;
             }
 
-            if (tuning_.spin_ns > 0) {
-                // ★ 关键：释放 mu_ 后再等。等待者不再占用组提交锁，
-                // Leader 发布进度和后续写者入队都不用排在唤醒者后面。
-                lk.unlock();
-                const bool ok = WaitForTicket(my_ticket);
-                lk.lock();
-                if (!ok)
-                    return last_error_.ok() ? Status::IOError("WAL append failed") : last_error_;
-                // 票号已发布。spin 路径下队列非空且此刻无 leader 时必须接手
-                // 带队；已有 leader 在跑才可以安全返回。
-                const bool pending_left = tuning_.direct_encode
-                    ? !active_buf_.empty() : !pending_.empty();
-                if (!pending_left || leader_active_) { return Status::OK(); }
-                continue;
-            }
             // follower（cv 路径）：持锁睡在 cv_ 上，被 notify_all 唤醒后
             // 回到循环顶重新竞争 leader 位（这是 cv 路径批聚合的来源）。
             const auto wait_started = collect_write_path_stats_
@@ -955,74 +905,11 @@ namespace lsm {
         }
     }
 
-    // 在 mu_ 内发布进度镜像，然后唤醒无锁等待者。
-    // 原理：等待者在 mu_ 外读原子镜像，release-store 与等待侧 acquire-load
-    // 配对，保证看到水位时批内数据已写完。epoch 每批自增（成败都增），
-    // 使失败也能唤醒 park 中的等待者，不会永久挂起。
+    // 在 mu_ 内发布进度镜像，然后唤醒 cv 等待者。
+    // cv 路径下必 notify_all（跟随者靠它醒来接手下一批）；Reset() 在等排空时
+    // 也依赖这一广播被唤醒。
     void WAL::PublishProgress() {
-        published_ticket_.store(flushed_ticket_, std::memory_order_release);
-        failed_ticket_atomic_.store(failed_ticket_, std::memory_order_release);
-        publish_epoch_.fetch_add(1, std::memory_order_release);
-        if (tuning_.spin_ns > 0) {
-            // epoch 变了，所有 park 在旧 epoch 上的等待者都会被唤醒。
-            publish_epoch_.notify_all();
-        }
-        // cv 路径必 notify_all（跟随者靠它醒来接手）；spin 路径仅当
-        // Reset() 正在等排空时才广播，避免无谓开销。
-        if (tuning_.spin_ns == 0 || reset_waiters_.load(std::memory_order_relaxed) > 0)
-            cv_.notify_all();
-    }
-
-    // 自旋 spin_ns 纳秒，仍未完成则 park 在 publish_epoch_ 上。
-    // 返回 true 表示自己的票号已刷盘，false 表示已失败。
-    // 原理：短等待用自旋避免内核切换；长等待落到 C++20 atomic::wait
-    // （Windows=WaitOnAddress，Linux=futex）。全程不持 mu_，leader 发布
-    // 进度无需等待者让锁，消除 cv 路径的护航队列。
-    bool WAL::WaitForTicket(uint64_t my_ticket) {
-        const auto wait_started = collect_write_path_stats_
-            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const uint64_t spin_budget = tuning_.spin_ns;
-        const auto spin_begin = std::chrono::steady_clock::now();
-
-        for (;;) {
-            if (my_ticket < published_ticket_.load(std::memory_order_acquire)) {
-                if (collect_write_path_stats_)
-                    queue_wait_ns_.fetch_add(NanosSince(wait_started),
-                        std::memory_order_relaxed);
-                return true;
-            }
-            if (my_ticket < failed_ticket_atomic_.load(std::memory_order_acquire)) {
-                if (collect_write_path_stats_)
-                    queue_wait_ns_.fetch_add(NanosSince(wait_started),
-                        std::memory_order_relaxed);
-                return false;
-            }
-            // 每 32 次自旋读一次时钟，避免 now() 本身成为热点。
-            if (NanosSince(spin_begin) < spin_budget) {
-                for (int i = 0; i < 32; ++i) LSM_CPU_PAUSE();
-                continue;
-            }
-            break;
-        }
-
-        // 先取 epoch 再复查条件，避免「复查后、park 前」丢失唤醒。
-        for (;;) {
-            const uint64_t epoch = publish_epoch_.load(std::memory_order_acquire);
-            if (my_ticket < published_ticket_.load(std::memory_order_acquire)) {
-                if (collect_write_path_stats_)
-                    queue_wait_ns_.fetch_add(NanosSince(wait_started),
-                        std::memory_order_relaxed);
-                return true;
-            }
-            if (my_ticket < failed_ticket_atomic_.load(std::memory_order_acquire)) {
-                if (collect_write_path_stats_)
-                    queue_wait_ns_.fetch_add(NanosSince(wait_started),
-                        std::memory_order_relaxed);
-                return false;
-            }
-            // epoch 未变才真正 park；若 leader 已推进 epoch 则立即返回复查。
-            publish_epoch_.wait(epoch, std::memory_order_acquire);
-        }
+        cv_.notify_all();
     }
 
     // 仅在「这次刷盘真的会 fsync」且还有别的写者正要入队时等待。

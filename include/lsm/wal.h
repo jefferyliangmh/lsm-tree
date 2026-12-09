@@ -37,13 +37,9 @@ namespace lsm {
     //   - Leader 完成后推进 flushed_ticket_ = batch_max_ticket
     //   - 等待者直到 flushed_ticket_ >= 自己的票号才返回
     //
-    // 两条等待路径（由 Tuning::spin_ns 选择，磁盘格式完全一致）：
-    //   spin_ns == 0：传统 condition_variable。等待者必须持有 mu_ 才能睡，
-    //                被唤醒后还要重新抢 mu_ 才能复查票号，与 Leader 和新到
-    //                写者形成护航队列（convoy）。
-    //   spin_ns  > 0：先自旋 spin_ns 纳秒，再落到 C++20 atomic::wait
-    //                （Windows = WaitOnAddress，Linux = futex）。等待者全程
-    //                不持有 mu_，Leader 发布进度也不需要等待者让出锁。
+    // 等待路径（已收敛为单一 condition_variable）：等待者持 mu_ 睡在 cv_，
+    // 被 notify_all 唤醒后重新抢 mu_ 复查票号。原 spin_ns>0 的「自旋 +
+    // atomic::wait」路径已删除（阶段 1 简化），spin_ns 字段保留仅作兼容。
     class WAL {
     public:
         // 恢复重放用的一条逻辑记录（已从磁盘字节解码）。
@@ -72,7 +68,8 @@ namespace lsm {
 
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
         struct Tuning {
-            // > 0 时启用「自旋 + atomic::wait」等待路径，单位纳秒。
+            // 已废弃：原「自旋 + atomic::wait」等待路径已删除（阶段 1 简化），
+            // 此字段保留仅为兼容旧的调优配置，不再影响等待行为。
             uint32_t spin_ns = 0;
             // true 时记录直接就地编码进批缓冲，消除 payload/record/concat
             // 三次堆分配与三次 memcpy。输出字节与 false 时完全相同。
@@ -197,8 +194,6 @@ namespace lsm {
         // 等到 append_ticket_ == my_ticket。调用前必须持有 lk，返回时仍持有。
         // 已经轮到自己则立即返回；否则先放开锁 pause 自旋，再睡到条件变量上。
         void WaitAppendTurn(std::unique_lock<std::mutex>& lk, uint64_t my_ticket);
-        // 自旋 + atomic::wait 等待自己的票号被发布。true=已刷盘，false=已失败。
-        bool WaitForTicket(uint64_t my_ticket);
         // CAS leader 快速路径：写者锁外编码 + 无锁入队 + CAS 竞争 leader 批量 append。
         Status AppendCasLeader(const std::string& key, const std::string& value,
             RecordType type, uint64_t* sequence, bool sync);
@@ -272,12 +267,8 @@ namespace lsm {
         Status      open_status_;            // 打开文件错误
         std::atomic<uint64_t> next_sequence_{ 1 };  // 下一条记录的全局序列号（MPSC 无锁分配）
 
-        // 无锁等待路径的发布镜像。只在 mu_ 内写，等待者在 mu_ 外读。
-        // publish_epoch_ 每完成一批（无论成败）自增，保证失败也能唤醒等待者。
-        std::atomic<uint64_t> published_ticket_{ 0 };
-        std::atomic<uint64_t> failed_ticket_atomic_{ 0 };
-        std::atomic<uint64_t> publish_epoch_{ 0 };
-        // 只有 Reset() 在等 cv_ 时才需要 notify_all，避免无谓的广播开销。
+        // Reset() 在等 cv_ 时计数，PublishProgress 据此广播（cv 路径恒广播，
+        // 此计数保留用于 Reset 排空等待的唤醒语义）。
         std::atomic<int>      reset_waiters_{ 0 };
 
         // 预算刷盘：与组提交锁分开，避免 fsync 期间堵住入队。
