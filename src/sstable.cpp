@@ -405,8 +405,14 @@ private:
         // C.5: 按配置尝试压缩块体。CompressBlock 内部判定获利与否：
         //   获利 → 返回压缩类型，body 指向压缩后字节；
         //   不获利/库缺失/kNone → 返回 kNone，body = 原始字节（逐字节回退）。
+        // 关键: kNone 时直接跳过 CompressBlock——它 kNone 分支会把整块拷进
+        //   output（每块 block_size 字节，切块 32000 次共 128MB 无谓拷贝），
+        //   而 FlushDataBlock 在 kNone 时用的是 raw 指针而非 output。
         std::string compressed_body;
-        CompressionType actual_type = CompressBlock(raw, compression_, &compressed_body);
+        CompressionType actual_type = compression_;
+        if (compression_ != CompressionType::kNone) {
+            actual_type = CompressBlock(raw, compression_, &compressed_body);
+        }
         // actual_type == kNone 时 compressed_body 即原始块体副本；
         // 否则 compressed_body 为压缩后字节（size < raw.size()）。
         const char* body_ptr = (actual_type == CompressionType::kNone)
