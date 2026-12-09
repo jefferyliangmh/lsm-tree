@@ -397,16 +397,28 @@ add_executable(lsm_bench_read_amp benchmarks/bench_read_amp.cpp)
 target_link_libraries(lsm_bench_read_amp PRIVATE lsm)
 set_platform_options(lsm_bench_read_amp)
 
-# A/B 对比基准：本库 vs RocksDB（需 RocksDB 已构建）。
-add_executable(lsm_bench_ab benchmarks/bench_ab_rocksdb.cpp)
-target_link_libraries(lsm_bench_ab PRIVATE lsm)
-target_include_directories(lsm_bench_ab PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/include")
-target_link_directories(lsm_bench_ab PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/build/Release")
-target_link_libraries(lsm_bench_ab PRIVATE rocksdb)
-if(WIN32)
-    target_link_libraries(lsm_bench_ab PRIVATE rpcrt4 shlwapi)
+# A/B 对比基准：本库 vs RocksDB。
+# 优先用仓库内的 Windows 构建布局（rocksdb/include + rocksdb/build/Release），
+# 否则用系统 librocksdb。两边都没有就跳过，避免无 RocksDB 的环境链接失败。
+find_path(LSM_AB_ROCKSDB_INCLUDE rocksdb/db.h
+    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/include"
+    PATHS /usr/include /usr/local/include)
+find_library(LSM_AB_ROCKSDB_LIB NAMES rocksdb
+    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/build/Release"
+          "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/build"
+    PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu)
+if(LSM_AB_ROCKSDB_INCLUDE AND LSM_AB_ROCKSDB_LIB)
+    add_executable(lsm_bench_ab benchmarks/bench_ab_rocksdb.cpp)
+    target_include_directories(lsm_bench_ab PRIVATE ${LSM_AB_ROCKSDB_INCLUDE})
+    target_link_libraries(lsm_bench_ab PRIVATE lsm ${LSM_AB_ROCKSDB_LIB})
+    if(WIN32)
+        target_link_libraries(lsm_bench_ab PRIVATE rpcrt4 shlwapi)
+    endif()
+    set_platform_options(lsm_bench_ab)
+    message(STATUS "lsm_bench_ab: RocksDB include=${LSM_AB_ROCKSDB_INCLUDE} lib=${LSM_AB_ROCKSDB_LIB}")
+else()
+    message(STATUS "RocksDB not found: lsm_bench_ab will not be built")
 endif()
-set_platform_options(lsm_bench_ab)
 
 # CRC32C 软硬件吞吐对比。
 add_executable(lsm_crc32c_bench benchmarks/bench_crc32c.cpp)
