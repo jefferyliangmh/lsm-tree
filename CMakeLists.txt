@@ -22,7 +22,7 @@
 #     lsm_hash_bench/lsm_bench_amp/lsm_bench_memtable/
 #     lsm_bench_external/lsm_bench_write_contention(基准) +
 #     lsm_tune(本机自动调参工具) +
-#     lsm_bench_rocksdb(可选，找到 RocksDB 才构建)。
+#     lsm_bench_ab(可选，找到 RocksDB 才构建的 A/B 对比基准)。
 # 注意事项: 默认 Release（性能验收口径）；C++20 必须（atomic::wait 等）。
 # ============================================================================
 cmake_minimum_required(VERSION 3.20)
@@ -591,21 +591,6 @@ target_link_libraries(lsm_soak PRIVATE lsm)
 set_platform_options(lsm_soak)
 if(MSVC)
     target_compile_definitions(lsm_soak PRIVATE _CRT_SECURE_NO_WARNINGS)
-endif()
-
-# 可选 RocksDB 对比目标: 系统装有 RocksDB 才构建（Debian: librocksdb-dev）。
-# 同一份 bench_external_compare.cpp 加 COMPARE_ROCKSDB 宏切换适配层。
-find_path(ROCKSDB_INCLUDE_DIR rocksdb/db.h)
-find_library(ROCKSDB_LIBRARY rocksdb)
-if(ROCKSDB_INCLUDE_DIR AND ROCKSDB_LIBRARY)
-    add_executable(lsm_bench_rocksdb benchmarks/bench_external_compare.cpp)
-    target_include_directories(lsm_bench_rocksdb PRIVATE ${ROCKSDB_INCLUDE_DIR})
-    target_compile_definitions(lsm_bench_rocksdb PRIVATE COMPARE_ROCKSDB)
-    target_link_libraries(lsm_bench_rocksdb PRIVATE ${ROCKSDB_LIBRARY})
-    set_platform_options(lsm_bench_rocksdb)
-    message(STATUS "RocksDB comparison benchmark enabled")
-else()
-    message(STATUS "RocksDB not found: lsm_bench_rocksdb will not be built")
 endif()
 
 # ============================================================================
