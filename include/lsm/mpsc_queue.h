@@ -59,7 +59,12 @@ namespace lsm {
         std::pair<Node*, Node*> DrainAll() {
             Node* head = head_;
             Node* cur = head;
-            // 遍历到当前 tail，处理「断链」竞态。
+            Node* first = nullptr;
+            // 遍历到当前 tail，处理「断链」竞态。first 在遍历中记录（第一个
+            // 非空 next）：不能在遍历后重读 head->next——遍历判空 break 与重读
+            // 之间的窗口里生产者 push 的新节点会被读到，而 cur 还停在 head，
+            // 返回「first=新节点、last=旧 head」的不一致对，调用方沿 first
+            // 链走到 nullptr 崩溃（Linux SIGSEGV，核心 358 行 fetch_add null）。
             for (;;) {
                 Node* next = cur->next.load(std::memory_order_acquire);
                 if (next == nullptr) {
@@ -70,9 +75,9 @@ namespace lsm {
                     }
                     continue;
                 }
+                if (first == nullptr) first = next;   // 遍历中记录第一个节点
                 cur = next;
             }
-            Node* first = head->next.load(std::memory_order_acquire);
             head_ = cur;
             return { first, cur };
         }
