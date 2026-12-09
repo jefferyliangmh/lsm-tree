@@ -121,7 +121,7 @@ namespace lsm {
     // ============================================================================
     // WAL
     //
-    // ★ 打开用 NewAppendableFile（不截断），Reset 用 NewWritableFile（截断）
+    // ★ 打开用 NewAppendableFile（不截断），轮转换新 WAL 时新建文件
     // ============================================================================
 
     WAL::WAL(std::string path, bool sync, uint64_t initial_sequence)
@@ -167,13 +167,21 @@ namespace lsm {
         if (budget_mode_)
             // 异常兜底：线程函数逃逸异常会直接 std::terminate。记粘性错误
             //（后续 FlushBatch/Sync 会上报）并停线程，写路径退化为报错而非崩溃。
+            // last_error_ 与其他线程（DrainCas 加锁写、AppendCasLeader 加锁读）
+            // 共享，必须持 mu_ 写，避免 Status（含 std::string）数据竞争。
             sync_thread_ = std::jthread([this] {
                 try { SyncLoop(); }
                 catch (const std::exception& e) {
-                    last_error_ = Status::IOError(std::string("WAL sync loop exception: ") + e.what());
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        last_error_ = Status::IOError(std::string("WAL sync loop exception: ") + e.what());
+                    }
                     stop_sync_.store(true, std::memory_order_release);
                 } catch (...) {
-                    last_error_ = Status::IOError("WAL sync loop unknown exception");
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        last_error_ = Status::IOError("WAL sync loop unknown exception");
+                    }
                     stop_sync_.store(true, std::memory_order_release);
                 }
             });
@@ -1399,7 +1407,10 @@ namespace lsm {
         }
     }
 
-    // WAL 轮转：等组提交完全排空（无 leader、两路队列皆空）后重建文件。
+    // WAL 轮转：等组提交与 CAS 快速路径完全排空后重建文件。
+    // 两条路径都要等空：legacy 路径等「无 leader、两路队列皆空、票号追平」；
+    // CAS 路径等「cas_leader_ 释放、队列无在途节点、cas_hold_ 无暂存」。
+    // 缺任一路都会让 Reset 换文件后，在途写者把记录写进已废弃的缓冲。
     // reset_waiters_ 计数让 PublishProgress 知道需要 notify_all 唤醒本等待。
     Status WAL::Reset() {
         std::unique_lock lk(mu_);
@@ -1407,8 +1418,15 @@ namespace lsm {
         cv_.wait(lk, [this] {
             // append_ticket_ 追上 next_ticket_：锁外没有还在编码、尚未接字节的写者。
             // 否则 Reset 换文件后，那些写者会把记录写进已经废弃的缓冲。
-            return !leader_active_ && pending_.empty() && active_buf_.empty() &&
+            const bool legacy_drained = !leader_active_ && pending_.empty() &&
+                active_buf_.empty() &&
                 append_ticket_.load(std::memory_order_relaxed) == next_ticket_;
+            // CAS 快速路径排空：无 leader 竞选、队列无在途节点、本地暂存为空。
+            // 在途节点耗尽后仍可能有「已取号未入队」的写者，其空洞由
+            // cas_flushed_seq_ 保持，Reset 只换文件不清序列号，语义不受影响。
+            const bool cas_drained = !cas_leader_.load(std::memory_order_acquire) &&
+                cas_queue_.IsEmpty() && cas_hold_.empty();
+            return legacy_drained && cas_drained;
             });
         --reset_waiters_;
 

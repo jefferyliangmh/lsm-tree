@@ -413,6 +413,10 @@ if(LSM_AB_ROCKSDB_INCLUDE AND LSM_AB_ROCKSDB_LIB)
     target_link_libraries(lsm_bench_ab PRIVATE lsm ${LSM_AB_ROCKSDB_LIB})
     if(WIN32)
         target_link_libraries(lsm_bench_ab PRIVATE rpcrt4 shlwapi)
+    else()
+        # RocksDB 头文件依赖 libstdc++ 间接导出 uint64_t（GCC 13+ 不再保证），
+        # 强制前置 include <cstdint> 兜底（幂等，无副作用）。
+        target_compile_options(lsm_bench_ab PRIVATE -include cstdint)
     endif()
     set_platform_options(lsm_bench_ab)
     message(STATUS "lsm_bench_ab: RocksDB include=${LSM_AB_ROCKSDB_INCLUDE} lib=${LSM_AB_ROCKSDB_LIB}")

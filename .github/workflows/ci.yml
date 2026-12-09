@@ -43,3 +43,26 @@ jobs:
           mkdir -p out/ci
           ./build-linux/lsm_tune --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
       # io_uring 可用性由 CMake 探测（HAS_LIBURING）；基线补测见 scripts/linux_baseline.sh
+      - name: RocksDB A/B smoke (matched + recommended)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq librocksdb-dev
+          cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux --target lsm_bench_ab --parallel
+          ./build-linux/lsm_bench_ab 4 20000 64 0 1 /tmp/ab_ci matched
+          ./build-linux/lsm_bench_ab 4 20000 64 0 1 /tmp/ab_ci recommended
+
+  # 并发正确性门禁：TSan 跑 MPSC 队列与 CAS leader 组提交的核心并发路径。
+  # 小规模冒烟（4 线程 2 万），halt_on_error 检测到数据竞争即以非零退出。
+  linux-tsan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (TSan, Debug)
+        run: cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      - name: Build (concurrency targets)
+        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt --parallel
+      - name: TSan smoke (MPSC + 并发写/读)
+        run: |
+          ./build-tsan/lsm_mpsc_queue_test
+          TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_bench_mt 4 20000 10000 0 /tmp/tsan_db 1

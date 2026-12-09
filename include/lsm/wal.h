@@ -145,7 +145,8 @@ namespace lsm {
         void SetNextSequence(uint64_t sequence);
         // 打开文件时的错误（构造不抛异常，调用方须检查）。
         const Status& OpenStatus() const noexcept { return open_status_; }
-        // 轮转：等组提交排空后 Flush 残留缓冲，再截断重建 WAL 文件。
+        // 轮转：等组提交与 CAS 快速路径全部排空后 Flush 残留缓冲，再截断重建
+        // WAL 文件（test_lsm Reset 并发用例守护：写者交错 Reset 后旧内容清空）。
         Status Reset();
 
         // 本轮 WAL 累计写入字节数（Reset 清零），DB 据此触发轮转。
@@ -263,8 +264,7 @@ namespace lsm {
         // 下一条允许把编码字节接进 active_buf_/pending_ 的票号。
         // 大记录的编码在锁外进行，故它会暂时落后于 next_ticket_。
         // 接字节必须按票号顺序，WAL 里的序列号才不会交错。
-        // Reset 必须等到它追上 next_ticket_，否则锁外还在编码的写者
-        // 会把字节写进已经换掉的文件。用原子是为了等票号时不必先睡进 futex。
+        // 用原子是为了等票号时不必先睡进 futex。
         std::atomic<uint64_t> append_ticket_{ 0 };
         uint64_t    flushed_ticket_ = 0;     // 已成功刷盘水位：票号<它即成功
         uint64_t    failed_ticket_ = 0;      // 已失败水位：票号<它即失败
