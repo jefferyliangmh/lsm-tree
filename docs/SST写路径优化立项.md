@@ -1,6 +1,6 @@
-# SST 写路径优化立项（框架开销定位 + 实施方案）
+# SST 写路径优化立项（框架开销定位 + 实施方案 + 实施结论）
 
-> 状态：立项入档，待实施（2026-12-09）
+> 状态：已实施并收尾（2026-12-09）
 > 关联：compaction settle 慢 2.6× 的根因定位（见 A/B matched 输出 `settle_s our 1.56s vs rocks 0.60s`）
 
 ## 一、背景与结论摘要
@@ -51,47 +51,50 @@ A/B 基准 matched 口径下，本库 `settle`（Flush + Compact 排空）比 Ro
 | shared 前缀 | 逐字节 `while` 比较 | `Slice::difference_offset` |
 | bloom/filter | 累积 key 副本 112MB 再 `HashBatch` | 逐 key 直接哈希，不累积 |
 
-## 四、实施方案（实施顺序 1→4，磁盘格式均不变）
+## 四、实施方案与实施结果
 
-### 1. bloom 改为逐 key 哈希（不累积副本）——收益最大
+### ✅ 1. bloom 改为逐 key 哈希（不累积副本）——已实施，+10%
 
-- **现状**：`TableBuilder::Add` 每条 `UserKeyOf` + `bloom_key_offsets_.push_back` + `bloom_key_buffer_.append`，Finish 时 `HashBatch` 批量。
-- **方案**：`Add` 内直接 `bloom_.AddKey(user_key)`（逐 key 哈希），删除 `bloom_key_buffer_` / `bloom_key_offsets_` 两个成员与 `Finish` 里的 `HashBatch`。
-- **预期**：+13%（实测跳 bloom）。
-- **风险**：失去 `HashBatch` AVX2 批处理；但逐 key 哈希函数可单独 SIMD。**磁盘字节一致**（`HashBatch`+`AddRaw` 与逐 key `AddRaw` 产生相同位图，需用 test_p1 逐字节回归确认）。
+- **改动**：`TableBuilder::Add` 里 `kStandardBloom`/`kAdaptiveBloom` 改为逐 key `bloom_.Add`（HashOne ≡ HashBatch 单 key 包装，位图逐字节一致）；`kLearnedBloom` 保留 key 副本累积（`WrapLearnedBloom` 需要 key_blob+spans，避免破坏 LRNB 功能）。
+- **实测**：纯写 builder 89→97.8 MB/s（+10%），settle 0.090→0.083s。
+- **commit**：`73a7862`。
 
-### 2. BlockBuilder `estimate_` 增量维护
+### ✅ 额外发现：CompressBlock kNone 白拷贝跳过——已实施，+28%
 
-- **现状**：每条 `CurrentSizeEstimate()`（函数调用 + `buffer_.size()+restarts_.size()*4+4`）。
-- **方案**：加 `estimate_` 成员，`Add` 末尾 `estimate_ += buffer_.size()-curr_size`，`Reset` 重置，`CurrentSizeEstimate()` 返回 `estimate_`。
-- **预期**：+1~3%（每条省一次函数调用链）。
-- **风险**：无（O(1) 等价，需验证 estimate 与旧口径逐字节一致）。
+- **改动**：`FlushDataBlock` 在 `compression==kNone` 时直接跳过 `CompressBlock`（其 kNone 分支把整块拷进 output 而 FlushDataBlock 用 raw 指针——每块 4KB × 32000 次 = 128MB 无谓拷贝）。
+- **关键教训**：先改 `CompressBlock` 契约（output->clear）破坏了 `compression` 测试的「kNone round-trip」——立即回退，改为**在调用方跳过**，契约不变。
+- **实测**：纯写 86→110 MB/s（+28%），settle 0.114→0.101s。
+- **commit**：`1d200cb`。
 
-### 3. last_key 条件跟踪（减少拷贝）
+### ✅ 额外发现：Index 写批量化——已实施（简化）
 
-- **现状**：`BlockBuilder::Add` 每条 `last_key_.assign(key)`（前缀压缩基准）。
-- **方案**：对照 RocksDB #9040——`use_delta_encoding` 恒为 true（本库磁盘格式锁定前缀压缩），但优化 `last_key_` 更新为「复用/最少拷贝」，或由 `TableBuilder` 层传入已知末键避免重复存储。
-- **预期**：+1~3%。
-- **风险**：前缀压缩是磁盘格式（test_p1 守护），**不可关闭 delta**，只能优化拷贝方式。
+- **改动**：`FinishUnsynced` 的 Index 写从「逐项 new std::string + AppendAt 虚函数（32000 项）」改为「单个 index_buf reserve + 一次 append 循环 + 一次 AppendAt」。
+- **实测**：吞吐收益在噪声内，但消除 32000 次 malloc + 32000 次虚函数调用是明确简化。
+- **commit**：`b02f3af`。
 
-### 4. varint 三合一编码 + shared 前缀 `difference_offset`
+### ⏸ 2/3/4. estimate 增量 / last_key 条件 / varint 三合一——跳过（收益 <1%）
 
-- **现状**：3 次独立 `PutVarint32`；shared 前缀逐字节 `while`。
-- **方案**：合并为一次 `PutVarint32Varint32Varint32`；shared 用 `Slice::difference_offset`（memcmp 友好）。
-- **预期**：+2~5%。
-- **风险**：无（字节序列一致）。
+- **代码复查**：RocksDB 的 `difference_offset` 也是逐字节 `for`（非 SIMD）、`PutVarint32Varint32Varint32` 只省 2 次 append——实际收益 <1%，收益/成本比不划算；
+- **estimate 近似化**会改变切块时机 → 磁盘格式变，风险大于 <1% 的收益。
 
-## 五、实施纪律（分析测试先行）
+## 五、验证结论（「先验证收益，再动手」筛除的无收益项）
 
-1. **先测基线**：每个方案实施前，先跑写吞吐微基准 + 记录当前值（确立对照）；
-2. **独立提交**：每项单独 commit，附实测前后吞吐对比；
-3. **三重验证**：
-   - 回归 `ctest` 26/26（含 test_p1 磁盘格式逐字节守护）；
-   - 写吞吐微基准（N=160 万，value=64B）；
-   - 模型一致性（ReadBackVerify：写完读回 260 万键 `missing=0 wrong=0`）。
-4. **磁盘格式零变更**：四项均为编码路径的等价优化，字节序列不变，test_p1 必须全绿。
+| 验证项 | 数据 | 结论 |
+|---|---|---|
+| 虚函数非虚化 | 虚 1264 vs 非虚 1217 MB/s（噪声内） | 无收益 |
+| write_buffer_bytes 调优 | 64K=100.6 已最优（256K=103.8、1M=98.1） | 默认 64K 保持 |
+| **批量编码（摊销调用链）** | 逐条 1562 vs 批量 1593 MB/s（+2%） | **「逐条调用链」不是瓶颈** |
+| bloom 逐 key vs 批量哈希 | 逐 key 0.021s < 优化累积+批量 0.036s < 原累积+批量 0.064s | **逐 key 是全局最优** |
 
-## 六、预期总收益与边界
+## 六、最终结论（收尾）
 
-- 四项叠加预期把写 SST 从 89 MB/s 提到 **150~250 MB/s**（settle 相应从 1.56s 逼近 0.6~1.0s）；
-- **追不平 RocksDB 212MB/s 的全部差距**——其余是 SIMD 前缀压缩、并行压缩、更精简的 BlockBasedTableBuilder 状态机等架构级差异，属后续独立项。
+1. **写 SST 累计 89 → 110 MB/s（+24%）**，由 3 项确定性优化实现（bloom 逐 key +10%、CompressBlock 跳过 +28%、Index 批量简化），全部磁盘格式不变、回归 26/26；
+2. **剩余差距（110 vs RocksDB 212 MB/s）经逐项验证不可廉价消除**：
+   - 「逐条调用链」被证伪（纯编码逐条即 1562 MB/s）；
+   - 「批量编码」无收益（+2%）；
+   - 「写盘 +23%」是必要数据落盘；
+   - 「虚函数/buffer」已是最优；
+   - 差距本质是 **RocksDB 的 SIMD 前缀压缩、并行压缩、更精简状态机等架构级优势**，需架构级投入，收益/风险比不划算；
+3. **bloom 逐 key 哈希（方案 1）是全局最优**——哈希 AVX2 局部吞吐虽慢 61%，但省掉「累积 112MB key 副本」的更大开销（完整开销 0.021s vs 批量 0.036~0.064s），**不应改回批量**。
+
+**收尾决定**：写 SST 的单点优化到此为止；剩余差距作为独立架构级立项（SIMD 编码 + 并行压缩），不在本轮范围。
