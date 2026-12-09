@@ -302,6 +302,10 @@ namespace lsm {
         node->value.ok = false;
         EncodeRecord(&node->value.record, seq, type, key, value);
         cas_queue_.Push(node);
+        // 通知：唤醒「空洞等待」的 leader（DrainCas 空洞时在 cv_ 上阻塞）——
+        // 空洞写者此刻已入队，leader 醒来重新 drain 即可补齐连续前缀。
+        // notify_all 也顺带唤醒 cv 路径 follower 与 Reset 等待者（多唤醒无害）。
+        cv_.notify_all();
 
         // CAS 竞争 leader：成功者自己批量刷盘（无跨线程调度）。
         bool expect = false;
@@ -389,10 +393,18 @@ namespace lsm {
             }
 
             if (n == 0) {
-                // 空洞：让出 CPU 等「已取号未入队」的写者补齐，避免忙等饿死。
-                std::this_thread::yield();
-                if (cas_queue_.IsEmpty()) return;   // 队列空，交外层复查
-                continue;                           // 队列非空，继续取
+                // 空洞：保持 leader 身份，在 cv_ 上阻塞等待「已取号未入队」的写者。
+                // ★ 关键：绝不能在此释放 cas_leader_——cas_hold_ 是 WAL 共享成员，
+                //   释放 leader 后新 leader 会并发访问 cas_hold_（DrainAll/sort/
+                //   释放），与旧 leader 的残留操作构成数据竞争 → use-after-free
+                //   （ASan 实测 wal.cpp:379/472）。保持 leader 阻塞等待，空洞写者
+                //   Push 后 notify_all 精准唤醒，continue 重新 drain 即补齐。
+                //   2ms 超时兜底防丢通知；空洞写者终会入队，不会永久阻塞。
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait_for(lk, std::chrono::milliseconds(2));
+                }
+                continue;
             }
 
             bool need_sync = false;
