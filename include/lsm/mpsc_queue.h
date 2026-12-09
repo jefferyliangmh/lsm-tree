@@ -77,9 +77,15 @@ namespace lsm {
             return { first, cur };
         }
 
-        // 是否为空（仅消费者调用，粗略判断）。
+        // 是否为空（仅消费者调用）。
+        // 关键: 必须把「断链」算作非空——生产者在 exchange tail 与 store 前驱
+        // next 之间 head_->next 暂时是 nullptr，此时队列里其实有在途节点。
+        // 若把断链窗口误判为空，复查循环 break 后该节点无人 drain（写者等
+        // done 永远不醒，ab 基准 matched 配置 8 线程实测卡死）。
         bool IsEmpty() const {
-            return head_->next.load(std::memory_order_acquire) == nullptr;
+            if (head_->next.load(std::memory_order_acquire) != nullptr)
+                return false;
+            return tail_.load(std::memory_order_acquire) == head_;
         }
 
     private:
