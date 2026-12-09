@@ -58,11 +58,15 @@ void CheckHealthyL0DoesNotSleep(bool lock_free) {
     opt.sync_wal = false;
     opt.memtable_entries = 16;
     opt.memtable_bytes = 1u << 20;
-    // trigger=16 → gate=32，高于本场景 L0 峰值（~22），确保「L0 健康」
-    // 前提成立：写者不该因 L0 触发 slowdown（旧逻辑队列到 2 就睡会记数万）。
-    opt.level0_trigger = 16;
+    // trigger=128 → gate=256，远高于本场景 L0 峰值（flush 快的环境实测 ~160），
+    // 留足余量防 flaky。原 16（gate=32）在慢磁盘下峰值 ~22 成立；flush 快
+    // 后峰值冲过 160，gate 必须抬高，否则「L0 健康」前提被环境打破。
+    opt.level0_trigger = 128;
     opt.immutable_slowdown_threshold = 2;
-    opt.immutable_stop_threshold = 16;
+    // stop 收紧到 4：flush 快的环境（WSL/io_uring、修复 CAS 刷盘竞态后写更快）
+    // 下 immutable 不再堆积到 16，写者不背压 → L0 冲过 gate=32（实测 116）
+    // 破坏「L0 健康」前提。收紧后 4 个 immutable 即停写，L0 慢增长回到健康。
+    opt.immutable_stop_threshold = 4;
     opt.write_slowdown_delay_ms = 1;
     opt.max_compaction_backlog = 100000;
     opt.lock_free_backpressure = lock_free;
@@ -79,7 +83,7 @@ void CheckHealthyL0DoesNotSleep(bool lock_free) {
     // L0 健康前提在任何机况下确定性成立。析构 final compact 不受影响。
     opt.max_bytes_for_level_base = 1ull << 30;
     opt.bg_interval_ms = 3600000;
-    const size_t gate = 32;  // max(level0_trigger * 2, 4)，trigger = 16
+    const size_t gate = 256;  // max(level0_trigger * 2, 4)，trigger = 128
 
     constexpr int kThreads = 8;
     constexpr int kPerThread = 4000;

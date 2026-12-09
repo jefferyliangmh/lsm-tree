@@ -398,13 +398,22 @@ target_link_libraries(lsm_bench_read_amp PRIVATE lsm)
 set_platform_options(lsm_bench_read_amp)
 
 # A/B 对比基准：本库 vs RocksDB。
-# 优先用仓库内的 Windows 构建布局（rocksdb/include + rocksdb/build/Release），
-# 否则用系统 librocksdb。两边都没有就跳过，避免无 RocksDB 的环境链接失败。
+# RocksDB 位置优先级：
+#   1. 显式 -DROCKSDB_ROOT=<目录>（该目录下 include/rocksdb 与 librocksdb.a/.so）；
+#   2. 仓库内 Windows 构建布局（rocksdb/include + rocksdb/build/Release/rocksdb.lib）；
+#   3. 系统 librocksdb（apt install librocksdb-dev）。
+# 三处都没有就跳过，避免无 RocksDB 的环境链接失败。
+# Linux 本地（WSL 手编 RocksDB）：cmake -DROCKSDB_ROOT=/path/to/rocksdb-src ...
+set(ROCKSDB_ROOT "" CACHE PATH
+    "RocksDB 源码/构建根目录（含 include/rocksdb 与 librocksdb.a/.so）")
 find_path(LSM_AB_ROCKSDB_INCLUDE rocksdb/db.h
-    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/include"
+    HINTS "${ROCKSDB_ROOT}/include"
+          "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/include"
     PATHS /usr/include /usr/local/include)
 find_library(LSM_AB_ROCKSDB_LIB NAMES rocksdb
-    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/build/Release"
+    HINTS "${ROCKSDB_ROOT}"
+          "${ROCKSDB_ROOT}/lib"
+          "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/build/Release"
           "${CMAKE_CURRENT_SOURCE_DIR}/rocksdb/build"
     PATHS /usr/lib /usr/local/lib /usr/lib/x86_64-linux-gnu)
 if(LSM_AB_ROCKSDB_INCLUDE AND LSM_AB_ROCKSDB_LIB)

@@ -29,7 +29,10 @@ int main() {
         lsm::Options opt;
         opt.db_path = (root / "db").string();
         opt.memtable_bytes = 1ull * 1024 * 1024;     // 1MB memtable，快速轮转
-        opt.write_buffer_size = 2ull * 1024 * 1024;  // 2MB 字节预算
+        // 字节预算 = 单表大小：1 个 immutable（1MB）即触发 stop，不依赖 flush
+        // 慢（flush 快的环境下 2MB 预算要堆 2 个 immutable 才超，实测 WSL 下
+        // flush 追得上、永不堆积、write_stops==0）。
+        opt.write_buffer_size = 1ull * 1024 * 1024;  // 1MB 字节预算，单表即触发
         opt.immutable_stop_threshold = 100;          // 数量档放宽，让字节档主导
         lsm::DB db(opt);
 
