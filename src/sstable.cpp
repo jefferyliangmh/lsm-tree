@@ -355,7 +355,6 @@ private:
         if (data_block_.Empty()) {
             pending_first_key_.assign(ikey.data(), ikey.size());
         }
-        pending_last_key_.assign(ikey.data(), ikey.size());
         data_block_.Add(ikey, value);
 
         // 分支: 启用 Bloom 时暂存 user key（连续缓冲 + 偏移表），Finish 时
@@ -1262,20 +1261,24 @@ private:
                 return false;
             }
 
-            // 前缀压缩还原: 共享前缀 + 增量拼出完整 internal key。
-            std::string new_key;
+            // 前缀压缩还原: 复用 key_ 成员缓冲拼出完整 internal key。
+            // 原实现每条记录 new 一个 std::string（堆分配）+ prev_key_ 拷贝，
+            // compaction 归并 160 万条时 malloc 是 run 阶段 1.2s 的主因。
+            // 改为 key_.clear()+assign/append 复用，只保留 prev_key_ = key_
+            // 一次廉价拷贝（~20B，前缀基准必需）。
+            key_.clear();
             if (shared > 0) {
                 // 分支: 共享长度超过上一条 key → 前缀基准损坏。
                 if (shared > prev_key_.size()) {
                     status_ = Status::Corruption("invalid shared key prefix: " + r_->path_);
                     return false;
                 }
-                new_key.assign(prev_key_.data(), shared);
+                key_.assign(prev_key_.data(), shared);
             }
-            new_key.append(buf_.data() + offset_ + header_len, non_shared);
+            key_.append(buf_.data() + offset_ + header_len, non_shared);
 
             // 分支: internal key 至少含 8B seq/type tag，不足即损坏。
-            if (new_key.size() < 8) {
+            if (key_.size() < 8) {
                 status_ = Status::Corruption("invalid internal key in data block: " + r_->path_);
                 return false;
             }
@@ -1283,11 +1286,10 @@ private:
             val_.assign(buf_.data() + offset_ + header_len + non_shared, value_len);
 
             // 从 key 尾部 tag 解出记录类型（值/删除标记），供归并丢弃判定。
-            uint64_t tag = DecodeFixed64BE(new_key.data() + new_key.size() - 8);
+            uint64_t tag = DecodeFixed64BE(key_.data() + key_.size() - 8);
             type_ = static_cast<ValueType>(tag & 0xFF);
 
-            prev_key_ = new_key;   // 更新前缀基准供下一条共享
-            key_ = std::move(new_key);
+            prev_key_ = key_;   // 更新前缀基准供下一条共享（复用容量）
 
             offset_ += static_cast<uint32_t>(header_len + non_shared + value_len);
             return true;

@@ -141,7 +141,6 @@ namespace lsm {
 
         BlockBuilder                  data_block_; // 当前数据块构建器
         std::string                   pending_first_key_;  // 当前块首键（索引用）
-        std::string                   pending_last_key_;   // 当前块末键（跟踪用）
         std::vector<IndexEntry>       index_;      // 已落盘各块的索引项
         std::vector<BlockHandle>      data_blocks_;  // 已落盘各块位置（与 index_ 平行）
 
