@@ -535,19 +535,25 @@ private:
 
         // Index
         uint64_t index_off = offset_;
-        // 循环: 逐项写索引记录：u32 klen | u64 offset | u64 size | ikey
+        // 循环: 逐项拼接索引记录：u32 klen | u64 offset | u64 size | ikey
         // （磁盘格式，禁止改动，test_p1 逐字节守护；本机小端 memcpy）。
+        // 关键: 批量拼进单个 index_buf 再一次 AppendAt——原实现每项 new 一个
+        // std::string + 一次 AppendAt 虚函数（32000 项 = 32000 次 malloc +
+        // 32000 次虚函数调用），改为一次 reserve + 一次 append 循环 + 一次
+        // 写，字节序列不变，消除收尾的逐项分配与调用开销。
+        std::string index_buf;
+        index_buf.reserve(index_.size() * 40);
         for (const auto& e : index_) {
             uint32_t klen = static_cast<uint32_t>(e.ikey.size());
-            std::string buf;
-            buf.reserve(4 + 8 + 8 + klen);
-            buf.append(reinterpret_cast<const char*>(&klen), 4);
-            buf.append(reinterpret_cast<const char*>(&e.handle.offset), 8);
-            buf.append(reinterpret_cast<const char*>(&e.handle.size), 8);
-            buf.append(e.ikey);
-            st = file_->AppendAt(Slice(buf), offset_);
+            index_buf.append(reinterpret_cast<const char*>(&klen), 4);
+            index_buf.append(reinterpret_cast<const char*>(&e.handle.offset), 8);
+            index_buf.append(reinterpret_cast<const char*>(&e.handle.size), 8);
+            index_buf.append(e.ikey);
+        }
+        if (!index_buf.empty()) {
+            st = file_->AppendAt(Slice(index_buf), offset_);
             if (!st.ok()) return st;
-            offset_ += buf.size();
+            offset_ += index_buf.size();
         }
         uint64_t index_size = offset_ - index_off;
 
