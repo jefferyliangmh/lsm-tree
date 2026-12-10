@@ -307,6 +307,7 @@ namespace lsm {
             str("bottommost_compression", CompressionTypeName(opt.bottommost_compression));
             boolean("use_bottommost_compression", opt.use_bottommost_compression);
             boolean("sync_wal", opt.sync_wal);
+            boolean("wal_cas", opt.wal_cas);
             num("wal_sync_interval_us", opt.wal_sync_interval_us);
             num("wal_bytes_per_sync", static_cast<double>(opt.wal_bytes_per_sync));
             num("wal_group_commit_us", opt.wal_group_commit_us);
@@ -422,6 +423,7 @@ namespace lsm {
             }
             set_bool("use_bottommost_compression", &opt->use_bottommost_compression);
             set_bool("sync_wal", &opt->sync_wal);
+            set_bool("wal_cas", &opt->wal_cas);
             set_u32("wal_sync_interval_us", &opt->wal_sync_interval_us);
             set_size("wal_bytes_per_sync", &opt->wal_bytes_per_sync);
             set_u32("wal_group_commit_us", &opt->wal_group_commit_us);

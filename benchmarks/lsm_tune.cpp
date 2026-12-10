@@ -909,17 +909,27 @@ int main(int argc, char** argv) {
         std::printf("--- stage [write_buffer_bytes] skipped: sync_wal=1 forces 0 ---\n");
         current.write_buffer_bytes = 0;
     }
-    // 阶段 3: flush 并行度（flush_threads 与 parallel_flush_builders 同步抬）。
+    // 阶段 3: flush 并行度（flush_threads 与 parallel_flush_builders 同步抬），
+    // 并纳入本轮新增的「就绪即落盘自适应」（parallel_flush_builders<0）：
+    //   -1+1 = 串行一张一张（不抢 CPU）；-1+4 = 并行构建、worker 就绪即落盘。
     {
         Stage st;
         st.name = "flush_threads+parallel_flush_builders";
-        // 循环: 1（严格串行）→ 2 → 4（P1 套餐值）。
+        // 循环: 1（严格串行）→ 2 → 4（P1 套餐值）→ adaptive 两档。
         for (int n : {1, 2, 4}) {
             Candidate c;
             c.opt = current;
             c.opt.flush_threads = n;
             c.opt.parallel_flush_builders = n;
             c.label = std::to_string(n);
+            st.cands.push_back(std::move(c));
+        }
+        for (int ft : {1, 4}) {
+            Candidate c;
+            c.opt = current;
+            c.opt.flush_threads = ft;
+            c.opt.parallel_flush_builders = -1;   // 就绪即落盘自适应
+            c.label = std::string("adapt") + std::to_string(ft);
             st.cands.push_back(std::move(c));
         }
         if (!RunStage(&st, cfg, root, run_id, &seq)) return 1;
