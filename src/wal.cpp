@@ -150,6 +150,9 @@ namespace lsm {
         tuning_(tuning),
         next_sequence_(initial_sequence) {
         cas_flushed_seq_.store(initial_sequence - 1, std::memory_order_relaxed);
+        // 带序号 tail：CAS 路径的 seq 由入队序号分配，基线 = initial_sequence-1，
+        // 首个 PushReserve 的 seq = initial_sequence（与 next_sequence_ 口径一致）。
+        cas_queue_.SetBaseSeq(initial_sequence - 1);
         DescribeWalPath(path_, &segment_stem_, &segment_index_, &segment_switch_);
         opened_index_ = segment_index_;
         if (read_only) {
@@ -293,22 +296,26 @@ namespace lsm {
             std::lock_guard<std::mutex> lk(mu_);
             if (!last_error_.ok()) return last_error_;
         }
-        // 先分配节点再取序列号。取号之后、入队之前若抛异常（编码分配失败），
-        // 这个 seq 永远不会出现在队列里，leader 会在空洞上等死，整库写停。
+        // 带序号 tail：入队预留（CAS 循环替换 tail）原子返回入队序号，
+        // seq 分配顺序 = 入队顺序，天然连续无空洞。先分配节点再预留，
+        // 预留与编码之间若抛异常（编码分配失败），节点以 abandon 占位入队，
+        // 推进水位不落字节，leader 不会在空洞上等死。
         auto* node = new MpscQueue<CasNode>::Node();
-        const uint64_t seq = next_sequence_.fetch_add(1, std::memory_order_relaxed);
-        if (sequence) *sequence = seq;
-        node->value.seq = seq;
         node->value.sync = sync;
         node->value.done.store(false, std::memory_order_relaxed);
         node->value.ok = false;
+        MpscQueue<CasNode>::PushTicket ticket = cas_queue_.PushReserve(node);
+        const uint64_t seq = ticket.seq;
+        if (sequence) *sequence = seq;
+        node->value.seq = seq;
         try {
             EncodeRecord(&node->value.record, seq, type, key, value);
         }
         catch (...) {
             node->value.abandon = true;
         }
-        cas_queue_.Push(node);
+        // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
+        cas_queue_.Link(ticket.prev, node);
         // 通知：唤醒「空洞等待」的 leader（DrainCas 空洞时在 cas_hole_cv_ 上阻塞）。
         // 不用组提交那把 cv_ 的 mu_：Reset 会持 mu_ 等 leader 退出，leader 再去
         // 抢 mu_ 睡觉就是死锁。notify 组提交 cv_ 只是顺带唤醒 Reset / follower。
@@ -389,16 +396,17 @@ namespace lsm {
                 cas_old_head_ = last;   // last 成为队列 head_，保留待下次释放
             }
 
-            std::sort(cas_hold_.begin(), cas_hold_.end(),
-                [](const QNode* a, const QNode* b) { return a->value.seq < b->value.seq; });
-
+            // 带序号 tail：seq 分配顺序 = 入队顺序（FIFO），cas_hold_ 里 seq
+            // 天然按入队序连续，无需排序。
             // 找连续前缀（从已刷水位 +1 开始），攒到 buf（最多 64KB）。
             const uint64_t start = cas_flushed_seq_.load(std::memory_order_acquire) + 1;
             size_t n = 0;
             bool full = false;
             buf.clear();
             for (; n < cas_hold_.size(); ++n) {
-                if (cas_hold_[n]->value.seq != start + n) break;   // 空洞
+                // 已经刷过/水位前移的序号：stale，跳过（交给 n==0 分支 drop）。
+                if (cas_hold_[n]->value.seq < start) break;
+                if (cas_hold_[n]->value.seq != start + n) break;   // 空洞（防御，理论不出现）
                 if (cas_hold_[n]->value.abandon) continue;          // 占位，不落字节
                 if (buf.size() + cas_hold_[n]->value.record.size() > kSeg && n > 0) {
                     full = true;   // 攒满 64KB，留到下批
@@ -430,11 +438,10 @@ namespace lsm {
                 // 队列和 hold 都空：没有人会来补空洞，返回让外层放下 leader。
                 // 继续睡就是空转，Reset 也永远等不到 cas_leader_ 落下。
                 if (cas_hold_.empty() && cas_queue_.IsEmpty()) return;
-                // 空洞：保持 leader 身份，在独立的 cv 上阻塞等待「已取号未入队」的写者。
-                // ★ 关键：绝不能在此释放 cas_leader_——cas_hold_ 是 WAL 共享成员，
-                //   释放 leader 后新 leader 会并发访问 cas_hold_（DrainAll/sort/
-                //   释放），与旧 leader 的残留操作构成数据竞争 → use-after-free
-                //   （ASan 实测 wal.cpp:379/472）。
+                // 空洞（防御分支，带序号 tail 下理论不出现）：保持 leader 身份，
+                // 在独立的 cv 上阻塞等待。★ 绝不能在此释放 cas_leader_——
+                // cas_hold_ 是 WAL 共享成员，释放 leader 后新 leader 会并发
+                // 访问 cas_hold_，与旧 leader 的残留操作构成数据竞争。
                 // ★ 也不能在组提交 mu_ 上睡：Reset 持 mu_ 等 cas_leader_，
                 //   leader 再等 mu_ 即死锁。2ms 超时兜底防丢通知。
                 {
@@ -544,7 +551,7 @@ namespace lsm {
                 if (!last_error_.ok()) return last_error_;
             }
             using QNode = MpscQueue<CasNode>::Node;
-            // 节点在取号之前分配完。中途 new 失败不能留下已经取走的序号空洞。
+            // 节点在入队预留之前分配完。中途 new 失败不能留下已经预留的序号空洞。
             std::vector<QNode*> nodes;
             nodes.reserve(entries.size());
             try {
@@ -555,16 +562,21 @@ namespace lsm {
                 for (auto* n : nodes) delete n;
                 throw;
             }
-            const uint64_t first = next_sequence_.fetch_add(entries.size(),
-                std::memory_order_relaxed);
+            // 带序号 tail：整批一次入队预留（CAS 原子占用 [first, first+n)），
+            // 批内 seq 连续、不被其他写者穿插，天然无空洞。
+            MpscQueue<CasNode>::BatchTicket bt =
+                cas_queue_.PushReserveBatch(nodes.back(), entries.size());
+            const uint64_t first = bt.first;
             if (first_sequence) *first_sequence = first;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                nodes[i]->value.seq = first + i;
+                nodes[i]->value.sync = sync;
+                nodes[i]->value.done.store(false, std::memory_order_relaxed);
+                nodes[i]->value.ok = false;
+            }
             bool encode_failed = false;
             for (size_t i = 0; i < entries.size(); ++i) {
                 auto* node = nodes[i];
-                node->value.seq = first + i;
-                node->value.sync = sync;
-                node->value.done.store(false, std::memory_order_relaxed);
-                node->value.ok = false;
                 if (!encode_failed) {
                     try {
                         EncodeRecord(&node->value.record, first + i, entries[i].type,
@@ -579,7 +591,11 @@ namespace lsm {
                     node->value.abandon = true;
                 }
             }
-            for (auto* n : nodes) cas_queue_.Push(n);
+            // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
+            // 批首链接到前驱，批内按序链接。
+            cas_queue_.Link(bt.prev, nodes[0]);
+            for (size_t i = 1; i < entries.size(); ++i)
+                cas_queue_.Link(nodes[i - 1], nodes[i]);
             // 整批也要叫醒等空洞的 leader。只靠 2ms 超时会把大批量写拖成 stutter。
             cv_.notify_all();
             cas_hole_cv_.notify_all();
@@ -1366,6 +1382,10 @@ namespace lsm {
             uint64_t fs = cas_flushed_seq_.load(std::memory_order_relaxed);
             if (fs < sequence - 1)
                 cas_flushed_seq_.store(sequence - 1, std::memory_order_release);
+            // 带序号 tail：同步入队序号基线到 sequence-1（轮转后新 WAL 的实际
+            // 起始序号；异步轮转窗口内写者已把 seq 发到 sealed_sequence）。
+            if (cas_queue_.Seq() < sequence - 1)
+                cas_queue_.SetBaseSeq(sequence - 1);
         }
     }
 

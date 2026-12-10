@@ -235,6 +235,13 @@ elseif(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(lsm PUBLIC Threads::Threads)
 
+    # 16 字节原子（带序号 tail 的 128 位 CAS）在 x86-64 上由 libatomic 提供
+    # （__atomic_compare_exchange_16/__atomic_load_16）。系统只有 libatomic.so.1
+    # （无开发符号链接），故用 GCC 驱动参数 -latomic 原样传递，位于 lsm 之后
+    # （ld 单遍顺序正确），并随 PUBLIC 传递到直接实例化模板的测试/基准 target。
+    # lock-free 平台特化（cmpxchg16b）留待后续。
+    target_link_libraries(lsm PUBLIC -latomic)
+
     # liburing 自动检测：找到则启用 io_uring，否则退化到 pread
     find_library(URING_LIB uring)
     if(URING_LIB)
@@ -670,3 +677,6 @@ set_platform_options(lsm_write_l1)
 add_executable(lsm_write_l1_direct benchmarks/bench_write_l1_direct.cpp)
 target_link_libraries(lsm_write_l1_direct PRIVATE lsm)
 set_platform_options(lsm_write_l1_direct)
+add_executable(lsm_mpsc_seq_probe benchmarks/bench_mpsc_seq_probe.cpp)
+target_link_libraries(lsm_mpsc_seq_probe PRIVATE lsm)
+set_platform_options(lsm_mpsc_seq_probe)
