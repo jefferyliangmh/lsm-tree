@@ -304,8 +304,8 @@ namespace lsm {
         node->value.sync = sync;
         node->value.done.store(false, std::memory_order_relaxed);
         node->value.ok = false;
-        MpscQueue<CasNode>::PushTicket ticket = cas_queue_.PushReserve(node);
-        const uint64_t seq = ticket.seq;
+        MpscQueue<CasNode>::BatchTicket ticket = cas_queue_.PushReserve(node);
+        const uint64_t seq = ticket.first;
         if (sequence) *sequence = seq;
         node->value.seq = seq;
         try {

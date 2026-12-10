@@ -21,3 +21,6 @@
 #else
 #error "Unsupported platform: only Linux, Windows, macOS are supported"
 #endif
+
+// 128 位原子 lock-free 特化（x86-64 cmpxchg16b；内部自含平台分支与回退）。
+#include "port/atomic128.h"

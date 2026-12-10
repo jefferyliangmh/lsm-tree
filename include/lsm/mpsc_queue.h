@@ -6,13 +6,14 @@
 //   的组提交交接开销。
 //
 // 设计要点（带序号 tail，seq 分配顺序 = 入队顺序，无空洞）:
-//   - tail 是 128 位原子 {节点指针, 入队序号}。PushReserve 用 CAS 循环替换
-//     tail 并返回「前驱 + 本节点入队序号」——序号在入队这一原子步骤里分配，
-//     不存在「取号后、入队前」的间隙，队列里 seq 天然连续、无空洞。
+//   - tail 是 128 位原子 {节点指针, 入队序号}（port::Atomic128）。PushReserve
+//     用 CAS 循环替换 tail 并返回「前驱 + 本节点入队序号」——序号在入队这一
+//     原子步骤里分配，不存在「取号后、入队前」的间隙，队列里 seq 天然连续、
+//     无空洞。
 //   - 写者拿到序号后编码，编码完调 Link 链接（release 发布）；消费者
 //     acquire 读到节点时 record 必已完成，无需排序、无需空洞等待。
-//   - 128 位原子两平台 is_lock_free=0（std::atomic 内部锁，实测 ~9M push/s，
-//     高于写吞吐，非瓶颈）；lock-free 平台特化（cmpxchg16b / LDXP）留待后续。
+//   - 128 位原子：x86-64 走 lock-free 特化（cmpxchg16b/SSE，port/atomic128.h），
+//     CPUID CX16 不支持时自动回退 std::atomic 内部锁；ARM64 本轮回退内部锁。
 //   - 伪共享: Node 用 alignas(64) 按缓存行对齐；head_/tail_ 分属消费者/生产者侧。
 //   - 断链竞态: 生产者在「PushReserve」与「Link」之间有一瞬间隙，消费者遍历
 //     到 nullptr 时须区分「真空」与「断链」，断链时 yield 等待前驱 next 被
@@ -25,6 +26,11 @@
 #include <atomic>
 #include <thread>
 #include <utility>
+
+// 只引入 128 位原子特化头（不经 port.h）——port.h 会连带 windows.h（DeleteFile
+// 等宏），而本头经 wal.h → db.h 传递包含，会把宏带到 env.h 声明之前，导致
+// FileSystem::DeleteFile 声明与调用处宏展开不一致（MSVC C2039）。
+#include "port/atomic128.h"
 
 namespace lsm {
 
@@ -39,21 +45,21 @@ namespace lsm {
             explicit Node(T v) : value(std::move(v)) {}
         };
 
-        // 带序号 tail：{节点指针, 入队序号}（16 字节）。
-        struct alignas(16) TailPair {
-            Node* node = nullptr;
-            uint64_t seq = 0;
-        };
-
-        // PushReserve 的返回：前驱节点 + 本节点入队序号。
-        struct PushTicket {
-            Node* prev = nullptr;
-            uint64_t seq = 0;
-        };
+        // 带序号 tail 的原子载体：lo = 节点指针位型，hi = 入队序号。
+        // tail_ 的 pack/unpack 辅助（保持 TailPair 语义）。
+        static port::Uint128 PackTail(Node* node, uint64_t seq) {
+            port::Uint128 v;
+            v.lo = reinterpret_cast<uintptr_t>(node);
+            v.hi = seq;
+            return v;
+        }
+        static Node* UnpackNode(const port::Uint128& v) {
+            return reinterpret_cast<Node*>(static_cast<uintptr_t>(v.lo));
+        }
 
         MpscQueue() : head_(new Node()) {
             initial_dummy_ = head_;
-            tail_.store(TailPair{ head_, 0 }, std::memory_order_relaxed);
+            tail_.Store(PackTail(head_, 0), std::memory_order_relaxed);
         }
 
         // 只释放初始哨兵：DrainAll 后 head_ 会指向业务节点（由调用方的
@@ -69,21 +75,24 @@ namespace lsm {
 
         // 入队预留（多线程安全）：CAS 循环替换 tail（{node, 旧序号+1}），
         // 返回前驱 + 本节点入队序号。序号分配顺序 = 入队顺序，天然连续无空洞。
-        PushTicket PushReserve(Node* node) {
-            BatchTicket t = PushReserveBatch(node, 1);
-            return { t.prev, t.first };
+        BatchTicket PushReserve(Node* node) {
+            return PushReserveBatch(node, 1);
         }
 
         // 批量入队预留（多线程安全）：一次 CAS 把 tail 换成 {last, 旧序号+n}，
         // 原子地占用 [first, first+n) 连续序号段，批内不被其他写者穿插。
         // last 是批尾节点（批内链由调用方在编码后链接）。返回前驱 + 批首序号。
+        // CAS 失败时 pause 退避：lock cmpxchg16b 高竞争下总线争抢，退避降低争抢。
         BatchTicket PushReserveBatch(Node* last, size_t n) {
             last->next.store(nullptr, std::memory_order_relaxed);
-            TailPair old = tail_.load(std::memory_order_relaxed);
-            TailPair neu{ last, old.seq + n };
-            while (!tail_.compare_exchange_weak(old, neu, std::memory_order_acq_rel))
-                neu.seq = old.seq + n;
-            return { old.node, old.seq + 1 };
+            port::Uint128 old = tail_.Load(std::memory_order_relaxed);
+            port::Uint128 neu = PackTail(last, old.hi + n);
+            int spins = 0;
+            while (!tail_.CompareExchangeWeak(old, neu, std::memory_order_acq_rel)) {
+                neu.hi = old.hi + n;
+                if (++spins > 8) port::SpinRelax();
+            }
+            return { UnpackNode(old), old.hi + 1 };
         }
 
         // 链接前驱（写者编码完成后调用，release 发布）。
@@ -93,7 +102,7 @@ namespace lsm {
 
         // 兼容入队：预留 + 立即链接（不关心序号的使用者，如测试）。
         void Push(Node* node) {
-            PushTicket t = PushReserve(node);
+            BatchTicket t = PushReserve(node);
             Link(t.prev, node);
         }
 
@@ -113,7 +122,7 @@ namespace lsm {
             for (;;) {
                 Node* next = cur->next.load(std::memory_order_acquire);
                 if (next == nullptr) {
-                    if (tail_.load(std::memory_order_acquire).node == cur) break;  // 已到末尾
+                    if (UnpackNode(tail_.Load(std::memory_order_acquire)) == cur) break;  // 已到末尾
                     // 断链：生产者已 PushReserve（tail 已换）但尚未 Link，短暂等待。
                     while (cur->next.load(std::memory_order_acquire) == nullptr) {
                         std::this_thread::yield();
@@ -135,27 +144,25 @@ namespace lsm {
         bool IsEmpty() const {
             if (head_->next.load(std::memory_order_acquire) != nullptr)
                 return false;
-            return tail_.load(std::memory_order_acquire).node == head_;
+            return UnpackNode(tail_.Load(std::memory_order_acquire)) == head_;
         }
 
         // 当前入队序号（观测用）。
         uint64_t Seq() const {
-            return tail_.load(std::memory_order_acquire).seq;
+            return tail_.Load(std::memory_order_acquire).hi;
         }
 
         // 设置入队序号基线（WAL 构造/轮转后新 WAL 的起始序号；仅无写者时调用）。
         // 首个 PushReserve 的序号 = base + 1。
         void SetBaseSeq(uint64_t base) {
-            TailPair old = tail_.load(std::memory_order_relaxed);
-            TailPair neu{ old.node, base };
-            while (!tail_.compare_exchange_weak(old, neu, std::memory_order_acq_rel)) {
-                neu.node = old.node;
-                neu.seq = base;
-            }
+            port::Uint128 old = tail_.Load(std::memory_order_relaxed);
+            port::Uint128 neu = PackTail(UnpackNode(old), base);
+            while (!tail_.CompareExchangeWeak(old, neu, std::memory_order_acq_rel))
+                neu.hi = base;
         }
 
     private:
-        std::atomic<TailPair> tail_{ TailPair{ nullptr, 0 } };  // 生产者侧（128 位原子）
+        port::Atomic128 tail_{ port::Uint128{} };  // 生产者侧（128 位原子，lo=node hi=seq）
         Node* head_{ nullptr };               // 消费者侧（单消费者私有，非原子）
         Node* initial_dummy_{ nullptr };      // 初始哨兵（仅析构释放，防双重释放）
     };
