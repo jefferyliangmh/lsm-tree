@@ -55,7 +55,7 @@
 | WAL `sync_mu_` | 预算刷盘线程 | mutex |
 | memtable `shard_mu_[h]` | 跳表分片写 | mutex |
 | memtable `meta_mu_` | meta 区（range tombstone/merge） | mutex |
-| VersionManager `mu_` | 读视图切换与延迟回收 | mutex |
+| VersionManager | 读视图切换与延迟回收。GetReadView 无锁（每实例 hazard slot + 引用计数）；`mu_` 只保护 pending 链表、slot 登记和 slot 耗尽时的慢路径 Ref | mutex + seq_cst hazard |
 
 已确认的嵌套顺序（**禁止逆序**）：
 

@@ -6,14 +6,16 @@
 //   拿到视图后完全无锁地访问三层数据。
 //
 // 设计要点:
-//   - GetReadView 在同一临界区内完成「读 current_sv_ 指针 + Ref」，
-//     杜绝 Install/PurgeObsolete 在两步之间释放对象（use-after-free）。
-//   - Install 换入新视图后旧视图进 pending_free_，等引用归零才真正 delete，
-//     仍在读的线程不受影响（RCU 风格的延迟回收）。
-//   - 版本号原子发布（release），读者 acquire 读，用于快照/一致性判断。
-// 性能相关: 读路径只在获取视图瞬间碰一次短互斥锁，之后全程无锁，是读吞吐核心。
+//   - GetReadView 无全局锁：hazard 只盖住「load 指针 → Ref」的窗口，
+//     之后引用计数保活，读路径不再碰 VersionManager 的锁。
+//   - Install 换入新视图后旧视图进 pending_free_，等引用归零且无 hazard
+//     指向才真正 delete。先看计数再看 hazard 会提前 delete，写路径会
+//     因为堆损坏间歇卡死（见 util/rcu.h）。
+//   - 版本号 seq_cst 发布，读者 seq_cst 读，用于快照/一致性判断。
+// 性能相关: 读路径获取视图是几次原子操作，不再与 flush/compaction 的
+//   Install 抢同一把互斥锁。
 // 注意事项: 读者用完必须 Unref，否则视图泄漏；Unref 返回 true 表示最后一个
-//   引用已释放（对象交由 PurgeObsolete 回收，调用方不得再访问）。
+//   引用已释放（对象交由 PurgeObsolete 回收，调用方不得再访问，也不得自行 delete）。
 //   析构前必须保证所有线程已停止访问 DB。
 // ============================================================================
 #pragma once
@@ -36,11 +38,15 @@ namespace lsm {
 
         // 引用计数（个）。owner（VersionManager）持 1 个，每个读者各持 1 个。
         mutable std::atomic<int> refs{ 0 };
-        // 功能: 增加引用。relaxed 即可：调用方已通过 mu_ 临界区保证对象可见性。
-        void Ref() const { refs.fetch_add(1, std::memory_order_relaxed); }
+        // 功能: 增加引用。
+        // acq_rel：与 Unref 的 acq_rel 配对，也让「Ref 发生在清 hazard 之前」
+        // 对 PurgeObsolete 的计数读取可见（无锁 GetReadView 的交接，见 rcu.h）。
+        // 视图内容的可见性另由 Install 的 seq_cst exchange 保证，不靠这一次 RMW。
+        void Ref() const { refs.fetch_add(1, std::memory_order_acq_rel); }
         // 功能: 释放引用；返回 true 表示这是最后一个引用（归零）。
         // 原理: acq_rel 保证本线程此前的读操作先于归零完成，回收线程看到
         //   计数 0 时可安全 delete（与 PurgeObsolete 的 acquire 读配对）。
+        //   归零后对象仍由 PurgeObsolete 删除，调用方不得 delete，也不得再访问。
         bool Unref() const {
             return refs.fetch_sub(1, std::memory_order_acq_rel) == 1;
         }

@@ -3,20 +3,39 @@
 // 模块: 通用 RCU 风格读视图管理器（lsm::util::RcuManager）
 // 职责: 管理一个"当前读视图"的发布、获取与延迟回收，与 LSM 领域解耦。
 //
-// 设计要点:
-//   - 读路径 GetReadView 在同一临界区内完成「读指针 + Ref」，之后完全无锁读。
-//   - 写路径 Install 换入新视图，旧视图释放 owner 引用并进 pending_free_，
-//     引用归零才真正 delete（RCU 风格延迟回收），在途读者不受影响。
-//   - 版本号 release 发布 / acquire 读取，保证看到版本号的读者看到全部内容。
+// 设计要点（无锁读 + 引用计数交接，seq_cst）:
+//   - GetReadView 不拿全局锁：seq_cst load current_ → 把指针放进本实例的
+//     hazard slot → 再 load 一次确认 current_ 没变 → Ref → 清 hazard。
+//     hazard 只覆盖「看到指针」到「Ref 成功」这一小段窗口；之后靠引用计数
+//     保活，读者遍历 memtable/SST 时不再占 hazard。
+//   - Install 用 seq_cst exchange 换入新视图。旧视图只 Unref（丢掉 owner
+//     引用）并进入 pending_free_，绝不在 Install 里 delete。
+//   - PurgeObsolete 可以 delete 的充要条件（顺序不能反）:
+//       1. 不是 current_；
+//       2. 没有任何 hazard slot 等于该指针（seq_cst）；
+//       3. 引用计数为 0；
+//       4. 再扫一次 hazard。
+//     先看计数再看 hazard 是错的：读者可能在两次检查之间 Ref 并清掉 hazard，
+//     Purge 会 delete 仍被持有的视图。SuperVersion 析构会拆掉里面的
+//     shared_ptr<MemTable>，堆被踩坏之后写路径表现为间歇卡死（互斥量/分配器
+//     损坏），TSan 也经常踩不中这么窄的窗口。
+//   - hazard slot 按 RcuManager 实例分开。用进程级 static 数组会让同一个
+//     线程上的两个 DB 互相覆盖 slot，保护窗口里对象被误删。
+//   - slot 用尽时退回 mu_ 临界区里 Ref，绝不出现「没保护也 Ref」。
+//
+// 为何不用「整段读都握着 hazard」: 一次 Get 会进 memtable 和多层 SST，时间
+// 远长于 load+Ref。长 hazard 会挡住旧视图回收，写路径的 Install 本身不需要
+// 等读者，但 pending 会无限堆积。引用计数才是长生命周期的正确工具。
 //
 // 模板约束 T：需提供
-//   - void Ref() const          增加引用
+//   - void Ref() const          增加引用（至少 release，见 SuperVersion::Ref）
 //   - bool Unref() const        释放引用，返回 true 表示归零
-//   - int  RefCount() const     读当前引用计数（供 PurgeObsolete 判断）
+//   - int  RefCount() const     读当前引用计数（acquire）
 // ============================================================================
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -26,71 +45,178 @@ namespace util {
     template <typename T>
     class RcuManager {
     public:
-        // 功能: 创建初始空视图并持有 owner 引用，版本号置 1。
         RcuManager() {
-            current_ = new T();
-            current_->Ref();
-            version_.store(1, std::memory_order_release);
+            domain_ = std::make_shared<Domain>();
+            T* init = new T();
+            init->Ref();
+            current_.store(init, std::memory_order_seq_cst);
+            version_.store(1, std::memory_order_seq_cst);
         }
-        // 功能: 释放当前视图与全部待回收旧视图（调用方须保证无在途读者）。
+
+        // 功能: 释放当前视图与全部待回收旧视图。
+        // 调用契约: 没有在途的 GetReadView / 读者。Domain 可能仍被线程的
+        // TLS 登记项握着（避免线程退出时写已释放的 slot），但 alive 置位后
+        // 不再被 Purge 扫描；槽里残留的只是指针位型，不会被解引用。
         ~RcuManager() {
-            delete current_;
+            domain_->alive.store(false, std::memory_order_seq_cst);
+            delete current_.load(std::memory_order_seq_cst);
+            current_.store(nullptr, std::memory_order_seq_cst);
             for (auto* t : pending_free_) delete t;
+            pending_free_.clear();
         }
 
         RcuManager(const RcuManager&) = delete;
         RcuManager& operator=(const RcuManager&) = delete;
 
         // 功能: 获取当前读视图并增加读者引用（用完必须 Unref）。
-        // 原理: 「读指针 + Ref」在同一临界区内完成，杜绝 Install/PurgeObsolete
-        //   在两步之间释放对象（use-after-free）。
+        // 线程安全: 可与 Install / PurgeObsolete / 其它 GetReadView 并发。
         T* GetReadView() {
-            std::lock_guard lk(mu_);
-            T* sv = current_;
-            sv->Ref();
-            return sv;
-        }
-
-        // 功能: 安装新视图（写路径串行调用），版本号 +1，旧视图延迟回收。
-        // 原理: 先给新视图加 owner 引用、再替换指针、最后才 Unref 旧视图。
-        void Install(T* new_view) {
-            std::lock_guard lk(mu_);
-            T* old = current_;
-            new_view->Ref();
-            current_ = new_view;
-            version_.fetch_add(1, std::memory_order_release);
-            old->Unref();
-            pending_free_.push_back(old);
-        }
-
-        // 功能: 扫描 pending_free_，delete 引用已归零的旧视图（延迟回收兑现）。
-        // 原理: acquire 读引用计数与读者 Unref 的 acq_rel 递减配对。
-        void PurgeObsolete() {
-            std::lock_guard lk(mu_);
-            auto it = pending_free_.begin();
-            while (it != pending_free_.end()) {
-                T* sv = *it;
-                if (sv == current_) { ++it; continue; }
-                if (sv->RefCount() == 0) {
-                    delete sv;
-                    it = pending_free_.erase(it);
-                } else {
-                    ++it;
+            std::atomic<T*>* hz = AcquireSlot();
+            if (hz == nullptr) {
+                // slot 耗尽的慢路径：与 Purge 互斥，Ref 期间对象不可能被 delete。
+                std::lock_guard<std::mutex> lk(mu_);
+                T* sv = current_.load(std::memory_order_seq_cst);
+                sv->Ref();
+                return sv;
+            }
+            // RAII：验证失败重试、异常、提前返回都把 hazard 清掉，避免槽被
+            // 永久钉住一个旧指针（那样 Purge 再也不敢回收，看起来像泄漏/堆积）。
+            struct ClearHazard {
+                std::atomic<T*>* slot;
+                ~ClearHazard() {
+                    if (slot) slot->store(nullptr, std::memory_order_seq_cst);
+                }
+            } clear{ hz };
+            for (;;) {
+                T* sv = current_.load(std::memory_order_seq_cst);
+                hz->store(sv, std::memory_order_seq_cst);
+                if (current_.load(std::memory_order_seq_cst) == sv) {
+                    sv->Ref();
+                    return sv;   // clear 析构清 hazard；引用计数接手
                 }
             }
         }
 
+        // 功能: 安装新视图（写路径串行调用），版本号 +1，旧视图延迟回收。
+        // 原理: 先给新视图加 owner 引用，再 seq_cst 换指针，最后才 Unref 旧视图。
+        //       不在这里 delete——读者可能刚 load 到旧指针、还没 Ref。
+        void Install(T* new_view) {
+            new_view->Ref();
+            T* old = current_.exchange(new_view, std::memory_order_seq_cst);
+            version_.fetch_add(1, std::memory_order_seq_cst);
+            if (old) {
+                old->Unref();
+                std::lock_guard<std::mutex> lk(mu_);
+                pending_free_.push_back(old);
+            }
+        }
+
+        // 功能: 扫描 pending_free_，delete 已无人引用且无 hazard 指向的旧视图。
+        // 线程安全: 可与 GetReadView / Install 并发。delete 放在判定之后，
+        // 判定全程持 mu_（与 slot 增长、慢路径 Ref 互斥）。
+        void PurgeObsolete() {
+            std::vector<T*> drop;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto it = pending_free_.begin();
+                while (it != pending_free_.end()) {
+                    T* sv = *it;
+                    if (sv == current_.load(std::memory_order_seq_cst) ||
+                        !CanReclaimLocked(sv)) {
+                        ++it;
+                        continue;
+                    }
+                    drop.push_back(sv);
+                    it = pending_free_.erase(it);
+                }
+            }
+            for (T* sv : drop) delete sv;
+        }
+
         // 功能: 当前视图版本号（单调递增，Install 一次 +1）。无锁，可并发。
         uint64_t Version() const noexcept {
-            return version_.load(std::memory_order_acquire);
+            return version_.load(std::memory_order_seq_cst);
         }
 
     private:
-        std::mutex mu_;                            // 保护 current_ 切换与 pending_free_ 增删
-        T* current_ = nullptr;                     // 当前视图；读写均须持 mu_
-        std::atomic<uint64_t> version_{ 0 };       // 版本号；release 写/acquire 读
-        std::vector<T*> pending_free_;             // 待回收旧视图；受 mu_ 保护
+        // 单进程里一个 DB 的读线程数远小于此值。超出后退回互斥慢路径，
+        // 不静默跳过 hazard（静默跳过就是 use-after-free）。
+        static constexpr int kMaxSlots = 4096;
+
+        struct Domain {
+            std::atomic<bool> alive{ true };
+            // unique_ptr 保证地址稳定：增长 vector 不会挪动已发布的 atomic。
+            std::vector<std::unique_ptr<std::atomic<T*>>> slots;
+        };
+
+        // 每线程一条链，按 Domain 找自己的 slot。节点持 shared_ptr，使
+        // 线程退出清 slot 时 Domain 还活着（DB 可能已经析构）。
+        // 链本身用 TlsList 包一层：thread_local 指针析构不会 delete 指向的
+        // 节点，不包的话退出的线程会把 hazard 永久留在槽里。
+        struct TlsNode {
+            std::shared_ptr<Domain> domain;
+            std::atomic<T*>* slot = nullptr;   // 登记时记下地址，之后不再碰 vector
+            TlsNode* next = nullptr;
+            ~TlsNode() {
+                if (slot) slot->store(nullptr, std::memory_order_seq_cst);
+            }
+        };
+        struct TlsList {
+            TlsNode* head = nullptr;
+            ~TlsList() {
+                while (head) {
+                    TlsNode* n = head;
+                    head = n->next;
+                    delete n;
+                }
+            }
+        };
+
+        // 功能: 本线程在本管理器上的 hazard 槽；首次登记。耗尽返回 nullptr。
+        // 快路径只读线程私有链表，不碰 mu_。槽地址在登记时记下：vector
+        // 日后 push_back 会搬迁 unique_ptr，但 atomic 对象本身地址不变。
+        std::atomic<T*>* AcquireSlot() {
+            for (TlsNode* n = tls_.head; n; n = n->next) {
+                if (n->domain == domain_) return n->slot;
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!domain_->alive.load(std::memory_order_relaxed)) return nullptr;
+            if (static_cast<int>(domain_->slots.size()) >= kMaxSlots) return nullptr;
+            domain_->slots.push_back(std::make_unique<std::atomic<T*>>(nullptr));
+            auto* node = new TlsNode();
+            node->domain = domain_;
+            node->slot = domain_->slots.back().get();
+            node->next = tls_.head;
+            tls_.head = node;
+            return node->slot;
+        }
+
+        // 调用方持 mu_。先 hazard、再计数、再 hazard。见文件头的证明。
+        bool CanReclaimLocked(T* sv) const {
+            if (HazardPointsToLocked(sv)) return false;
+            if (sv->RefCount() != 0) return false;
+            if (HazardPointsToLocked(sv)) return false;
+            return true;
+        }
+
+        bool HazardPointsToLocked(T* sv) const {
+            for (const auto& slot : domain_->slots) {
+                if (slot->load(std::memory_order_seq_cst) == sv) return true;
+            }
+            return false;
+        }
+
+        std::mutex mu_;
+        std::shared_ptr<Domain> domain_;
+        std::atomic<T*> current_{ nullptr };
+        std::atomic<uint64_t> version_{ 0 };
+        std::vector<T*> pending_free_;
+
+        static thread_local TlsList tls_;
     };
+
+    template <typename T>
+    thread_local typename RcuManager<T>::TlsList RcuManager<T>::tls_{};
 
 } // namespace util
 } // namespace lsm

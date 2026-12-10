@@ -153,9 +153,11 @@ namespace lsm {
 
             int height = RandomHeight();
             // 分支：新节点比当前表更高时，超出层的前驱就是头节点。
+            // 表高要在节点链接完成之后再用 release 发布。若先抬高表高，
+            // 读者 acquire 到新高度时更高层的 next 可能还没 release，
+            // 无锁读会沿未发布的指针走。
             if (height > cur_height) {
                 for (int i = cur_height; i < height; ++i) prev[i] = head_;
-                max_height_.store(height, std::memory_order_relaxed);
             }
 
             Node* nn = NewNode(key, value, height);
@@ -168,6 +170,8 @@ namespace lsm {
                     std::memory_order_relaxed);
                 prev[i]->Next(i).store(nn, std::memory_order_release);
             }
+            if (height > cur_height)
+                max_height_.store(height, std::memory_order_release);
             // 统计计数 relaxed：仅用于容量/轮转判断，允许瞬时近似值。
             size_.fetch_add(1, std::memory_order_relaxed);
             bytes_.fetch_add(key.size() + value.size(), std::memory_order_relaxed);
@@ -181,9 +185,10 @@ namespace lsm {
         // 线程安全: 无锁，可与写者并发（acquire load 只见已发布节点）。
         const Node* FindGE(const Slice& target) const {
             Node* x = head_;
-            // 从已发布表高开始。看到偏小的表高只会少走捷径，第 0 层仍能找到；
-            // 看到刚抬高、尚未链接的层时头节点后继仍是空，会落到下一层。
-            int height = max_height_.load(std::memory_order_relaxed);
+            // 从已发布表高开始。acquire 与 Insert 抬高表高的 release 配对：
+            // 看到新高度时，对应层的 next 已经 release 发布。看到偏小的表高
+            // 只会少走捷径，第 0 层仍能找到。
+            int height = max_height_.load(std::memory_order_acquire);
             if (height < 1) height = 1;
             if (height > kMaxHeight) height = kMaxHeight;
             for (int i = height - 1; i >= 0; --i) {
@@ -284,7 +289,7 @@ namespace lsm {
         }
 
         Node* head_;                            // 哨兵头节点（kMaxHeight 层），构造后不变
-        std::atomic<int>    max_height_{ 1 };   // 当前表高（层数）；relaxed，写者串行化下安全
+        std::atomic<int>    max_height_{ 1 };   // 当前表高；链接完成后 release 发布，读者 acquire
         std::atomic<size_t> size_{ 0 };         // 条目数（条）；relaxed 统计，可无锁读
         std::atomic<size_t> bytes_{ 0 };        // key+value 逻辑字节数；relaxed 统计
         Comparator cmp_;                        // 键比较器（internal key 序），只读

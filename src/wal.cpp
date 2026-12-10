@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -292,20 +293,27 @@ namespace lsm {
             std::lock_guard<std::mutex> lk(mu_);
             if (!last_error_.ok()) return last_error_;
         }
+        // 先分配节点再取序列号。取号之后、入队之前若抛异常（编码分配失败），
+        // 这个 seq 永远不会出现在队列里，leader 会在空洞上等死，整库写停。
+        auto* node = new MpscQueue<CasNode>::Node();
         const uint64_t seq = next_sequence_.fetch_add(1, std::memory_order_relaxed);
         if (sequence) *sequence = seq;
-
-        auto* node = new MpscQueue<CasNode>::Node();
         node->value.seq = seq;
         node->value.sync = sync;
         node->value.done.store(false, std::memory_order_relaxed);
         node->value.ok = false;
-        EncodeRecord(&node->value.record, seq, type, key, value);
+        try {
+            EncodeRecord(&node->value.record, seq, type, key, value);
+        }
+        catch (...) {
+            node->value.abandon = true;
+        }
         cas_queue_.Push(node);
-        // 通知：唤醒「空洞等待」的 leader（DrainCas 空洞时在 cv_ 上阻塞）——
-        // 空洞写者此刻已入队，leader 醒来重新 drain 即可补齐连续前缀。
-        // notify_all 也顺带唤醒 cv 路径 follower 与 Reset 等待者（多唤醒无害）。
+        // 通知：唤醒「空洞等待」的 leader（DrainCas 空洞时在 cas_hole_cv_ 上阻塞）。
+        // 不用组提交那把 cv_ 的 mu_：Reset 会持 mu_ 等 leader 退出，leader 再去
+        // 抢 mu_ 睡觉就是死锁。notify 组提交 cv_ 只是顺带唤醒 Reset / follower。
         cv_.notify_all();
+        cas_hole_cv_.notify_all();
 
         // CAS 竞争 leader：成功者自己批量刷盘（无跨线程调度）。
         bool expect = false;
@@ -339,8 +347,14 @@ namespace lsm {
         const bool ok = node->value.ok;
         if (node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete node;
-        return ok ? Status::OK()
-                  : (last_error_.ok() ? Status::IOError("WAL append failed") : last_error_);
+        if (ok) return Status::OK();
+        // last_error_ 由 leader 在 mu_ 下写，这里必须加锁读，否则数据竞争。
+        Status err;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            err = last_error_;
+        }
+        return err.ok() ? Status::IOError("WAL append failed") : err;
     }
 
     void WAL::DrainCas() {
@@ -385,6 +399,7 @@ namespace lsm {
             buf.clear();
             for (; n < cas_hold_.size(); ++n) {
                 if (cas_hold_[n]->value.seq != start + n) break;   // 空洞
+                if (cas_hold_[n]->value.abandon) continue;          // 占位，不落字节
                 if (buf.size() + cas_hold_[n]->value.record.size() > kSeg && n > 0) {
                     full = true;   // 攒满 64KB，留到下批
                     break;
@@ -393,16 +408,38 @@ namespace lsm {
             }
 
             if (n == 0) {
-                // 空洞：保持 leader 身份，在 cv_ 上阻塞等待「已取号未入队」的写者。
+                const uint64_t flushed = cas_flushed_seq_.load(std::memory_order_acquire);
+                // 已经刷过的序号还留在 hold 里（重复入队或水位被前移）不能
+                // 当成空洞死等，否则前缀永远对不齐，写者等 done 卡死。
+                if (!cas_hold_.empty() && cas_hold_.front()->value.seq <= flushed) {
+                    size_t drop = 0;
+                    while (drop < cas_hold_.size() &&
+                        cas_hold_[drop]->value.seq <= flushed) {
+                        auto* stale = cas_hold_[drop];
+                        stale->value.ok = false;
+                        stale->value.done.store(true, std::memory_order_release);
+                        if (stale != cas_old_head_) {
+                            if (stale->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                                delete stale;
+                        }
+                        ++drop;
+                    }
+                    cas_hold_.erase(cas_hold_.begin(), cas_hold_.begin() + static_cast<std::ptrdiff_t>(drop));
+                    continue;
+                }
+                // 队列和 hold 都空：没有人会来补空洞，返回让外层放下 leader。
+                // 继续睡就是空转，Reset 也永远等不到 cas_leader_ 落下。
+                if (cas_hold_.empty() && cas_queue_.IsEmpty()) return;
+                // 空洞：保持 leader 身份，在独立的 cv 上阻塞等待「已取号未入队」的写者。
                 // ★ 关键：绝不能在此释放 cas_leader_——cas_hold_ 是 WAL 共享成员，
                 //   释放 leader 后新 leader 会并发访问 cas_hold_（DrainAll/sort/
                 //   释放），与旧 leader 的残留操作构成数据竞争 → use-after-free
-                //   （ASan 实测 wal.cpp:379/472）。保持 leader 阻塞等待，空洞写者
-                //   Push 后 notify_all 精准唤醒，continue 重新 drain 即补齐。
-                //   2ms 超时兜底防丢通知；空洞写者终会入队，不会永久阻塞。
+                //   （ASan 实测 wal.cpp:379/472）。
+                // ★ 也不能在组提交 mu_ 上睡：Reset 持 mu_ 等 cas_leader_，
+                //   leader 再等 mu_ 即死锁。2ms 超时兜底防丢通知。
                 {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    cv_.wait_for(lk, std::chrono::milliseconds(2));
+                    std::unique_lock<std::mutex> lk(cas_hole_mu_);
+                    cas_hole_cv_.wait_for(lk, std::chrono::milliseconds(2));
                 }
                 continue;
             }
@@ -416,7 +453,7 @@ namespace lsm {
                 continue;
 
             Status st;
-            {
+            if (!buf.empty()) {
                 std::lock_guard<std::mutex> io(io_mu_);
                 if (!file_) {
                     st = Status::IOError("WAL not open");
@@ -469,7 +506,7 @@ namespace lsm {
                 }
             }
             for (size_t i = 0; i < n; ++i) {
-                cas_hold_[i]->value.ok = st.ok();
+                cas_hold_[i]->value.ok = st.ok() && !cas_hold_[i]->value.abandon;
                 cas_hold_[i]->value.done.store(true, std::memory_order_release);
                 // 消费者释放引用（cas_old_head_=head_ 保留，下次 drain 释放）。
                 if (cas_hold_[i] != cas_old_head_) {
@@ -507,22 +544,45 @@ namespace lsm {
                 if (!last_error_.ok()) return last_error_;
             }
             using QNode = MpscQueue<CasNode>::Node;
+            // 节点在取号之前分配完。中途 new 失败不能留下已经取走的序号空洞。
+            std::vector<QNode*> nodes;
+            nodes.reserve(entries.size());
+            try {
+                for (size_t i = 0; i < entries.size(); ++i)
+                    nodes.push_back(new QNode());
+            }
+            catch (...) {
+                for (auto* n : nodes) delete n;
+                throw;
+            }
             const uint64_t first = next_sequence_.fetch_add(entries.size(),
                 std::memory_order_relaxed);
             if (first_sequence) *first_sequence = first;
-            std::vector<QNode*> nodes;
-            nodes.reserve(entries.size());
+            bool encode_failed = false;
             for (size_t i = 0; i < entries.size(); ++i) {
-                auto* node = new QNode();
+                auto* node = nodes[i];
                 node->value.seq = first + i;
                 node->value.sync = sync;
                 node->value.done.store(false, std::memory_order_relaxed);
                 node->value.ok = false;
-                EncodeRecord(&node->value.record, first + i, entries[i].type,
-                    entries[i].key, entries[i].value);
-                nodes.push_back(node);
+                if (!encode_failed) {
+                    try {
+                        EncodeRecord(&node->value.record, first + i, entries[i].type,
+                            entries[i].key, entries[i].value);
+                    }
+                    catch (...) {
+                        encode_failed = true;
+                        node->value.abandon = true;
+                    }
+                }
+                else {
+                    node->value.abandon = true;
+                }
             }
             for (auto* n : nodes) cas_queue_.Push(n);
+            // 整批也要叫醒等空洞的 leader。只靠 2ms 超时会把大批量写拖成 stutter。
+            cv_.notify_all();
+            cas_hole_cv_.notify_all();
 
             bool expect = false;
             if (cas_leader_.compare_exchange_strong(expect, true,
@@ -544,21 +604,24 @@ namespace lsm {
                 }
             }
 
+            bool any_bad = false;
             for (auto* n : nodes) {
                 int spins = 0;
                 while (!n->value.done.load(std::memory_order_acquire)) {
                     if (++spins < 4000) port::CpuRelax();
                     else std::this_thread::yield();
                 }
-                if (!n->value.ok) {
-                    if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                        delete n;
-                    return last_error_.ok() ? Status::IOError("WAL append failed") : last_error_;
-                }
+                if (!n->value.ok) any_bad = true;
                 if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     delete n;
             }
-            return Status::OK();
+            if (!any_bad) return Status::OK();
+            Status err;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                err = last_error_;
+            }
+            return err.ok() ? Status::IOError("WAL append failed") : err;
         }
 
         WriterCount writer_count(writers_in_);

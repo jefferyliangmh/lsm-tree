@@ -201,7 +201,8 @@ namespace lsm {
         // L1+（无重叠层二分；重叠层按文件号降序线性，依据实际布局而非配置）。
         // 参数: key 目标键；value 出参（命中 kValue 才写）。
         // 返回: OK 命中 / NotFound 不存在或墓碑 / IOError 读盘失败。
-        // 线程安全: 可并发，读路径不拿写锁（仅 GetReadView 短暂持视图管理锁）。
+        // 线程安全: 可并发，读路径不拿写锁（GetReadView 无全局锁，只做
+        // hazard + 引用计数；用完必须 Unref）。
         Status Get(const std::string& key, std::string* value);
         // MultiGet: 批量点查——一次获取多个 key，共享一次 SuperVersion ref/unref，
         // 减少 GetReadView 的锁开销。返回与 keys 等长的结果向量（RVO 零拷贝），

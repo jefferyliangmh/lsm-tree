@@ -167,6 +167,9 @@ namespace lsm {
             bool        sync = false;
             std::atomic<bool> done{ false };
             bool        ok = false;
+            // 编码失败（通常是内存不足）：序列号已经取走，必须入队占位，
+            // 否则 leader 会永远等这个空洞，所有写者卡死。占位记录不落字节。
+            bool        abandon = false;
             // 引用计数：写者 new=1，消费者 drain 时 +1；双方释放各 -1，归零 delete。
             // 避免「写者读 done」与「消费者释放节点」的 use-after-free 竞态。
             std::atomic<int> ref{ 1 };
@@ -238,6 +241,11 @@ namespace lsm {
         MpscQueue<CasNode>::Node* cas_old_head_ = nullptr;  // 上一次 drain 的 last（head_，待释放）
         std::atomic<uint64_t> cas_flushed_seq_{ 0 };    // 已刷连续前缀水位
         std::atomic<uint64_t> cas_failed_seq_{ 0 };     // 失败水位
+        // 空洞等待专用，不复用组提交 mu_/cv_。
+        // DrainCas 若在 mu_ 上睡，而 Reset 持着 mu_ 等 cas_leader_ 落下，
+        // 两边互相等，写路径死锁。写者 Push 之后 notify 这把 cv。
+        std::mutex              cas_hole_mu_;
+        std::condition_variable cas_hole_cv_;
 
         // legacy 编码路径的待刷盘队列（mu_ 保护）；就地编码路径不用它。
         std::vector<PendingWrite> pending_;

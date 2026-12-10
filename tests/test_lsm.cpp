@@ -269,44 +269,51 @@ static void TestVersionManagerIsolation() {
 
 // 验证意图: 读线程持有旧 SuperVersion 期间，主线程连续 Install 新版本
 // 并 PurgeObsolete——旧视图必须延迟到最后一个 Unref 后才释放，
-// 读线程全程无崩溃、无读空。守护无锁读路径（5.5 acquire 语义）的
-// 生命周期不变量: 正在被引用的视图绝不提前销毁。
+// 读线程全程无崩溃、无读空。两个 VersionManager 并行，用来抓住
+// 「hazard slot 做成进程级 static、两个库互相覆盖」的回归。
 static void TestSuperVersionDeferredRelease() {
-    lsm::VersionManager vm;
-
-    auto* sv1 = new lsm::SuperVersion();
-    sv1->mutable_mem = std::make_shared<lsm::MemTable>();
-    sv1->mutable_mem->Add(1, "k", "v1", lsm::ValueType::kValue);
-    vm.Install(sv1);
+    constexpr int kReaders = 8;
+    lsm::VersionManager managers[2];
+    for (auto& vm : managers) {
+        auto* sv = new lsm::SuperVersion();
+        sv->mutable_mem = std::make_shared<lsm::MemTable>();
+        sv->mutable_mem->Add(1, "k", "v0", lsm::ValueType::kValue);
+        vm.Install(sv);
+    }
 
     std::atomic<bool> stop{ false };
     std::atomic<int> reads{ 0 };
-    // 读线程: 循环取视图→读→Unref，与安装/清理并发竞争。
-    std::thread reader([&] {
-        while (!stop.load()) {
-            auto* sv = vm.GetReadView();
-            auto r = sv->mutable_mem->Get("k", 100);
-            if (r.found) reads.fetch_add(1);
-            sv->Unref();
-        }
+    std::vector<std::thread> readers;
+    readers.reserve(kReaders);
+    for (int t = 0; t < kReaders; ++t) {
+        readers.emplace_back([&, t] {
+            lsm::VersionManager& vm = managers[t & 1];
+            while (!stop.load(std::memory_order_acquire)) {
+                auto* sv = vm.GetReadView();
+                auto r = sv->mutable_mem->Get("k", 100);
+                if (r.found && !r.value.empty())
+                    reads.fetch_add(1, std::memory_order_relaxed);
+                sv->Unref();
+            }
         });
-
-    // 等读线程真正跑起来再开始安装：否则主线程可能在读线程首次被调度
-    // 前就完成全部安装并置 stop，reads==0 是调度产物而非生命周期缺陷。
-    while (reads.load(std::memory_order_acquire) == 0) std::this_thread::yield();
-    // 循环: 安装 100 个新版本并立即清理旧版本，制造释放竞争窗口。
-    for (int i = 0; i < 100; ++i) {
-        auto* sv = new lsm::SuperVersion();
-        sv->mutable_mem = std::make_shared<lsm::MemTable>();
-        sv->mutable_mem->Add(1, "k", "v" + std::to_string(i),
-            lsm::ValueType::kValue);
-        vm.Install(sv);
-        vm.PurgeObsolete();
     }
-    stop.store(true);
-    reader.join();
+
+    while (reads.load(std::memory_order_acquire) == 0)
+        std::this_thread::yield();
+    for (int i = 0; i < 200; ++i) {
+        for (auto& vm : managers) {
+            auto* sv = new lsm::SuperVersion();
+            sv->mutable_mem = std::make_shared<lsm::MemTable>();
+            sv->mutable_mem->Add(1, "k", "v" + std::to_string(i),
+                lsm::ValueType::kValue);
+            vm.Install(sv);
+            vm.PurgeObsolete();
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& th : readers) th.join();
     CHECK(reads.load() > 0);
-    vm.PurgeObsolete();
+    for (auto& vm : managers) vm.PurgeObsolete();
 }
 
 // ============================================================================
