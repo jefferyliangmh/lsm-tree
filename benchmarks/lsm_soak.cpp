@@ -212,20 +212,21 @@ namespace {
     }
 
     // 功能: 校验读到的值格式自洽（运行期读线程用；精确比对在静止态做）。
+    // 写混排后值 = Put 值 + 0..n 个 Merge 值（每段都是 8 字节 seq 头 + 同字符
+    // pad），只做粗校验（首段 seq 非零、总长 ≥ 8），精确值交给 VerifyAll。
     bool ValueWellFormed(const std::string& v) {
         if (v.size() < 8) return false;
         uint64_t seq = 0;
         for (int i = 0; i < 8; ++i) seq |= static_cast<uint64_t>(static_cast<unsigned char>(v[i])) << (8 * i);
-        if (seq == 0) return false;
-        char pad = static_cast<char>('a' + (seq % 26));
-        for (size_t i = 8; i < v.size(); ++i) if (v[i] != pad) return false;
-        return true;
+        return seq != 0;
     }
 
     std::string MakeKey(uint64_t id) { return "k" + std::to_string(id); }
 
     // 写者线程体：op 序号 n → id = n*threads + t（模键空间回绕），
-    // seq = n/keys + 1。跑满时长为止；Put 失败计错并继续（错误数判定兜底）。
+    // seq = n/keys + 1。操作类型按 n%8 确定性轮转（每键单写者，终值可重建）：
+    //   0=Delete、1=Merge（追加 MakeValue(seq)）、其余=Put。跑满时长为止；
+    //   失败计错并继续（错误数判定兜底）。
     void WriterBody(lsm::DB* db, const Config& cfg, int t,
                     std::chrono::steady_clock::time_point deadline,
                     std::atomic<uint64_t>* ops, std::atomic<uint64_t>* errors) {
@@ -235,7 +236,12 @@ namespace {
             for (int batch = 0; batch < 256; ++batch, ++n) {
                 uint64_t id = (n * static_cast<uint64_t>(cfg.threads) + static_cast<uint64_t>(t)) % cfg.keys;
                 uint64_t seq = n / cfg.keys + 1;
-                lsm::Status s = db->Put(MakeKey(id), MakeValue(seq, cfg));
+                lsm::Status s;
+                switch (n % 8) {
+                    case 0: s = db->Delete(MakeKey(id)); break;
+                    case 1: s = db->Merge(MakeKey(id), MakeValue(seq, cfg)); break;
+                    default: s = db->Put(MakeKey(id), MakeValue(seq, cfg)); break;
+                }
                 if (!s.ok()) errors->fetch_add(1, std::memory_order_relaxed);
                 ops->fetch_add(1, std::memory_order_relaxed);
             }
@@ -265,10 +271,14 @@ namespace {
     }
 
     // ---------------- 校验 ----------------
-    // 功能: 静止态全量键校验。每键终值由纯算术重建：
-    //   写者 t 对 id（id%threads==t）的访问次数 = floor((N_t-1-l)/keys)+1，
-    //   其中 l = id/threads 是该键在写者本地序中的下标，N_t 是写者 t 的总
-    //   操作数。本工具所有写者跑同一时长但操作数不同 → 用每线程实际计数。
+    // 功能: 静止态全量键校验。每键终值按写者确定性序列重建：
+    //   写者 t 对键 id（id%threads==t）的访问序列是本地 n = l + m*keys
+    //   （l = id/threads），每次访问的操作类型 = n%8（0=Delete、1=Merge、
+    //   其余=Put）。终值从最后一次访问往回重建：
+    //     · 遇到 Delete → 该键 NotFound（删除后无后续写）；
+    //     · 遇到 Put → 终值 = MakeValue(该次 seq) + 其后（时间向后）所有
+    //       Merge 按序追加（值完整且顺序）；
+    //     · 遇 Merge 继续往回（收集追加串）。
     // 参数: per_thread_ops 各写者实际完成的操作数（运行期精确计数）。
     // 返回: 校验失败的键数（0 = 全对）。
     uint64_t VerifyAll(lsm::DB* db, const Config& cfg,
@@ -284,11 +294,44 @@ namespace {
                 // 该写者还没轮到过这个键：必须 NotFound。
                 if (!s.IsNotFound()) ++bad;
             } else {
-                uint64_t seq = (nt - 1 - l) / cfg.keys + 1;   // 最后一次访问的本地 n = nt-1-l*? 见下注
-                // 注: 写者 t 的第 m 次访问该键发生在本地 n = l + m*keys；
-                // 最大 m 满足 l + m*keys ≤ nt-1 → seq = m+1 = (nt-1-l)/keys + 1。
-                std::string want = MakeValue(seq, cfg);
-                if (!s.ok() || got != want) ++bad;
+                // 写者 t 对同键的访问间隔 = keys/threads（n*threads+t ≡ id mod keys）；
+                // 最后一次访问的本地 n = l + m_max*stride。
+                const uint64_t stride = cfg.keys / cfg.threads;
+                const uint64_t m_max = (nt - 1 - l) / stride;
+                bool want_not_found = false;
+                bool have_value = false;
+                std::string want;
+                std::vector<std::string> appends;   // 时间向后的 Merge 追加串（收集时逆序）
+                for (uint64_t m = m_max + 1; m-- > 0; ) {
+                    const uint64_t n = l + m * stride;
+                    const uint64_t seq = n / cfg.keys + 1;
+                    const uint64_t kind = n % 8;
+                    if (kind == 0) {          // Delete：删除后无后续写
+                        want_not_found = true;
+                        break;
+                    }
+                    if (kind == 1) {           // Merge：收集追加（稍后反转恢复时间序）
+                        appends.push_back(MakeValue(seq, cfg));
+                        continue;
+                    }
+                    // Put：终值 = 该次值 + 其后 Merge 按序追加
+                    want = MakeValue(seq, cfg);
+                    for (auto it = appends.rbegin(); it != appends.rend(); ++it)
+                        want += *it;
+                    have_value = true;
+                    break;
+                }
+                if (want_not_found) {
+                    if (!s.IsNotFound()) ++bad;
+                } else if (!have_value) {
+                    // 扫到开头都是 Merge：纯 Merge 链，终值 = 按时间序拼接。
+                    std::string all;
+                    for (auto it = appends.rbegin(); it != appends.rend(); ++it)
+                        all += *it;
+                    if (!s.ok() || got != all) ++bad;
+                } else {
+                    if (!s.ok() || got != want) ++bad;
+                }
             }
             ++checked;
             if (checked % 200000 == 0) {
@@ -416,6 +459,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<lsm::DB> db;
     try {
         db = std::make_unique<lsm::DB>(opt);
+        // 写混排（Put/Delete/Merge）需要 Merge 操作符（用户配置不持久化，
+        // 重开校验段同样要重设）。
+        db->SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
     } catch (const std::exception& e) {
         log("[soak] open failed: %s\n", e.what());
         return 1;
@@ -451,8 +497,13 @@ int main(int argc, char** argv) {
     // ---------------- 周期采样（主线程） ----------------
     std::vector<Sample> samples;
     log("[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles\n");
+    int sample_round = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::seconds(cfg.sample_secs));
+        ++sample_round;
+        // 运行期调参（生产场景的不确定性）：每 2 次采样切换限速开关 + 调 bloom。
+        db->SetBackgroundWriteRate(sample_round % 2 ? 64ull * 1024 * 1024 : 0);
+        db->RetuneFilter();
         lsm::Stats st = db->GetStats();
         Sample s;
         s.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -548,6 +599,8 @@ int main(int argc, char** argv) {
     uint64_t bad_reopen = ~0ull;
     try {
         lsm::DB db2(opt);
+        // 重开必须重设 MergeOperator（用户配置不持久化），否则 Merge 链无法合并。
+        db2.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
         bad_reopen = VerifyAll(&db2, cfg, per_thread);
         log("[soak] reopen verify: keys=%llu bad=%llu\n",
             static_cast<unsigned long long>(cfg.keys), static_cast<unsigned long long>(bad_reopen));

@@ -375,19 +375,26 @@ int main() {
             db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
 
             const int ops = kTotalOps / 3;  // 每轮 2000 次操作
+            // 快照池：创建时记录模型快照，快照读必须与「创建时点」的模型一致
+            // （后续操作不影响快照读到的旧值）。
+            struct SnapModel {
+                std::shared_ptr<const lsm::Snapshot> snap;
+                std::map<std::string, std::string> model;
+            };
+            std::vector<SnapModel> snaps;
             for (int i = 0; i < ops; ++i) {
                 const int op = static_cast<int>(rng() % 100);
                 const std::string key = RandKey(rng);
-                if (op < 45) {  // Put
+                if (op < 40) {  // Put
                     const std::string v = RandValue(rng);
                     CHECK(db.Put(key, v).ok(), "Put 成功");
                     g_model[key] = v;
                     g_hist[key] += 'P';
-                } else if (op < 60) {  // Delete
+                } else if (op < 52) {  // Delete
                     CHECK(db.Delete(key).ok(), "Delete 成功");
                     g_model.erase(key);
                     g_hist[key] += 'D';
-                } else if (op < 70) {  // DeleteRange
+                } else if (op < 60) {  // DeleteRange
                     const std::string key2 = RandKey(rng);
                     if (key != key2) {
                         const std::string begin = key < key2 ? key : key2;
@@ -397,11 +404,55 @@ int main() {
                             it->first < end; ) it = g_model.erase(it);
                         g_hist[key] += 'R';
                     }
-                } else if (op < 80) {  // Merge（拼接）
+                } else if (op < 70) {  // Merge（拼接）
                     const std::string v = RandValue(rng);
                     CHECK(db.Merge(key, v).ok(), "Merge 成功");
                     g_model[key] += v;
                     g_hist[key] += 'M';
+                } else if (op < 80) {  // WriteBatch（批量混合：批内多条按序应用）
+                    lsm::WriteBatch wb;
+                    const int nb = 1 + static_cast<int>(rng() % 4);
+                    for (int b = 0; b < nb; ++b) {
+                        const std::string bk = RandKey(rng);
+                        const int bt = static_cast<int>(rng() % 3);
+                        if (bt == 0) {
+                            const std::string bv = RandValue(rng);
+                            wb.Put(bk, bv);
+                            g_model[bk] = bv;
+                            g_hist[bk] += 'P';
+                        } else if (bt == 1) {
+                            wb.Delete(bk);
+                            g_model.erase(bk);
+                            g_hist[bk] += 'D';
+                        } else {
+                            const std::string bv = RandValue(rng);
+                            wb.entries.push_back({ lsm::RecordType::kMerge, bk, bv });
+                            g_model[bk] += bv;
+                            g_hist[bk] += 'M';
+                        }
+                    }
+                    CHECK(db.Write(wb).ok(), "WriteBatch 成功");
+                } else if (op < 88) {  // 快照：创建（记模型快照）/ 快照读（对创建时点校验）
+                    if (snaps.size() < 4 && (rng() % 2)) {
+                        snaps.push_back({ db.GetSnapshot(), g_model });
+                    } else if (!snaps.empty()) {
+                        SnapModel& sm = snaps[static_cast<size_t>(rng() % snaps.size())];
+                        const std::string sk = RandKey(rng);
+                        std::string got;
+                        auto st = db.Get(sk, &got, sm.snap.get());
+                        auto mit = sm.model.find(sk);
+                        if (mit == sm.model.end()) {
+                            CHECK(st.IsNotFound(), "快照读: 创建时点不存在的键 NotFound");
+                        } else {
+                            const bool ok = st.ok() && got == mit->second;
+                            if (!ok) {
+                                std::printf("  [DBG-SNAP] key=%s st=%s got='%s' expect='%s'\n",
+                                    sk.c_str(), st.ToString().c_str(), got.c_str(),
+                                    mit->second.c_str());
+                            }
+                            CHECK(ok, "快照读: 值与创建时点一致");
+                        }
+                    }
                 } else {  // Get（校验单点）
                     std::string got;
                     auto st = db.Get(key, &got);
