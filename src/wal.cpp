@@ -344,15 +344,12 @@ namespace lsm {
             }
         }
 
-        // 等 done：先自旋（快盘 µs 级等待自旋命中最优，#8 教训），自旋预算
-        // 耗尽后 futex 真睡眠（done.wait）——超订阅/慢 IO（云端 8 线程/4 核）
-        // 下 yield 风暴拖慢 leader，futex 让等待者不占 CPU（历史 2.2
-        // spin-then-block 的 CAS 路径落地，超订阅场景首测）。
+        // 等 done（短自旋 + 长等待 yield，避免饿死）。
         // 写者释放引用：ref 归零则 delete（消费者可能已先释放）。
         int spins = 0;
         while (!node->value.done.load(std::memory_order_acquire)) {
             if (++spins < 4000) port::CpuRelax();
-            else node->value.done.wait(false, std::memory_order_acquire);
+            else std::this_thread::yield();
         }
         const bool ok = node->value.ok;
         if (node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
@@ -428,7 +425,6 @@ namespace lsm {
                         auto* stale = cas_hold_[drop];
                         stale->value.ok = false;
                         stale->value.done.store(true, std::memory_order_release);
-                        stale->value.done.notify_one();   // 唤醒 futex 等待的写者
                         if (stale != cas_old_head_) {
                             if (stale->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
                                 delete stale;
@@ -517,7 +513,6 @@ namespace lsm {
             for (size_t i = 0; i < n; ++i) {
                 cas_hold_[i]->value.ok = st.ok() && !cas_hold_[i]->value.abandon;
                 cas_hold_[i]->value.done.store(true, std::memory_order_release);
-                cas_hold_[i]->value.done.notify_one();   // 唤醒 futex 等待的写者
                 // 消费者释放引用（cas_old_head_=head_ 保留，下次 drain 释放）。
                 if (cas_hold_[i] != cas_old_head_) {
                     if (cas_hold_[i]->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
@@ -627,9 +622,8 @@ namespace lsm {
             for (auto* n : nodes) {
                 int spins = 0;
                 while (!n->value.done.load(std::memory_order_acquire)) {
-                    // 与 AppendCasLeader 同策略：自旋预算耗尽后 futex 真睡眠。
                     if (++spins < 4000) port::CpuRelax();
-                    else n->value.done.wait(false, std::memory_order_acquire);
+                    else std::this_thread::yield();
                 }
                 if (!n->value.ok) any_bad = true;
                 if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
