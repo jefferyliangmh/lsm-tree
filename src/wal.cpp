@@ -326,6 +326,26 @@ namespace lsm {
         bool expect = false;
         if (cas_leader_.compare_exchange_strong(expect, true,
             std::memory_order_acq_rel)) {
+            // 聚批窗口（tuning_.cas_batch_us>0 时）：拿权后微自旋等更多写者
+            // 入队，批大 → 刷盘/交接次数少（云端批小 ~1.8 条时批固定开销主导）。
+            // 自适应：按 ~1µs 片轮询队列序号，连续 ≈2µs 无新写者即提前带队
+            // （停增即止，稀疏到达不白付全额窗口）。复查循环的 drain 不聚批。
+            if (tuning_.cas_batch_us > 0) {
+                const auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::microseconds(tuning_.cas_batch_us);
+                uint64_t last_seq = cas_queue_.Seq();
+                int idle_slices = 0;
+                while (std::chrono::steady_clock::now() < deadline) {
+                    const uint64_t cur = cas_queue_.Seq();
+                    if (cur == last_seq) {
+                        if (++idle_slices >= 2) break;   // 到达流停了 → 刷
+                    } else {
+                        last_seq = cur;
+                        idle_slices = 0;
+                    }
+                    for (volatile int s = 0; s < 200; ++s) port::CpuRelax();  // ~1µs 片
+                }
+            }
             DrainCas();
             cas_leader_.store(false, std::memory_order_release);
             // 复查：反复 CAS 成为 leader；IsEmpty()/cas_hold_ 只在持有 leader

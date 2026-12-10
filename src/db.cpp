@@ -99,6 +99,7 @@ namespace lsm {
             tuning.group_commit_us = opt.wal_group_commit_us;
             tuning.preallocate_bytes = opt.wal_preallocate_bytes;
             tuning.cas_leader = opt.wal_cas;
+            tuning.cas_batch_us = opt.wal_cas_batch_us;
             return tuning;
         }
 

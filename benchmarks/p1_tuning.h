@@ -166,6 +166,9 @@ namespace bench {
         // LSM_WAL_GROUP_US: leader 聚批窗口上限（µs）；0=关闭聚批。
         opt->wal_group_commit_us = static_cast<uint32_t>(
             EnvNum("LSM_WAL_GROUP_US", opt->wal_group_commit_us));
+        // LSM_CAS_BATCH_US: CAS leader 路径聚批窗口（µs）；0=关（默认，就绪即刷）。
+        opt->wal_cas_batch_us = static_cast<uint32_t>(
+            EnvNum("LSM_CAS_BATCH_US", opt->wal_cas_batch_us));
         // LSM_WAL_PREALLOC: WAL 预分配粒度（字节）；0=关闭。
         opt->wal_preallocate_bytes = static_cast<size_t>(
             EnvNum("LSM_WAL_PREALLOC", opt->wal_preallocate_bytes));

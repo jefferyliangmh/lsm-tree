@@ -91,6 +91,11 @@ namespace lsm {
             //（A/B 开关 LSM_WAL_CAS，默认关）。写者 fetch_add seq 后编码入队，
             // CAS 竞争 leader 批量按 seq 排序刷盘，消除 mu_ 锁与 ticket 等待。
             bool     cas_leader = false;
+            // CAS 路径聚批窗口（微秒）：leader 拿权后微自旋等更多写者入队，
+            // 批大 → 刷盘/交接次数少（云端批小 1.8 条时批固定开销主导）。
+            // 0=关（默认，就绪即刷）。自适应：按 1µs 片轮询队列序号，
+            // 连续 ≈2µs 无新写者即提前带队（停增即止）。
+            uint32_t cas_batch_us = 0;
         };
 
         // 三个构造重载逐级委托到最全版本。sync=true 时每批 Append 后 fsync。
