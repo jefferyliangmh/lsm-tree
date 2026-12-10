@@ -237,10 +237,9 @@ namespace lsm {
         // CAS leader 快速路径成员（tuning_.cas_leader 开启时使用）。
         MpscQueue<CasNode> cas_queue_;                  // 无锁队列（多生产者单消费者）
         std::atomic<bool> cas_leader_{ false };         // leader 标志（写者 CAS 竞争）
-        std::vector<MpscQueue<CasNode>::Node*> cas_hold_;  // leader 本地 pending（按 seq 排序）
+        std::vector<MpscQueue<CasNode>::Node*> cas_hold_;  // leader 本地 pending（FIFO 入队序即 seq 序，无需排序）
         MpscQueue<CasNode>::Node* cas_old_head_ = nullptr;  // 上一次 drain 的 last（head_，待释放）
         std::atomic<uint64_t> cas_flushed_seq_{ 0 };    // 已刷连续前缀水位
-        std::atomic<uint64_t> cas_failed_seq_{ 0 };     // 失败水位
         // 空洞等待专用，不复用组提交 mu_/cv_。
         // DrainCas 若在 mu_ 上睡，而 Reset 持着 mu_ 等 cas_leader_ 落下，
         // 两边互相等，写路径死锁。写者 Push 之后 notify 这把 cv。
@@ -273,7 +272,7 @@ namespace lsm {
         uint64_t    failed_ticket_ = 0;      // 已失败水位：票号<它即失败
         Status      last_error_;             // 最近一次刷盘错误（失败者返回它）
         Status      open_status_;            // 打开文件错误
-        std::atomic<uint64_t> next_sequence_{ 1 };  // 下一条记录的全局序列号（MPSC 无锁分配）
+        std::atomic<uint64_t> next_sequence_{ 1 };  // 下一条记录的全局序列号（legacy cv 路径分配；CAS 路径由 cas_queue_ 带序号 tail 分配，此字段仅 cv 路径与轮转基线使用）
 
         // Reset() 在等 cv_ 时计数，PublishProgress 据此广播（cv 路径恒广播，
         // 此计数保留用于 Reset 排空等待的唤醒语义）。

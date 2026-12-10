@@ -284,9 +284,9 @@ namespace lsm {
     }
 
     // ============================================================================
-    // CAS leader 快速路径：写者锁外编码（含 seq）+ 无锁入队 + CAS 竞争 leader
-    // 批量按 seq 排序 append。与旧 leader/follower 的关键区别：无 mu_ 锁、
-    // 无 ticket 顺序等待——写者自己成为 leader 刷盘，无跨线程调度延迟。
+    // CAS leader 快速路径：入队预留原子取号（带序号 tail）→ 锁外编码 → 链接 →
+    // CAS 竞争 leader 批量按入队序 append。与旧 leader/follower 的关键区别：
+    // 无 mu_ 锁、无 ticket 顺序等待——写者自己成为 leader 刷盘，无跨线程调度延迟。
     // ============================================================================
     Status WAL::AppendCasLeader(const std::string& key, const std::string& value,
         RecordType type, uint64_t* sequence, bool sync) {
@@ -505,7 +505,6 @@ namespace lsm {
                 // 已把该号段记为消耗（不复用），后续 seq 不能等这个永远
                 // 不会补齐的空洞（否则复查循环死锁）。失败批的字节仍在
                 // WAL（Append 先于 Sync），恢复重放可见属既有语义。
-                cas_failed_seq_.store(end, std::memory_order_release);
                 cas_flushed_seq_.store(end, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> lk(mu_);
