@@ -238,6 +238,97 @@ int main() {
             CHECK(db.Get("k500", &v).IsNotFound(), "minimal: Put+Merge+DeleteRange+compact 后 NotFound");
         }
 
+        // 值完整性与顺序专项：用户视角——存进 abc，中间任意操作（落盘/删除/
+        // 覆盖/DeleteRange/compact/重开），删除后必须取不到，未删除时取出必须
+        // 完整且顺序正确（a/b/c/ab/ac/bc/ba 等部分或乱序都是错误库行为）。
+        {
+            const fs::path rchain = root / "chain";
+            fs::remove_all(rchain, ec);
+            lsm::Options opt;
+            opt.db_path = rchain.string();
+            opt.wal_cas = kCas;
+            opt.subcompaction_threads = kSub;
+            opt.immutable_slowdown_threshold = kNoSlow;
+            opt.immutable_stop_threshold = kStop;
+            opt.memtable_entries = 50;      // 小 memtable：operand 跨多次 flush/多层
+            opt.level0_trigger = 2;
+            std::string v;
+            {
+                lsm::DB db(opt);
+                db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+                // 1. 长链拼接 + 中间落盘：a+b+c 分散到多层，取回必须完整 "abc"（顺序）。
+                db.Merge("chain", "a");
+                db.Flush();
+                db.Merge("chain", "b");
+                db.Flush();
+                db.Merge("chain", "c");
+                db.Flush();
+                db.Compact();
+                CHECK(db.Get("chain", &v).ok() && v == "abc" && v.size() == 3,
+                    "chain: 跨层 a+b+c 完整且顺序 abc");
+                // 2. 删除后取不到。
+                db.Delete("chain");
+                db.Flush();
+                db.Compact();
+                CHECK(db.Get("chain", &v).IsNotFound(), "chain: 删除后 NotFound");
+                // 3. 删除后再 Merge：历史已清，只剩新值。
+                db.Merge("chain", "d");
+                CHECK(db.Get("chain", &v).ok() && v == "d" && v.size() == 1,
+                    "chain: 删除后 Merge = d");
+                // 4. Put 覆盖整条链 + 覆盖后 Merge 追加。
+                db.Put("chain", "X");
+                db.Merge("chain", "y");
+                CHECK(db.Get("chain", &v).ok() && v == "Xy" && v.size() == 2,
+                    "chain: Put 覆盖后 Merge = Xy");
+                // 5. 长链 + DeleteRange 遮蔽 + compaction：整链取不到。
+                db.Put("k10", "v10");
+                db.Merge("k10", "m1");
+                db.Merge("k10", "m2");
+                db.Flush();
+                db.DeleteRange("k0", "k20");
+                db.Flush();
+                db.Compact();
+                CHECK(db.Get("k10", &v).IsNotFound(), "k10: DeleteRange 遮蔽整链");
+                // 6. 链中间 Delete 掉再续：历史被清除，只剩新链 cd。
+                db.Merge("k30", "a");
+                db.Merge("k30", "b");
+                db.Flush();
+                db.Delete("k30");
+                db.Flush();
+                db.Merge("k30", "c");
+                db.Merge("k30", "d");
+                db.Flush();
+                db.Compact();
+                CHECK(db.Get("k30", &v).ok() && v == "cd" && v.size() == 2,
+                    "k30: 中途 Delete 后只剩新链 cd");
+                // 7. 部分落盘的链继续追加：跨 memtable/SST 的 operand 完整拼接。
+                db.Merge("k40", "p1");
+                db.Flush();
+                db.Merge("k40", "p2");
+                db.Merge("k40", "p3");
+                db.Flush();
+                db.Merge("k40", "p4");
+                db.Flush();
+                db.Compact();
+                CHECK(db.Get("k40", &v).ok() && v == "p1p2p3p4" && v.size() == 8,
+                    "k40: 跨层 p1p2p3p4 完整且顺序");
+            }  // 析构 → final flush + compact
+            {
+                lsm::DB db2(opt);
+                // 重开必须重设 MergeOperator（用户配置不持久化）。
+                db2.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+                std::string v2;
+                CHECK(db2.Get("k30", &v2).ok() && v2 == "cd" && v2.size() == 2,
+                    "重开: k30 链仍完整 cd");
+                CHECK(db2.Get("chain", &v2).ok() && v2 == "Xy" && v2.size() == 2,
+                    "重开: chain = Xy 完整");
+                CHECK(db2.Get("k40", &v2).ok() && v2 == "p1p2p3p4" && v2.size() == 8,
+                    "重开: k40 链完整 p1p2p3p4");
+                CHECK(db2.Get("k10", &v2).IsNotFound(), "重开: k10 仍被 DeleteRange 遮蔽");
+            }
+            fs::remove_all(rchain, ec);
+        }
+
         // 跨 restart：Merge + Flush + Delete + Flush + 析构（final compact）+ 重开。
         {
             const fs::path r2 = root / "restart_test";
