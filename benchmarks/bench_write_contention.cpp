@@ -127,6 +127,11 @@ static void RunBench(int threads, bool sync, int ops_per_thread) {
             100.0 * wp.wal_mutex_wait_ns / total_ns,
             100.0 * wp.wal_queue_wait_ns / total_ns,
             100.0 * wp.wal_sync_ns / total_ns);
+        // wal_append_io = leader 实际写盘系统调用（累计墙钟，多线程下可 >100%）。
+        // 与 wal_append 的差 = 「编码 + 取号 + 等 done」的软件开销——8 线程下
+        // 两者分离才能归因「等 done 放大」还是「写盘成本」。
+        std::printf("  wal_append_io=%.1f%%\n",
+            100.0 * wp.wal_append_io_ns / total_ns);
         // avg_batch = records/batches：一次刷盘聚合的平均记录数（组提交收益
         // 核心指标）。线程越多聚合越大；若优化后 avg_batch 反降（如 3.25→1.90），
         // 说明批聚合被破坏（历史缺陷：cv 路径误加排空防护导致 leader 串行独揽）。
@@ -144,12 +149,13 @@ static void RunBench(int threads, bool sync, int ops_per_thread) {
 // 功能: 依次跑 sync0/sync1 × t1/t2/t4/t8 测量矩阵。
 // 返回: 恒 0（本基准只输出观测数据，不做正确性断言）。
 int main() {
-    // sync_wal=false：完整 1/2/4/8 线程各 20000 次
+    // sync_wal=false：完整 1/2/4/8 线程各 200000 次（测量窗口秒级，
+    // 避免短窗口云盘抖动主导结论；20000 条时 t1 仅 ~30ms 噪声过大）。
     // 循环: 线程数翻倍序列，观察 avg_batch 与 queue_pct 随并发度的变化，
     // 验证组提交聚合收益（软件路径，无磁盘约束）。
     std::printf("=== sync_wal=false ===\n");
     for (int threads : {1, 2, 4, 8})
-        RunBench(threads, false, 20000);
+        RunBench(threads, false, 200000);
 
     // sync_wal=true：Windows FlushFileBuffers 约 1.17ms/次，原版 leader 模型
     // 8 线程 avg_batch≈3，16 万次写入需要约 5 万次 fsync ≈ 60 秒，加上
@@ -158,13 +164,14 @@ int main() {
     std::printf("=== sync_wal=true "
         "(ops scaled down to bound Windows fsync cost; "
         "per-thread ops shown in ops= field) ===\n");
-    // 每线程次数递减（5000/5000/3000/1500）：总写入量 5000/10000/12000/12000，
-    // 让各组 fsync 总次数与总时长可控（约 1.17ms/次 × 数千批）。
+    // 每线程次数递减（50000/50000/30000/15000）：总写入量 5 万/10 万/12 万/12 万，
+    // 让各组 fsync 总次数与总时长可控（约 1.17ms/次 × 数千批；云端 fsync
+    // 快得多，窗口也在秒级）。
     // 口径差异不影响结论——本组比较的是 ops/s 与 avg_batch 的相对趋势，
     // 不是绝对工作量；每组实际 ops 在输出 ops= 字段中明示。
-    RunBench(1, true, 5000);
-    RunBench(2, true, 5000);
-    RunBench(4, true, 3000);
-    RunBench(8, true, 1500);
+    RunBench(1, true, 50000);
+    RunBench(2, true, 50000);
+    RunBench(4, true, 30000);
+    RunBench(8, true, 15000);
     return 0;
 }
