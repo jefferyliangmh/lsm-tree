@@ -343,7 +343,11 @@ namespace lsm {
                         last_seq = cur;
                         idle_slices = 0;
                     }
-                    for (volatile int s = 0; s < 200; ++s) port::CpuRelax();  // ~1µs 片
+                    // ~1µs 片：pause 自旋到片边界（与 C1 聚批同款写法，时间语义
+                    // 准确；不用 volatile 计数——C++20 弃用 volatile ++）。
+                    const auto slice_end = std::chrono::steady_clock::now() +
+                        std::chrono::microseconds(1);
+                    while (std::chrono::steady_clock::now() < slice_end) port::CpuRelax();
                 }
             }
             DrainCas();
