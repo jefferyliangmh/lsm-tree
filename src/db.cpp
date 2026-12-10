@@ -1990,9 +1990,11 @@ namespace lsm {
     // 参数: max_builders 本批最多构建几个（= parallel_flush_builders）。
     // 返回: OK 或首个失败状态。线程安全: 调用方持 impl_->flush_mu_；构建阶段临时
     //       线程只写各自 Job 字段；提交阶段在本线程串行执行。
-    // 注意: 仅当 parallel_flush_builders>1 且 flush_threads>1 时被选用
-    //       （默认 1/1，走串行路径）；构建并行度再受 flush_threads 上限约束。
-    Status DB::FlushImmutablesParallel(size_t max_builders) {
+    // 注意: parallel_flush_builders>1 即选用；构建并行度受 flush_threads 上限
+    //       约束（默认 1 = 本线程串行构建，只做批收尾、不抢 CPU）。
+    //       adaptive=true（parallel_flush_builders<0）：就绪即落盘——逐张
+    //       SyncAndClose+提交+弹队首，不等待批内其他表构建完成。
+    Status DB::FlushImmutablesParallel(size_t max_builders, bool adaptive) {
         // Job: 一个待刷表的完整工单——输入快照 + 预分配文件号 + 构建产物。
         struct Job {
             ImmutableMemTable pending;
@@ -2035,9 +2037,9 @@ namespace lsm {
             }
         }
 
-        // 并行构建。每个 Job 只写自己的字段，无共享写入。
+        // 构建阶段。每个 Job 只写自己的字段，无共享写入。
         // workers: 实际并行度 = min(工单数, flush_threads)；flush_threads
-        // 默认 1，即默认不并行（本函数只在配置显式开启时被调用）。
+        // 默认 1，即本线程串行构建——批收尾只摊薄设备落盘、不抢写者 CPU。
         const size_t workers = std::min(jobs.size(),
             static_cast<size_t>((std::max)(1, impl_->opt_.flush_threads)));
         // next_index: 无锁工单游标，fetch_add 领号，各线程互不重复。
@@ -2052,12 +2054,16 @@ namespace lsm {
                 // 异常兜底: 构建线程抛异常不能逃逸（会 terminate），
                 // 转成 IOError 记入工单，由提交前检查统一处理。
                 try {
-                    // defer_sync=true：设备落盘推迟到提交前集中执行——
-                    // 同批文件的脏页共享一次设备 flush 成本（本机实测
-                    // FlushFileBuffers(10MiB)≈38ms 是 flush 最大单项）。
+                    // defer_sync=true：设备落盘推迟。adaptive 模式下构建完成
+                    // 即在本线程立即 SyncAndClose（就绪即落盘，不等批内其他表）；
+                    // 非 adaptive 留到提交前集中落盘（同批脏页共享设备 flush）。
                     j.build_status = BuildImmutableSst(j.pending, j.path, j.file_number,
                         &j.smallest, &j.largest, &j.size, &j.reader,
                         /*defer_sync=*/true, &j.builder);
+                    if (adaptive && j.build_status.ok() && j.builder) {
+                        j.build_status = j.builder->SyncAndClose();
+                        j.builder.reset();
+                    }
                 }
                 catch (const std::exception& e) {
                     j.build_status = Status::IOError(std::string("flush build failed: ") + e.what());
@@ -2069,15 +2075,19 @@ namespace lsm {
         };
         // 分支: 单工单/单线程直接本线程跑（省线程创建）；否则起 workers-1
         // 个临时线程 + 本线程也参与，join 齐后进入提交阶段。
-        if (workers <= 1) {
-            build_worker();
-        }
-        else {
-            std::vector<std::thread> pool;
-            pool.reserve(workers - 1);
-            for (size_t i = 1; i < workers; ++i) pool.emplace_back(build_worker);
-            build_worker();
-            for (auto& t : pool) t.join();
+        // adaptive 且串行（workers<=1）时跳过——「一张一张」在 adaptive 分支里
+        // 构建 → 落盘 → 提交交替执行，避免重复构建。
+        if (!(adaptive && workers <= 1)) {
+            if (workers <= 1) {
+                build_worker();
+            }
+            else {
+                std::vector<std::thread> pool;
+                pool.reserve(workers - 1);
+                for (size_t i = 1; i < workers; ++i) pool.emplace_back(build_worker);
+                build_worker();
+                for (auto& t : pool) t.join();
+            }
         }
 
         // drop_built_files: 从下标 from 起删除未提交的产物（先 reset reader
@@ -2100,6 +2110,97 @@ namespace lsm {
                 drop_built_files(0);
                 return jobs[i].build_status;
             }
+        }
+
+        if (adaptive) {
+            // ★ 就绪即落盘：flush_threads=1 时退化成「一张一张」——构建 → 落盘
+            // → 提交 → 弹队首交替，首表不等待后续表；flush_threads>1 时并行
+            // 构建，worker 构建完立即 SyncAndClose（就绪即落盘），join 后主线程
+            // 按队列顺序逐张提交。不完整的表留到下次 flush 轮次再处理。
+            auto commit_one = [&](Job& j) -> Status {
+                VersionEdit edit;
+                edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
+                    j.pending.last_sequence);
+                edit.SetLastSequence(j.pending.last_sequence);
+                edit.SetLogNumber(j.next_log_number);
+                Status st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                if (!st.ok()) {
+                    return st;
+                }
+                {
+                    std::lock_guard lk(impl_->memtable_mu_);
+                    if (impl_->immutable_mems_.empty() ||
+                        impl_->immutable_mems_.front().memtable != j.pending.memtable)
+                        return Status::Corruption("immutable flush queue changed unexpectedly");
+                    if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
+                        const int64_t delta_ms = SteadyNowMs() - j.pending.enqueued_ms;
+                        if (delta_ms > 0)
+                            impl_->stats_.immutable_publish_ns.fetch_add(
+                                static_cast<uint64_t>(delta_ms) * 1000000ull,
+                                std::memory_order_relaxed);
+                    }
+                    impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
+                    impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+                    impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
+                    PublishSuperVersionLocked();
+                }
+                impl_->memtable_cv_.notify_all();
+                impl_->stats_.flushes.fetch_add(1, std::memory_order_relaxed);
+                impl_->stats_.flush_bytes.fetch_add(j.size, std::memory_order_relaxed);
+                return CleanupObsoleteWals(j.next_log_number);
+            };
+
+            if (workers <= 1) {
+                // 串行：一张一张（构建 → 落盘 → 提交交替），首表不等待后续表。
+                for (size_t i = 0; i < jobs.size(); ++i) {
+                    Job& j = jobs[i];
+                    try {
+                        j.build_status = BuildImmutableSst(j.pending, j.path, j.file_number,
+                            &j.smallest, &j.largest, &j.size, &j.reader,
+                            /*defer_sync=*/true, &j.builder);
+                    }
+                    catch (const std::exception& e) {
+                        j.build_status = Status::IOError(std::string("flush build failed: ") + e.what());
+                    }
+                    catch (...) {
+                        j.build_status = Status::IOError("flush build failed: unknown exception");
+                    }
+                    if (!j.build_status.ok()) {
+                        drop_built_files(i);
+                        return j.build_status;
+                    }
+                    if (j.builder) {
+                        Status st = j.builder->SyncAndClose();
+                        j.builder.reset();
+                        if (!st.ok()) {
+                            if (!impl_->versions_.CommitStateUncertain()) drop_built_files(0);
+                            return st;
+                        }
+                    }
+                    Status st = commit_one(j);
+                    if (!st.ok()) {
+                        if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i + 1);
+                        return st;
+                    }
+                }
+            }
+            else {
+                // 并行：worker 已在各自线程构建完即落盘；join 后按序逐张提交。
+                for (size_t i = 0; i < jobs.size(); ++i) {
+                    Job& j = jobs[i];
+                    if (!j.build_status.ok()) {
+                        drop_built_files(i);
+                        return j.build_status;
+                    }
+                    Status st = commit_one(j);
+                    if (!st.ok()) {
+                        if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i + 1);
+                        return st;
+                    }
+                }
+            }
+            ScheduleCompaction();
+            return Status::OK();
         }
 
         // ★ 集中设备落盘（组提交思路搬到 SST）：同批文件紧挨着依次
@@ -2265,10 +2366,15 @@ namespace lsm {
 
         const auto flush_started = impl_->opt_.collect_write_path_stats
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        // 开关分派（P1-4）: 两个条件同时满足才走并行构建路径；默认
-        // parallel_flush_builders=1、flush_threads=1，走串行单表路径。
-        Status st = (impl_->opt_.parallel_flush_builders > 1 && impl_->opt_.flush_threads > 1)
-            ? FlushImmutablesParallel(static_cast<size_t>(impl_->opt_.parallel_flush_builders))
+        // 开关分派（P1-4）: parallel_flush_builders != 1 即走批收尾路径。
+        // >0 为固定批大小（全部构建完集中 SyncAndClose）；<0（如 -1）自适应：
+        // 就绪即落盘——逐张构建完立即落盘+提交，不等待批内其他表。flush_threads=1
+        // 时构建在本线程串行执行（不抢 CPU）。默认 1 走串行单表。
+        Status st = (impl_->opt_.parallel_flush_builders != 1)
+            ? FlushImmutablesParallel(impl_->opt_.parallel_flush_builders < 0
+                ? (std::numeric_limits<size_t>::max)()
+                : static_cast<size_t>(impl_->opt_.parallel_flush_builders),
+                impl_->opt_.parallel_flush_builders < 0)
             : FlushOldestImmutable();
         if (impl_->opt_.collect_write_path_stats) {
             impl_->stats_.background_flush_ns.fetch_add(ElapsedNanos(flush_started),
@@ -2800,8 +2906,12 @@ namespace lsm {
                 if (impl_->immutable_mems_.empty()) return Status::OK();
             }
             // 开关分派: 与后台工作体同一条件（P1-4），默认走串行。
-            st = (impl_->opt_.parallel_flush_builders > 1 && impl_->opt_.flush_threads > 1)
-                ? FlushImmutablesParallel(static_cast<size_t>(impl_->opt_.parallel_flush_builders))
+            // !=1 即批收尾；<0 自适应就绪即落盘；flush_threads=1 串行构建不抢 CPU。
+            st = (impl_->opt_.parallel_flush_builders != 1)
+                ? FlushImmutablesParallel(impl_->opt_.parallel_flush_builders < 0
+                    ? (std::numeric_limits<size_t>::max)()
+                    : static_cast<size_t>(impl_->opt_.parallel_flush_builders),
+                    impl_->opt_.parallel_flush_builders < 0)
                 : FlushOldestImmutable();
             if (!st.ok()) return st;
         }

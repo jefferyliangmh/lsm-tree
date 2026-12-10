@@ -90,6 +90,11 @@ namespace bench {
         // 没有执行线程可用（parallel_flush_builders 仅在 flush_threads>1 时有意义）。
         if (par > 1 && opt->flush_threads < static_cast<int>(par))
             opt->flush_threads = static_cast<int>(par);
+        // LSM_BATCH_FINISH: 批收尾批大小——只设 parallel_flush_builders、不抬
+        // flush_threads（flush_threads=1 时本线程串行构建 + 提交前集中
+        // SyncAndClose，摊薄设备落盘成本、不抢写者 CPU）。
+        if (const char* v = std::getenv("LSM_BATCH_FINISH"))
+            opt->parallel_flush_builders = std::atoi(v);
         // 与 lsm_bench 同一组变量。未设置时保持 0：sync_wal=true 仍是每批返回前落盘。
         opt->wal_sync_interval_us = static_cast<uint32_t>(
             EnvNum("LSM_WAL_SYNC_INTERVAL_US", opt->wal_sync_interval_us));

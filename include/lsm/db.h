@@ -386,7 +386,7 @@ namespace lsm {
         // 必须单调、队列只能从队首弹出，故提交严格串行。任一构建失败整批
         // 放弃并删已建文件，退回串行路径重试。
         // 参数: max_builders 本批最多构建个数。调用方须持 flush_mu_。
-        Status FlushImmutablesParallel(size_t max_builders);
+        Status FlushImmutablesParallel(size_t max_builders, bool adaptive = false);
         // 功能: 删除代际 < minimum_log_number 的 WAL（含遗留 wal.log）。
         // 参数: minimum_log_number 仍需保留的最低代际；0 = 不清理。
         // 线程安全: flush 提交后调用（flush_mu_ 内），文件名判定无共享写。
