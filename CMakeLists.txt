@@ -257,7 +257,15 @@ elseif(UNIX)
         if(LSM_ATOMIC16_WITH_LIBATOMIC)
             target_link_libraries(lsm PUBLIC atomic)
         else()
-            message(WARNING "16B atomic needs libatomic: install the gcc-toolset libatomic package (e.g. yum install libatomic), otherwise linking fails with undefined __atomic_*_16")
+            # 兜底：系统可能只有 libatomic.so.1（无 .so 开发链接），直接链接运行库。
+            # libatomic ABI 稳定，系统 GCC 的库可被 gcc-toolset 的 g++ 使用。
+            file(GLOB LIBATOMIC_SO1 "/usr/lib*/libatomic.so.1" "/lib*/libatomic.so.1"
+                "/opt/rh/gcc-toolset-*/root/usr/lib*/libatomic.so.1")
+            if(LIBATOMIC_SO1)
+                target_link_libraries(lsm PUBLIC ${LIBATOMIC_SO1})
+            else()
+                message(WARNING "16B atomic needs libatomic: install the gcc-toolset libatomic package (e.g. yum install libatomic), otherwise linking fails with undefined __atomic_*_16")
+            endif()
         endif()
     endif()
 
