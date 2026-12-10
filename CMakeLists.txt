@@ -235,12 +235,31 @@ elseif(UNIX)
     find_package(Threads REQUIRED)
     target_link_libraries(lsm PUBLIC Threads::Threads)
 
-    # 16 字节原子（带序号 tail 的 128 位 CAS）在 x86-64 上由 libatomic 提供
-    # （__atomic_compare_exchange_16/__atomic_load_16）。系统只有 libatomic.so.1
-    # （无开发符号链接），故用 GCC 驱动参数 -latomic 原样传递，位于 lsm 之后
-    # （ld 单遍顺序正确），并随 PUBLIC 传递到直接实例化模板的测试/基准 target。
-    # lock-free 平台特化（cmpxchg16b）留待后续。
-    target_link_libraries(lsm PUBLIC -latomic)
+    # 16 字节原子（带序号 tail 的 128 位 CAS）：自动检测链接需求。
+    # 能直接链接（lock-free 的编译器/架构）则不额外链接；否则检测 -latomic
+    # 可用即链接 libatomic（Ubuntu 有 libatomic.so.1，云端 gcc-toolset-13
+    # 需安装 libatomic 包）；两者皆无则告警提示（链接将报 undefined __atomic_*_16）。
+    # lock-free 平台特化（cmpxchg16b/LDXP）留待后续。
+    include(CheckCXXSourceCompiles)
+    check_cxx_source_compiles("
+        #include <atomic>
+        struct alignas(16) LsmP16 { void* a; unsigned long long b; };
+        int main() { std::atomic<LsmP16> t{ LsmP16{} }; LsmP16 v{ (void*)1, 2 }; t.store(v); return (int)t.load().b; }
+    " LSM_ATOMIC16_LOCK_FREE)
+    if(NOT LSM_ATOMIC16_LOCK_FREE)
+        set(CMAKE_REQUIRED_LIBRARIES atomic)
+        check_cxx_source_compiles("
+            #include <atomic>
+            struct alignas(16) LsmP16 { void* a; unsigned long long b; };
+            int main() { std::atomic<LsmP16> t{ LsmP16{} }; LsmP16 v{ (void*)1, 2 }; t.store(v); return (int)t.load().b; }
+        " LSM_ATOMIC16_WITH_LIBATOMIC)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        if(LSM_ATOMIC16_WITH_LIBATOMIC)
+            target_link_libraries(lsm PUBLIC atomic)
+        else()
+            message(WARNING "16B atomic needs libatomic: install the gcc-toolset libatomic package (e.g. yum install libatomic), otherwise linking fails with undefined __atomic_*_16")
+        endif()
+    endif()
 
     # liburing 自动检测：找到则启用 io_uring，否则退化到 pread
     find_library(URING_LIB uring)
