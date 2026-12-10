@@ -174,6 +174,53 @@ namespace bench {
             EnvNum("LSM_CACHE_SHARD", opt->block_cache_shard_bits));
         opt->block_restart_interval = static_cast<size_t>(
             EnvNum("LSM_RESTART", opt->block_restart_interval));
+        // ---- 其余主要运行参数覆盖（与 options.h 全字段对齐，便于 A/B 归因）----
+        // LSM_SYNC_WAL: 写持久化开关（1=每批落盘）。
+        if (const char* v = std::getenv("LSM_SYNC_WAL"))
+            opt->sync_wal = std::string(v) == "1";
+        // LSM_CACHE_CAPACITY: 块缓存容量（字节）；LSM_BLOCK_SIZE: 块大小。
+        opt->block_cache_capacity = static_cast<size_t>(
+            EnvNum("LSM_CACHE_CAPACITY", opt->block_cache_capacity));
+        opt->block_size = static_cast<size_t>(
+            EnvNum("LSM_BLOCK_SIZE", opt->block_size));
+        // LSM_USE_BLOOM: 布隆过滤器开关；LSM_BLOOM_BITS: 每键位数。
+        if (const char* v = std::getenv("LSM_USE_BLOOM"))
+            opt->use_bloom = std::string(v) == "1";
+        opt->bloom_bits_per_key = static_cast<int>(
+            EnvNum("LSM_BLOOM_BITS", opt->bloom_bits_per_key));
+        // LSM_MMAP: 读路径 mmap 开关；LSM_DIRECT_IO: 读路径 Direct I/O 开关。
+        if (const char* v = std::getenv("LSM_MMAP"))
+            opt->use_mmap_reads = std::string(v) == "1";
+        if (const char* v = std::getenv("LSM_DIRECT_IO"))
+            opt->use_direct_io_reads = std::string(v) == "1";
+        // LSM_MEMTABLE_SHARDS: 分片跳表分片数（0=自适应）。
+        opt->memtable_shards = static_cast<int>(
+            EnvNum("LSM_MEMTABLE_SHARDS", opt->memtable_shards));
+        // LSM_MEMTABLE_TYPE: skiplist / append-only-simd。
+        if (const char* v = std::getenv("LSM_MEMTABLE_TYPE")) {
+            std::string s(v);
+            if (s == "append-only-simd") opt->memtable_type = lsm::MemTableType::kAppendOnlySimd;
+            else opt->memtable_type = lsm::MemTableType::kSkipList;
+        }
+        // LSM_BG_INTERVAL: 后台巡检周期（毫秒）；LSM_SLOWDOWN_DELAY: 背压短睡毫秒。
+        opt->bg_interval_ms = static_cast<int>(
+            EnvNum("LSM_BG_INTERVAL", opt->bg_interval_ms));
+        opt->write_slowdown_delay_ms = static_cast<uint32_t>(
+            EnvNum("LSM_SLOWDOWN_DELAY", opt->write_slowdown_delay_ms));
+        // LSM_PIPELINE_IO: compaction 流水 I/O 开关。
+        if (const char* v = std::getenv("LSM_PIPELINE_IO"))
+            opt->pipelined_compaction_io = std::string(v) == "1";
+        // LSM_DISABLE_INTRA_L0: 关 intra-L0；LSM_MAX_LEVELS: 层数上限。
+        if (const char* v = std::getenv("LSM_DISABLE_INTRA_L0"))
+            opt->disable_intra_l0 = std::string(v) == "1";
+        opt->max_levels = static_cast<int>(
+            EnvNum("LSM_MAX_LEVELS", opt->max_levels));
+        // LSM_L0_OLDEST_N: L0 最老 N 部分下推（0=关，历史卡死旋钮仅供实验）。
+        opt->l0_compaction_oldest_n = static_cast<int>(
+            EnvNum("LSM_L0_OLDEST_N", opt->l0_compaction_oldest_n));
+        // LSM_INDEX_INTERVAL: 索引间隔（数据块索引密度）。
+        opt->index_interval = static_cast<int>(
+            EnvNum("LSM_INDEX_INTERVAL", opt->index_interval));
     }
 
     // 功能: 返回当前模式名（打印口径标识）：LSM_P1=1 → "P1-ALL-ON"，
