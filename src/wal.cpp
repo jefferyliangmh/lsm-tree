@@ -365,7 +365,6 @@ namespace lsm {
     }
 
     void WAL::DrainCas() {
-        using QNode = MpscQueue<CasNode>::Node;
         constexpr size_t kSeg = 65536;   // 64KB：磁盘顺序写峰值点
         std::string buf;
         buf.reserve(kSeg + 65536);
