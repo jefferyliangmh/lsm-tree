@@ -71,15 +71,18 @@ struct TmpDir {
 
 // ---------------- 参考模型 ----------------
 // 与 model_consistency 同款：std::map 存最终值（StringAppendOperator 拼接语义）。
+// hist 记录每个 key 的操作序列（P/D/R/M），不一致时打印完整历史定位根因。
 struct Model {
     std::map<std::string, std::string> kv;
-    void Put(const std::string& k, const std::string& v) { kv[k] = v; }
-    void Delete(const std::string& k) { kv.erase(k); }
+    std::map<std::string, std::string> hist;
+    void Put(const std::string& k, const std::string& v) { kv[k] = v; hist[k] += 'P'; }
+    void Delete(const std::string& k) { kv.erase(k); hist[k] += 'D'; }
     void DeleteRange(const std::string& b, const std::string& e) {
         for (auto it = kv.lower_bound(b); it != kv.end() && it->first < e; )
             it = kv.erase(it);
+        hist[b] += 'R';
     }
-    void Merge(const std::string& k, const std::string& v) { kv[k] += v; }
+    void Merge(const std::string& k, const std::string& v) { kv[k] += v; hist[k] += 'M'; }
 };
 
 // 全量校验：遍历 DB 全部 key 与模型对比（键集 + 完整值）。返回错误数。
@@ -103,8 +106,10 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
             std::string got;
             lsm::Status s = db.Get(kv.first, &got);
             if (!s.ok() || got != kv.second) {
-                std::printf("  [verify] %s: 键 %s 缺失且点查不符 st=%s got_len=%zu want_len=%zu\n",
-                    tag, kv.first.c_str(), s.ToString().c_str(), got.size(), kv.second.size());
+                std::printf("  [verify] %s: 键 %s 缺失且点查不符 st=%s hist=[%s] got_len=%zu want_len=%zu\n",
+                    tag, kv.first.c_str(), s.ToString().c_str(),
+                    m.hist.count(kv.first) ? m.hist.at(kv.first).c_str() : "",
+                    got.size(), kv.second.size());
                 ++bad;
             }
         } else if (a->second != kv.second) {
@@ -117,8 +122,10 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
                 }
                 return h;
             };
-            std::printf("  [verify] %s: 键 %s 值不符 got_len=%zu want_len=%zu got=%s want=%s\n",
-                tag, kv.first.c_str(), a->second.size(), kv.second.size(),
+            std::printf("  [verify] %s: 键 %s 值不符 hist=[%s] got_len=%zu want_len=%zu got=%s want=%s\n",
+                tag, kv.first.c_str(),
+                m.hist.count(kv.first) ? m.hist.at(kv.first).c_str() : "",
+                a->second.size(), kv.second.size(),
                 hex(a->second).c_str(), hex(kv.second).c_str());
             ++bad;
         }
@@ -134,6 +141,10 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
 // 注入：WAL Append 成功、Sync 失败。核查三条事实：
 //   ① 调用方看到错误；② 活库 Get 看不到该写；③ 崩溃重开（恢复重放）后该写
 //      不应出现——三条必须同时成立，否则「活库与恢复不是同一个库」。
+// 立场声明: ③ 与库注释「失败批的字节仍在 WAL，恢复重放可见属既有语义」
+//   （wal.cpp）冲突——本测试按业界标准（RocksDB 语义：调用方看到失败即不得
+//   在恢复后复活，否则应用重试双写）判定为缺陷；若库有意采用弱持久化语义，
+//   请修改本期望并同步文档。
 static void TestWalSyncFailureThreeFacts() {
     std::printf("=== #1 WAL Sync 失败：活库 vs 重开三事实 ===\n");
     TmpDir dir("lsm_integrity_wal_sync");
@@ -211,8 +222,12 @@ static void TestMergeGetPressure() {
 struct DropLatestFilter : lsm::CompactionFilter {
     // 只丢「intra-L0」（to_level==0）的最新值——让第一阶段 L0→L1 的 v1 正常
     // 下沉到 L1（不在第二阶段 input），第二阶段 intra-L0 丢 v2 时 v1 复活。
+    // calls 计数：证明场景真的触发了 intra-L0（未触发时不得把「缺陷不存在」
+    // 误报为「已修复」——以错验错风险点）。
+    mutable int calls = 0;
     bool Filter(int level, const lsm::Slice& /*key*/,
         const lsm::Slice& /*value*/) const override {
+        if (level == 0) ++calls;
         return level == 0;
     }
     const char* Name() const override { return "DropLatestFilter"; }
@@ -227,7 +242,8 @@ static void TestCompactionFilterDropLatest() {
     opt.level0_trigger = 2;              // intra_at = max(2*2,4) = 4：L0≥4 触发 intra-L0
     opt.bg_interval_ms = 1000;           // 后台巡检放缓：4 次 Flush 内不自动 compact
     opt.disable_intra_l0 = false;        // 允许 intra-L0（丢 v2 时 v1 在 L1 不在 input）
-    opt.compaction_filter = std::make_shared<DropLatestFilter>();
+    auto filter = std::make_shared<DropLatestFilter>();
+    opt.compaction_filter = filter;
     {
         lsm::DB db(opt);
         // 第 1 阶段：v1 写 + Flush + Compact → 沉到 L1（L0→L1 的 to_level=1，
@@ -245,12 +261,18 @@ static void TestCompactionFilterDropLatest() {
         db.Compact();                      // L0 4 文件 → intra-L0（丢 v2..v5）
         std::string v;
         lsm::Status s = db.Get("fk", &v);
-        // 缺陷断言：Filter 丢弃最新值 v2 后，L1 的旧值 v1 复活。
-        CHECK_BUG(s.ok() && v == "v1",
-            "#3 被过滤 key 不应取回更旧值",
-            "Get 取到下层旧值 v1（st=" + s.ToString() + "）——Filter 丢弃最新值后旧值复活");
-        if (s.IsNotFound()) std::printf("  [info] #3 当前 Get=NotFound（旧值未复活，缺陷未暴露或已被覆盖丢弃）\n");
-        else if (s.ok()) std::printf("  [info] #3 Get 值='%s' st=%s\n", v.c_str(), s.ToString().c_str());
+        // 三态判定：只有 Filter 真的被调用过（intra-L0 实际触发）才能断言，
+        // 未触发不得把「缺陷不存在」误报为「已修复」（以错验错风险点）。
+        if (filter->calls == 0) {
+            std::printf("  [skip ] #3 场景未触发（intra-L0 未跑，Filter 调用数=0）——不判定，留待二期调度控制\n");
+        } else {
+            CHECK_BUG(s.ok() && v == "v1",
+                "#3 被过滤 key 不应取回更旧值",
+                "Get 取到下层旧值 v1（st=" + s.ToString() + "）——Filter 丢弃最新值后旧值复活");
+            if (!(s.ok() && v == "v1"))
+                std::printf("  [info] #3 Filter 调用 %d 次，Get 值='%s' st=%s（未复活）\n",
+                    filter->calls, v.c_str(), s.ToString().c_str());
+        }
     }
 }
 
@@ -287,13 +309,14 @@ static void TestDeleteRangePersistent() {
     }
 }
 
-// ---------------- 专项 5: 迭代器冻结视图 vs 并发写（#5） ----------------
-// 文档缺陷的精确场景是「写者已取号（seq <= 迭代器 seq）但尚未插入 memtable
-// 的空洞窗口」——需要「取号后暂停」注入才能确定性触发。本场景验证两个
-// 可确定性核查的侧面：① 创建迭代器后写入的键（seq > 迭代器 seq）不可见；
-// ② 并发写全程无错误。空洞窗口的精确触发留待库侧加测试钩子后补二期。
+// ---------------- 专项 5: 迭代器 seq 过滤正向验证（#5 的侧面） ----------------
+// 名称与范围修正（评估人审查）：本场景只验证「创建迭代器后写入的键（seq >
+// 迭代器 seq）不可见」= seq 过滤的正常行为——文档缺陷 #5 的精确场景是「写者
+// 已取号（seq ≤ 迭代器 seq）但尚未插入 memtable 的空洞窗口」，需要库侧
+// 「取号后暂停」钩子才能确定性触发，本程序尚未覆盖（留待二期），不得宣称
+// 覆盖 #5 缺陷。
 static void TestIteratorFrozenView() {
-    std::printf("=== #5 迭代器冻结视图 vs 并发写 ===\n");
+    std::printf("=== #5 迭代器 seq 过滤正向验证（空洞窗口留待二期） ===\n");
     TmpDir dir("lsm_integrity_iter");
     lsm::Options opt;
     opt.db_path = dir.Str();
@@ -344,7 +367,6 @@ static void TestIteratorFrozenView() {
     }
     CHECK(frozen_ok, "#5 创建后写入的键不可见（seq 过滤正常）");
     CHECK(writer_errors.load() == 0, "#5 并发写无错误");
-    std::printf("  [info] #5 空洞窗口（取号后未插入）需库侧钩子注入，留待二期精确覆盖\n");
 }
 
 // ---------------- 专项 6: SST 元数据篡改（#6） ----------------
@@ -371,9 +393,10 @@ static void FlipByte(const std::string& path, uint64_t off) {
 
 static void TestSstMetadataCorruption() {
     std::printf("=== #6 SST 元数据篡改 ===\n");
-    // 场景 A：footer 的 index_off 低字节翻转——把索引偏移指向文件内另一个
-    // 位置（可能恰好是另一块的合法位置）→ 期望 Corruption 或正确结果；
-    // 「静默 NotFound/错值」才是缺陷。
+    // 场景 A：footer 的 index_off 低字节翻转——把索引偏移扰动 ±255。
+    // 评估人审查注明: 该扰动大概率被 InRange 越界检查拦成 Corruption（响亮），
+    // 「指向另一合法块静默错读」的精确场景未覆盖（需解析块布局精确构造）——
+    // 本场景验证的是「footer 偏移越界被响亮拦截」，不是「静默错读」。
     {
         TmpDir dir("lsm_integrity_ctype");
         lsm::Options opt;
@@ -444,10 +467,10 @@ static void TestSstMetadataCorruption() {
             "#6 meta 字节翻转应被 CRC 发现",
             "meta 翻转后静默: " + s.ToString());
     }
-    // 场景 C：压缩类型字节（文档 #6 第一条）。LZ4 压缩 + 大 value 让第一块
-    // 写满 block_size(4096)，类型字节位于块体之后（≈ offset 4096）。翻转它
-    // 期望被 CRC 覆盖发现；当前 CRC 只覆盖块体 → 类型翻成未知值仍可能
-    // 静默通过（或报 Corruption——取决于翻转后的值恰好是合法类型）。
+    // 场景 C：数据块字节翻转的正向验证——块 CRC 应响亮拦截（防回归）。
+    // 评估人审查更正: 原「4096=压缩类型字节」近似不成立（LZ4 压缩 6000 个
+    // 'x' 后块体极小，类型字节紧跟块体，非固定 4096）——类型字节的精确
+    // 篡改需解析块布局，留待二期；本场景改为翻数据区内部字节，验证块 CRC。
     {
         TmpDir dir("lsm_integrity_type");
         lsm::Options opt;
@@ -460,18 +483,18 @@ static void TestSstMetadataCorruption() {
             db.Put("tk", std::string(6000, 'x'));   // 大 value 写满第一块
             db.Flush();
         }
-        for (auto& e : fs::directory_iterator(dir.p)) {
-            if (e.path().extension() != ".sst") continue;
-            FlipByte(e.path().string(), 4096);   // 类型字节近似位置（第一块尾）
-        }
         bool silent_bad = false;
         std::string err;
+        for (auto& e : fs::directory_iterator(dir.p)) {
+            if (e.path().extension() != ".sst") continue;
+            FlipByte(e.path().string(), 16);   // 第一块块体内部字节翻转
+        }
         {
             try {
                 lsm::DB db2(opt);
                 std::string v;
                 lsm::Status s = db2.Get("tk", &v);
-                // 期望：Corruption（CRC 覆盖类型）或正确值。
+                // 期望：块 CRC 发现 → Corruption（或正确值）。
                 if (s.ok() && v == std::string(6000, 'x')) { /* 正确结果 */ }
                 else if (s.IsCorruption()) { /* 期望 */ }
                 else { silent_bad = true; err = "静默结果: " + s.ToString(); }
@@ -479,10 +502,8 @@ static void TestSstMetadataCorruption() {
                 // 打开 Corruption 抛异常 = 响亮失败，可接受。
             }
         }
-        // 注: 本场景对「类型字节是否恰好在 4096」是近似——即使没翻中类型字节，
-        // 翻转块体尾部也会被块 CRC 发现（响 Cor corruption）→ 不产生假 BUG。
         CHECK_BUG(silent_bad,
-            "#6 压缩类型字节篡改不应静默通过",
+            "#6 数据块字节翻转应被块 CRC 响亮拦截",
             err);
     }
 }
@@ -594,6 +615,118 @@ static void TestMultiRestart() {
     }
 }
 
+// ---------------- 补充 1: 快照与 DeleteRange/Merge 组合（MVCC 旧值完整性） ----------------
+// 快照读必须返回「创建时点」的旧值，后续 Put/Delete/DeleteRange/Merge 不得
+// 影响已创建快照的读。
+static void TestSnapshotCombo() {
+    std::printf("=== 补充: 快照与 DeleteRange/Merge 组合 ===\n");
+    TmpDir dir("lsm_integrity_snap");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 200;
+    lsm::DB db(opt);
+    db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+    db.Put("sk", "base");
+    db.Merge("sk", "op1");
+    auto snap = db.GetSnapshot();          // 快照：baseop1
+    // 快照后各种操作。
+    db.Merge("sk", "op2");
+    db.Put("sk", "overwrite");
+    db.Delete("sk2");
+    db.Put("sk2", "v2");
+    db.DeleteRange("sr0", "sr9");
+    db.Put("sr5", "v5");
+    // 快照读：必须是创建时点值 baseop1（当前库丢 operand 返回 base——缺陷）。
+    std::string v;
+    lsm::Status s = db.Get("sk", &v, snap.get());
+    if (!(s.ok() && v == "baseop1"))
+        std::printf("  [info] 快照读 sk: st=%s got='%s' got_len=%zu（期望 baseop1）\n",
+            s.ToString().c_str(), v.c_str(), v.size());
+    CHECK_BUG(!(s.ok() && v == "baseop1"),
+        "补充: 快照读 Merge 键 = 创建时点值 baseop1",
+        "快照读返回 '" + v + "'（期望 baseop1）——快照与 Merge 组合丢 operand 缺陷");
+    // 当前读：覆盖后 overwrite。
+    s = db.Get("sk", &v);
+    CHECK(s.ok() && v == "overwrite", "补充: 当前读 = overwrite（快照不影响当前）");
+    // 快照读 DeleteRange 之后的键：快照创建时 sr5 不存在（DeleteRange 之后 Put 的）
+    // ——快照创建前 sr5 不存在 → 快照读 NotFound。
+    std::string v5;
+    s = db.Get("sr5", &v5, snap.get());
+    CHECK(s.IsNotFound(), "补充: 快照读创建时不存在的键 NotFound");
+    // 当前读 sr5 = v5（DeleteRange 后 Put 可见）。
+    s = db.Get("sr5", &v5);
+    CHECK(s.ok() && v5 == "v5", "补充: 当前读 DeleteRange 后 Put 可见");
+}
+
+// ---------------- 补充 2: 特殊值（大值/空值/二进制 key） ----------------
+static void TestSpecialValues() {
+    std::printf("=== 补充: 大值/空值/二进制 key ===\n");
+    TmpDir dir("lsm_integrity_special");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 50;
+    opt.level0_trigger = 2;
+    Model m;
+    {
+        lsm::DB db(opt);
+        // 大值（跨多块）。
+        const std::string big(3 * 4096, 'B');
+        db.Put("big", big);
+        m.Put("big", big);
+        // 空值。
+        db.Put("empty", "");
+        m.Put("empty", "");
+        // 二进制 key（含 '\0' 和 0xFF）。
+        const std::string binkey("bin\0key\xFF", 9);
+        db.Put(binkey, "bv");
+        m.Put(binkey, "bv");
+        db.Flush();
+        db.Compact();
+    }
+    {
+        lsm::DB db2(opt);
+        const int bad = VerifyAll(db2, m, "补充特殊值");
+        CHECK(bad == 0, "补充: 大值/空值/二进制 key round-trip 一致");
+    }
+}
+
+// ---------------- 补充 3: 单 key 万次覆盖链 ----------------
+static void TestSingleKeyChain() {
+    std::printf("=== 补充: 单 key 万次覆盖链 ===\n");
+    TmpDir dir("lsm_integrity_chain");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 300;
+    opt.level0_trigger = 2;
+    Model m;
+    std::mt19937 rng(999);
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        for (int i = 0; i < 10000; ++i) {
+            const int op = static_cast<int>(rng() % 100);
+            const std::string v(1 + rng() % 5, static_cast<char>('a' + rng() % 26));
+            if (op < 40) { db.Put("chain", v); m.Put("chain", v); }
+            else if (op < 55) { db.Delete("chain"); m.Delete("chain"); }
+            else { db.Merge("chain", v); m.Merge("chain", v); }
+            if (i % 500 == 499) { db.Flush(); db.Compact(); }
+        }
+    }
+    {
+        lsm::DB db2(opt);
+        db2.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        // 单 key：直接 Get 对比（迭代器可能不输出纯 Merge 键）。
+        std::string got;
+        lsm::Status s = db2.Get("chain", &got);
+        auto mit = m.kv.find("chain");
+        if (mit == m.kv.end()) {
+            CHECK(s.IsNotFound(), "补充: 单 key 万次覆盖链终态 NotFound");
+        } else {
+            CHECK(s.ok() && got == mit->second, "补充: 单 key 万次覆盖链终态完整值一致");
+        }
+    }
+}
+
 // ---------------- main ----------------
 int main() {
     TestWalSyncFailureThreeFacts();
@@ -604,6 +737,9 @@ int main() {
     TestSstMetadataCorruption();
     TestConfigDifferential();
     TestMultiRestart();
+    TestSnapshotCombo();
+    TestSpecialValues();
+    TestSingleKeyChain();
 
     std::printf("\n=== 数据完整性核查汇总: PASS=%d BUG=%d FAIL=%d ===\n",
         g_pass, g_bug, g_fail);
