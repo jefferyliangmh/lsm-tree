@@ -465,6 +465,43 @@ static void TestWalResetDuringCasWrites() {
     SafeRemoveAll(path);
 }
 
+// CAS drain 使用 intrusive hold 链；同时覆盖超出 64KiB 的单条记录直接写入，
+// 以及多记录 AppendBatch 跨 64KiB 批次边界的顺序与恢复。
+static void TestWalCasLargeRecordsAndBatches() {
+    const std::string path = FreshPath("wal_cas_large_batch.log");
+    {
+        lsm::WAL::Tuning tuning;
+        tuning.cas_leader = true;
+        lsm::WAL wal(path, false, 1, false, tuning);
+        const std::string large_value(128u * 1024u, 'L');
+        CHECK(wal.Append("oversized", large_value, lsm::RecordType::kValue).ok());
+
+        std::vector<lsm::WriteBatch::Entry> entries;
+        entries.reserve(24);
+        for (int i = 0; i < 24; ++i) {
+            entries.push_back({ lsm::RecordType::kValue,
+                "batch_" + std::to_string(i), std::string(4096, static_cast<char>('a' + i)) });
+        }
+        uint64_t first_sequence = 0;
+        CHECK(wal.AppendBatch(entries, &first_sequence).ok());
+        CHECK(first_sequence == 2);
+
+        const auto records = wal.Recover();
+        CHECK(records.size() == 25);
+        if (records.size() == 25) {
+            CHECK(records[0].sequence == 1);
+            CHECK(records[0].key == "oversized");
+            CHECK(records[0].value == large_value);
+            for (size_t i = 0; i < entries.size(); ++i) {
+                CHECK(records[i + 1].sequence == first_sequence + i);
+                CHECK(records[i + 1].key == entries[i].key);
+                CHECK(records[i + 1].value == entries[i].value);
+            }
+        }
+    }
+    SafeRemoveAll(path);
+}
+
 // ============================================================================
 // [6] CRUD + 重启恢复
 // ============================================================================
@@ -1700,6 +1737,7 @@ int main() {
     RunTest("Write-path diagnostics", TestWritePathDiagnostics);
     RunTest("WAL reset during writes", TestWalResetDuringWrites);
     RunTest("WAL reset during CAS writes", TestWalResetDuringCasWrites);
+    RunTest("WAL CAS oversized records and batches", TestWalCasLargeRecordsAndBatches);
     RunTest("CRUD and restart", TestCrudAndRestart);
     RunTest("Compaction preservation", TestCompactionPreservesUninvolved);
     RunTest("Concurrent stress", TestConcurrentStress);
