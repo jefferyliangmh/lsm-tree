@@ -103,7 +103,7 @@ public:
     // key 直接写入 inline 数组；超长 key 使用 overflow string。
     struct SeekScratch {
         static constexpr std::size_t kInlineKeyBytes = 256;
-        std::array<std::array<char, kInlineKeyBytes>, 2> inline_keys{};
+        std::array<std::array<char, kInlineKeyBytes>, 2> inline_keys;
         std::array<std::string, 2> overflow_keys{};
     };
 
