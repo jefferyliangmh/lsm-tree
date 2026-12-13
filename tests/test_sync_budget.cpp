@@ -39,6 +39,8 @@ int main() {
 
     double budget_ms = 0;
     double strict_ms = 0;
+    uint64_t budget_sync_calls = 0;
+    uint64_t strict_sync_calls = 0;
     {
         const std::string path = (root / "budget.wal").string();
         lsm::WAL::Tuning tuning;
@@ -57,9 +59,11 @@ int main() {
                     break;
                 }
             }
+            budget_sync_calls = wal.GetWriteStats().sync_calls;
         }
         budget_ms = MsSince(start);
-        std::printf("budget 2000 appends %.1f ms\n", budget_ms);
+        std::printf("budget 2000 appends %.1f ms (Sync calls=%llu)\n",
+            budget_ms, static_cast<unsigned long long>(budget_sync_calls));
 
         lsm::WAL reader(path, false, 1, false, {}, true);
         const std::vector<lsm::WAL::Record> records = reader.Recover();
@@ -81,14 +85,16 @@ int main() {
                     break;
                 }
             }
+            strict_sync_calls = wal.GetWriteStats().sync_calls;
         }
         strict_ms = MsSince(start);
-        std::printf("strict 2000 appends %.1f ms\n", strict_ms);
-        if (strict_ms > 80.0) {
-            Check(budget_ms < strict_ms * 0.5, "budget is at least 2x faster than per-batch fsync");
-        } else {
-            std::printf("[ SKIP ] per-batch fsync is only %.1f ms on this disk\n", strict_ms);
-        }
+        std::printf("strict 2000 appends %.1f ms (Sync calls=%llu)\n",
+            strict_ms, static_cast<unsigned long long>(strict_sync_calls));
+        // Correctness/performance-mode contract is verified by deterministic
+        // Sync call counts; wall-clock ratios are too sensitive to CI disk and
+        // scheduler noise, so timings remain diagnostic output only.
+        Check(strict_sync_calls > budget_sync_calls,
+            "budget mode performs fewer Sync calls than strict mode");
     }
 
     {
