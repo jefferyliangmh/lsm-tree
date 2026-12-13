@@ -325,9 +325,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 十模式固定顺序（与 crash_worker.cpp 的 mode 字符串一一对应）。
+    // 十一模式固定顺序（与 crash_worker.cpp 的 mode 字符串一一对应）。
     const std::vector<std::string> modes = {
-        "wal_partial", "wal_after",
+        "wal_partial", "wal_after", "wal_budget_confirmed",
         "sst_partial", "sst_after",
         "manifest_partial", "manifest_after",
         "current_before", "current_after",
