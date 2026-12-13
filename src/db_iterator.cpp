@@ -286,6 +286,11 @@ namespace lsm {
             hit.value = value_;
             const auto resolved = detail::ResolveWithMeta(
                 sv_, merge_op_, min_uk, snapshot_seq_, hit, rt_seq);
+            if (!resolved.status.ok()) {
+                status_ = resolved.status;
+                valid_ = false;
+                return;
+            }
             if (resolved.found) {
                 user_key_.assign(min_uk.data(), min_uk.size());
                 value_ = std::move(resolved.value);
