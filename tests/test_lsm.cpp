@@ -423,6 +423,48 @@ static void TestWalResetDuringWrites() {
     SafeRemoveAll(path);
 }
 
+// CAS/MPSC writers racing Reset must be drained before the WAL file is replaced.
+static void TestWalResetDuringCasWrites() {
+    std::string path = FreshPath("wal_reset_cas.log");
+    {
+        lsm::WAL::Tuning tuning;
+        tuning.cas_leader = true;
+        lsm::WAL wal(path, false, 1, false, tuning);
+        constexpr int T = 4, N = 600;
+        std::atomic<int> append_failures{ 0 };
+        std::atomic<int> ready{ 0 };
+        std::atomic<bool> start{ false };
+        std::vector<std::thread> writers;
+        for (int t = 0; t < T; ++t) {
+            writers.emplace_back([&, t] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int i = 0; i < N; ++i) {
+                    if (!wal.Append("cas_" + std::to_string(t) + "_" +
+                        std::to_string(i), "v", lsm::RecordType::kValue).ok())
+                        append_failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != T)
+            std::this_thread::yield();
+        start.store(true, std::memory_order_release);
+        for (int i = 0; i < 12; ++i) CHECK(wal.Reset().ok());
+        for (auto& writer : writers) writer.join();
+        CHECK(append_failures.load(std::memory_order_relaxed) == 0);
+        CHECK(wal.Reset().ok());
+        CHECK(wal.Append("after", "reset", lsm::RecordType::kValue).ok());
+        auto recs = wal.Recover();
+        CHECK(recs.size() == 1);
+        if (recs.size() == 1) {
+            CHECK(recs[0].key == "after");
+            CHECK(recs[0].value == "reset");
+        }
+    }
+    SafeRemoveAll(path);
+}
+
 // ============================================================================
 // [6] CRUD + 重启恢复
 // ============================================================================
@@ -1657,6 +1699,7 @@ int main() {
     RunTest("WAL group commit", TestWalGroupCommit);
     RunTest("Write-path diagnostics", TestWritePathDiagnostics);
     RunTest("WAL reset during writes", TestWalResetDuringWrites);
+    RunTest("WAL reset during CAS writes", TestWalResetDuringCasWrites);
     RunTest("CRUD and restart", TestCrudAndRestart);
     RunTest("Compaction preservation", TestCompactionPreservesUninvolved);
     RunTest("Concurrent stress", TestConcurrentStress);
