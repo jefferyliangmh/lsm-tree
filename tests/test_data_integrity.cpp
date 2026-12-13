@@ -646,8 +646,9 @@ static void TestIteratorFrozenView() {
         std::printf("  [iterator] baseline Flush failed: %s\n", baseline_flush.ToString().c_str());
     }
     CHECK(setup_errors == 0, "#5 迭代器基线写入与 Flush 成功");
-    // 创建迭代器（捕获 seq）。
+    // 创建全量与前缀迭代器（均应固定创建时的连续完成水位）。
     auto it = db.NewIterator();
+    auto prefix_it = db.NewPrefixIterator("base_");
     std::atomic<bool> stop{ false };
     std::atomic<int> writer_errors{ 0 };
     std::vector<std::thread> writers;
@@ -690,6 +691,32 @@ static void TestIteratorFrozenView() {
         if (actual.find(kv.first) == actual.end()) { frozen_ok = false; stray = kv.first; break; }
     }
     CHECK(frozen_ok, "#5 创建后写入的键不可见、顺序严格且无重复（seq 过滤正常）");
+
+    std::map<std::string, std::string> prefix_actual;
+    std::string prefix_previous;
+    bool prefix_order_ok = true;
+    bool prefix_have_previous = false;
+    while (prefix_it->Valid()) {
+        const std::string key(prefix_it->Key().data(), prefix_it->Key().size());
+        const std::string value(prefix_it->Value().data(), prefix_it->Value().size());
+        if (prefix_have_previous && !(prefix_previous < key)) prefix_order_ok = false;
+        if (key.compare(0, 5, "base_") != 0) prefix_order_ok = false;
+        if (!prefix_actual.emplace(key, value).second) prefix_order_ok = false;
+        prefix_previous = key;
+        prefix_have_previous = true;
+        prefix_it->Next();
+    }
+    if (!prefix_it->status().ok()) prefix_order_ok = false;
+    size_t expected_prefix_count = 0;
+    for (const auto& kv : m.kv) {
+        if (kv.first.compare(0, 5, "base_") != 0) continue;
+        ++expected_prefix_count;
+        const auto found = prefix_actual.find(kv.first);
+        if (found == prefix_actual.end() || found->second != kv.second)
+            prefix_order_ok = false;
+    }
+    CHECK(prefix_order_ok && prefix_actual.size() == expected_prefix_count,
+        "#5 并发写期间前缀迭代器保持固定键集、严格顺序且无重复");
     CHECK(writer_errors.load() == 0, "#5 并发写无错误");
 }
 
