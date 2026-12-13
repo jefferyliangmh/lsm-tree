@@ -1040,16 +1040,16 @@ static void TestSnapshotCombo() {
     opt.memtable_entries = 200;
     lsm::DB db(opt);
     db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
-    db.Put("sk", "base");
-    db.Merge("sk", "op1");
+    CHECK(db.Put("sk", "base").ok(), "快照组合: 建立 base");
+    CHECK(db.Merge("sk", "op1").ok(), "快照组合: 建立 op1");
     auto snap = db.GetSnapshot();          // 快照：baseop1
     // 快照后各种操作。
-    db.Merge("sk", "op2");
-    db.Put("sk", "overwrite");
-    db.Delete("sk2");
-    db.Put("sk2", "v2");
-    db.DeleteRange("sr0", "sr9");
-    db.Put("sr5", "v5");
+    CHECK(db.Merge("sk", "op2").ok(), "快照组合: Merge op2");
+    CHECK(db.Put("sk", "overwrite").ok(), "快照组合: 覆盖 sk");
+    CHECK(db.Delete("sk2").ok(), "快照组合: Delete sk2");
+    CHECK(db.Put("sk2", "v2").ok(), "快照组合: 重写 sk2");
+    CHECK(db.DeleteRange("sr0", "sr9").ok(), "快照组合: DeleteRange");
+    CHECK(db.Put("sr5", "v5").ok(), "快照组合: DeleteRange 后重写");
     // Flush/Compaction 也必须保留快照时点需要的 base 和 Merge operand。
     CHECK(db.Flush().ok(), "补充: 快照期间 Flush");
     CHECK(db.Compact().ok(), "补充: 快照期间 Compaction");
@@ -1083,17 +1083,17 @@ static void TestSpecialValues() {
         lsm::DB db(opt);
         // 大值（跨多块）。
         const std::string big(3 * 4096, 'B');
-        db.Put("big", big);
+        CHECK(db.Put("big", big).ok(), "特殊值: 大 value Put");
         m.Put("big", big);
         // 空值。
-        db.Put("empty", "");
+        CHECK(db.Put("empty", "").ok(), "特殊值: 空 value Put");
         m.Put("empty", "");
         // 二进制 key（含 '\0' 和 0xFF）。
         const std::string binkey("bin\0key\xFF", 9);
-        db.Put(binkey, "bv");
+        CHECK(db.Put(binkey, "bv").ok(), "特殊值: 二进制 key Put");
         m.Put(binkey, "bv");
-        db.Flush();
-        db.Compact();
+        CHECK(db.Flush().ok(), "特殊值: Flush");
+        CHECK(db.Compact().ok(), "特殊值: Compact");
     }
     {
         lsm::DB db2(opt);
@@ -1118,10 +1118,27 @@ static void TestSingleKeyChain() {
         for (int i = 0; i < 10000; ++i) {
             const int op = static_cast<int>(rng() % 100);
             const std::string v(1 + rng() % 5, static_cast<char>('a' + rng() % 26));
-            if (op < 40) { db.Put("chain", v); m.Put("chain", v); }
-            else if (op < 55) { db.Delete("chain"); m.Delete("chain"); }
-            else { db.Merge("chain", v); m.Merge("chain", v); }
-            if (i % 500 == 499) { db.Flush(); db.Compact(); }
+            if (op < 40) {
+                const auto st = db.Put("chain", v);
+                if (st.ok()) m.Put("chain", v); else { ++g_fail; std::printf("  [chain] Put failed: %s\n", st.ToString().c_str()); }
+            }
+            else if (op < 55) {
+                const auto st = db.Delete("chain");
+                if (st.ok()) m.Delete("chain"); else { ++g_fail; std::printf("  [chain] Delete failed: %s\n", st.ToString().c_str()); }
+            }
+            else {
+                const auto st = db.Merge("chain", v);
+                if (st.ok()) m.Merge("chain", v); else { ++g_fail; std::printf("  [chain] Merge failed: %s\n", st.ToString().c_str()); }
+            }
+            if (i % 500 == 499) {
+                const auto flush = db.Flush();
+                const auto compact = flush.ok() ? db.Compact() : flush;
+                if (!flush.ok() || !compact.ok()) {
+                    ++g_fail;
+                    std::printf("  [chain] Flush/Compact failed: %s / %s\n",
+                        flush.ToString().c_str(), compact.ToString().c_str());
+                }
+            }
         }
     }
     {
