@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 #include "lsm/env.h"
@@ -46,8 +47,9 @@ enum class FaultAction {
 	kError,       // 既有语义：跳过真实 I/O，返回注入 IOError（一次性消耗）
 	kKillBefore,  // 崩溃语义：不执行真实 I/O，直接 std::_Exit(3) 终止进程
 	kKillAfter,   // 崩溃语义：先执行真实 I/O，成功后立即 std::_Exit(3)
-	kKillPartial  // 崩溃语义：Append 只写前一半字节（撕裂写，不 Sync），随后
+	kKillPartial, // 崩溃语义：Append 只写前一半字节（撕裂写，不 Sync），随后
 	              // std::_Exit(3)——模拟"写一半掉电"。仅对 kAppend 有意义。
+	kThrowException // 测试语义：WritableFile::Append 抛出异常，而不是返回 Status。
 };
 
 // FaultPlan: 一次性故障计划（装填 → 命中消耗 → 失效）。
@@ -231,6 +233,8 @@ private:
 			// A.5: 崩溃动作先行判定（kKillPartial 只写前一半字节再终止进程，
 			// 模拟撕裂写；kKillBefore 不写直接终止；kKillAfter 全量写完再终止）。
 			const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kAppend, path_);
+			if (crash == FaultAction::kThrowException)
+				throw std::runtime_error("injected WritableFile::Append exception");
 			if (crash == FaultAction::kKillBefore) CrashNow("Append(before)", path_);
 			if (crash == FaultAction::kKillPartial) {
 				const size_t half = data.size() / 2;
