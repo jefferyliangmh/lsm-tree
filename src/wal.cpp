@@ -283,19 +283,36 @@ namespace lsm {
         return AppendInternal(key, value, type, sequence, sync);
     }
 
+    // CAS 写者准入与 Reset 共用 mu_/cv_。计数覆盖从预留前到 done/引用释放，
+    // 因此 Reset 关闭准入后，计数归零即意味着没有生产者或 leader 再访问队列。
+    bool WAL::BeginCasWrite(Status* error) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this] { return !cas_resetting_; });
+        if (!last_error_.ok()) {
+            *error = last_error_;
+            return false;
+        }
+        ++cas_writers_inflight_;
+        return true;
+    }
+
+    void WAL::EndCasWrite() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (cas_writers_inflight_ > 0) --cas_writers_inflight_;
+        cv_.notify_all();
+    }
+
     // ============================================================================
     // CAS leader 快速路径：入队预留原子取号（带序号 tail）→ 锁外编码 → 链接 →
-    // CAS 竞争 leader 批量按入队序 append。与旧 leader/follower 的关键区别：
-    // 无 mu_ 锁、无 ticket 顺序等待——写者自己成为 leader 刷盘，无跨线程调度延迟。
+    // CAS 竞争 leader 批量按入队序 append。仅在入口/退出时短暂持 mu_ 更新
+    // Reset 准入计数；序号预留、编码、链接与 leader drain 不持组提交锁，也不
+    // 经过 ticket 顺序等待，避免传统 leader/follower 的全局锁排队。
     // ============================================================================
     Status WAL::AppendCasLeader(const std::string& key, const std::string& value,
         RecordType type, uint64_t* sequence, bool sync) {
-        // 粘滞拒写契约（与非 CAS 路径一致）：当前 WAL 已有错误即拒绝，
-        // 直到轮转换新 WAL。加锁读（DrainCas 失败时在锁内写）。
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (!last_error_.ok()) return last_error_;
-        }
+        Status admission;
+        if (!BeginCasWrite(&admission)) return admission;
+        CasWriterGuard writer_guard{ this };
         // 带序号 tail：入队预留（CAS 循环替换 tail）原子返回入队序号，
         // seq 分配顺序 = 入队顺序，天然连续无空洞。先分配节点再预留，
         // 预留与编码之间若抛异常（编码分配失败），节点以 abandon 占位入队，
@@ -572,10 +589,9 @@ namespace lsm {
 
         // CAS leader：整批一次入队（seq 连续分配），写者等整批 done 后返回。
         if (tuning_.cas_leader) {
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (!last_error_.ok()) return last_error_;
-            }
+            Status admission;
+            if (!BeginCasWrite(&admission)) return admission;
+            CasWriterGuard writer_guard{ this };
             using QNode = MpscQueue<CasNode>::Node;
             // 节点在入队预留之前分配完。中途 new 失败不能留下已经预留的序号空洞。
             std::vector<QNode*> nodes;
@@ -1428,32 +1444,38 @@ namespace lsm {
         }
     }
 
-    // WAL 轮转：等组提交与 CAS 快速路径完全排空后重建文件。
-    // 两条路径都要等空：legacy 路径等「无 leader、两路队列皆空、票号追平」；
-    // CAS 路径等「cas_leader_ 释放、队列无在途节点、cas_hold_ 无暂存」。
-    // 缺任一路都会让 Reset 换文件后，在途写者把记录写进已废弃的缓冲。
-    // reset_waiters_ 计数让 PublishProgress 知道需要 notify_all 唤醒本等待。
+    // WAL 轮转：先在 mu_ 下关闭 CAS 写者准入，再等待已准入 CAS 写者退出；
+    // 同时等待 legacy 组提交 leader、待刷队列和锁外编码票号全部排空。
+    // 准入计数覆盖 CAS 写者从取号前到完成/释放引用，避免 Reset 与新 leader
+    // 并发访问消费者私有的 head_/cas_hold_，也避免错过 leader 完成通知。
+    // reset_waiters_ 仍用于通知 legacy 组提交路径上的等待者。
     Status WAL::Reset() {
         std::unique_lock lk(mu_);
+        // Close CAS admission before inspecting drain state. In-flight accounting
+        // covers producers before reservation through completion and ref release.
+        cv_.wait(lk, [this] { return !cas_resetting_; });
+        cas_resetting_ = true;
+        struct ResetGateRelease {
+            bool& resetting;
+            std::condition_variable& cv;
+            ~ResetGateRelease() {
+                resetting = false;
+                cv.notify_all();
+            }
+        } reset_gate{ cas_resetting_, cv_ };
+
         ++reset_waiters_;
         cv_.wait(lk, [this] {
-            // append_ticket_ 追上 next_ticket_：锁外没有还在编码、尚未接字节的写者。
-            // 否则 Reset 换文件后，那些写者会把记录写进已经废弃的缓冲。
             const bool legacy_drained = !leader_active_ && pending_.empty() &&
                 active_buf_.empty() &&
                 append_ticket_.load(std::memory_order_relaxed) == next_ticket_;
-            // CAS 快速路径排空：无 leader 竞选、队列无在途节点、本地暂存为空。
-            // 在途节点耗尽后仍可能有「已取号未入队」的写者，其空洞由
-            // cas_flushed_seq_ 保持，Reset 只换文件不清序列号，语义不受影响。
-            const bool cas_drained = !cas_leader_.load(std::memory_order_acquire) &&
-                cas_queue_.IsEmpty() && cas_hold_.empty();
-            return legacy_drained && cas_drained;
-            });
+            return legacy_drained && cas_writers_inflight_ == 0;
+        });
         --reset_waiters_;
 
         std::lock_guard<std::mutex> io(io_mu_);
-        // 换文件前必须把用户态缓冲排空，预算模式下还要 fsync，
-        // 否则截断会丢掉已经返回给调用方、但还只在页缓存里的记录。
+        // 换文件前先排空用户态缓冲；预算模式下还要 fsync，避免截断丢失
+        // 已经返回给调用方、但尚未持久化的记录。
         if (file_) {
             Status drain = file_->Flush();
             if (!drain.ok()) {

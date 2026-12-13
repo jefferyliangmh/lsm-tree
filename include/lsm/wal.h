@@ -210,6 +210,12 @@ namespace lsm {
         // sync=本次写入是否要求强制 fsync（入队时 OR 进 pending_sync_）。
         Status AppendInternal(const std::string& key, const std::string& value,
             RecordType type, uint64_t* sequence, bool sync);
+        bool BeginCasWrite(Status* error);
+        void EndCasWrite();
+        struct CasWriterGuard {
+            WAL* owner;
+            ~CasWriterGuard() { owner->EndCasWrite(); }
+        };
         // 在 mu_ 内把刷盘/失败水位发布到原子镜像，并唤醒等待者。
         void PublishProgress();
         // 编码路径按需 notify：只在有 cv waiter 时才 notify_all，
@@ -223,6 +229,8 @@ namespace lsm {
         std::unique_ptr<WritableFile> file_;  // 追加写句柄（可套缓冲装饰器）
         mutable std::mutex mu_;               // 组提交锁：保护队列/票号/水位
         std::condition_variable cv_;          // cv 等待路径 + Reset 排空等待
+        bool        cas_resetting_ = false;    // mu_ 保护：Reset 期间拒绝新 CAS 写者
+        size_t      cas_writers_inflight_ = 0; // mu_ 保护：已准入且尚未完成的 CAS 写者
         bool        sync_;                    // true=调用方要求持久化（严格或预算）
         bool        budget_mode_ = false;     // true=后台按时间/字节刷盘，写者不等 fsync
         bool        collect_write_path_stats_;  // 统计开关（关闭时零开销）
