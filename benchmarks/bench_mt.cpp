@@ -119,6 +119,9 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     const uint64_t records = Delta(before.wal_records, after.wal_records);
     const uint64_t flushes = Delta(before.background_flushes, after.background_flushes);
     const uint64_t flush_ns = Delta(before.background_flush_ns, after.background_flush_ns);
+    const uint64_t flush_lock_wait_ns = Delta(before.flush_mutex_wait_ns, after.flush_mutex_wait_ns);
+    const uint64_t immutable_publish_ns = Delta(before.immutable_publish_ns, after.immutable_publish_ns);
+    const uint64_t compaction_lock_ns = Delta(before.compaction_lock_hold_ns, after.compaction_lock_hold_ns);
     std::printf("[WRITE-PATH] measured-stage sum=%.3f ms; avg ns/op: "
         "capacity=%.0f (%.1f%%), write_lock=%.0f (%.1f%%), WAL=%.0f (%.1f%%), "
         "memtable_lock=%.0f (%.1f%%), memtable_add=%.0f (%.1f%%), "
@@ -145,6 +148,9 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     std::printf("[BG-FLUSH] count=%llu aggregate=%.3f ms avg=%.3f ms\n",
         (unsigned long long)flushes, flush_ns / 1e6,
         flushes == 0 ? 0.0 : flush_ns / 1e6 / flushes);
+    std::printf("[BG-CONTENTION] flush_mu_wait=%.3f ms immutable_enqueue_to_publish=%.3f ms "
+        "compaction_mu_total=%.3f ms\n",
+        flush_lock_wait_ns / 1e6, immutable_publish_ns / 1e6, compaction_lock_ns / 1e6);
 }
 
 // RAII 目录清理器：任何退出路径都删除基准目录；失败仅告警。
