@@ -656,7 +656,7 @@ static void TestIteratorFrozenView() {
         writers.emplace_back([&, t] {
             std::mt19937 r(100 + t);
             while (!stop.load(std::memory_order_acquire)) {
-                const std::string k = "new_" + std::to_string(t) + "_" + std::to_string(r() % 2000);
+                const std::string k = "base_new_" + std::to_string(t) + "_" + std::to_string(r() % 2000);
                 if (!db.Put(k, "nv").ok()) writer_errors.fetch_add(1, std::memory_order_relaxed);
             }
         });
