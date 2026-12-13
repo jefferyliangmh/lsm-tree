@@ -190,6 +190,10 @@ namespace lsm {
         // 调参依据: A/B 实测 8 线程并发读时，4 片（16 shard）锁争用导致 p99
         //   尖峰；8 片（256 shard）下锁争用消除。
         int         block_cache_shard_bits = 8;
+        // 实验性 CLOCK second-chance 缓存策略：命中只原子置位，不更新 LRU 链表，
+        // 允许同一分片的并发读者共享锁查找。默认 false 保持原 LRU 行为。
+        // 仅在 A/B 证明吞吐/尾延迟收益且驱逐命中率可接受后再考虑改默认。
+        bool        block_cache_use_clock = false;
 
         // 是否对 SST 文件使用 mmap 读取（内存映射）。默认 true。
         // mmap 优势: OS page cache 自动管理，访问是用户态内存操作无系统调用，

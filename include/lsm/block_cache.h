@@ -48,7 +48,7 @@ namespace lsm {
     // ============================================================================
 
     // 线程安全: 所有公开方法内部按分片加锁，可多线程并发调用。
-    class ShardedLRUCache {
+    class ShardedLRUCache { // legacy name; supports LRU and experimental CLOCK policies
     public:
         // 缓存键：16 字节定长 POD，比较与哈希都极快（无字符串）。
         struct CacheKey {
@@ -76,7 +76,8 @@ namespace lsm {
         // 功能: 建 1<<num_shard_bits 个分片，总容量按分片均分。
         // 参数: capacity 总容量（字节）；num_shard_bits 分片位数（默认 4=16 片，
         //   0 表示单片）。分片越多锁争用越低，但每片容量越小、命中率可能下降。
-        explicit ShardedLRUCache(size_t capacity, int num_shard_bits = 4);
+        explicit ShardedLRUCache(size_t capacity, int num_shard_bits = 4,
+            bool use_clock_policy = false);
 
         // 功能: 查缓存；命中则把条目移到 LRU 头部（保活）并返回 Block 句柄，
         //   未命中返回 nullptr。
@@ -111,7 +112,27 @@ namespace lsm {
             std::string data;                  // 块原始字节（不含 trailer）
             size_t charge = 0;                 // 记账占用（字节）= data.size()+64
             std::shared_ptr<Block> block;      // 已构造的 Block；惰性模式下为空
-            std::list<CacheKey>::iterator lru_pos;  // 在 LRU 链表中的位置，O(1) 保活
+            std::list<CacheKey>::iterator lru_pos;  // LRU 模式的 O(1) 位置
+            std::atomic<bool> referenced{false};   // CLOCK 命中第二次机会位
+
+            Entry() = default;
+            Entry(const Entry&) = delete;
+            Entry& operator=(const Entry&) = delete;
+            Entry(Entry&& other) noexcept
+                : data(std::move(other.data)), charge(other.charge),
+                  block(std::move(other.block)), lru_pos(other.lru_pos),
+                  referenced(other.referenced.load(std::memory_order_relaxed)) {}
+            Entry& operator=(Entry&& other) noexcept {
+                if (this != &other) {
+                    data = std::move(other.data);
+                    charge = other.charge;
+                    block = std::move(other.block);
+                    lru_pos = other.lru_pos;
+                    referenced.store(other.referenced.load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+                }
+                return *this;
+            }
         };
 
         struct Shard {
@@ -120,7 +141,8 @@ namespace lsm {
             //   不能用 shared_lock。只有只读的 TotalCharge 用 shared_lock。
             //   类型保留 shared_mutex 以便将来引入真正的只读快路径。
             mutable std::shared_mutex mu;
-            std::list<CacheKey> lru;     // 头=最近使用，尾=驱逐候选；受 mu 保护
+            std::list<CacheKey> lru;     // LRU 次序或 CLOCK 环；受 mu 保护
+            std::list<CacheKey>::iterator clock_hand; // CLOCK 下次扫描位置；受 mu 保护
             std::unordered_map<CacheKey, Entry, CacheKeyHash> table;  // 键→条目；受 mu 保护
             size_t charge = 0;           // 本片当前占用（字节，含估算开销）；受 mu 保护
             size_t capacity = 0;         // 本片容量上限（字节）= 总容量/分片数；构造后不变
@@ -133,6 +155,7 @@ namespace lsm {
 
         std::vector<std::unique_ptr<Shard>> shards_;  // 1<<bits 个分片；构造后数量不变
         int num_shard_bits_;                          // 分片位数；构造后不变
+        bool use_clock_policy_ = false;                // true: CLOCK second-chance；false: exact LRU
     };
 
 } // namespace lsm

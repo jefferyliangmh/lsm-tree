@@ -25,6 +25,7 @@
 #include "lsm/block_cache.h"
 
 #include <algorithm>
+#include <iterator>
 
 namespace lsm {
 
@@ -34,8 +35,9 @@ namespace lsm {
     //   随片数下降；片内超容量只驱逐本片，不影响其他片。
     // 线程安全: 构造期单线程；构造完成后 shards_ 结构不可变，可并发访问。
     // 注意: 整除截断使实际总上限略小于 capacity（每片丢余数字节）。
-    ShardedLRUCache::ShardedLRUCache(size_t capacity, int num_shard_bits)
-        : num_shard_bits_(num_shard_bits) {
+    ShardedLRUCache::ShardedLRUCache(size_t capacity, int num_shard_bits,
+        bool use_clock_policy)
+        : num_shard_bits_(num_shard_bits), use_clock_policy_(use_clock_policy) {
         size_t num_shards = 1ULL << num_shard_bits_;
         shards_.resize(num_shards);
         size_t per_shard = capacity / num_shards;  // 每片容量上限（字节）
@@ -43,6 +45,7 @@ namespace lsm {
         for (auto& s : shards_) {
             s = std::make_unique<Shard>();
             s->capacity = per_shard;
+            s->clock_hand = s->lru.end();
         }
     }
 
@@ -66,14 +69,31 @@ namespace lsm {
     // 线程安全: 持分片独占锁——命中要 splice LRU（写操作），不能用共享锁。
     std::shared_ptr<Block> ShardedLRUCache::Lookup(const CacheKey& key) {
         Shard& s = ShardFor(key);
+        if (use_clock_policy_) {
+            // CLOCK 命中只置位，不修改链表；共享锁允许同片并发读者并行查表。
+            // 惰性预取条目没有 Block 时，释放共享锁后再升级为独占锁构造。
+            {
+                std::shared_lock lk(s.mu);
+                auto it = s.table.find(key);
+                if (it == s.table.end()) return nullptr;
+                it->second.referenced.store(true, std::memory_order_relaxed);
+                if (it->second.block) return it->second.block;
+            }
+            std::unique_lock lk(s.mu);
+            auto it = s.table.find(key);
+            if (it == s.table.end()) return nullptr;
+            it->second.referenced.store(true, std::memory_order_relaxed);
+            if (!it->second.block)
+                it->second.block = std::make_shared<Block>(it->second.data);
+            return it->second.block;
+        }
+
+        // LRU 精确 recency 需要命中时移动链表，因此保持独占锁路径。
         std::unique_lock lk(s.mu);
         auto it = s.table.find(key);
-        if (it == s.table.end()) return nullptr;  // 未命中：调用方走磁盘读
-
-        // 分支: 惰性条目首次被真正读到，此刻才构造 Block 句柄并缓存复用。
+        if (it == s.table.end()) return nullptr;
         if (!it->second.block)
             it->second.block = std::make_shared<Block>(it->second.data);
-        // 关键: splice O(1) 把节点移到链表头（最近使用），迭代器 lru_pos 不失效。
         s.lru.splice(s.lru.begin(), s.lru, it->second.lru_pos);
         return it->second.block;
     }
@@ -115,20 +135,46 @@ namespace lsm {
                 // 惰性：仅更新 raw data，Block 留待首次 Lookup 命中时构造。
                 it->second.block.reset();
             }
-            s.lru.splice(s.lru.begin(), s.lru, it->second.lru_pos);
+            it->second.referenced.store(true, std::memory_order_relaxed);
+            if (!use_clock_policy_)
+                s.lru.splice(s.lru.begin(), s.lru, it->second.lru_pos);
             return it->second.block;
         }
 
         // 循环: 腾容量——从 LRU 尾部（最久未用）逐个驱逐，直到放得下或链表空。
         // 终止条件: 容量足够或无条目可驱逐。已发出的 shared_ptr 句柄不受影响。
         while (s.charge + charge > s.capacity && !s.lru.empty()) {
-            CacheKey victim = s.lru.back();
-            s.lru.pop_back();
-            auto vit = s.table.find(victim);
-            if (vit != s.table.end()) {
-                s.charge -= vit->second.charge;
-                s.table.erase(vit);
+            if (!use_clock_policy_) {
+                CacheKey victim = s.lru.back();
+                s.lru.pop_back();
+                auto vit = s.table.find(victim);
+                if (vit != s.table.end()) {
+                    s.charge -= vit->second.charge;
+                    s.table.erase(vit);
+                }
+                continue;
             }
+
+            // CLOCK second-chance: 最近被 Lookup 的条目先清除引用位并跳过；
+            // 再次扫描仍未被访问的条目才会被驱逐。所有操作受本片独占锁保护。
+            auto victim_pos = s.clock_hand;
+            if (victim_pos == s.lru.end()) victim_pos = s.lru.begin();
+            auto next_pos = std::next(victim_pos);
+            if (next_pos == s.lru.end()) next_pos = s.lru.begin();
+            auto vit = s.table.find(*victim_pos);
+            if (vit == s.table.end()) {
+                s.lru.erase(victim_pos);
+                s.clock_hand = s.lru.empty() ? s.lru.end() : next_pos;
+                continue;
+            }
+            if (vit->second.referenced.exchange(false, std::memory_order_relaxed)) {
+                s.clock_hand = next_pos;
+                continue;
+            }
+            s.charge -= vit->second.charge;
+            s.table.erase(vit);
+            s.lru.erase(victim_pos);
+            s.clock_hand = s.lru.empty() ? s.lru.end() : next_pos;
         }
 
         // 分支: 单块本身超过片容量 → 拒收（返回 nullptr），调用方自建 Block。
@@ -137,8 +183,11 @@ namespace lsm {
         // 新插分支: eager=false 时不构造 Block（e.block 保持空），
         // 留待首次 Lookup 命中时惰性构造——预取块可能用不上。
         s.lru.push_front(key);
+        if (use_clock_policy_ && s.clock_hand == s.lru.end())
+            s.clock_hand = s.lru.begin();
         Entry e;
         e.data = std::move(block_data);
+        e.referenced.store(false, std::memory_order_relaxed);
         if (eager) e.block = std::make_shared<Block>(e.data);
         e.charge = charge;
         e.lru_pos = s.lru.begin();  // 记住链表节点位置，供 O(1) splice/erase
@@ -163,12 +212,20 @@ namespace lsm {
             while (it != s->lru.end()) {
                 // 分支: 命中目标文件 → 同步删哈希表条目、回退记账、删 LRU 节点。
                 if (it->file_number == file_number) {
-                    auto tit = s->table.find(*it);
+                    auto erase_pos = it++;
+                    auto tit = s->table.find(*erase_pos);
                     if (tit != s->table.end()) {
                         s->charge -= tit->second.charge;
                         s->table.erase(tit);
                     }
-                    it = s->lru.erase(it);
+                    if (use_clock_policy_ && s->clock_hand == erase_pos) {
+                        if (it == s->lru.end() && !s->lru.empty())
+                            s->clock_hand = s->lru.begin();
+                        else
+                            s->clock_hand = it;
+                    }
+                    s->lru.erase(erase_pos);
+                    if (s->lru.empty()) s->clock_hand = s->lru.end();
                 }
                 else {
                     ++it;  // 非目标文件的条目保留

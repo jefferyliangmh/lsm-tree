@@ -1271,6 +1271,39 @@ static void TestBlockCacheHitRefreshesRecency() {
     CHECK(cache.Lookup(same_shard[0]) != nullptr);
 }
 
+// CLOCK 策略的并发读快路径：读者共享分片锁，只原子设置引用位；
+// 插入压力下采用 second-chance 驱逐，已访问的热块应获得第二次机会。
+static void TestBlockCacheClockSecondChance() {
+    constexpr int shard_bits = 4;
+    lsm::ShardedLRUCache cache(160 * (1 << shard_bits), shard_bits, true);
+    auto shard_index = [](uint64_t file_number, uint64_t block_offset) {
+        uint64_t h = file_number * 0x9E3779B97F4A7C15ULL + block_offset;
+        h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27; h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31;
+        return static_cast<size_t>(h >> (64 - shard_bits));
+    };
+    std::vector<lsm::ShardedLRUCache::CacheKey> same_shard;
+    for (uint64_t offset = 1; same_shard.size() < 3; ++offset) {
+        lsm::ShardedLRUCache::CacheKey key{1, offset};
+        if (same_shard.empty() || shard_index(key.file_number, key.block_offset) ==
+            shard_index(same_shard.front().file_number, same_shard.front().block_offset))
+            same_shard.push_back(key);
+    }
+
+    cache.Insert(same_shard[0], std::string(16, 'a'));
+    CHECK(cache.Lookup(same_shard[0]) != nullptr); // A referenced=true
+    cache.Insert(same_shard[1], std::string(16, 'b')); // B referenced=false
+    cache.Insert(same_shard[2], std::string(16, 'c')); // second chance A, evict B
+    CHECK(cache.Lookup(same_shard[0]) != nullptr);
+    CHECK(cache.Lookup(same_shard[1]) == nullptr);
+
+    cache.EvictFile(1);
+    CHECK(cache.Lookup(same_shard[0]) == nullptr);
+    cache.Insert({2, 1}, std::string(16, 'd'));
+    CHECK(cache.Lookup({2, 1}) != nullptr);
+}
+
 // 验证意图: 数据块 trailer 中的 CRC 被翻转后，SST 迭代器必须
 // 立即失效并报 Corruption——顺序扫描路径与点查一样不能吞坏块。
 static void TestSstIteratorRejectsBadBlockChecksum() {
@@ -1832,6 +1865,7 @@ int main() {
     RunTest("Truncated MANIFEST", TestTruncatedManifestIsNotAcceptedAsEmptyVersion);
     RunTest("Tombstone bottommost range", TestCompactionDoesNotDropTombstoneAboveDeeperData);
     RunTest("Block cache recency", TestBlockCacheHitRefreshesRecency);
+    RunTest("Block cache CLOCK second chance", TestBlockCacheClockSecondChance);
     RunTest("SST iterator checksum", TestSstIteratorRejectsBadBlockChecksum);
     RunTest("Compaction error propagation", TestCompactionPropagatesInputAndOutputErrors);
     RunTest("WAL truncated tail and sequence", TestWalTruncatedTailKeepsOnlyCompleteRecords);
