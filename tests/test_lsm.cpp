@@ -1237,6 +1237,32 @@ static void TestCompactionDoesNotDropTombstoneAboveDeeperData() {
     if (!inputs.empty()) CHECK(!inputs[0].is_bottommost);
 }
 
+// 验证意图: 多个管理线程并发调用 ThreadPool::Shutdown 时，只允许一个线程
+// join/清理工作线程表；所有已接受任务必须 drain，重复关闭必须保持幂等。
+static void TestThreadPoolConcurrentShutdown() {
+    lsm::util::ThreadPool pool(3, "shutdown-test");
+    std::atomic<int> completed{0};
+    constexpr int task_count = 128;
+    for (int i = 0; i < task_count; ++i) {
+        CHECK(pool.Submit([&] { completed.fetch_add(1, std::memory_order_relaxed); }));
+    }
+
+    std::atomic<bool> start{false};
+    auto shutdown = [&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        pool.Shutdown();
+    };
+    std::thread first(shutdown);
+    std::thread second(shutdown);
+    start.store(true, std::memory_order_release);
+    first.join();
+    second.join();
+
+    CHECK(completed.load(std::memory_order_relaxed) == task_count);
+    CHECK(!pool.Submit([] {}));
+    pool.Shutdown(); // already stopped: still safe and idempotent
+}
+
 // 验证意图: LRU 命中必须刷新 recency——同分片容量只容 2 个 16B 条目，
 // 插入第 3 个前 Lookup 第 1 个，若命中未刷新则第 1 个会被误逐出。
 // 守护分片 LRU 的淘汰顺序正确性（热点块不被冷块挤掉）。
@@ -1909,6 +1935,7 @@ int main() {
     RunTest("SST read failure status", TestSstReadFailureIsNotReportedAsNotFound);
     RunTest("Truncated MANIFEST", TestTruncatedManifestIsNotAcceptedAsEmptyVersion);
     RunTest("Tombstone bottommost range", TestCompactionDoesNotDropTombstoneAboveDeeperData);
+    RunTest("Thread pool concurrent shutdown", TestThreadPoolConcurrentShutdown);
     RunTest("Block cache recency", TestBlockCacheHitRefreshesRecency);
     RunTest("Block cache CLOCK second chance", TestBlockCacheClockSecondChance);
     RunTest("SST iterator checksum", TestSstIteratorRejectsBadBlockChecksum);
