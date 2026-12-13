@@ -232,12 +232,17 @@ namespace lsm {
                     in.has_base = false;
                     in.operands = std::move(operands);
                     std::string merged;
-                    if (merge_op_->FullMerge(in, &merged)) {
-                        user_key_.assign(cur_key);
-                        value_ = std::move(merged);
-                        valid_ = true;
+                    if (!merge_op_->FullMerge(in, &merged)) {
+                        const char* name = merge_op_->Name();
+                        status_ = Status::IOError(std::string("MergeOperator::FullMerge failed: ") +
+                            (name ? name : "<unnamed>"));
+                        valid_ = false;
                         return;
                     }
+                    user_key_.assign(cur_key);
+                    value_ = std::move(merged);
+                    valid_ = true;
+                    return;
                 }
                 continue;  // 无可见 operand（被 tombstone 遮蔽）：继续下一 key。
             }
