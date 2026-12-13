@@ -1517,21 +1517,21 @@ namespace lsm {
     // 同源，保证「创建瞬间已提交」语义）。迭代器遍历期间 flush/compaction
     // 换版不回收本视图（引用保活）。
     std::unique_ptr<DBIterator> DB::NewIterator(const Snapshot* snap) {
-        // Iterator's documented view is a contiguous committed prefix, not merely
-        // the greatest sequence whose batch happened to finish out of order.
-        // Capture the boundary before pinning the view: a later publication may
-        // then be present in the SuperVersion, but its sequence is filtered out.
+        // Pin the data view before sampling its sequence boundary. If the
+        // watermark were sampled first, a concurrent flush+compaction could
+        // publish a newer view that has already discarded versions needed by
+        // that older boundary. The pinned SuperVersion keeps the corresponding
+        // memtables and Version alive while the iterator is consumed.
+        SuperVersion* sv = impl_->version_mgr_.GetReadView();
         const uint64_t seq = snap ? snap->Sequence()
             : impl_->completed_seq_.load(std::memory_order_acquire);
-        SuperVersion* sv = impl_->version_mgr_.GetReadView();
         return std::unique_ptr<DBIterator>(new DBIterator(sv, seq, {}, impl_->merge_op_.get()));
     }
 
     std::unique_ptr<DBIterator> DB::NewPrefixIterator(const std::string& prefix) {
-        // Match NewIterator(nullptr): prefix scans also use the contiguous
-        // completed watermark and capture it before acquiring the read view.
-        const uint64_t seq = impl_->completed_seq_.load(std::memory_order_acquire);
+        // Same view-before-watermark ordering as NewIterator(nullptr).
         SuperVersion* sv = impl_->version_mgr_.GetReadView();
+        const uint64_t seq = impl_->completed_seq_.load(std::memory_order_acquire);
         return std::unique_ptr<DBIterator>(new DBIterator(sv, seq, prefix, impl_->merge_op_.get()));
     }
 
