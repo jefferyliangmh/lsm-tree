@@ -1067,20 +1067,23 @@ namespace lsm {
         const std::vector<std::string>& keys, const Snapshot* snap) {
         std::vector<std::pair<Status, std::string>> results(keys.size());
         if (keys.empty()) return results;
-        // Pin the read view before sampling the implicit completed-prefix
-        // boundary, so the sequence and the retained mem/Version set agree.
-        SuperVersion* sv = impl_->version_mgr_.GetReadView();
-        const uint64_t snap_seq = snap ? snap->Sequence()
-            : impl_->completed_seq_.load(std::memory_order_acquire);
-
-        // 键排序: 记录原始索引，按 key 升序处理，提高 SST 访问 cache 局部性
-        // （连续 key 更可能命中同一 block / index 分区）
+        // 键排序先完成，避免分配异常发生在持有 SuperVersion 引用期间。
         std::vector<size_t> order(keys.size());
         for (size_t i = 0; i < keys.size(); ++i) order[i] = i;
         std::sort(order.begin(), order.end(),
             [&](size_t a, size_t b) { return keys[a] < keys[b]; });
 
-        // Shared SuperVersion was pinned before sampling snap_seq above.
+        // Pin the read view before sampling the implicit completed-prefix
+        // boundary, so the sequence and the retained mem/Version set agree.
+        auto unref_view = [](SuperVersion* view) noexcept {
+            if (view) view->Unref();
+        };
+        std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
+            impl_->version_mgr_.GetReadView(), unref_view);
+        SuperVersion* sv = view_guard.get();
+        const uint64_t snap_seq = snap ? snap->Sequence()
+            : impl_->completed_seq_.load(std::memory_order_acquire);
+
         for (size_t idx : order) {
             std::string val;
             Status st;
@@ -1088,7 +1091,6 @@ namespace lsm {
             results[idx] = { st, st.ok() ? std::move(val) : std::string{} };
             impl_->stats_.gets.fetch_add(1, std::memory_order_relaxed);
         }
-        sv->Unref();
         return results;
     }
 
@@ -1527,17 +1529,31 @@ namespace lsm {
         // publish a newer view that has already discarded versions needed by
         // that older boundary. The pinned SuperVersion keeps the corresponding
         // memtables and Version alive while the iterator is consumed.
-        SuperVersion* sv = impl_->version_mgr_.GetReadView();
+        auto unref_view = [](SuperVersion* view) noexcept {
+            if (view) view->Unref();
+        };
+        std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
+            impl_->version_mgr_.GetReadView(), unref_view);
         const uint64_t seq = snap ? snap->Sequence()
             : impl_->completed_seq_.load(std::memory_order_acquire);
-        return std::unique_ptr<DBIterator>(new DBIterator(sv, seq, {}, impl_->merge_op_.get()));
+        auto it = std::unique_ptr<DBIterator>(
+            new DBIterator(view_guard.get(), seq, {}, impl_->merge_op_.get()));
+        view_guard.release();  // DBIterator now owns the SuperVersion reference.
+        return it;
     }
 
     std::unique_ptr<DBIterator> DB::NewPrefixIterator(const std::string& prefix) {
         // Same view-before-watermark ordering as NewIterator(nullptr).
-        SuperVersion* sv = impl_->version_mgr_.GetReadView();
+        auto unref_view = [](SuperVersion* view) noexcept {
+            if (view) view->Unref();
+        };
+        std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
+            impl_->version_mgr_.GetReadView(), unref_view);
         const uint64_t seq = impl_->completed_seq_.load(std::memory_order_acquire);
-        return std::unique_ptr<DBIterator>(new DBIterator(sv, seq, prefix, impl_->merge_op_.get()));
+        auto it = std::unique_ptr<DBIterator>(
+            new DBIterator(view_guard.get(), seq, prefix, impl_->merge_op_.get()));
+        view_guard.release();  // DBIterator now owns the SuperVersion reference.
+        return it;
     }
 
     // 功能: 写前背压闸门，三级压力判定：
