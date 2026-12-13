@@ -23,6 +23,7 @@
 #include "lsm/block.h"
 
 #include <cstring>
+#include <limits>
 #include "lsm/internal_key.h"
 
 namespace lsm {
