@@ -10,7 +10,7 @@
 //   ③ 崩溃可恢复: 默认恢复策略（WAL tolerate / MANIFEST strict）下重开
 //      不抛 Corruption，且库可继续写入、Flush、再次重开。
 //
-// 八模式（4 时点 × 2 注入方式，布置细节见 crash_worker.cpp 头注）:
+// 原八种 I/O 崩溃模式 + 两种序号并发模式 + WAL 预算模式（详见 crash_worker.cpp 头注）:
 //   wal_partial / wal_after        : WAL 追加写一半 / 全量写完未 Sync 被杀
 //                                    （装填先于开库，首键即被杀，确认清单为空）
 //   sst_partial / sst_after        : SST 建表写一半 / 全量写完被杀（孤儿表）
