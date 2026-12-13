@@ -43,7 +43,9 @@ namespace util {
         // 线程安全: 可并发；mu_ 保护队列，入队不阻塞（队列无界）。
         bool Submit(std::function<void()> fn);
         // 功能: 置停止位、notify_all、join 所有线程后清空线程表。
-        // 已入队任务仍会执行完；可重复调用（幂等）。
+        // 已入队任务仍会执行完；重复或并发调用均安全（串行化关闭过程）。
+        // 约束: 不得从本线程池的任务回调内调用 Shutdown/析构本线程池，
+        // 否则会尝试 join 当前工作线程；拥有者必须在线程池外部关闭。
         void Shutdown();
 
         // 功能: 加锁读精确队列长度（统计用；热路径请用 QueuedFast）。
@@ -64,6 +66,7 @@ namespace util {
 
         std::string name_;                          // 池名（构造后不变，只读）
         mutable std::mutex mu_;                     // 保护 queue_/stopping_
+        std::mutex shutdown_mu_;                    // 串行化并发 Shutdown 与 threads_ 清理
         std::condition_variable cv_;                // 任务到达/停止时唤醒工作者
         std::queue<std::function<void()>> queue_;   // 待执行任务 FIFO；受 mu_ 保护
         std::vector<std::jthread> threads_;         // 工作线程表（jthread：析构自动 join 兜底）
