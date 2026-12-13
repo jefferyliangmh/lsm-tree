@@ -1438,7 +1438,7 @@ namespace lsm {
     // WAL 轮转：先在 mu_ 下关闭 CAS 写者准入，再等待已准入 CAS 写者退出；
     // 同时等待 legacy 组提交 leader、待刷队列和锁外编码票号全部排空。
     // 准入计数覆盖 CAS 写者从取号前到完成/释放引用，避免 Reset 与新 leader
-    // 并发访问消费者私有的 head_/cas_hold_，也避免错过 leader 完成通知。
+    // 并发访问消费者私有的 head_/CAS hold 链，也避免错过 leader 完成通知。
     // reset_waiters_ 仍用于通知 legacy 组提交路径上的等待者。
     Status WAL::Reset() {
         std::unique_lock lk(mu_);
