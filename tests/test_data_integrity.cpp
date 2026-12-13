@@ -155,7 +155,7 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
                 !hist_it->second.empty() &&
                 hist_it->second.find_first_not_of('M') == std::string::npos;
             if (!merge_only) {
-                std::printf("  [verify] %s: 迭代器漏掉已物化 key（len=%zu hist=[%s])\\n",
+                std::printf("  [verify] %s: 迭代器漏掉已物化 key（len=%zu hist=[%s])\n",
                     tag, kv.first.size(),
                     hist_it == m.hist.end() ? "" : hist_it->second.c_str());
                 ++bad;
