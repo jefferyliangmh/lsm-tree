@@ -1075,6 +1075,46 @@ static void TestSingleKeyChain() {
     }
 }
 
+// ---------------- 专项: MergeOperator FullMerge 错误必须传播 ----------------
+struct FailingMergeOperator : lsm::MergeOperator {
+    bool FullMerge(const MergeInput&, std::string*) const override { return false; }
+    const char* Name() const override { return "FailingMergeOperator"; }
+};
+
+static void TestMergeOperatorFailurePropagation() {
+    std::printf("=== MergeOperator FullMerge failure propagation ===\n");
+    TmpDir dir("lsm_integrity_merge_failure");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    lsm::DB db(opt);
+    db.SetMergeOperator(std::make_shared<FailingMergeOperator>());
+
+    CHECK(db.Put("with-base", "base").ok(), "failing MergeOperator base Put");
+    CHECK(db.Merge("with-base", "operand").ok(), "failing MergeOperator with-base Merge");
+    CHECK(db.Merge("without-base", "operand").ok(), "failing MergeOperator without-base Merge");
+    CHECK(db.Flush().ok(), "failing MergeOperator meta Flush");
+
+    std::string value;
+    const lsm::Status with_base = db.Get("with-base", &value);
+    CHECK(with_base.code() == lsm::Code::kIOError,
+        "Get propagates FullMerge failure instead of returning the base value");
+    const lsm::Status without_base = db.Get("without-base", &value);
+    CHECK(without_base.code() == lsm::Code::kIOError,
+        "Get propagates FullMerge failure instead of returning NotFound");
+
+    const auto batch = db.MultiGet({"with-base", "without-base"});
+    CHECK(batch.size() == 2 &&
+        batch[0].first.code() == lsm::Code::kIOError &&
+        batch[1].first.code() == lsm::Code::kIOError,
+        "MultiGet preserves FullMerge IOError for every failing key");
+
+    auto it = db.NewIterator();
+    it->Seek("with-base");
+    CHECK(!it->status().ok() && it->status().code() == lsm::Code::kIOError,
+        "DBIterator reports FullMerge failure through status()");
+}
+
 // ---------------- main ----------------
 int main() {
     TestWalSyncFailureThreeFacts();
@@ -1088,6 +1128,7 @@ int main() {
     TestIteratorFrozenView();
     TestSstMetadataCorruption();
     TestLegacyMetaWithoutTrailerCompatibility();
+    TestMergeOperatorFailurePropagation();
     TestConfigDifferential();
     TestMultiRestart();
     TestSnapshotCombo();
