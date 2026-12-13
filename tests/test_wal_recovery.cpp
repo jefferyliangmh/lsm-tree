@@ -19,7 +19,8 @@
 //   case8: CAS/CV 序列号耗尽边界，拒绝溢出且不消耗最后一个有效序列号。
 //   case9: CAS leader 的 Append 抛异常时所有写者均终结，后续写入拒绝且 WAL 可恢复。
 //   case10: CV/ticket 单条与批量 leader 的 Append 抛异常时释放 leader，Reset 可排空。
-// 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。磁盘格式常量与
+//   case11: CV/ticket 单条与批量生产者在编码/入队分配失败时推进 ticket，不留下空洞。
+// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -42,6 +43,8 @@
 #include <thread>
 #include <vector>
 
+// Test executable only: deterministic, thread-local failure injection for the
+// first/second allocation inside a WAL producer after it has reserved a ticket.
 namespace wal_test_alloc {
     thread_local int fail_after = -1;
     thread_local bool failure_fired = false;
