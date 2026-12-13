@@ -13,8 +13,8 @@
 //       ① 遮蔽不变量：key 的可见记录 seq 必须 > 覆盖它的 range tombstone seq。
 //       ② operand 生命周期不变量：operand（seq O）只在 O > max(可见记录 seq,
 //          range tombstone seq) 时才参与合并。
-//   - 收集顺序统一为「旧 → 新」（SST 返回 seq 降序，reverse 后得旧→新；
-//     memtable 按入队序即旧→新）。
+//   - Merge operand 必须按全局 sequence 升序收集；文件号/层级顺序只代表
+//     物理布局，不保证跨文件的写入先后，不能用遍历顺序代替 sequence。
 // ============================================================================
 #pragma once
 #include <algorithm>

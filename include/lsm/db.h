@@ -222,7 +222,8 @@ namespace lsm {
         // 水位以下的所有序列号均已完成 memtable 插入）并登记注册表。
         // 返回: RAII 快照句柄（shared_ptr），析构自动从注册表注销、防泄漏；
         //   无需手动释放，切勿 delete（Snapshot 对象由 shared_ptr 管理）。
-        // 线程安全: 可并发。
+        // 线程安全: 可并发。创建时与写路径用 write_mu_ 建立原子边界，
+//   保证快照注册完成前不会有 Put/Delete 提前清理其可见的 Merge operand。
         // 注意: 快照仅进程内有效（不写盘）；重开库后旧句柄不得再用于读。
         //   长期持有快照会阻止 compaction 回收对应旧版本（空间放大），
         //   用完尽快释放；GetStats().active_snapshots 可观测活跃数。

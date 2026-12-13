@@ -5,8 +5,8 @@
 //       索引二分 + 块内 Seek）、顺序迭代器、批量并行打开与数据块预取。
 //
 // 设计要点（磁盘格式，禁止改动，test_p1 逐字节守护）:
-//   - 文件布局: [DataBlock 0..N-1][Bloom Block][Index Block][Footer 44B]
-//     每个 DataBlock 尾随 kBlockTrailerSize=5 字节 trailer：
+//   - 文件布局: [DataBlock 0..N-1][可选 Meta payload+trailer][Bloom][Index][Footer 44B]
+//     DataBlock 与新格式 Meta block 尾随 kBlockTrailerSize=5 字节 trailer：
 //     1B 压缩类型（0=不压缩,1=LZ4,2=Zstd）+ 4B crc32c（小端）。
 //     Index 每项: u32 klen | u64 block_offset | u64 block_size | ikey。
 //     Footer 44B: u64 index_off | index_size | bloom_off | bloom_size |

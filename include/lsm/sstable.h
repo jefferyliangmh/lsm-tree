@@ -5,8 +5,9 @@
 //   顺序迭代（Iterator）、批量打开（OpenBatch）与数据块预取（PrefetchDataBlocks）。
 //
 // 设计要点:
-//   - 磁盘布局: 数据块序列 + Bloom 块 + Index 块 + Footer(44B)，每数据块带
-//     5 字节 trailer（1B 压缩类型恒 0 + 4B crc32c），见下方布局图。
+//   - 磁盘布局: 数据块序列 + 可选 Meta payload/trailer + Bloom + Index + Footer(44B)。
+//     DataBlock 与新格式 Meta block 均使用 5 字节 trailer（1B 类型 + 4B CRC32C）。
+//     旧 SST 的 Meta payload 紧邻 Bloom、无 trailer；读端按 Footer 偏移关系识别。
 //   - 读路径: Bloom 先挡不存在的 key → 索引二分定位块 → block cache 命中或
 //     读盘校验 crc → 块内 Seek；ReadBlock 用 eager Insert 同锁拿 Block 句柄。
 //   - OpenBatch: AsyncIOBackend 分两批并行读全部 Footer 与 Bloom+Index，

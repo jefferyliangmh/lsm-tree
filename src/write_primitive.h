@@ -11,9 +11,9 @@
 //   不同步。此处是唯一实现，消除重复。
 //
 // 不变量（规范，本原语是唯一执行点）:
-//   operand 生命周期不变量：Put（kValue）与 Delete（kDeletion）都是完整覆盖 /
-//   删除，必须清除该 key 在 memtable 内的旧 merge operand；SST 内的旧 operand
-//   由读路径 min_seq 过滤 + compaction 联动丢弃兜底（跨 memtable 无法在此清除）。
+//   Put/Delete 覆盖当前视图中较早的 operand。没有活跃快照时立即清理本
+//   MemTable 的旧 operand；存在活跃快照时暂留历史，读路径按 seq 过滤，
+//   后续 compaction 在快照释放后回收。SST 内跨文件 operand 同样按 seq 过滤。
 //   Merge（kMerge）与 RangeDelete（kRangeDeletion）只写 meta 区（不进数据序列）。
 // ============================================================================
 #pragma once
