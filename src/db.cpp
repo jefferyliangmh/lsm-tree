@@ -1048,7 +1048,7 @@ namespace lsm {
     }
 
     // B.3 快照读重载：snap 非空时用快照固定的序列号（创建后不变，无需
-    // acquire——快照创建时已从 impl_->seq_ acquire 读过）；nullptr 走两参版完全
+    // acquire——快照创建时已从 impl_->completed_seq_ acquire 读过）；nullptr 走两参版完全
     // 相同的路径。快照读的正确性由 compaction 版本保留（Input.active_snapshots）
     // 与 SST/memtable 的 seq <= snap 过滤共同保证。
     Status DB::Get(const std::string& key, std::string* value, const Snapshot* snap) {
