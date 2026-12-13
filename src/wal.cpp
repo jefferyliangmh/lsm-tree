@@ -304,8 +304,9 @@ namespace lsm {
 
     // ============================================================================
     // CAS leader 快速路径：入队预留原子取号（带序号 tail）→ 锁外编码 → 链接 →
-    // CAS 竞争 leader 批量按入队序 append。与旧 leader/follower 的关键区别：
-    // 无 mu_ 锁、无 ticket 顺序等待——写者自己成为 leader 刷盘，无跨线程调度延迟。
+    // CAS 竞争 leader 批量按入队序 append。仅在入口/退出时短暂持 mu_ 更新
+    // Reset 准入计数；序号预留、编码、链接与 leader drain 不持组提交锁，也不
+    // 经过 ticket 顺序等待，避免传统 leader/follower 的全局锁排队。
     // ============================================================================
     Status WAL::AppendCasLeader(const std::string& key, const std::string& value,
         RecordType type, uint64_t* sequence, bool sync) {
