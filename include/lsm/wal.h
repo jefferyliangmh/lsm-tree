@@ -57,7 +57,6 @@ namespace lsm {
             uint64_t queue_wait_ns = 0;   // 等待自己票号被发布的累计纳秒
             uint64_t append_io_ns = 0;    // 文件 Append 系统调用累计纳秒
             uint64_t sync_ns = 0;         // fsync/FlushFileBuffers 累计纳秒
-            uint64_t sync_calls = 0;       // 实际 Sync 调用次数（用于确定性验证预算刷盘）
             uint64_t batches = 0;         // leader 实际刷盘批次数
             uint64_t records = 0;         // 累计入队记录条数
             uint64_t segment_dirs = 0;    // 预算换段时的目录同步次数（不是每段一次）
@@ -65,6 +64,8 @@ namespace lsm {
             // hist[8] = 条数 >= 8 的批次数。用于跟踪组提交聚合度，确认
             // 「每批 1 条、批次数 ≈ 记录数」的未聚合现象。
             uint64_t batch_size_hist[9] = { 0 };
+            // 追加在末尾以保持既有聚合初始化的字段顺序。
+            uint64_t sync_calls = 0;       // 实际 Sync 调用次数（用于确定性验证预算刷盘）
         };
 
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
