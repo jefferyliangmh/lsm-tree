@@ -592,16 +592,16 @@ static void TestDeleteRangePersistent() {
             const std::string k = "r" + std::to_string(i);
             const lsm::Status st = db.Put(k, "v");
             if (st.ok()) m.Put(k, "v");
-            else { ++runtime_bad; std::printf("  [range] Put failed: %s\\n", st.ToString().c_str()); }
+            else { ++runtime_bad; std::printf("  [range] Put failed: %s\n", st.ToString().c_str()); }
         }
         const lsm::Status range_status = db.DeleteRange("r0", "r200");
         if (range_status.ok()) m.DeleteRange("r0", "r200");
-        else { ++runtime_bad; std::printf("  [range] DeleteRange failed: %s\\n", range_status.ToString().c_str()); }
+        else { ++runtime_bad; std::printf("  [range] DeleteRange failed: %s\n", range_status.ToString().c_str()); }
         for (int round = 0; round < 5; ++round) {
             const lsm::Status flush = db.Flush();
-            if (!flush.ok()) { ++runtime_bad; std::printf("  [range] Flush failed: %s\\n", flush.ToString().c_str()); }
+            if (!flush.ok()) { ++runtime_bad; std::printf("  [range] Flush failed: %s\n", flush.ToString().c_str()); }
             const lsm::Status compact = db.Compact();
-            if (!compact.ok()) { ++runtime_bad; std::printf("  [range] Compact failed: %s\\n", compact.ToString().c_str()); }
+            if (!compact.ok()) { ++runtime_bad; std::printf("  [range] Compact failed: %s\n", compact.ToString().c_str()); }
         }
         // 功能面：删除持久、不复活。
         const int bad = VerifyAll(db, m, "#4 多轮 compact");
@@ -634,12 +634,12 @@ static void TestIteratorFrozenView() {
         const std::string k = "base_" + std::to_string(i);
         const lsm::Status st = db.Put(k, "v");
         if (st.ok()) m.Put(k, "v");
-        else { ++setup_errors; std::printf("  [iterator] setup Put failed: %s\\n", st.ToString().c_str()); }
+        else { ++setup_errors; std::printf("  [iterator] setup Put failed: %s\n", st.ToString().c_str()); }
     }
     const lsm::Status baseline_flush = db.Flush();
     if (!baseline_flush.ok()) {
         ++setup_errors;
-        std::printf("  [iterator] baseline Flush failed: %s\\n", baseline_flush.ToString().c_str());
+        std::printf("  [iterator] baseline Flush failed: %s\n", baseline_flush.ToString().c_str());
     }
     CHECK(setup_errors == 0, "#5 迭代器基线写入与 Flush 成功");
     // 创建迭代器（捕获 seq）。
