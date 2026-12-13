@@ -255,7 +255,7 @@ namespace lsm {
                 &key_offset, &next_offset))
                 return false;
             if (shared > prev_size ||
-                static_cast<size_t>(non_shared) >
+                static_cast<std::size_t>(non_shared) >
                     (std::numeric_limits<std::size_t>::max)() - shared)
                 return false;
 
