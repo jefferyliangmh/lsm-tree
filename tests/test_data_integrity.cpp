@@ -17,6 +17,8 @@
 //   #5 迭代器冻结视图 vs 并发写（含空洞批次）
 //   #6 SST 元数据篡改（类型字节/footer/meta）→ 响亮 Corruption 而非静默
 // ============================================================================
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -137,14 +139,13 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
     return bad;
 }
 
-// ---------------- 专项 1: WAL Sync 失败三事实（#1） ----------------
-// 注入：WAL Append 成功、Sync 失败。核查三条事实：
-//   ① 调用方看到错误；② 活库 Get 看不到该写；③ 崩溃重开（恢复重放）后该写
-//      不应出现——三条必须同时成立，否则「活库与恢复不是同一个库」。
-// 立场声明: ③ 与库注释「失败批的字节仍在 WAL，恢复重放可见属既有语义」
-//   （wal.cpp）冲突——本测试按业界标准（RocksDB 语义：调用方看到失败即不得
-//   在恢复后复活，否则应用重试双写）判定为缺陷；若库有意采用弱持久化语义，
-//   请修改本期望并同步文档。
+// ---------------- 专项 1: WAL Sync 失败的持久化不确定性 ----------------
+// 注入：WAL Append 成功、Sync 失败。核查：
+//   ① 调用方看到错误；② 当前进程没有把该批应用到 MemTable；
+//   ③ 重启后结果允许 NotFound 或完整记录——Append 已成功但 fsync 失败时，
+//      文件系统可能仍保留完整记录，也可能没有。失败不等价于事务回滚，
+//      因此不得把「重启后一定不可见」当作 WAL 的通用持久性契约。
+//      本测试仍要求恢复结果是完整的合法状态，不能出现损坏或部分值。
 static void TestWalSyncFailureThreeFacts() {
     std::printf("=== #1 WAL Sync 失败：活库 vs 重开三事实 ===\n");
     TmpDir dir("lsm_integrity_wal_sync");
@@ -169,10 +170,9 @@ static void TestWalSyncFailureThreeFacts() {
         lsm::DB db2(opt);
         std::string v;
         lsm::Status g = db2.Get("victim", &v);
-        // 缺陷断言：恢复重放把失败批变成已提交 → Get 取到值。
-        CHECK_BUG(g.ok() && v == "value",
-            "#1 ③ 重开（恢复重放）后该写不应出现",
-            "重开取到了已失败的写：Get st=" + g.ToString() + " v='" + v + "'——活库与恢复不一致");
+        // Append 成功而 Sync 失败后的落盘结果不确定；只允许完整旧值/完整新值。
+        CHECK(g.IsNotFound() || (g.ok() && v == "value"),
+            "#1 ③ 重开结果为 NotFound 或完整记录（fsync 失败语义）");
     }
 }
 
@@ -180,40 +180,73 @@ static void TestWalSyncFailureThreeFacts() {
 // 启用 MergeOperator + 高频 Get + 强制轮转/flush/compact，制造「最后一个读者
 // Unref 后回收」窗口。ASan 构建下可捕获 use-after-free。
 static void TestMergeGetPressure() {
-    std::printf("=== #2 Merge + 高频 Get 压力 ===\n");
+    std::printf("=== #2 Merge + 并发 Get/Flush/Compaction 生命周期压力 ===\n");
     TmpDir dir("lsm_integrity_merge");
     lsm::Options opt;
     opt.db_path = dir.Str();
-    opt.memtable_entries = 200;          // 小 memtable：频繁轮转/flush
-    opt.level0_trigger = 2;              // 频繁 compaction
+    opt.memtable_entries = 200;
+    opt.level0_trigger = 2;
     opt.immutable_stop_threshold = 8;
     lsm::DB db(opt);
     db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+
+    // Stable Merge value lives in SST meta while a writer repeatedly publishes
+    // replacement SuperVersions through Flush/Compaction.
+    CHECK(db.Put("steady", "base").ok(), "#2 建立稳定 base");
+    CHECK(db.Merge("steady", "-operand").ok(), "#2 建立稳定 Merge operand");
     Model m;
+    m.Put("steady", "base");
+    m.Merge("steady", "-operand");
+    CHECK(db.Flush().ok(), "#2 稳定 Merge key 刷入 SST");
+
+    std::atomic<bool> stop_reader{ false };
+    std::atomic<int> concurrent_bad{ 0 };
+    std::thread reader([&] {
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            std::string got;
+            const lsm::Status s = db.Get("steady", &got);
+            if (!s.ok() || got != "base-operand")
+                concurrent_bad.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
     std::mt19937 rng(7);
-    int runtime_bad = 0;   // 运行期 Get 校验失败（库缺陷，计入 BUG 而非 FAIL）
+    int runtime_bad = 0;
     for (int i = 0; i < 4000; ++i) {
         const std::string k = "k" + std::to_string(rng() % 60);
         const std::string v(1 + rng() % 8, static_cast<char>('a' + rng() % 26));
         const int op = static_cast<int>(rng() % 100);
         std::string got;
-        if (op < 40) { db.Put(k, v); m.Put(k, v); }
-        else if (op < 55) { db.Delete(k); m.Delete(k); }
-        else if (op < 90) { db.Merge(k, v); m.Merge(k, v); }
+        if (op < 40) {
+            if (!db.Put(k, v).ok()) ++runtime_bad;
+            m.Put(k, v);
+        }
+        else if (op < 55) {
+            if (!db.Delete(k).ok()) ++runtime_bad;
+            m.Delete(k);
+        }
+        else if (op < 90) {
+            if (!db.Merge(k, v).ok()) ++runtime_bad;
+            m.Merge(k, v);
+        }
         else {
-            // 高频 Get（含 Merge 键的 FullMerge 路径 = MetaCollectOperands 窗口）
-            lsm::Status s = db.Get(k, &got);
+            const lsm::Status s = db.Get(k, &got);
             auto mit = m.kv.find(k);
             if (mit == m.kv.end()) { if (!s.IsNotFound()) ++runtime_bad; }
             else if (!s.ok() || got != mit->second) ++runtime_bad;
         }
-        if (i % 100 == 99) { db.Flush(); if (i % 300 == 299) db.Compact(); }
+        if (i % 100 == 99 && !db.Flush().ok()) ++runtime_bad;
+        if (i % 300 == 299 && !db.Compact().ok()) ++runtime_bad;
     }
+
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+
     const int bad = VerifyAll(db, m, "#2 终态");
-    // 不一致 = 库缺陷暴露（Merge operand 覆盖截断/顺序）——[BUG] 不阻塞回归。
-    CHECK_BUG(bad > 0 || runtime_bad > 0,
-        "#2 Merge+Get 压力下全量一致",
-        std::to_string(bad + runtime_bad) + " 处不一致（operand 覆盖截断或顺序缺陷）");
+    CHECK(concurrent_bad.load(std::memory_order_relaxed) == 0,
+        "#2 SuperVersion 替换期间 Merge 点查始终返回完整值");
+    CHECK(bad == 0 && runtime_bad == 0,
+        "#2 Merge+Get/Flush/Compaction 压力下全量一致");
 }
 
 // ---------------- 专项 3: CompactionFilter 丢弃最新值 + 下层旧值（#3） ----------------
@@ -636,15 +669,13 @@ static void TestSnapshotCombo() {
     db.Put("sk2", "v2");
     db.DeleteRange("sr0", "sr9");
     db.Put("sr5", "v5");
-    // 快照读：必须是创建时点值 baseop1（当前库丢 operand 返回 base——缺陷）。
+    // Flush/Compaction 也必须保留快照时点需要的 base 和 Merge operand。
+    CHECK(db.Flush().ok(), "补充: 快照期间 Flush");
+    CHECK(db.Compact().ok(), "补充: 快照期间 Compaction");
     std::string v;
     lsm::Status s = db.Get("sk", &v, snap.get());
-    if (!(s.ok() && v == "baseop1"))
-        std::printf("  [info] 快照读 sk: st=%s got='%s' got_len=%zu（期望 baseop1）\n",
-            s.ToString().c_str(), v.c_str(), v.size());
-    CHECK_BUG(!(s.ok() && v == "baseop1"),
-        "补充: 快照读 Merge 键 = 创建时点值 baseop1",
-        "快照读返回 '" + v + "'（期望 baseop1）——快照与 Merge 组合丢 operand 缺陷");
+    CHECK(s.ok() && v == "baseop1",
+        "补充: 快照读 Merge 键 = 创建时点值 baseop1");
     // 当前读：覆盖后 overwrite。
     s = db.Get("sk", &v);
     CHECK(s.ok() && v == "overwrite", "补充: 当前读 = overwrite（快照不影响当前）");

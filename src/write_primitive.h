@@ -27,7 +27,8 @@ namespace lsm {
 
         // 写原语：应用一条写操作到 memtable，维护数据区 + meta 区联动。
         inline void ApplyWrite(MemTable* mem, RecordType type, const std::string& key,
-            const std::string& value, uint64_t seq) {
+            const std::string& value, uint64_t seq,
+            bool preserve_snapshot_merge_operands = false) {
             switch (type) {
             case RecordType::kRangeDeletion:
                 mem->AddRangeTombstone(key, value, seq);
@@ -36,11 +37,16 @@ namespace lsm {
                 mem->AddMergeOperand(key, value, seq);
                 break;
             case RecordType::kDeletion:
-                mem->ClearMergeOperands(key);   // 删除清除旧 operand
+                // With a live snapshot, an older operand may be part of that
+                // snapshot's value. Keep it; the seq filter and compaction will
+                // discard it when it is no longer visible to any snapshot.
+                if (!preserve_snapshot_merge_operands)
+                    mem->ClearMergeOperands(key);
                 mem->Add(seq, key, value, ValueType::kDeletion);
                 break;
             default:  // RecordType::kValue（Put）
-                mem->ClearMergeOperands(key);   // 覆盖清除旧 operand
+                if (!preserve_snapshot_merge_operands)
+                    mem->ClearMergeOperands(key);
                 mem->Add(seq, key, value, ValueType::kValue);
                 break;
             }

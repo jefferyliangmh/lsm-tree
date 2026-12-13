@@ -890,6 +890,12 @@ namespace lsm {
             // SkipList 分片自带锁，可并发 Add；AppendOnly 表必须整体串行。
             const auto add_started = impl_->opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            // The shared write lock prevents a new snapshot from registering
+            // until this batch completes. A concurrent snapshot release can only
+            // make this conservative flag retain extra history, never lose history.
+            const bool preserve_snapshot_merge_operands =
+                impl_->snapshots_->Count() != 0;
+
             if (impl_->mutable_mem_->IsThreadSafeAdd()) {
                 // 快路径（SkipList 分片表）: 不抢 impl_->memtable_mu_，分片内部锁
                 // 已保证并发安全，实测 memtable_lock 等待恒 0。
@@ -898,7 +904,7 @@ namespace lsm {
                 // 委托写原语应用每条记录（唯一实现数据区 + meta 区联动）。
                 for (const auto& e : entries) {
                     detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                        e.key, e.value, seq);
+                        e.key, e.value, seq, preserve_snapshot_merge_operands);
                     ++seq;
                 }
                 if (impl_->opt_.collect_write_path_stats)
@@ -929,7 +935,7 @@ namespace lsm {
                 // 委托写原语应用每条记录（唯一实现数据区 + meta 区联动）。
                 for (const auto& e : entries) {
                     detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                        e.key, e.value, seq);
+                        e.key, e.value, seq, preserve_snapshot_merge_operands);
                     ++seq;
                 }
                 if (impl_->opt_.collect_write_path_stats)
@@ -1083,7 +1089,12 @@ namespace lsm {
         uint64_t snap_seq) {
         // 取读视图并 Ref；引用计数保证视图内的 memtable/Version 在本次
         // 查询期间不被回收。
-        SuperVersion* sv = impl_->version_mgr_.GetReadView();
+        auto unref_view = [](SuperVersion* view) noexcept {
+            if (view) view->Unref();
+        };
+        std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
+            impl_->version_mgr_.GetReadView(), unref_view);
+        SuperVersion* sv = view_guard.get();
         // 快照序列号：两参版为当前 impl_->seq_（acquire），快照版为句柄固定值。
         // memtable 与 SST 都按「seq <= snap_seq 的最新记录」过滤（MVCC）。
         const uint64_t snap = snap_seq;
@@ -1283,9 +1294,8 @@ namespace lsm {
             }
         }
 
-        // 关键: 查询结束必须 Unref；最后一个引用释放后由后台
-        // PurgeObsolete 真正 delete，读者路径自身不做回收。
-        sv->Unref();
+        // view_guard 保持 SuperVersion 存活到 ResolveWithMeta 完成：
+        // operand 收集仍会访问该视图的 MemTable/SST meta；函数退出时 RAII Unref。
         impl_->stats_.gets.fetch_add(1, std::memory_order_relaxed);
         if (!read_status.ok()) return read_status;
         // 读原语：遮蔽 + merge 合并（唯一实现，见 read_primitive.h 的两条不变量）。
@@ -1479,8 +1489,15 @@ namespace lsm {
     // 「seq<=各活跃快照的边界版」，S 的可见版本必在其中；Run 期间新建
     // 快照的 seq 更大，其可见版本即最新版，无需与归并加锁耦合。
     std::shared_ptr<const Snapshot> DB::GetSnapshot() {
+        // Snapshot registration is an atomic boundary with respect to WriteInternal:
+        // writes hold write_mu_ shared and may prune old MemTable operands only when
+        // no snapshot is active. The exclusive lock prevents a snapshot from being
+        // created between that check and the corresponding Put/Delete.
+        std::unique_lock snapshot_gate(impl_->write_mu_);
+        const uint64_t snapshot_seq =
+            impl_->completed_seq_.load(std::memory_order_acquire);
         return std::shared_ptr<const Snapshot>(
-            new Snapshot(impl_->snapshots_, impl_->completed_seq_.load(std::memory_order_acquire)));
+            new Snapshot(impl_->snapshots_, snapshot_seq));
     }
 
     // 计划 C.6: DB 级归并迭代器工厂。取读视图（Ref 由迭代器接管，析构 Unref）；

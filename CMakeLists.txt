@@ -150,16 +150,45 @@ endif()
 
 if(LSM_ENABLE_LZ4)
     find_package(lz4 CONFIG QUIET)
-    if(lz4_FOUND)
-        target_link_libraries(lsm PRIVATE lz4::lz4)
+
+    # Exported target names differ between LZ4 distributions. The upstream
+    # CMake package exports the LZ4:: namespace (shared/static variants);
+    # some packages also provide lz4::lz4. Select only a target that exists.
+    set(_lsm_lz4_target "")
+    foreach(_candidate IN ITEMS
+        LZ4::lz4_shared
+        LZ4::lz4_static
+        LZ4::lz4
+        lz4::lz4
+    )
+        if(TARGET ${_candidate})
+            set(_lsm_lz4_target ${_candidate})
+            break()
+        endif()
+    endforeach()
+
+    if(_lsm_lz4_target)
+        target_link_libraries(lsm PRIVATE ${_lsm_lz4_target})
         target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
-        message(STATUS "C.5: liblz4 found (native SIMD-accelerated LZ4 enabled)")
-    elseif(LSM_HAS_LZ4_LOCAL)
-        target_include_directories(lsm PRIVATE ${LSM_COMPRESSION_INCLUDE_DIRS})
-        target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
-        message(STATUS "C.5: using vendored liblz4 (third_party/lz4)")
+        message(STATUS "C.5: native liblz4 enabled via ${_lsm_lz4_target}")
     else()
-        message(STATUS "C.5: liblz4 not found: using built-in high-performance LZ4 (scalar)")
+        # A config package may set lz4_FOUND without exporting the target
+        # name expected by this project. Fall back to the portable
+        # header/library pair before using the vendored or scalar backend.
+        find_path(LSM_LZ4_INCLUDE_DIR NAMES lz4.h)
+        find_library(LSM_LZ4_LIBRARY NAMES lz4)
+        if(LSM_LZ4_INCLUDE_DIR AND LSM_LZ4_LIBRARY)
+            target_include_directories(lsm PRIVATE ${LSM_LZ4_INCLUDE_DIR})
+            target_link_libraries(lsm PRIVATE ${LSM_LZ4_LIBRARY})
+            target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
+            message(STATUS "C.5: native liblz4 enabled via find_path/find_library")
+        elseif(LSM_HAS_LZ4_LOCAL)
+            target_include_directories(lsm PRIVATE ${LSM_COMPRESSION_INCLUDE_DIRS})
+            target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
+            message(STATUS "C.5: using vendored liblz4 (third_party/lz4)")
+        else()
+            message(STATUS "C.5: liblz4 not found: using built-in high-performance LZ4 (scalar)")
+        endif()
     endif()
 endif()
 
