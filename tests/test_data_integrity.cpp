@@ -43,7 +43,7 @@
 namespace fs = std::filesystem;
 
 // ---------------- 输出与判定 ----------------
-// 结果计数：PASS 数 / BUG 数（已知缺陷暴露，不阻塞回归）/ FAIL 数（测试自身问题）。
+// 结果计数：PASS 数 / BUG 数（检测到数据完整性缺陷，必须阻塞）/ FAIL 数。
 static int g_pass = 0, g_bug = 0, g_fail = 0;
 
 // 常规断言：期望正确行为成立。不成立 = FAIL（测试程序自身逻辑错或回归）。
@@ -54,8 +54,8 @@ static int g_pass = 0, g_bug = 0, g_fail = 0;
     std::fflush(stdout); \
 } while (0)
 
-// 缺陷断言：cond = 「当前实现下期望暴露的缺陷」为真 → [BUG]（记录，不阻塞）；
-// 为假 → 该缺陷已修复，PASS。
+// 缺陷断言：cond = 检测到静默损坏/错误行为。任何 [BUG] 都必须令进程失败；
+// 保留独立 BUG 诊断类别，但不允许已知数据缺陷以绿色 CI 通过。
 #define CHECK_BUG(cond, what, evidence) do { \
     const std::string _w = (what); const std::string _e = (evidence); \
     if (cond) { std::printf("[ BUG  ] %s —— %s\n", _w.c_str(), _e.c_str()); ++g_bug; } \
@@ -1151,6 +1151,6 @@ int main() {
 
     std::printf("\n=== 数据完整性核查汇总: PASS=%d BUG=%d FAIL=%d ===\n",
         g_pass, g_bug, g_fail);
-    // BUG = 已知缺陷暴露（不阻塞回归）；FAIL = 测试自身或回归问题（阻塞）。
-    return g_fail > 0 ? 1 : 0;
+    // BUG = 已检测到真实数据完整性缺陷；FAIL = 其它断言失败。两者都必须阻塞 CI。
+    return (g_fail > 0 || g_bug > 0) ? 1 : 0;
 }
