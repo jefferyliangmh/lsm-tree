@@ -1475,8 +1475,9 @@ namespace lsm {
     }
 
     // Merge Operator: 检查 key 是否有 merge operand
-    // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）
-    // operand 收集顺序: L1+(旧) → L0(中) → immutable → mutable(新)，各层旧→新
+    // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）。
+    // 收集时保留全局 seq，最后按 seq 升序排序并去重；物理层级/文件号不代表
+    // 跨文件写入先后，不能直接把 L0/L1/immutable 的遍历顺序当成 Merge 时间顺序。
     bool DB::TryMerge(SuperVersion* sv, const std::string& key,
         uint64_t snap_seq, uint64_t min_seq, bool has_base,
         const std::string& base_value, std::string* out_value) const {
