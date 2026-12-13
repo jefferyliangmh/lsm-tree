@@ -19,7 +19,8 @@
 //   case8: CAS/CV 序列号耗尽边界，拒绝溢出且不消耗最后一个有效序列号。
 //   case9: CAS leader 的 Append 抛异常时所有写者均终结，后续写入拒绝且 WAL 可恢复。
 //   case10: CV/ticket 单条与批量 leader 的 Append 抛异常时释放 leader，Reset 可排空。
-// 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。磁盘格式常量与
+//   case11: CV/ticket 单条与批量生产者在编码/入队分配失败时推进 ticket，不留下空洞。
+// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -37,9 +38,37 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <vector>
+
+// Test executable only: deterministic, thread-local failure injection for the
+// first/second allocation inside a WAL producer after it has reserved a ticket.
+namespace wal_test_alloc {
+    thread_local int fail_after = -1;
+    thread_local bool failure_fired = false;
+}
+
+void* operator new(std::size_t size) {
+    if (wal_test_alloc::fail_after == 0) {
+        wal_test_alloc::fail_after = -1;
+        wal_test_alloc::failure_fired = true;
+        throw std::bad_alloc();
+    }
+    if (wal_test_alloc::fail_after > 0) --wal_test_alloc::fail_after;
+    if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 namespace fs = std::filesystem;
 
@@ -709,6 +738,73 @@ namespace {
     }
 
 
+    // ------------------------------------------------------------------------
+    // case11: legacy ticket 在编码/入队分配失败后必须推进，不留下 ticket hole。
+    // ------------------------------------------------------------------------
+    void TestLegacyProducerAllocationFailure() {
+        auto run_case = [](bool direct_encode, bool batch, int fail_after) {
+            const std::string suffix = std::string(direct_encode ? "direct" : "legacy") +
+                (batch ? "_batch" : "_single") + "_alloc" + std::to_string(fail_after);
+            const fs::path dir = Root() / ("legacy_ticket_alloc_" + suffix);
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            const std::string wal_path = (dir / "wal.log").generic_string();
+
+            lsm::WAL::Tuning tuning;
+            tuning.cas_leader = false;
+            tuning.direct_encode = direct_encode;
+            {
+                lsm::WAL wal(wal_path, false, 1, false, tuning);
+                const std::string key = "alloc-key";
+                const std::string value = "alloc-value";
+                std::vector<lsm::WriteBatch::Entry> entries = {
+                    { lsm::RecordType::kValue, key, value }
+                };
+                lsm::Status result;
+                bool escaped = false;
+                bool fired = false;
+                std::thread writer([&] {
+                    wal_test_alloc::fail_after = fail_after;
+                    wal_test_alloc::failure_fired = false;
+                    try {
+                        result = batch
+                            ? wal.AppendBatch(entries, nullptr, false)
+                            : wal.Append(key, value, lsm::RecordType::kValue, nullptr, false);
+                    } catch (...) {
+                        escaped = true;
+                    }
+                    fired = wal_test_alloc::failure_fired;
+                    wal_test_alloc::fail_after = -1;
+                });
+                writer.join();
+
+                Check(fired, "case11 allocation failure hit the selected producer allocation");
+                Check(!escaped, "case11 producer allocation exception is converted to Status");
+                Check(!result.ok(), "case11 failed producer ticket returns an error");
+
+                auto retry = wal.Append("retry-key", "retry-value",
+                    lsm::RecordType::kValue, nullptr, false);
+                Check(!retry.ok(), "case11 sticky producer failure rejects later writes");
+
+                auto reset = wal.Reset();
+                Check(reset.ok(), "case11 Reset drains the failed producer ticket");
+                std::vector<lsm::WAL::Record> records;
+                auto recovered = wal.Recover(0, &records);
+                Check(recovered.ok() && records.empty(),
+                    "case11 failed producer ticket leaves a recoverable empty WAL");
+            }
+            fs::remove_all(dir);
+        };
+
+        for (bool direct_encode : { false, true }) {
+            for (bool batch : { false, true }) {
+                run_case(direct_encode, batch, 0);
+                run_case(direct_encode, batch, 1);
+            }
+        }
+    }
+
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -723,6 +819,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 8) { Step("case8 sequence exhaustion"); TestSequenceExhaustion(); }
     if (only == 0 || only == 9) { Step("case9 CAS append exception"); TestCasAppendException(); }
     if (only == 0 || only == 10) { Step("case10 legacy leader append exception"); TestLegacyLeaderAppendException(); }
+    if (only == 0 || only == 11) { Step("case11 legacy producer allocation failure"); TestLegacyProducerAllocationFailure(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

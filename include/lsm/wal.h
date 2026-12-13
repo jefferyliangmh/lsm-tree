@@ -223,6 +223,7 @@ namespace lsm {
         // reserved before the error. Later direct encoders advance their own
         // append_ticket_ turn after observing last_error_.
         void FailLegacyQueueLocked(Status* error);
+        Status FailLegacyTicketLocked(uint64_t my_ticket, Status* error);
         void PublishProgress();
         // 编码路径按需 notify：只在有 cv waiter 时才 notify_all，
         // 避免每条记录无条件唤醒所有 follower（8线程下每条 ~7 次无效唤醒）。
