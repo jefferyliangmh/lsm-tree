@@ -1512,4 +1512,6 @@ namespace lsm {
 
         file_ = std::move(replacement);
         bytes_.store(0, std::memory_order_relaxed);
-        return Status::OK();} // namespace lsm
+        return Status::OK();
+    }
+} // namespace lsm
