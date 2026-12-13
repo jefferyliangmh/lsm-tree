@@ -251,7 +251,7 @@ static void TestMergeGetPressure() {
 
 // ---------------- 专项 2b: meta-only SST + 跨文件 Merge 顺序 ----------------
 static void TestMergeOnlySstAndGlobalOperandOrder() {
-    std::printf("=== Merge-only SST + 跨文件 operand 全局顺序 ===\\n");
+    std::printf("=== Merge-only SST + 跨文件 operand 全局顺序 ===\n");
     TmpDir dir("lsm_integrity_merge_only");
     lsm::Options opt;
     opt.db_path = dir.Str();
@@ -341,7 +341,7 @@ static void TestCompactionFilterDropLatest() {
         CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
             "#3 intra-L0 CompactionFilter 场景确实触发");
         CHECK(s.IsNotFound(),
-            "#3 过滤最新值后必须保留遮蔽标记，不能复活 L1 旧值")
+            "#3 过滤最新值后必须保留遮蔽标记，不能复活 L1 旧值");
     }
 }
 
@@ -359,7 +359,7 @@ struct DropAtBottommostFilter : lsm::CompactionFilter {
 };
 
 static void TestCompactionFilterSnapshotPreservation() {
-    std::printf("=== CompactionFilter bottommost + older snapshot ===\\n");
+    std::printf("=== CompactionFilter bottommost + older snapshot ===\n");
     TmpDir dir("lsm_integrity_filter_snapshot");
     lsm::Options opt;
     opt.db_path = dir.Str();
