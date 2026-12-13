@@ -146,8 +146,21 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
                 m.hist.count(kv.first) ? m.hist.at(kv.first).c_str() : "");
             ++bad;
         }
-        // 缺失迭代项仍允许纯 Merge-only key（operand 只存于 meta 区）；
-        // 点查已在上面独立验证其 FullMerge 结果。
+        // 仅允许“历史完全由 Merge 构成”的 key 不出现在迭代器中：
+        // 这类 key 的 operand 暂存在 meta 区，Get 会执行 FullMerge。
+        // 普通 Put/Delete 后重写等已物化 key 若从迭代器缺失，必须报错。
+        if (iter == actual.end()) {
+            const auto hist_it = m.hist.find(kv.first);
+            const bool merge_only = hist_it != m.hist.end() &&
+                !hist_it->second.empty() &&
+                hist_it->second.find_first_not_of('M') == std::string::npos;
+            if (!merge_only) {
+                std::printf("  [verify] %s: 迭代器漏掉已物化 key（len=%zu hist=[%s])\\n",
+                    tag, kv.first.size(),
+                    hist_it == m.hist.end() ? "" : hist_it->second.c_str());
+                ++bad;
+            }
+        }
     }
 
     for (const auto& kv : actual) {
