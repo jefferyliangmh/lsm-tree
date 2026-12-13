@@ -264,6 +264,11 @@ static void TestConcurrentBatchAtomicVisibility() {
 
     const lsm::Status later_status = db.Put("after-batch", "barrier");
     CHECK(later_status.ok(), "later write completes while large batch is applying");
+    if (!later_status.ok()) {
+        batch_writer.join();
+        CHECK(batch_status.ok(), "large WriteBatch completes after barrier failure");
+        return;
+    }
     bool overlap_observed = !batch_done.load(std::memory_order_acquire);
     bool partial_visible = false;
     bool unexpected_status = false;
