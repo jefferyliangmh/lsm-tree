@@ -411,8 +411,9 @@ namespace lsm {
 
     void WAL::DrainCas() {
         constexpr size_t kSeg = 65536;   // 64KB：磁盘顺序写峰值点
-        std::string buf;
-        buf.reserve(kSeg + 65536);
+        // cas_leader_ 保证单消费者独占；缓冲跨 drain 调用复用容量。
+        std::string& buf = cas_io_buf_;
+        if (buf.capacity() < kSeg + 65536) buf.reserve(kSeg + 65536);
 
         for (;;) {
             auto [first, last] = cas_queue_.DrainAll();
