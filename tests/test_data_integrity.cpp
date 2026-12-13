@@ -291,6 +291,66 @@ static void TestMergeOnlySstAndGlobalOperandOrder() {
     }
 }
 
+// ---------------- 专项 2c: Subcompaction 输出分片的 Merge metadata 唯一性 ----------------
+static void TestSubcompactionMergeMetadataUnique() {
+    std::printf("=== Subcompaction 分片输出的 Merge metadata 唯一性 ===\\n");
+    TmpDir dir("lsm_integrity_subcompaction_meta");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 6;             // six L0 inputs: choose normal L0 compaction
+    opt.bg_interval_ms = 5000;          // explicit Compact owns the scheduling point
+    opt.subcompaction_threads = 2;      // split the overlapping key space
+    opt.max_file_size = 1024;           // force each partition to emit multiple SSTs
+
+    const auto key = [](int n) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "sub%05d", n);
+        return std::string(buf);
+    };
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+
+        // Six overlapping L0 files. Each carries Merge metadata, and the first
+        // also provides a base value. Their distinct first keys create a stable
+        // subcompaction pivot; max_file_size forces output splitting.
+        for (int file = 0; file < 6; ++file) {
+            for (int n = file * 5; n < file * 5 + 30; ++n) {
+                if (file == 0) CHECK(db.Put(key(n), "base").ok(), "subcompaction base Put");
+                const std::string operand(1, static_cast<char>('A' + file));
+                CHECK(db.Merge(key(n), operand).ok(), "subcompaction operand Merge");
+            }
+            CHECK(db.Flush().ok(), "subcompaction L0 input Flush");
+        }
+
+        CHECK(db.Compact().ok(), "subcompaction overlapping L0 compaction");
+        size_t sst_count = 0;
+        for (const auto& entry : fs::directory_iterator(dir.p))
+            if (entry.path().extension() == ".sst") ++sst_count;
+        CHECK(sst_count >= 2, "subcompaction emits multiple SST outputs");
+
+        std::string value;
+        lsm::Status s = db.Get(key(20), &value);
+        CHECK(s.ok() && value == "baseABCDE",
+            "operand split across input SSTs is globally ordered and written once");
+        s = db.Get(key(50), &value);
+        CHECK(s.ok() && value == "F",
+            "right-hand subcompaction partition keeps its metadata");
+    }
+    {
+        lsm::DB reopened(opt);
+        reopened.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        std::string value;
+        lsm::Status s = reopened.Get(key(20), &value);
+        CHECK(s.ok() && value == "baseABCDE",
+            "reopen preserves unique Merge metadata after subcompaction");
+        s = reopened.Get(key(50), &value);
+        CHECK(s.ok() && value == "F",
+            "reopen preserves metadata in the right-hand partition");
+    }
+}
+
 // ---------------- 专项 3: CompactionFilter 丢弃最新值 + 下层旧值（#3） ----------------
 // Filter 丢弃最新值后不写墓碑 → 下层更旧 Put 复活。用户视角：被过滤的 key
 // 应整体消失（或按文档语义），不应悄悄取回更旧的值。
@@ -859,6 +919,7 @@ int main() {
     TestWalSyncFailureThreeFacts();
     TestMergeGetPressure();
     TestMergeOnlySstAndGlobalOperandOrder();
+    TestSubcompactionMergeMetadataUnique();
     TestCompactionFilterDropLatest();
     TestCompactionFilterSnapshotPreservation();
     TestDeleteRangePersistent();
