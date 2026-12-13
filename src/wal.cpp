@@ -1051,8 +1051,15 @@ namespace lsm {
                 }
 
                 lk.unlock();
-                Status st = FlushBatch(batch_scratch_,
-                    tuning_.direct_encode ? &direct : nullptr, batch_sync);
+                Status st;
+                try {
+                    st = FlushBatch(batch_scratch_,
+                        tuning_.direct_encode ? &direct : nullptr, batch_sync);
+                } catch (...) {
+                    // A throwing WritableFile adapter or batch-buffer allocation
+                    // must not strand leader_active_ or its ticket followers.
+                    st = Status(Code::kIOError);
+                }
                 if (tuning_.direct_encode) {
                     lk.lock();
                     // ★ 与 AppendBatch 相同：I/O 期间挂进来的新记录不能被
@@ -1072,8 +1079,7 @@ namespace lsm {
                     if (batch_end > flushed_ticket_) flushed_ticket_ = batch_end;
                 }
                 else {
-                    if (batch_end > failed_ticket_) failed_ticket_ = batch_end;
-                    last_error_ = st;
+                    FailLegacyQueueLocked(&st);
                 }
                 PublishProgress();
 
