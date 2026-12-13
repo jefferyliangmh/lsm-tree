@@ -962,7 +962,7 @@ private:
         // 无快照（kMaxSequenceNumber）时与原「seq 取 56 位上限」探测一致。
         // 常见 key 的探测键直接放在栈缓冲；超长 user key 才走 string fallback。
         constexpr size_t kInlineProbeBytes = 256;
-        std::array<char, kInlineProbeBytes> probe_inline{};
+        std::array<char, kInlineProbeBytes> probe_inline;
         std::string probe_overflow;
         const size_t probe_size = user_key.size() + 8;
         char* probe_data = nullptr;
