@@ -107,14 +107,12 @@ public:
         std::array<std::string, 2> overflow_keys{};
     };
 
-    // 功能: 在块内查找第一个内部键 >= target 的 entry（target 为完整内部键；
-    //   点查用 seq 取最大值的探测键，从而命中该 user_key 的最新版本）。
-    // 原理: 先在 restart 数组上二分（restart 点 shared_len=0，key 完整可直接比），
-    //   再从命中的 restart 起点线性扫描至多 restart_interval 条；
-    //   键重建复用预留容量的 string 缓冲并 swap 复用，比较走 CompareInternal。
-    // 参数/返回: 命中时完整内部键 move 写入 *key（调用者提供稳定存储），
+    // 功能: 在块内查找第一个内部键 >= target 的 entry（target 为完整内部键）。
+    // 原理: restart 数组二分后线性扫描；caller-owned SeekScratch 的两个 inline
+    //   槽位交替重建前缀压缩 key，超过 inline 容量才使用 overflow string。
+    // 参数/返回: scratch 重用期间，*key 指向 scratch 中的完整内部键；
     //   *value 指向块内数据（data_ 存活期间有效），返回 true；未命中返回 false。
-    // 线程安全: const 只读，可并发调用。
+    // 线程安全: scratch 由调用者独占；Block 本身 const 只读，可并发调用。
     bool Seek(const Slice& target, SeekScratch* scratch,
         Slice* key, Slice* value) const;
     bool Seek(const Slice& target, std::string* key, Slice* value) const;
