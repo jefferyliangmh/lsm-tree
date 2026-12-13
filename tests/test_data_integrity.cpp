@@ -1109,7 +1109,7 @@ static void TestMergeOperatorFailurePropagation() {
         "MultiGet preserves FullMerge IOError for every failing key");
 
     auto it = db.NewIterator();
-    it->Seek("with-base");
+    it->Seek(lsm::Slice("with-base", sizeof("with-base") - 1));
     CHECK(!it->status().ok() && it->status().code() == lsm::Code::kIOError,
         "DBIterator propagates FullMerge failure for a key with a base");
 
