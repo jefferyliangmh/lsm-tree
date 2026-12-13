@@ -97,9 +97,21 @@ namespace lsm {
                 [](const MergeOperand& a, const MergeOperand& b) {
                     return a.seq < b.seq;
                 });
-            for (const auto& operand : operands)
+
+            // Older versions could copy the same meta records to multiple
+            // output SSTs when compaction split its data output. Sequence numbers
+            // are globally unique per logical write, so equal-sequence records
+            // for this key are physical duplicates, not distinct Merge calls.
+            // Collapse them while opening legacy databases after the upgrade.
+            bool found = false;
+            uint64_t previous_seq = 0;
+            for (const auto& operand : operands) {
+                if (found && operand.seq == previous_seq) continue;
                 out->push_back(operand.operand);
-            return true;
+                previous_seq = operand.seq;
+                found = true;
+            }
+            return found;
         }
 
     } // namespace detail
