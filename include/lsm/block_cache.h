@@ -79,11 +79,10 @@ namespace lsm {
         explicit ShardedLRUCache(size_t capacity, int num_shard_bits = 4,
             bool use_clock_policy = false);
 
-        // 功能: 查缓存；命中则把条目移到 LRU 头部（保活）并返回 Block 句柄，
-        //   未命中返回 nullptr。
-        // 原理: 惰性构造——条目只存 raw data 时，首次命中才构造 Block 并缓存
-        //   在条目内，后续命中直接复用。命中要改 LRU 链表，故持独占锁。
-        // 线程安全: 内部持对应分片 unique_lock，可并发调用。
+        // 功能: 查缓存；命中返回 Block 句柄，未命中返回 nullptr。
+        // LRU 模式：命中移动 LRU 节点，持分片独占锁。
+        // CLOCK 模式：命中只原子置引用位，持分片共享锁；惰性条目升级为独占锁构造。
+        // 两种模式都由 shared_ptr 保证已返回 Block 在驱逐后仍然有效。
         std::shared_ptr<Block> Lookup(const CacheKey& key);
         // 功能: 插入/覆盖一个块（原始字节，不含 trailer），置于 LRU 头部；
         //   容量不足时先从 LRU 尾部驱逐旧条目腾空间。

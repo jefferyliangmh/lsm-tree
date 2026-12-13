@@ -1302,6 +1302,28 @@ static void TestBlockCacheClockSecondChance() {
     CHECK(cache.Lookup(same_shard[0]) == nullptr);
     cache.Insert({2, 1}, std::string(16, 'd'));
     CHECK(cache.Lookup({2, 1}) != nullptr);
+
+    // 多读者共享同一分片，同时写者替换同一缓存项；shared_ptr 旧句柄必须安全保活。
+    const lsm::ShardedLRUCache::CacheKey hot{99, 1};
+    cache.Insert(hot, std::string(32, 'x'), true);
+    std::atomic<bool> start{false};
+    std::atomic<int> misses{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int n = 0; n < 4000; ++n)
+                if (!cache.Lookup(hot)) misses.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    std::thread writer([&] {
+        start.store(true, std::memory_order_release);
+        for (int n = 0; n < 1000; ++n)
+            cache.Insert(hot, std::string(32, static_cast<char>('a' + n % 26)), true);
+    });
+    for (auto& reader : readers) reader.join();
+    writer.join();
+    CHECK(misses.load(std::memory_order_relaxed) == 0);
 }
 
 // 验证意图: 数据块 trailer 中的 CRC 被翻转后，SST 迭代器必须

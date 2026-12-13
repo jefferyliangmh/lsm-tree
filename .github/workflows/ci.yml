@@ -77,9 +77,10 @@ jobs:
       - name: Configure (TSan, Debug)
         run: cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
       - name: Build (concurrency and data-integrity targets)
-        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt lsm_data_integrity --parallel
+        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt lsm_data_integrity lsm_test --parallel
       - name: TSan smoke (MPSC + 并发写/读 + DB 数据完整性)
         run: |
           ./build-tsan/lsm_mpsc_queue_test
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_bench_mt 4 20000 10000 0 /tmp/tsan_db 1
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_data_integrity
+          TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_test
