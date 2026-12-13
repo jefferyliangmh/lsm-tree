@@ -471,8 +471,18 @@ namespace {
             for (int i = 0; i < kTotal; ++i) {
                 auto st1 = db.Get(Key(i), &v1, s.get());
                 auto st2 = db.Get(Key(i), &v2, s.get());
-                if (st1.ToString() != st2.ToString() || (st1.ok() && v1 != v2))
+                if (st1.ToString() != st2.ToString() || (st1.ok() && v1 != v2)) {
+                    if (immutable_ok) {
+                        std::printf("[ DIAG ] case9 snapshot_seq=%llu key=%s "
+                            "first={%s, value_size=%zu, value='%s'} "
+                            "second={%s, value_size=%zu, value='%s'}\\n",
+                            static_cast<unsigned long long>(s->Sequence()), Key(i).c_str(),
+                            st1.ToString().c_str(), v1.size(), v1.c_str(),
+                            st2.ToString().c_str(), v2.size(), v2.c_str());
+                        std::fflush(stdout);
+                    }
                     immutable_ok = false;
+                }
             }
         }
         for (auto& t : writers) t.join();
