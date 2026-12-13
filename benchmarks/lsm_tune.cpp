@@ -775,6 +775,10 @@ static void PrintUsage() {
 // 功能: 调参工具入口。解析命令行 → 探测机器 → （verify 或 搜索）→ 导出 JSON。
 // 返回: 0=成功；1=正确性失败；2=参数/文件错误。
 int main(int argc, char** argv) {
+    // Keep stage/round progress visible in CI even when stdout is a pipe.
+    // Use unbuffered output: MSVC's _IOLBF is full buffering on Win32 and
+    // requires a nonzero buffer size, so setvbuf(..., _IOLBF, 0) is invalid.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     Config cfg;
     bool threads_set = false;
     // 循环: 逐项解析 "--key value" 形式参数；未知键/缺值/非法值 → 用法错误。

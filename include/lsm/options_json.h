@@ -321,6 +321,7 @@ namespace lsm {
             num("block_size", static_cast<double>(opt.block_size));
             num("block_cache_capacity", static_cast<double>(opt.block_cache_capacity));
             num("block_cache_shard_bits", opt.block_cache_shard_bits);
+            boolean("block_cache_use_clock", opt.block_cache_use_clock);
             num("max_file_size", static_cast<double>(opt.max_file_size));
             num("max_bytes_for_level_base", static_cast<double>(opt.max_bytes_for_level_base));
             num("max_bytes_for_level_multiplier", opt.max_bytes_for_level_multiplier);
@@ -447,6 +448,7 @@ namespace lsm {
             set_size("block_size", &opt->block_size);
             set_size("block_cache_capacity", &opt->block_cache_capacity);
             set_int("block_cache_shard_bits", &opt->block_cache_shard_bits);
+            set_bool("block_cache_use_clock", &opt->block_cache_use_clock);
             set_size("max_file_size", &opt->max_file_size);
             set_size("max_bytes_for_level_base", &opt->max_bytes_for_level_base);
             set_double("max_bytes_for_level_multiplier", &opt->max_bytes_for_level_multiplier);

@@ -257,7 +257,9 @@ namespace lsm {
         // 功能: 挂接过滤器遥测（lookups/bloom_hits/rejects/false_positives/found）。
         // 注意: 裸指针，调用方保证生命周期；应在发布给读者前设置。
         void SetFilterTelemetry(FilterTelemetry* telemetry) noexcept {
-            telemetry_ = telemetry;
+            // Readers may already be active when VersionSet refreshes this attachment.
+            // Publish/load the pointer atomically; DB owns the telemetry lifetime.
+            telemetry_.store(telemetry, std::memory_order_release);
         }
 
         // 表内顺序迭代器：按写入序（内部键升序）逐条前进，自动跨块。
@@ -385,7 +387,12 @@ namespace lsm {
         Status ReadBlock(const BlockHandle& handle,
             std::shared_ptr<Block>* block) const;
 
-        // 以下成员打开完成后不可变（除 telemetry_ 发布前设置），读者无锁并发访问。
+        // acquire 配对 SetFilterTelemetry 的 release 发布；对象本身由 DB 持有。
+        FilterTelemetry* filter_telemetry() const noexcept {
+            return telemetry_.load(std::memory_order_acquire);
+        }
+
+        // 以下成员打开完成后不可变（telemetry_ 可原子更新），读者无锁并发访问。
         std::string                       path_;        // 文件路径
         std::unique_ptr<RandomAccessFile> file_;        // 随机读句柄（平台层保证并发读安全）
         uint64_t                          file_number_ = 0;  // 文件号（缓存键成分）
@@ -405,7 +412,7 @@ namespace lsm {
         uint64_t                bloom_size_ = 0;  // Bloom 块字节数（0=无过滤器）
         uint64_t                data_end_ = 0;    // 数据区末尾偏移（=bloom_off，块越界校验用）
         uint64_t                num_entries_ = 0; // 索引项数（=数据块个数，见 NumEntries 注释）
-        FilterTelemetry*        telemetry_ = nullptr;  // 遥测（裸指针，外部持有生命周期）
+        std::atomic<FilterTelemetry*> telemetry_{nullptr}; // 原子发布；对象生命周期由 DB 持有
 
         // Meta block: range tombstone + merge operand（独立于 data block）
         uint32_t                meta_off_ = 0;    // Meta block 偏移（0=无，旧文件兼容）

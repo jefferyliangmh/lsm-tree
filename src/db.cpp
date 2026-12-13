@@ -260,7 +260,8 @@ namespace lsm {
             : read_only_(read_only),
               opt_(std::move(opt)),
               block_cache_(std::make_shared<ShardedLRUCache>(
-                  opt_.block_cache_capacity, opt_.block_cache_shard_bits)),
+                  opt_.block_cache_capacity, opt_.block_cache_shard_bits,
+                  opt_.block_cache_use_clock)),
               versions_(opt_.db_path, opt_, block_cache_) {}
     };
 

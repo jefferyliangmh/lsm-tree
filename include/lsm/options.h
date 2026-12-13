@@ -28,6 +28,8 @@ namespace lsm {
     // D.3 后台错误回调：flush/compaction 失败（含重试冷却触发）时通知调用方。
     // 参数: 失败状态。契约: 回调内禁止再入 DB 写接口（Put/Delete/Write/Flush/
     //   Compact），否则可能死锁；只读 Get/GetStats 安全。回调须自身线程安全。
+    //   回调也不得销毁/触发所属 DB 析构：回调运行在 DB 自有后台线程上，
+    //   析构会 join 该线程池，回调内析构会形成 self-join。
     //   与 commit_state_uncertain 衔接：提交状态不确定时库已进入拒写保护态，
     //   回调仅作通知，不改变该保护逻辑。
     using BackgroundErrorCallback = std::function<void(const class Status&)>;
@@ -190,6 +192,10 @@ namespace lsm {
         // 调参依据: A/B 实测 8 线程并发读时，4 片（16 shard）锁争用导致 p99
         //   尖峰；8 片（256 shard）下锁争用消除。
         int         block_cache_shard_bits = 8;
+        // 实验性 CLOCK second-chance 缓存策略：命中只原子置位，不更新 LRU 链表，
+        // 允许同一分片的并发读者共享锁查找。默认 false 保持原 LRU 行为。
+        // 仅在 A/B 证明吞吐/尾延迟收益且驱逐命中率可接受后再考虑改默认。
+        bool        block_cache_use_clock = false;
 
         // 是否对 SST 文件使用 mmap 读取（内存映射）。默认 true。
         // mmap 优势: OS page cache 自动管理，访问是用户态内存操作无系统调用，
@@ -436,14 +442,15 @@ namespace lsm {
         // 日志回调（优先）。设置后后台事件（错误/重试/截断/检查点/压缩回退）
         // 经此回调输出；未设回调且 log_path 非空时写文件；两者皆空回退 stderr
         // （保持改造前行为）。热路径零开销——仅事件点调用。回调须线程安全，
-        // 内部禁止再入 DB 写接口。默认空（stderr）。
+        // 内部禁止再入 DB 写接口，也不得触发所属 DB 析构（避免后台线程 self-join）。
+        // 默认空（stderr）。
         LoggerCallback logger;
         // 日志文件路径（logger 回调未设时生效）。追加写；空=不写文件。默认空。
         std::string log_path;
 
         // --- D.3 后台错误回调 ---
         // flush/compaction 失败（含重试冷却触发）时通知调用方。默认空（不通知）。
-        // 契约见 BackgroundErrorCallback 注释：回调内禁止再入 DB 写接口。
+        // 契约见 BackgroundErrorCallback 注释：禁止再入写接口或触发所属 DB 析构。
         BackgroundErrorCallback background_error_handler;
     };
 

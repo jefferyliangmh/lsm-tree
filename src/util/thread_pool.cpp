@@ -15,8 +15,25 @@ namespace util {
     ThreadPool::ThreadPool(int threads, std::string name) : name_(std::move(name)) {
         if (threads < 1) threads = 1;
         threads_.reserve(static_cast<size_t>(threads));
-        for (int i = 0; i < threads; ++i)
-            threads_.emplace_back([this] { Worker(); });
+        try {
+            for (int i = 0; i < threads; ++i)
+                threads_.emplace_back([this] { Worker(); });
+        }
+        catch (...) {
+            // Thread creation can fail after earlier workers have started. Wake
+            // those workers before their jthread destructors join; otherwise
+            // Worker() could remain asleep forever because it does not consume
+            // jthread's stop_token.
+            {
+                std::lock_guard lk(mu_);
+                stopping_ = true;
+            }
+            cv_.notify_all();
+            for (auto& t : threads_) {
+                if (t.joinable()) t.join();
+            }
+            throw;
+        }
     }
 
     // 析构兜底关闭：保证线程全部 join，不泄漏（jthread 析构还会自动 join 兜底）。
@@ -38,6 +55,9 @@ namespace util {
     // 功能: 关闭池：置 stopping_ → 唤醒全部工作线程 → join → 清空线程表。
     // 已入队任务仍执行完；重复调用幂等（joinable 判断防二次 join）。
     void ThreadPool::Shutdown() {
+        // Only one caller may join/clear threads_ at a time. Submit remains
+        // independently synchronized by mu_ and rejects work after stopping_.
+        std::lock_guard shutdown_lk(shutdown_mu_);
         {
             std::lock_guard lk(mu_);
             stopping_ = true;

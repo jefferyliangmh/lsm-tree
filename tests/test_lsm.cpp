@@ -1237,6 +1237,32 @@ static void TestCompactionDoesNotDropTombstoneAboveDeeperData() {
     if (!inputs.empty()) CHECK(!inputs[0].is_bottommost);
 }
 
+// 验证意图: 多个管理线程并发调用 ThreadPool::Shutdown 时，只允许一个线程
+// join/清理工作线程表；所有已接受任务必须 drain，重复关闭必须保持幂等。
+static void TestThreadPoolConcurrentShutdown() {
+    lsm::util::ThreadPool pool(3, "shutdown-test");
+    std::atomic<int> completed{0};
+    constexpr int task_count = 128;
+    for (int i = 0; i < task_count; ++i) {
+        CHECK(pool.Submit([&] { completed.fetch_add(1, std::memory_order_relaxed); }));
+    }
+
+    std::atomic<bool> start{false};
+    auto shutdown = [&] {
+        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+        pool.Shutdown();
+    };
+    std::thread first(shutdown);
+    std::thread second(shutdown);
+    start.store(true, std::memory_order_release);
+    first.join();
+    second.join();
+
+    CHECK(completed.load(std::memory_order_relaxed) == task_count);
+    CHECK(!pool.Submit([] {}));
+    pool.Shutdown(); // already stopped: still safe and idempotent
+}
+
 // 验证意图: LRU 命中必须刷新 recency——同分片容量只容 2 个 16B 条目，
 // 插入第 3 个前 Lookup 第 1 个，若命中未刷新则第 1 个会被误逐出。
 // 守护分片 LRU 的淘汰顺序正确性（热点块不被冷块挤掉）。
@@ -1269,6 +1295,84 @@ static void TestBlockCacheHitRefreshesRecency() {
     CHECK(cache.Lookup(same_shard[0]) != nullptr);
     cache.Insert(same_shard[2], std::string(16, 'c'));
     CHECK(cache.Lookup(same_shard[0]) != nullptr);
+}
+
+// CLOCK 策略的并发读快路径：读者共享分片锁，只原子设置引用位；
+// 插入压力下采用 second-chance 驱逐，已访问的热块应获得第二次机会。
+static void TestBlockCacheClockSecondChance() {
+    constexpr int shard_bits = 4;
+    lsm::ShardedLRUCache cache(160 * (1 << shard_bits), shard_bits, true);
+    auto shard_index = [](uint64_t file_number, uint64_t block_offset) {
+        uint64_t h = file_number * 0x9E3779B97F4A7C15ULL + block_offset;
+        h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27; h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31;
+        return static_cast<size_t>(h >> (64 - shard_bits));
+    };
+    std::vector<lsm::ShardedLRUCache::CacheKey> same_shard;
+    for (uint64_t offset = 1; same_shard.size() < 3; ++offset) {
+        lsm::ShardedLRUCache::CacheKey key{1, offset};
+        if (same_shard.empty() || shard_index(key.file_number, key.block_offset) ==
+            shard_index(same_shard.front().file_number, same_shard.front().block_offset))
+            same_shard.push_back(key);
+    }
+
+    cache.Insert(same_shard[0], std::string(16, 'a'));
+    CHECK(cache.Lookup(same_shard[0]) != nullptr); // A referenced=true
+    cache.Insert(same_shard[1], std::string(16, 'b')); // B referenced=false
+    cache.Insert(same_shard[2], std::string(16, 'c')); // second chance A, evict B
+    CHECK(cache.Lookup(same_shard[0]) != nullptr);
+    CHECK(cache.Lookup(same_shard[1]) == nullptr);
+
+    // An eager read miss is immediately consumed: it must receive a second
+    // chance even if the caller does not perform a follow-up Lookup.
+    {
+        lsm::ShardedLRUCache eager_cache(160 * (1 << shard_bits), shard_bits, true);
+        eager_cache.Insert(same_shard[0], std::string(16, 'e'), true);
+        eager_cache.Insert(same_shard[1], std::string(16, 'p'), false);
+        eager_cache.Insert(same_shard[2], std::string(16, 'n'), false);
+        CHECK(eager_cache.Lookup(same_shard[0]) != nullptr);
+        CHECK(eager_cache.Lookup(same_shard[1]) == nullptr);
+    }
+
+    // Replacing an existing entry with a lazy prefetch resets its reference
+    // bit. It must not inherit the previous eager residency's second chance.
+    {
+        lsm::ShardedLRUCache overwrite_cache(160 * (1 << shard_bits), shard_bits, true);
+        overwrite_cache.Insert(same_shard[0], std::string(16, 'e'), true);
+        overwrite_cache.Insert(same_shard[1], std::string(16, 'p'), false);
+        overwrite_cache.Insert(same_shard[0], std::string(16, 'r'), false);
+        overwrite_cache.Insert(same_shard[2], std::string(16, 'n'), false);
+        CHECK(overwrite_cache.Lookup(same_shard[0]) == nullptr);
+        CHECK(overwrite_cache.Lookup(same_shard[1]) != nullptr);
+    }
+
+    cache.EvictFile(1);
+    CHECK(cache.Lookup(same_shard[0]) == nullptr);
+    cache.Insert({2, 1}, std::string(16, 'd'));
+    CHECK(cache.Lookup({2, 1}) != nullptr);
+
+    // 多读者共享同一分片，同时写者替换同一缓存项；shared_ptr 旧句柄必须安全保活。
+    const lsm::ShardedLRUCache::CacheKey hot{99, 1};
+    cache.Insert(hot, std::string(32, 'x'), true);
+    std::atomic<bool> start{false};
+    std::atomic<int> misses{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int n = 0; n < 4000; ++n)
+                if (!cache.Lookup(hot)) misses.fetch_add(1, std::memory_order_relaxed);
+        });
+    }
+    std::thread writer([&] {
+        start.store(true, std::memory_order_release);
+        for (int n = 0; n < 1000; ++n)
+            cache.Insert(hot, std::string(32, static_cast<char>('a' + n % 26)), true);
+    });
+    for (auto& reader : readers) reader.join();
+    writer.join();
+    CHECK(misses.load(std::memory_order_relaxed) == 0);
 }
 
 // 验证意图: 数据块 trailer 中的 CRC 被翻转后，SST 迭代器必须
@@ -1831,7 +1935,9 @@ int main() {
     RunTest("SST read failure status", TestSstReadFailureIsNotReportedAsNotFound);
     RunTest("Truncated MANIFEST", TestTruncatedManifestIsNotAcceptedAsEmptyVersion);
     RunTest("Tombstone bottommost range", TestCompactionDoesNotDropTombstoneAboveDeeperData);
+    RunTest("Thread pool concurrent shutdown", TestThreadPoolConcurrentShutdown);
     RunTest("Block cache recency", TestBlockCacheHitRefreshesRecency);
+    RunTest("Block cache CLOCK second chance", TestBlockCacheClockSecondChance);
     RunTest("SST iterator checksum", TestSstIteratorRejectsBadBlockChecksum);
     RunTest("Compaction error propagation", TestCompactionPropagatesInputAndOutputErrors);
     RunTest("WAL truncated tail and sequence", TestWalTruncatedTailKeepsOnlyCompleteRecords);

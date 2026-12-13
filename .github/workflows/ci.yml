@@ -2,7 +2,7 @@
 # 文件: .github/workflows/ci.yml
 # 用途: GitHub Actions CI 流水线（Windows MSVC + Linux GCC + Linux TSan）。
 # 门禁: 编译 → 全部 CTest 回归（含磁盘格式、数据完整性）→ lsm_tune quick；
-#       Linux 另跑多轮 RocksDB A/B 与 MPSC/并发写/DB 数据完整性 TSan 冒烟。
+#       Linux 另跑多轮 RocksDB A/B（含实验性 CLOCK cache）与 MPSC/并发写/DB 数据完整性 TSan 冒烟。
 #       任一步失败均使对应平台 job 失败；MinGW/wine64 目前未纳入必需矩阵。
 # ============================================================================
 name: ci
@@ -14,18 +14,32 @@ on:
 jobs:
   windows-msvc:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Configure (MSVC x64)
-        run: cmake -S . -B build-msvc -A x64
-      - name: Build (Release, all targets)
-        run: cmake --build build-msvc --config Release --parallel
-      - name: Regressions (含磁盘格式守护)
-        run: ctest --test-dir build-msvc -C Release --output-on-failure
-      - name: lsm_tune quick smoke
+      # Never reuse artifacts from an earlier build: stale objects/CMake cache can
+      # hide missing dependencies and make Windows-only failures non-reproducible.
+      - name: Clean Windows build and test outputs
+        shell: pwsh
         run: |
-          mkdir out/ci -Force
-          build-msvc/Release/lsm_tune.exe --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
+          if (Test-Path build-msvc) { Remove-Item build-msvc -Recurse -Force }
+          if (Test-Path out/ci) { Remove-Item out/ci -Recurse -Force }
+          New-Item -ItemType Directory -Force out/ci | Out-Null
+      - name: Configure (MSVC x64, clean)
+        timeout-minutes: 5
+        run: cmake -S . -B build-msvc -A x64
+      - name: Build (Release, all targets, clean)
+        timeout-minutes: 8
+        run: cmake --build build-msvc --config Release --parallel
+      # Bound each test so a deadlock or stalled worker cannot leave CI running
+      # indefinitely. CTest terminates an individual test at the 90-second limit.
+      - name: Regressions (short bounded run, 含磁盘格式守护)
+        timeout-minutes: 5
+        run: ctest --test-dir build-msvc -C Release --output-on-failure --timeout 90
+      - name: lsm_tune quick smoke (bounded)
+        timeout-minutes: 3
+        run: |
+          build-msvc/Release/lsm_tune.exe --mode quick --threads 4 --db-root out/ci/tune_db --out out/ci/tune_smoke.json
 
   linux-gcc:
     runs-on: ubuntu-latest
@@ -45,7 +59,7 @@ jobs:
         run: |
           ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile
       # io_uring 可用性由 CMake 探测（HAS_LIBURING）；基线补测见 scripts/linux_baseline.sh
-      - name: RocksDB A/B (matched + recommended, 3 rounds, >256MiB keyspace)
+      - name: RocksDB A/B (matched LRU/CLOCK/HyperClockCache + recommended, 3 rounds, >256MiB keyspace)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq librocksdb-dev
@@ -56,6 +70,10 @@ jobs:
           set -o pipefail
           ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched | tee out/ci/rocksdb-ab-matched.log
           ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci recommended | tee out/ci/rocksdb-ab-recommended.log
+          # Experimental CLOCK cache: same matched workload/RocksDB LRU baseline, only our cache policy changes.
+          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched-clock | tee out/ci/rocksdb-ab-matched-clock.log
+          # Compare our CLOCK implementation against RocksDB's recommended lock-free HyperClockCache.
+          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched-clock-hcc | tee out/ci/rocksdb-ab-matched-clock-hcc.log
       - name: Archive RocksDB A/B results
         if: always()
         uses: actions/upload-artifact@v4
@@ -75,9 +93,10 @@ jobs:
       - name: Configure (TSan, Debug)
         run: cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
       - name: Build (concurrency and data-integrity targets)
-        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt lsm_data_integrity --parallel
+        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt lsm_data_integrity lsm_test --parallel
       - name: TSan smoke (MPSC + 并发写/读 + DB 数据完整性)
         run: |
           ./build-tsan/lsm_mpsc_queue_test
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_bench_mt 4 20000 10000 0 /tmp/tsan_db 1
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_data_integrity
+          TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_test
