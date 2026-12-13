@@ -16,6 +16,7 @@
 //   shared_ptr 管理，使用期间必须持有句柄防止驱逐。
 // ============================================================================
 #pragma once
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -97,6 +98,14 @@ public:
     //   后续 Seek 直接返回 false，不会越界读。
     explicit Block(std::string data);
 
+    // SST 点查使用的 caller-owned 工作区。两个 key 槽位轮换，常见 internal
+    // key 直接写入 inline 数组；超长 key 使用 overflow string。
+    struct SeekScratch {
+        static constexpr size_t kInlineKeyBytes = 256;
+        std::array<std::array<char, kInlineKeyBytes>, 2> inline_keys{};
+        std::array<std::string, 2> overflow_keys{};
+    };
+
     // 功能: 在块内查找第一个内部键 >= target 的 entry（target 为完整内部键；
     //   点查用 seq 取最大值的探测键，从而命中该 user_key 的最新版本）。
     // 原理: 先在 restart 数组上二分（restart 点 shared_len=0，key 完整可直接比），
@@ -105,6 +114,8 @@ public:
     // 参数/返回: 命中时完整内部键 move 写入 *key（调用者提供稳定存储），
     //   *value 指向块内数据（data_ 存活期间有效），返回 true；未命中返回 false。
     // 线程安全: const 只读，可并发调用。
+    bool Seek(const Slice& target, SeekScratch* scratch,
+        Slice* key, Slice* value) const;
     bool Seek(const Slice& target, std::string* key, Slice* value) const;
 
     // restart point 个数（≈ 条目数 / restart_interval，粗略规模指标，用于诊断）
