@@ -370,6 +370,13 @@ static void TestWritePathDiagnostics() {
         CHECK(stats.write_path.wal_append_ns > 0);
         CHECK(stats.write_path.wal_append_io_ns > 0);
         CHECK(stats.write_path.memtable_add_ns > 0);
+        // Flush forces the active table into the immutable queue and publishes
+        // it, validating the high-resolution queue-latency instrumentation.
+        CHECK(db.Flush().ok());
+        const auto flushed_stats = db.GetStats();
+        // An uncontended mutex acquisition may legitimately measure as zero
+        // on coarse-clock platforms; the queue interval itself must be positive.
+        CHECK(flushed_stats.write_path.immutable_publish_ns > 0);
     }
     SafeRemoveAll(path);
 }

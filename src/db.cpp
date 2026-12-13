@@ -119,7 +119,13 @@ namespace lsm {
 
         }
 
-        // C2 计时：steady_clock 纪元毫秒（封存表入队时刻戳用）。
+        // C2 计时：steady_clock 纪元纳秒（immutable 入队时刻戳用）。
+        int64_t SteadyNowNs() {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        // 毫秒口径用于后台重试冷却截止时间。
         int64_t SteadyNowMs() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1762,7 +1768,7 @@ namespace lsm {
                 return Status::Corruption("sequence number space exhausted");
             new_wal->SetNextSequence(sealed_sequence + 1);
             impl_->immutable_mems_.push_back({ old, old_log_number, sealed_sequence,
-                impl_->opt_.collect_write_path_stats ? SteadyNowMs() : 0 });
+                impl_->opt_.collect_write_path_stats ? SteadyNowNs() : 0 });
             // release 发布计数镜像，与背压快路径的 acquire 读配对（P1-5）。
             impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
             // 字节镜像同步累加（write_buffer_size 字节预算无锁读）。
@@ -2008,11 +2014,11 @@ namespace lsm {
                 impl_->immutable_mems_.front().memtable != pending.memtable)
                 return Status::Corruption("immutable flush queue changed unexpectedly");
             // C2: 入队→发布延迟（本表数据从冻结到进入读视图的时长）。
-            if (impl_->opt_.collect_write_path_stats && pending.enqueued_ms > 0) {
-                const int64_t delta_ms = SteadyNowMs() - pending.enqueued_ms;
-                if (delta_ms > 0)
+            if (impl_->opt_.collect_write_path_stats && pending.enqueued_ns > 0) {
+                const int64_t delta_ns = SteadyNowNs() - pending.enqueued_ns;
+                if (delta_ns > 0)
                     impl_->stats_.immutable_publish_ns.fetch_add(
-                        static_cast<uint64_t>(delta_ms) * 1000000ull,
+                        static_cast<uint64_t>(delta_ns),
                         std::memory_order_relaxed);
             }
             impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
@@ -2187,11 +2193,11 @@ namespace lsm {
                     if (impl_->immutable_mems_.empty() ||
                         impl_->immutable_mems_.front().memtable != j.pending.memtable)
                         return Status::Corruption("immutable flush queue changed unexpectedly");
-                    if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
-                        const int64_t delta_ms = SteadyNowMs() - j.pending.enqueued_ms;
-                        if (delta_ms > 0)
+                    if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ns > 0) {
+                        const int64_t delta_ns = SteadyNowNs() - j.pending.enqueued_ns;
+                        if (delta_ns > 0)
                             impl_->stats_.immutable_publish_ns.fetch_add(
-                                static_cast<uint64_t>(delta_ms) * 1000000ull,
+                                static_cast<uint64_t>(delta_ns),
                                 std::memory_order_relaxed);
                     }
                     impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
@@ -2300,11 +2306,11 @@ namespace lsm {
                     impl_->immutable_mems_.front().memtable != j.pending.memtable)
                     return Status::Corruption("immutable flush queue changed unexpectedly");
                 // C2: 入队→发布延迟（与串行路径同一口径）。
-                if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
-                    const int64_t delta_ms = SteadyNowMs() - j.pending.enqueued_ms;
-                    if (delta_ms > 0)
+                if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ns > 0) {
+                    const int64_t delta_ns = SteadyNowNs() - j.pending.enqueued_ns;
+                    if (delta_ns > 0)
                         impl_->stats_.immutable_publish_ns.fetch_add(
-                            static_cast<uint64_t>(delta_ms) * 1000000ull,
+                            static_cast<uint64_t>(delta_ns),
                             std::memory_order_relaxed);
                 }
                 impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
