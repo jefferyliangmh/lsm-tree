@@ -211,6 +211,93 @@ static void TestWalSyncFailureThreeFacts() {
     }
 }
 
+// ---------------- 并发 WriteBatch 的原子可见性 ----------------
+// A batch reserves a contiguous WAL sequence range before applying its entries.
+// A later writer may finish first; point reads must not use the maximum completed
+// sequence (seq_) because that can cross A's unfinished range and expose a prefix
+// of the batch. They must use the contiguous completed watermark.
+static void TestConcurrentBatchAtomicVisibility() {
+    std::printf("=== Concurrent WriteBatch atomic visibility ===\n");
+    TmpDir dir("lsm_integrity_batch_atomic");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 1000000;
+    opt.memtable_bytes = 1024ull * 1024 * 1024;
+    opt.immutable_stop_threshold = 16;
+    lsm::DB db(opt);
+
+    lsm::WriteBatch batch;
+    constexpr int kEntries = 50000;
+    for (int i = 0; i < kEntries; ++i) {
+        char key[32];
+        std::snprintf(key, sizeof(key), "batch-%08d", i);
+        batch.Put(key, "value");
+    }
+
+    std::atomic<bool> batch_done{ false };
+    lsm::Status batch_status;
+    std::thread batch_writer([&] {
+        batch_status = db.Write(batch);
+        batch_done.store(true, std::memory_order_release);
+    });
+
+    // WAL record accounting is updated by the leader before WriteInternal starts
+    // applying the batch to MemTable. Waiting for it gives the following Put a
+    // sequence range after this batch while its MemTable application is in flight.
+    const auto wal_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool batch_wal_appended = false;
+    while (std::chrono::steady_clock::now() < wal_deadline) {
+        if (db.GetStats().wal_records >= static_cast<uint64_t>(kEntries)) {
+            batch_wal_appended = true;
+            break;
+        }
+        if (batch_done.load(std::memory_order_acquire)) break;
+        std::this_thread::yield();
+    }
+    CHECK(batch_wal_appended, "batch WAL range observed before MemTable completion");
+    if (!batch_wal_appended) {
+        batch_writer.join();
+        CHECK(batch_status.ok(), "large WriteBatch completed");
+        return;
+    }
+
+    const lsm::Status later_status = db.Put("after-batch", "barrier");
+    CHECK(later_status.ok(), "later write completes while large batch is applying");
+    bool overlap_observed = !batch_done.load(std::memory_order_acquire);
+    bool partial_visible = false;
+    bool unexpected_status = false;
+    while (overlap_observed && !batch_done.load(std::memory_order_acquire)) {
+        for (int i : { 0, kEntries / 4, kEntries / 2, 3 * kEntries / 4, kEntries - 1 }) {
+            char key[32];
+            std::snprintf(key, sizeof(key), "batch-%08d", i);
+            std::string value;
+            const lsm::Status st = db.Get(key, &value);
+            if (st.ok()) partial_visible = true;
+            else if (!st.IsNotFound()) unexpected_status = true;
+        }
+        if (partial_visible || unexpected_status) break;
+        std::this_thread::yield();
+    }
+    batch_writer.join();
+
+    CHECK(overlap_observed, "later write overlapped unfinished batch application");
+    CHECK(!partial_visible,
+        "point reads never expose a partial prefix of an unfinished WriteBatch");
+    CHECK(!unexpected_status, "point reads remain error-free during batch overlap");
+    CHECK(batch_status.ok(), "large WriteBatch completes successfully");
+    if (batch_status.ok()) {
+        bool all_visible = true;
+        for (int i : { 0, kEntries / 4, kEntries / 2, 3 * kEntries / 4, kEntries - 1 }) {
+            char key[32];
+            std::snprintf(key, sizeof(key), "batch-%08d", i);
+            std::string value;
+            const lsm::Status st = db.Get(key, &value);
+            if (!st.ok() || value != "value") all_visible = false;
+        }
+        CHECK(all_visible, "all sampled batch entries become visible after completion");
+    }
+}
+
 // ---------------- 专项 2: Merge + 高频 Get 压力（#2） ----------------
 // 启用 MergeOperator + 高频 Get + 强制轮转/flush/compact，制造「最后一个读者
 // Unref 后回收」窗口。ASan 构建下可捕获 use-after-free。
@@ -1266,6 +1353,7 @@ static void TestMergeOperatorFailurePropagation() {
 // ---------------- main ----------------
 int main() {
     TestWalSyncFailureThreeFacts();
+    TestConcurrentBatchAtomicVisibility();
     TestMergeGetPressure();
     TestMergeOnlySstAndGlobalOperandOrder();
     TestSubcompactionMergeMetadataUnique();
