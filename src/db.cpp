@@ -1,7 +1,7 @@
 // ============================================================================
 // 文件: src/db.cpp
 // 模块: LSM-Tree KV 引擎核心（DB 门面）
-// 职责: 串联写路径（WAL→memtable→轮转）、读路径（SuperVersion 无锁视图）、
+// 职责: 串联写路径（WAL→memtable→轮转）、读路径（SuperVersion + 连续完成水位）、
 //       flush/compaction 后台流水线与崩溃恢复（MANIFEST 回放 + WAL 重放）。
 //
 // 设计要点:
@@ -16,7 +16,7 @@
 //     串行化轮转 I/O；memtable/WAL 指针替换段仍持 impl_->write_mu_ 独占（正确性关键）。
 //   - flush（P1-4）: BuildImmutableSst 可并行构建，FlushImmutablesParallel
 //     按队列顺序串行提交 VersionEdit（MANIFEST 顺序性）；flush_threads 默认 1。
-//   - 读路径: SuperVersion（mem/imm/version 引用组合）+ impl_->seq_ acquire 快照（5.5），
+//   - 读路径: SuperVersion（mem/imm/version 引用组合）+ impl_->completed_seq_ acquire 快照，
 //     全程不拿写锁，是读吞吐核心；CompareUserKeys 直接比 Slice（5.3）。
 //   - compaction: 策略选文件 → DoCompaction 归并（4.5 一次遍历建索引）→
 //     LogAndApply 安装新版本 → 清理旧 SST；在途/排队计入背压 backlog。
