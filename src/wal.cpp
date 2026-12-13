@@ -513,35 +513,55 @@ namespace lsm {
             const Slice write_slice = direct_record
                 ? Slice(*direct_record) : Slice(buf);
             const size_t write_size = write_slice.size();
-            if (write_size != 0) {
-                std::lock_guard<std::mutex> io(io_mu_);
-                if (!file_) {
-                    st = Status::IOError("WAL not open");
-                } else {
-                    const auto a0 = collect_write_path_stats_
-                        ? std::chrono::steady_clock::now()
-                        : std::chrono::steady_clock::time_point{};
-                    st = file_->Append(write_slice);
-                    if (st.ok()) {
-                        if (need_sync || (sync_ && !budget_mode_)) {
-                            const auto s0 = collect_write_path_stats_
-                                ? std::chrono::steady_clock::now()
-                                : std::chrono::steady_clock::time_point{};
-                            if (collect_write_path_stats_)
-                                sync_calls_.fetch_add(1, std::memory_order_relaxed);
-                            st = file_->Sync();
-                            if (collect_write_path_stats_)
-                                sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
-                            if (st.ok() && budget_mode_)
-                                unsynced_bytes_.store(0, std::memory_order_relaxed);
-                        } else if (budget_mode_) {
-                            unsynced_bytes_.fetch_add(write_size, std::memory_order_relaxed);
-                            sync_cv_.notify_one();
+
+            // Once an I/O failure is sticky, never append later sequence ranges:
+            // a failed/partial write may have left a torn tail that recovery can
+            // truncate, but appending more records behind it would turn that tail
+            // corruption into interior corruption.
+            bool sticky_error = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                sticky_error = !last_error_.ok();
+            }
+            if (sticky_error) {
+                st = Status(Code::kIOError);
+            } else if (write_size != 0) {
+                try {
+                    std::lock_guard<std::mutex> io(io_mu_);
+                    if (!file_) {
+                        st = Status(Code::kIOError);
+                    } else {
+                        const auto a0 = collect_write_path_stats_
+                            ? std::chrono::steady_clock::now()
+                            : std::chrono::steady_clock::time_point{};
+                        st = file_->Append(write_slice);
+                        if (st.ok()) {
+                            if (need_sync || (sync_ && !budget_mode_)) {
+                                const auto s0 = collect_write_path_stats_
+                                    ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
+                                if (collect_write_path_stats_)
+                                    sync_calls_.fetch_add(1, std::memory_order_relaxed);
+                                st = file_->Sync();
+                                if (collect_write_path_stats_)
+                                    sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
+                                if (st.ok() && budget_mode_)
+                                    unsynced_bytes_.store(0, std::memory_order_relaxed);
+                            } else if (budget_mode_) {
+                                unsynced_bytes_.fetch_add(write_size, std::memory_order_relaxed);
+                                sync_cv_.notify_one();
+                            }
                         }
+                        if (collect_write_path_stats_)
+                            append_io_ns_.fetch_add(NanosSince(a0), std::memory_order_relaxed);
+                        if (st.ok()) bytes_.fetch_add(write_size, std::memory_order_relaxed);
                     }
-                    if (collect_write_path_stats_)
-                        append_io_ns_.fetch_add(NanosSince(a0), std::memory_order_relaxed);
-                    if (st.ok()) bytes_.fetch_add(write_size, std::memory_order_relaxed);
+                } catch (...) {
+                    // WritableFile is specified to report Status, but adapters may
+                    // throw (including while constructing an error Status under
+                    // memory pressure). Convert that into an allocation-free sticky
+                    // error so this leader still completes every queued node.
+                    st = Status(Code::kIOError);
                 }
             }
 
@@ -554,16 +574,17 @@ namespace lsm {
 
             const uint64_t end = start + n - 1;
             cas_flushed_seq_.store(end, std::memory_order_release);
-            if (!st.ok()) {
+            const bool batch_ok = st.ok();
+            if (!batch_ok) {
                 std::lock_guard<std::mutex> lk(mu_);
-                last_error_ = st;
+                if (last_error_.ok()) last_error_ = std::move(st);
             }
 
             auto* completed = cas_hold_head_;
             for (size_t i = 0; i < n; ++i) {
                 auto* next = completed == cas_hold_tail_
                     ? nullptr : completed->next.load(std::memory_order_acquire);
-                completed->value.ok = st.ok() && !completed->value.abandon;
+                completed->value.ok = batch_ok && !completed->value.abandon;
                 completed->value.done.store(true, std::memory_order_release);
                 if (completed != cas_old_head_) {
                     if (completed->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
