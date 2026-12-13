@@ -1150,7 +1150,9 @@ namespace lsm {
         FailLegacyQueueLocked(error);
         append_ticket_.store(my_ticket + 1, std::memory_order_release);
         PublishProgress();
-        return last_error_;
+        // Keep this recovery return allocation-free even if the original sticky
+        // error carries a dynamically allocated message.
+        return Status(Code::kIOError);
     }
 
     // 在 mu_ 内发布进度镜像，然后唤醒 cv 等待者。
