@@ -28,7 +28,7 @@
 //
 // 用法: lsm_soak [--seconds N] [--keys N] [--threads N] [--read-pct N]
 //                [--vmin N] [--vmax N] [--sample-secs N] [--dir PATH]
-//                [--report PATH] [--sync] [--keep]
+//                [--report PATH] [--sync] [--keep] [--profile]
 //   缺省: 60s 冒烟档 / 100000 键 / 4 写线程 / 读 20% / 值 64..1024B /
 //         每 5s 采样 / 临时目录 lsm_soak_db / 不保留数据。
 //   1 小时基线档: --seconds 3600 --keys 1000000 --report soak_1h.txt
@@ -117,6 +117,7 @@ namespace {
         int      sample_secs = 5;       // 采样周期（秒）
         bool     sync = false;          // 每批 WAL fsync（默认关，吞吐口径）
         bool     keep = false;          // 结束后保留库目录（默认清理）
+        bool     profile = false;       // 输出后台锁/flush 诊断计时（默认关闭）
         std::string dir;                // 库目录（缺省临时目录下 lsm_soak_db）
         std::string report;             // 报告输出文件（缺省只打 stdout）
     };
@@ -134,6 +135,9 @@ namespace {
         uint64_t pending_bytes = 0;     // 待归并字节估算（C.3 写停预警）
         size_t   rss_bytes = 0;         // 进程 RSS（字节）
         uint64_t handles = 0;           // 进程句柄/fd 数
+        uint64_t background_flush_ns = 0, background_flushes = 0;
+        uint64_t flush_mutex_wait_ns = 0, immutable_publish_ns = 0;
+        uint64_t compaction_lock_hold_ns = 0;
     };
 
     // ---------------- 平台采样 ----------------
@@ -419,6 +423,7 @@ int main(int argc, char** argv) {
         else if (a == "--report")      cfg.report = next("--report");
         else if (a == "--sync")        cfg.sync = true;
         else if (a == "--keep")        cfg.keep = true;
+        else if (a == "--profile")     cfg.profile = true;
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); PrintUsage(); return 2; }
     }
     if (cfg.seconds <= 0 || cfg.keys == 0 || cfg.threads <= 0 ||
@@ -459,14 +464,16 @@ int main(int argc, char** argv) {
         if (!report) { std::fprintf(stderr, "cannot open report %s\n", cfg.report.c_str()); return 2; }
     }
 
-    SoakLog(report, "[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d dir=%s\n",
+    SoakLog(report, "[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d profile=%d dir=%s\n",
         cfg.seconds, static_cast<unsigned long long>(cfg.keys), cfg.threads,
-        cfg.read_pct, cfg.vmin, cfg.vmax, cfg.sync ? 1 : 0, cfg.dir.c_str());
+        cfg.read_pct, cfg.vmin, cfg.vmax, cfg.sync ? 1 : 0,
+        cfg.profile ? 1 : 0, cfg.dir.c_str());
 
     // ---------------- 开库 ----------------
     lsm::Options opt;
     opt.db_path = cfg.dir;
     opt.sync_wal = cfg.sync;
+    opt.collect_write_path_stats = cfg.profile;
     // 长稳档默认用引擎默认参数（生产口径）——soak 的目的是暴露默认配置
     // 在长时间运行下的资源行为。诊断开关（仅基准，不改库默认）：
     //   LSM_SOAK_COMPACT_THREADS / LSM_SOAK_FLUSH_THREADS 注入后台线程数，
@@ -540,6 +547,11 @@ int main(int argc, char** argv) {
         for (uint64_t b : st.level_bytes) s.level_bytes_total += b;
         s.rss_bytes = ProcessRSS();
         s.handles = ProcessHandles();
+        s.background_flush_ns = st.write_path.background_flush_ns;
+        s.background_flushes = st.write_path.background_flushes;
+        s.flush_mutex_wait_ns = st.write_path.flush_mutex_wait_ns;
+        s.immutable_publish_ns = st.write_path.immutable_publish_ns;
+        s.compaction_lock_hold_ns = st.write_path.compaction_lock_hold_ns;
         samples.push_back(s);
         SoakLog(report, "[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
             s.elapsed_s,
@@ -556,6 +568,29 @@ int main(int argc, char** argv) {
                 lv += " L" + std::to_string(i) + "=" + std::to_string(st.level_files[i]);
             }
             SoakLog(report, "[levels]%s\n", lv.c_str());
+        }
+        if (cfg.profile) {
+            const Sample empty{};
+            const Sample& prev = samples.size() > 1 ? samples[samples.size() - 2] : empty;
+            const uint64_t flush_wait_delta = s.flush_mutex_wait_ns - prev.flush_mutex_wait_ns;
+            const uint64_t publish_delta = s.immutable_publish_ns - prev.immutable_publish_ns;
+            const uint64_t compact_hold_delta =
+                s.compaction_lock_hold_ns - prev.compaction_lock_hold_ns;
+            const uint64_t bg_flush_ns_delta = s.background_flush_ns - prev.background_flush_ns;
+            const uint64_t bg_flush_count_delta = s.background_flushes - prev.background_flushes;
+            const double bg_flush_avg_ms = bg_flush_count_delta
+                ? static_cast<double>(bg_flush_ns_delta) /
+                    static_cast<double>(bg_flush_count_delta) / 1.0e6
+                : 0.0;
+            SoakLog(report,
+                "[profile] flush_mu_wait_ms=%.3f immutable_publish_ms=%.3f "
+                "compaction_lock_hold_ms=%.3f background_flush_avg_ms=%.3f "
+                "background_flushes=%llu\n",
+                static_cast<double>(flush_wait_delta) / 1.0e6,
+                static_cast<double>(publish_delta) / 1.0e6,
+                static_cast<double>(compact_hold_delta) / 1.0e6,
+                bg_flush_avg_ms,
+                static_cast<unsigned long long>(bg_flush_count_delta));
         }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。
