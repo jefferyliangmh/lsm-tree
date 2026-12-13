@@ -24,14 +24,18 @@
 #include "lsm/crc32c.h"
 #include "lsm/internal_key.h"
 #include "lsm/options.h"
+#include "test_support.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -546,6 +550,76 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case9: CAS leader 的 WritableFile 异常必须转成粘性错误并唤醒所有写者。
+    // ------------------------------------------------------------------------
+    void TestCasAppendException() {
+        const fs::path dir = Root() / "cas_append_exception";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string wal_path = (dir / "wal.log").generic_string();
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride fs_override(&injected);
+        plan->Arm(test::FaultPoint::kAppend, wal_path,
+            test::FaultAction::kThrowException);
+
+        lsm::WAL::Tuning tuning;
+        tuning.cas_leader = true;
+        tuning.cas_batch_us = 1000;
+        {
+            lsm::WAL wal(wal_path, false, 1, false, tuning);
+            constexpr int kWriters = 8;
+            std::vector<lsm::Status> results(kWriters);
+            std::atomic<int> ready{ 0 };
+            std::atomic<bool> go{ false };
+            std::atomic<int> escaped{ 0 };
+            std::vector<std::thread> writers;
+            writers.reserve(kWriters);
+            for (int i = 0; i < kWriters; ++i) {
+                writers.emplace_back([&, i] {
+                    ready.fetch_add(1, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire))
+                        std::this_thread::yield();
+                    try {
+                        results[i] = wal.Append(Key(100 + i), Val(100 + i),
+                            lsm::RecordType::kValue, nullptr, false);
+                    } catch (...) {
+                        escaped.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+            while (ready.load(std::memory_order_acquire) != kWriters)
+                std::this_thread::yield();
+            go.store(true, std::memory_order_release);
+            for (auto& writer : writers) writer.join();
+
+            bool all_failed = true;
+            for (const auto& result : results)
+                if (result.ok()) all_failed = false;
+            Check(escaped.load(std::memory_order_relaxed) == 0,
+                "case9 CAS Append exception does not escape writer API");
+            Check(all_failed,
+                "case9 CAS writers receive terminal failure after Append exception");
+            Check(!plan->IsArmed(),
+                "case9 injected Append exception was consumed");
+
+            auto retry = wal.Append("after-error", "value",
+                lsm::RecordType::kValue, nullptr, false);
+            Check(!retry.ok(),
+                "case9 CAS WAL keeps the I/O error sticky and rejects later writes");
+
+            std::vector<lsm::WAL::Record> records;
+            auto recovered = wal.Recover(0, &records);
+            Check(recovered.ok() && records.empty(),
+                "case9 exception path leaves a recoverable empty WAL");
+        }
+        fs::remove_all(dir);
+    }
+
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -558,6 +632,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 6) { Step("case6 db absolute"); TestDbAbsolute(); }
     if (only == 0 || only == 7) { Step("case7 db default only"); TestDbDefaultOnly(); }
     if (only == 0 || only == 8) { Step("case8 sequence exhaustion"); TestSequenceExhaustion(); }
+    if (only == 0 || only == 9) { Step("case9 CAS append exception"); TestCasAppendException(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
