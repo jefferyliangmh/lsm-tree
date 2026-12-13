@@ -215,7 +215,7 @@ namespace lsm {
     //       key 输出完整 internal key（调用者提供存储，move 交付）；
     //       value 输出值视图，指向块内 data_，Block 存活期间有效。
     // 返回: true 命中；false 未命中或块损坏（输出参数未写）。
-    // 线程安全: 只读，可并发；局部 prev_key/current_key 为调用栈私有。
+    // 线程安全: Block 只读可并发；每次调用的 SeekScratch 必须由调用者独占。
     // 注意: 命中只保证 key >= target，调用方还须核对 user_key 是否相等。
     bool Block::Seek(const Slice& target, SeekScratch* scratch,
         Slice* key, Slice* value) const {
