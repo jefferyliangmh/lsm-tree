@@ -17,6 +17,7 @@
 // ============================================================================
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -101,7 +102,7 @@ public:
     // SST 点查使用的 caller-owned 工作区。两个 key 槽位轮换，常见 internal
     // key 直接写入 inline 数组；超长 key 使用 overflow string。
     struct SeekScratch {
-        static constexpr size_t kInlineKeyBytes = 256;
+        static constexpr std::size_t kInlineKeyBytes = 256;
         std::array<std::array<char, kInlineKeyBytes>, 2> inline_keys{};
         std::array<std::string, 2> overflow_keys{};
     };
