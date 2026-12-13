@@ -647,7 +647,7 @@ namespace lsm {
                     bool e = false;
                     if (!cas_leader_.compare_exchange_strong(e, true,
                         std::memory_order_acq_rel)) break;
-                    if (cas_queue_.IsEmpty() && cas_hold_.empty()) {
+                    if (cas_queue_.IsEmpty() && cas_hold_head_ == nullptr) {
                         cas_leader_.store(false, std::memory_order_release);
                         break;
                     }
