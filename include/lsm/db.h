@@ -461,10 +461,10 @@ namespace lsm {
         // 功能: 派生建表选项：按层套用 FilterPolicy::BitsForLevel（自适应按层
         // 倾斜位宽）。参数: level 目标层号。返回: Options 副本。只读，可并发。
         Options TableBuildOptions(int level) const;
-        // B.3: 两参 Get 与快照 Get 的共用读主体——按给定快照序列号做
-        // MVCC 点查（memtable 与 SST 都过滤 seq <= snap_seq）。可并发。
+        // 两参 Get 使用 pinned SuperVersion 对应的连续完成水位；显式快照 Get
+        // 使用句柄固定序号。避免 seq_ 的最大完成号跨过在途批次空洞而暴露部分批。
         Status GetAtSequence(const std::string& key, std::string* value,
-            uint64_t snap_seq);
+            uint64_t snap_seq, bool use_completed_watermark = false);
         // MultiGet 内部主体: 共享 SuperVersion 的批量点查。
         // 调用方须已通过 GetReadView 获取 sv 并在结束后 Unref。
         // 单 key 查找逻辑与 GetAtSequence 一致，但跳过 GetReadView/Unref。
