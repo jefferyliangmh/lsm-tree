@@ -8,12 +8,12 @@
 //
 // 用法: lsm_crash_worker <db_dir> <mode> <side_file>
 //   mode 取值（11 组合）:
-//     wal_partial / wal_after / sst_partial / sst_after /
-//     manifest_partial / manifest_after / current_before / current_after
-//     见下方各分支。另两个不走故障注入、在布置完成后 _Exit(3)：
-//     seq_compact : compaction 提交时 memtable 仍有未刷盘键，崩溃后必须都能读回
-//     seq_rotate  : 异步轮转的 SyncDir 窗口内继续写入，崩溃后序号不得拒开、键不丢\n////     wal_budget_confirmed : CAS + 64KiB 用户态缓冲 + 预算同步，Put 返回后立即进程退出
-//
+ //     wal_partial / wal_after / wal_budget_confirmed
+ //     sst_partial / sst_after / manifest_partial / manifest_after
+ //     current_before / current_after
+ //     seq_compact : compaction 提交时 memtable 仍有未刷盘键，崩溃后必须都能读回
+ //     seq_rotate  : 异步轮转的 SyncDir 窗口内继续写入，崩溃后序号不得拒开、键不丢
+ //     wal_budget_confirmed : CAS + 64KiB 用户态缓冲 + 预算同步，Put 返回后立即进程退出//
 // 确认协议（关键）: 每次 Put 返回 OK 后，立刻把键号追加进 side_file（库目录
 //   之外）并 fflush——side_file 里的键 = "已向用户确认"的键。崩溃后驱动
 //   重开库，要求这些键全部可见（sync_wal=true 时 WAL 已 fsync，0 丢失）。
