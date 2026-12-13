@@ -243,8 +243,8 @@ namespace lsm {
 
         // 两个槽位交替保存前一条与当前条 internal key。常见 key 完全落在
         // inline_keys，不触发堆分配；超长 key 才使用对应 overflow string。
-        constexpr size_t kInline = SeekScratch::kInlineKeyBytes;
-        size_t prev_size = 0;
+        constexpr std::size_t kInline = SeekScratch::kInlineKeyBytes;
+        std::size_t prev_size = 0;
         unsigned prev_slot = 0;
         unsigned current_slot = 1;
 
@@ -256,10 +256,10 @@ namespace lsm {
                 return false;
             if (shared > prev_size ||
                 static_cast<size_t>(non_shared) >
-                    (std::numeric_limits<size_t>::max)() - shared)
+                    (std::numeric_limits<std::size_t>::max)() - shared)
                 return false;
 
-            const size_t current_size = static_cast<size_t>(shared) + non_shared;
+            const std::size_t current_size = static_cast<std::size_t>(shared) + non_shared;
             char* current_data = nullptr;
             if (current_size <= kInline) {
                 current_data = scratch->inline_keys[current_slot].data();
