@@ -245,8 +245,9 @@ namespace lsm {
         // flush/compaction 不阻塞。返回 RAII 句柄（unique_ptr），析构自动释放。
         // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
         std::unique_ptr<DBIterator> NewIterator(const Snapshot* snap = nullptr);
-        // 前缀迭代器：只遍历以 prefix 开头的 user key（前缀扫描）。Seek 定位后
-        // Next 直到 Valid()=false 即前缀内全部 key；越过前缀范围自动停止。
+        // 前缀迭代器：只遍历以 prefix 开头的 user key（前缀扫描），并固定创建
+        // 时的连续完成水位（与 NewIterator(nullptr) 一致）；并发写入中不会
+        // 越过尚未完成的序列号空洞。Seek 定位后 Next 直到 Valid()=false。
         // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
         std::unique_ptr<DBIterator> NewPrefixIterator(const std::string& prefix);
         // ★ B.4 功能: 创建一致性检查点——把当前全部已确认写入固化后的库状态
