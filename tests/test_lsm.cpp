@@ -1298,6 +1298,29 @@ static void TestBlockCacheClockSecondChance() {
     CHECK(cache.Lookup(same_shard[0]) != nullptr);
     CHECK(cache.Lookup(same_shard[1]) == nullptr);
 
+    // An eager read miss is immediately consumed: it must receive a second
+    // chance even if the caller does not perform a follow-up Lookup.
+    {
+        lsm::ShardedLRUCache eager_cache(160 * (1 << shard_bits), shard_bits, true);
+        eager_cache.Insert(same_shard[0], std::string(16, 'e'), true);
+        eager_cache.Insert(same_shard[1], std::string(16, 'p'), false);
+        eager_cache.Insert(same_shard[2], std::string(16, 'n'), false);
+        CHECK(eager_cache.Lookup(same_shard[0]) != nullptr);
+        CHECK(eager_cache.Lookup(same_shard[1]) == nullptr);
+    }
+
+    // Replacing an existing entry with a lazy prefetch resets its reference
+    // bit. It must not inherit the previous eager residency's second chance.
+    {
+        lsm::ShardedLRUCache overwrite_cache(160 * (1 << shard_bits), shard_bits, true);
+        overwrite_cache.Insert(same_shard[0], std::string(16, 'e'), true);
+        overwrite_cache.Insert(same_shard[1], std::string(16, 'p'), false);
+        overwrite_cache.Insert(same_shard[0], std::string(16, 'r'), false);
+        overwrite_cache.Insert(same_shard[2], std::string(16, 'n'), false);
+        CHECK(overwrite_cache.Lookup(same_shard[0]) == nullptr);
+        CHECK(overwrite_cache.Lookup(same_shard[1]) != nullptr);
+    }
+
     cache.EvictFile(1);
     CHECK(cache.Lookup(same_shard[0]) == nullptr);
     cache.Insert({2, 1}, std::string(16, 'd'));
