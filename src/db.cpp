@@ -1040,10 +1040,11 @@ namespace lsm {
     //       seq 降序，新值优先）；5.3 的 CompareUserKeys 在本函数共 7 处调用，
     //       全部直接比较 Slice，避免 ToString 堆分配拷贝。
     Status DB::Get(const std::string& key, std::string* value) {
-        // 5.5：读侧快照用 acquire，与写侧 impl_->seq_.store(release) 配对，
-        // 保证看到该序列号时其之前的 memtable 写入对读者可见。
-        // 与 RotateMemtable 中既有的 acquire 读（见下）保持一致。
-        return GetAtSequence(key, value, impl_->seq_.load(std::memory_order_acquire));
+        // Use the contiguous completed prefix, not seq_'s greatest completed
+        // batch. Concurrent WriteBatch calls may finish out of order; seq_ can
+        // cross an unfinished lower range and expose only part of that batch.
+        // GetAtSequence pins the SuperVersion first, then samples this watermark.
+        return GetAtSequence(key, value, 0, true);
     }
 
     // B.3 快照读重载：snap 非空时用快照固定的序列号（创建后不变，无需
@@ -1066,8 +1067,11 @@ namespace lsm {
         const std::vector<std::string>& keys, const Snapshot* snap) {
         std::vector<std::pair<Status, std::string>> results(keys.size());
         if (keys.empty()) return results;
+        // Pin the read view before sampling the implicit completed-prefix
+        // boundary, so the sequence and the retained mem/Version set agree.
+        SuperVersion* sv = impl_->version_mgr_.GetReadView();
         const uint64_t snap_seq = snap ? snap->Sequence()
-            : impl_->seq_.load(std::memory_order_acquire);
+            : impl_->completed_seq_.load(std::memory_order_acquire);
 
         // 键排序: 记录原始索引，按 key 升序处理，提高 SST 访问 cache 局部性
         // （连续 key 更可能命中同一 block / index 分区）
@@ -1076,8 +1080,7 @@ namespace lsm {
         std::sort(order.begin(), order.end(),
             [&](size_t a, size_t b) { return keys[a] < keys[b]; });
 
-        // 共享一次 SuperVersion
-        SuperVersion* sv = impl_->version_mgr_.GetReadView();
+        // Shared SuperVersion was pinned before sampling snap_seq above.
         for (size_t idx : order) {
             std::string val;
             Status st;
@@ -1098,18 +1101,20 @@ namespace lsm {
     // 查找顺序/命中裁决/Unref 协议与原版逐行一致；SST 点查透传 snap_seq
     // （无快照时为 kMaxSequenceNumber，探测键与原版完全一致）。
     Status DB::GetAtSequence(const std::string& key, std::string* value,
-        uint64_t snap_seq) {
-        // 取读视图并 Ref；引用计数保证视图内的 memtable/Version 在本次
-        // 查询期间不被回收。
+        uint64_t snap_seq, bool use_completed_watermark) {
+        // Pin the view first. A later compaction may discard history in its newly
+        // published Version, but this reference retains the exact older Version
+        // and memtables needed by the read.
         auto unref_view = [](SuperVersion* view) noexcept {
             if (view) view->Unref();
         };
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
         SuperVersion* sv = view_guard.get();
-        // 快照序列号：两参版为当前 impl_->seq_（acquire），快照版为句柄固定值。
-        // memtable 与 SST 都按「seq <= snap_seq 的最新记录」过滤（MVCC）。
-        const uint64_t snap = snap_seq;
+        // For an implicit read, sample the contiguous completed prefix only after
+        // pinning the view. Explicit Snapshot reads keep their immutable sequence.
+        const uint64_t snap = use_completed_watermark
+            ? impl_->completed_seq_.load(std::memory_order_acquire) : snap_seq;
         bool found = false;
         ValueType type = ValueType::kValue;
         uint64_t found_seq = 0;   // 命中记录的序列号（与 range tombstone seq 比较遮蔽先后）
