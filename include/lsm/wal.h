@@ -219,6 +219,10 @@ namespace lsm {
             ~CasWriterGuard() { owner->EndCasWrite(); }
         };
         // 在 mu_ 内把刷盘/失败水位发布到原子镜像，并唤醒等待者。
+        // mu_ held: make a failed legacy batch sticky and fail every ticket
+        // reserved before the error. Later direct encoders advance their own
+        // append_ticket_ turn after observing last_error_.
+        void FailLegacyQueueLocked(Status* error);
         void PublishProgress();
         // 编码路径按需 notify：只在有 cv waiter 时才 notify_all，
         // 避免每条记录无条件唤醒所有 follower（8线程下每条 ~7 次无效唤醒）。

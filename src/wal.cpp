@@ -751,6 +751,11 @@ namespace lsm {
                 EncodeRecord(&combined, seq++, e.type, e.key, e.value);
             lk.lock();
             WaitAppendTurn(lk, my_ticket);
+            if (!last_error_.ok()) {
+                append_ticket_.store(my_ticket + 1, std::memory_order_release);
+                PublishProgress();
+                return last_error_;
+            }
             active_buf_.append(combined);
             pending_records_ += entries.size();
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
@@ -758,6 +763,11 @@ namespace lsm {
         }
         else if (tuning_.direct_encode) {
             WaitAppendTurn(lk, my_ticket);
+            if (!last_error_.ok()) {
+                append_ticket_.store(my_ticket + 1, std::memory_order_release);
+                PublishProgress();
+                return last_error_;
+            }
             uint64_t seq = first;
             for (const auto& e : entries)
                 EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
@@ -845,8 +855,15 @@ namespace lsm {
                 }
 
                 lk.unlock();
-                Status st = FlushBatch(batch_scratch_,
-                    tuning_.direct_encode ? &direct : nullptr, batch_sync);
+                Status st;
+                try {
+                    st = FlushBatch(batch_scratch_,
+                        tuning_.direct_encode ? &direct : nullptr, batch_sync);
+                } catch (...) {
+                    // A throwing WritableFile adapter or batch-buffer allocation
+                    // must not strand leader_active_ or its ticket followers.
+                    st = Status(Code::kIOError);
+                }
                 if (tuning_.direct_encode) {
                     lk.lock();
                     // ★ I/O 期间 follower 可能已把新记录编码进 active_buf_。
@@ -870,8 +887,7 @@ namespace lsm {
                     if (batch_end > flushed_ticket_) flushed_ticket_ = batch_end;
                 }
                 else {
-                    if (batch_end > failed_ticket_) failed_ticket_ = batch_end;
-                    last_error_ = st;
+                    FailLegacyQueueLocked(&st);
                 }
                 PublishProgress();
 
@@ -953,14 +969,12 @@ namespace lsm {
             EncodeRecord(&record, assigned_sequence, type, key, value);
             lk.lock();
             WaitAppendTurn(lk, my_ticket);
+            if (!last_error_.ok()) {
+                append_ticket_.store(my_ticket + 1, std::memory_order_release);
+                PublishProgress();
+                return last_error_;
+            }
             active_buf_.append(record);
-            ++pending_records_;
-            append_ticket_.store(my_ticket + 1, std::memory_order_release);
-            NotifyCvIfWaiters();
-        }
-        else if (tuning_.direct_encode) {
-            WaitAppendTurn(lk, my_ticket);
-            EncodeRecord(&active_buf_, assigned_sequence, type, key, value);
             ++pending_records_;
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
             NotifyCvIfWaiters();
@@ -1037,8 +1051,15 @@ namespace lsm {
                 }
 
                 lk.unlock();
-                Status st = FlushBatch(batch_scratch_,
-                    tuning_.direct_encode ? &direct : nullptr, batch_sync);
+                Status st;
+                try {
+                    st = FlushBatch(batch_scratch_,
+                        tuning_.direct_encode ? &direct : nullptr, batch_sync);
+                } catch (...) {
+                    // A throwing WritableFile adapter or batch-buffer allocation
+                    // must not strand leader_active_ or its ticket followers.
+                    st = Status(Code::kIOError);
+                }
                 if (tuning_.direct_encode) {
                     lk.lock();
                     // ★ 与 AppendBatch 相同：I/O 期间挂进来的新记录不能被
@@ -1058,8 +1079,7 @@ namespace lsm {
                     if (batch_end > flushed_ticket_) flushed_ticket_ = batch_end;
                 }
                 else {
-                    if (batch_end > failed_ticket_) failed_ticket_ = batch_end;
-                    last_error_ = st;
+                    FailLegacyQueueLocked(&st);
                 }
                 PublishProgress();
 
@@ -1077,6 +1097,18 @@ namespace lsm {
             if (collect_write_path_stats_)
                 queue_wait_ns_.fetch_add(NanosSince(wait_started), std::memory_order_relaxed);
         }
+    }
+
+    // mu_ held: an append/sync failure may leave a torn WAL tail. Fail every
+    // ticket already reserved, discard later queued bytes, and reject future
+    // appends so no record can be written behind that possibly torn tail.
+    void WAL::FailLegacyQueueLocked(Status* error) {
+        if (last_error_.ok()) last_error_ = std::move(*error);
+        if (failed_ticket_ < next_ticket_) failed_ticket_ = next_ticket_;
+        pending_.clear();
+        active_buf_.clear();
+        pending_records_ = 0;
+        pending_sync_ = false;
     }
 
     // 在 mu_ 内发布进度镜像，然后唤醒 cv 等待者。

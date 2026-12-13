@@ -18,7 +18,8 @@
 //   case7: 隔离对照——同 case6 写入与损坏但无失败构造在前，默认重开正常。
 //   case8: CAS/CV 序列号耗尽边界，拒绝溢出且不消耗最后一个有效序列号。
 //   case9: CAS leader 的 Append 抛异常时所有写者均终结，后续写入拒绝且 WAL 可恢复。
-// 注意事项: 可传 argv[1]=1..9 单跑某个 case；默认全跑。磁盘格式常量与
+//   case10: CV/ticket 单条与批量 leader 的 Append 抛异常时释放 leader，Reset 可排空。
+// 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -622,6 +623,92 @@ namespace {
     }
 
 
+    // ------------------------------------------------------------------------
+    // case10: 传统 CV/ticket leader 的 Append 异常必须释放 leader 并终结队列。
+    // ------------------------------------------------------------------------
+    void TestLegacyLeaderAppendException() {
+        auto run_case = [](bool direct_encode, bool batch) {
+            const std::string suffix = std::string(direct_encode ? "direct" : "legacy") +
+                (batch ? "_batch" : "_single");
+            const fs::path dir = Root() / ("legacy_append_exception_" + suffix);
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            const std::string wal_path = (dir / "wal.log").generic_string();
+
+            auto plan = std::make_shared<test::FaultPlan>();
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride fs_override(&injected);
+            plan->Arm(test::FaultPoint::kAppend, wal_path,
+                test::FaultAction::kThrowException);
+
+            lsm::WAL::Tuning tuning;
+            tuning.cas_leader = false;
+            tuning.direct_encode = direct_encode;
+            {
+                lsm::WAL wal(wal_path, false, 1, false, tuning);
+                constexpr int kWriters = 8;
+                std::vector<lsm::Status> results(kWriters);
+                std::atomic<int> ready{ 0 };
+                std::atomic<bool> go{ false };
+                std::atomic<int> escaped{ 0 };
+                std::vector<std::thread> writers;
+                writers.reserve(kWriters);
+                for (int i = 0; i < kWriters; ++i) {
+                    writers.emplace_back([&, i] {
+                        ready.fetch_add(1, std::memory_order_release);
+                        while (!go.load(std::memory_order_acquire))
+                            std::this_thread::yield();
+                        try {
+                            if (batch) {
+                                std::vector<lsm::WriteBatch::Entry> entries = {
+                                    { lsm::RecordType::kValue, Key(200 + i), Val(200 + i) },
+                                    { lsm::RecordType::kValue, Key(300 + i), Val(300 + i) }
+                                };
+                                results[i] = wal.AppendBatch(entries, nullptr, false);
+                            } else {
+                                results[i] = wal.Append(Key(200 + i), Val(200 + i),
+                                    lsm::RecordType::kValue, nullptr, false);
+                            }
+                        } catch (...) {
+                            escaped.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    });
+                }
+                while (ready.load(std::memory_order_acquire) != kWriters)
+                    std::this_thread::yield();
+                go.store(true, std::memory_order_release);
+                for (auto& writer : writers) writer.join();
+
+                bool all_failed = true;
+                for (const auto& result : results)
+                    if (result.ok()) all_failed = false;
+                Check(escaped.load(std::memory_order_relaxed) == 0,
+                    "case10 legacy Append exception does not escape writer API");
+                Check(all_failed,
+                    "case10 legacy concurrent writers receive terminal failure");
+                Check(!plan->IsArmed(),
+                    "case10 legacy injected Append exception was consumed");
+
+                auto reset = wal.Reset();
+                Check(reset.ok(),
+                    "case10 legacy Reset drains leader/tickets after Append exception");
+
+                std::vector<lsm::WAL::Record> records;
+                auto recovered = wal.Recover(0, &records);
+                Check(recovered.ok() && records.empty(),
+                    "case10 legacy exception path leaves a recoverable empty WAL");
+            }
+            fs::remove_all(dir);
+        };
+
+        for (bool direct_encode : { false, true }) {
+            for (bool batch : { false, true })
+                run_case(direct_encode, batch);
+        }
+    }
+
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -635,6 +722,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 7) { Step("case7 db default only"); TestDbDefaultOnly(); }
     if (only == 0 || only == 8) { Step("case8 sequence exhaustion"); TestSequenceExhaustion(); }
     if (only == 0 || only == 9) { Step("case9 CAS append exception"); TestCasAppendException(); }
+    if (only == 0 || only == 10) { Step("case10 legacy leader append exception"); TestLegacyLeaderAppendException(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
