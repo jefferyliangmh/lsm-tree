@@ -247,7 +247,7 @@ static void TestConcurrentBatchAtomicVisibility() {
     const auto wal_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     bool batch_wal_appended = false;
     while (std::chrono::steady_clock::now() < wal_deadline) {
-        if (db.GetStats().wal_records >= static_cast<uint64_t>(kEntries)) {
+        if (db.GetStats().write_path.wal_records >= static_cast<uint64_t>(kEntries)) {
             batch_wal_appended = true;
             break;
         }
