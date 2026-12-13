@@ -1113,8 +1113,17 @@ static void TestMergeOperatorFailurePropagation() {
     CHECK(!it->status().ok() && it->status().code() == lsm::Code::kIOError,
         "DBIterator propagates FullMerge failure for a key with a base");
 
-    auto pure_merge_it = db.NewIterator();
-    pure_merge_it->Seek("without-base");
+    // Use a separate database containing only a pure Merge key: DBIterator
+    // seeks to the first key in its constructor, so this guarantees the very
+    // first FullMerge call is the meta-only branch (no earlier base-key failure).
+    TmpDir pure_dir("lsm_integrity_merge_failure_iterator");
+    lsm::Options pure_opt;
+    pure_opt.db_path = pure_dir.Str();
+    lsm::DB pure_db(pure_opt);
+    pure_db.SetMergeOperator(std::make_shared<FailingMergeOperator>());
+    CHECK(pure_db.Merge("pure-key", "operand").ok(), "pure Merge iterator fixture");
+    CHECK(pure_db.Flush().ok(), "pure Merge iterator fixture Flush");
+    auto pure_merge_it = pure_db.NewIterator();
     CHECK(!pure_merge_it->status().ok() &&
         pure_merge_it->status().code() == lsm::Code::kIOError,
         "DBIterator propagates FullMerge failure for a meta-only Merge key");
