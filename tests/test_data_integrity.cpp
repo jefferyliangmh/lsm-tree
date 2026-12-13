@@ -254,16 +254,19 @@ static void TestMergeGetPressure() {
         const int op = static_cast<int>(rng() % 100);
         std::string got;
         if (op < 40) {
-            if (!db.Put(k, v).ok()) ++runtime_bad;
-            m.Put(k, v);
+            const lsm::Status st = db.Put(k, v);
+            if (!st.ok()) ++runtime_bad;
+            else m.Put(k, v);
         }
         else if (op < 55) {
-            if (!db.Delete(k).ok()) ++runtime_bad;
-            m.Delete(k);
+            const lsm::Status st = db.Delete(k);
+            if (!st.ok()) ++runtime_bad;
+            else m.Delete(k);
         }
         else if (op < 90) {
-            if (!db.Merge(k, v).ok()) ++runtime_bad;
-            m.Merge(k, v);
+            const lsm::Status st = db.Merge(k, v);
+            if (!st.ok()) ++runtime_bad;
+            else m.Merge(k, v);
         }
         else {
             const lsm::Status s = db.Get(k, &got);
