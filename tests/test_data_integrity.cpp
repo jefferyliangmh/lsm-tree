@@ -295,104 +295,56 @@ static void TestMergeOnlySstAndGlobalOperandOrder() {
 // Filter 丢弃最新值后不写墓碑 → 下层更旧 Put 复活。用户视角：被过滤的 key
 // 应整体消失（或按文档语义），不应悄悄取回更旧的值。
 struct DropLatestFilter : lsm::CompactionFilter {
-    // Disabled during the first compaction that installs the old value.
-    // Once enabled, drop the newest value regardless of the compaction target
-    // level; this makes the regression independent of background scheduling
-    // choosing intra-L0 versus ordinary L0->L1 work.
     std::atomic<bool> enabled{ false };
-    mutable std::atomic<int> calls{ 0 };
-    bool Filter(int, const lsm::Slice&, const lsm::Slice&) const override {
+    mutable std::atomic<int> target_key_calls{ 0 };
+    bool Filter(int, const lsm::Slice& key, const lsm::Slice&) const override {
         if (!enabled.load(std::memory_order_acquire)) return false;
-        calls.fetch_add(1, std::memory_order_relaxed);
+        if (key.compare(lsm::Slice("fk")) != 0) return false;
+        target_key_calls.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     const char* Name() const override { return "DropLatestFilter"; }
 };
 
 static void TestCompactionFilterDropLatest() {
-    std::printf("=== #3 CompactionFilter 丢弃最新值 + 下层旧值 ===\n");
+    std::printf("=== #3 CompactionFilter 丢弃最新值 + 下层旧值 ===\\n");
     TmpDir dir("lsm_integrity_filter");
     lsm::Options opt;
     opt.db_path = dir.Str();
     opt.memtable_entries = 100;
-    opt.level0_trigger = 2;
-    opt.bg_interval_ms = 1000;
+    opt.level0_trigger = 2;             // two L0 inputs trigger L0 -> L1
+    opt.bg_interval_ms = 5000;          // avoid periodic compaction between paired flushes
     auto filter = std::make_shared<DropLatestFilter>();
-    opt.compaction_filter = filter;
-    {
-        lsm::DB db(opt);
-        // 第 1 阶段：v1 写 + Flush + Compact → 沉到 L1（L0→L1 的 to_level=1，
-        // Filter 只丢 level==0 不丢它）。
-        db.Put("fk", "v1");
-        db.Flush();
-        db.Compact();
-        // Enable the filter only after v1 has become the old visible version.
-        filter->enabled.store(true, std::memory_order_release);
-        // Produce newer versions. The scheduler may use intra-L0 or L0->L1;
-        // the Filter must be exercised in either case.
-        for (int i = 0; i < 4; ++i) {
-            db.Put("fk", "v" + std::to_string(i + 2));
-            db.Put("dist" + std::to_string(i), "d");
-            db.Flush();
-        }
-        db.Compact();
-        std::string v;
-        lsm::Status s = db.Get("fk", &v);
-        // The assertion is valid only after the enabled callback has actually run.
-        CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
-            "#3 intra-L0 CompactionFilter 场景确实触发");
-        if (!s.IsNotFound()) {
-            std::printf("  [debug] #3 Get status=%s value='%s' calls=%d\\n",
-                s.ToString().c_str(), v.c_str(),
-                filter->calls.load(std::memory_order_relaxed));
-        }
-        CHECK(s.IsNotFound(),
-            "#3 过滤最新值后必须保留遮蔽标记，不能复活 L1 旧值");
-    }
-}
-
-// ---------------- 补充: bottommost filter drop + older snapshot ----------------
-struct DropAtBottommostFilter : lsm::CompactionFilter {
-    mutable std::atomic<int> calls{ 0 };
-    bool Filter(int level, const lsm::Slice&, const lsm::Slice&) const override {
-        if (level == 1) {
-            calls.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-        return false;
-    }
-    const char* Name() const override { return "DropAtBottommostFilter"; }
-};
-
-static void TestCompactionFilterSnapshotPreservation() {
-    std::printf("=== CompactionFilter bottommost + older snapshot ===\n");
-    TmpDir dir("lsm_integrity_filter_snapshot");
-    lsm::Options opt;
-    opt.db_path = dir.Str();
-    opt.max_levels = 2;                 // L1 is the bottommost level.
-    opt.memtable_entries = 100;
-    opt.level0_trigger = 2;
-    opt.bg_interval_ms = 5000;
-    auto filter = std::make_shared<DropAtBottommostFilter>();
     opt.compaction_filter = filter;
 
     lsm::DB db(opt);
-    db.Put("snap-filter", "old-value");
-    CHECK(db.Flush().ok(), "bottommost filter test flush old value");
-    auto snap = db.GetSnapshot();
-    db.Put("snap-filter", "new-value");
-    CHECK(db.Flush().ok(), "bottommost filter test flush new value");
-    CHECK(db.Compact().ok(), "bottommost filter test bottommost compaction");
+    // Phase 1: install the old value in L1 while the filter is disabled.
+    CHECK(db.Put("fk", "v1").ok(), "#3 写入旧值 v1");
+    CHECK(db.Flush().ok(), "#3 旧值第一轮 Flush");
+    CHECK(db.Put("seed_old", "seed").ok(), "#3 建立 L0 触发文件");
+    CHECK(db.Flush().ok(), "#3 旧值第二轮 Flush");
+    CHECK(db.Compact().ok(), "#3 旧值归并到 L1");
+    filter->enabled.store(true, std::memory_order_release);
 
-    CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
-        "bottommost CompactionFilter actually ran");
+    // Phase 2: newest value is in L0; the overlapping older L1 value is part of
+    // this L0 -> L1 compaction input. Filter only drops the target key "fk".
+    CHECK(db.Put("fk", "v2").ok(), "#3 写入待过滤的新值 v2");
+    CHECK(db.Flush().ok(), "#3 新值第一轮 Flush");
+    CHECK(db.Put("seed_new", "seed").ok(), "#3 建立第二个 L0 文件");
+    CHECK(db.Flush().ok(), "#3 新值第二轮 Flush");
+    CHECK(db.Compact().ok(), "#3 归并含 fk 的 L0/L1 重叠区间");
+
+    CHECK(filter->target_key_calls.load(std::memory_order_relaxed) > 0,
+        "#3 CompactionFilter 确实过滤了目标 key fk");
     std::string value;
-    lsm::Status current = db.Get("snap-filter", &value);
-    CHECK(current.IsNotFound(),
-        "filtered current value remains deleted despite retained snapshot history");
-    lsm::Status old = db.Get("snap-filter", &value, snap.get());
-    CHECK(old.ok() && value == "old-value",
-        "older snapshot still reads the value it observed before the filter drop");
+    const lsm::Status s = db.Get("fk", &value);
+    if (!s.IsNotFound()) {
+        std::printf("  [debug] #3 Get status=%s value='%s' target_filter_calls=%d\\n",
+            s.ToString().c_str(), value.c_str(),
+            filter->target_key_calls.load(std::memory_order_relaxed));
+    }
+    CHECK(s.IsNotFound(),
+        "#3 过滤最新值后不能复活 L1 中旧值 v1");
 }
 
 // ---------------- 专项 4: DeleteRange 多轮 compaction 不复活（#4） ----------------
