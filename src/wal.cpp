@@ -159,6 +159,7 @@ namespace lsm {
             // 只读重放只需要 Recover（内部自开随机读句柄），无需任何写侧状态。
             return;
         }
+        if (tuning_.cas_leader) cas_io_buf_.reserve(2u * 65536u);
         open_status_ = FileSystem::Default()->NewAppendableFile(path_, &file_);
         if (!open_status_.ok()) last_error_ = open_status_;
         // 缓冲装饰器：聚合小批写入减少系统调用；Sync 前必排空，落盘语义不变。
@@ -200,16 +201,18 @@ namespace lsm {
             sync_cv_.notify_all();
             sync_thread_.join();
         }
-        // CAS 队列残留清理：cas_hold_（空洞等待）+ cas_old_head_（队列头保留）
-        // 的消费者引用在此释放，防泄漏（写者已各自释放自己的引用）。
-        // cas_old_head_ 若在 hold 里，hold 循环已释放其引用，不能再减。
-        bool old_in_hold = false;
-        for (auto* n : cas_hold_) {
-            if (n == cas_old_head_) old_in_hold = true;
-            if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                delete n;
+        const bool old_in_hold =
+            cas_hold_head_ != nullptr && cas_old_head_ == cas_hold_tail_;
+        auto* node = cas_hold_head_;
+        while (node != nullptr) {
+            auto* next = node == cas_hold_tail_
+                ? nullptr : node->next.load(std::memory_order_acquire);
+            if (node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                delete node;
+            node = next;
         }
-        cas_hold_.clear();
+        cas_hold_head_ = nullptr;
+        cas_hold_tail_ = nullptr;
         if (cas_old_head_ != nullptr && !old_in_hold) {
             if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
                 delete cas_old_head_;
@@ -373,14 +376,14 @@ namespace lsm {
             }
             DrainCas();
             cas_leader_.store(false, std::memory_order_release);
-            // 复查：反复 CAS 成为 leader；IsEmpty()/cas_hold_ 只在持有 leader
+            // 复查：反复 CAS 成为 leader；IsEmpty()/CAS hold 链只在持有 leader
             // 期间访问（head_ 是消费者私有，非 leader 读与 leader 写即数据竞争
             // ——TSan 实测崩溃根因）。空则退出，非空则继续 drain 防漏。
             for (;;) {
                 bool e = false;
                 if (!cas_leader_.compare_exchange_strong(e, true,
                     std::memory_order_acq_rel)) break;   // 别的写者已接手
-                if (cas_queue_.IsEmpty() && cas_hold_.empty()) {
+                if (cas_queue_.IsEmpty() && cas_hold_head_ == nullptr) {
                     cas_leader_.store(false, std::memory_order_release);
                     break;
                 }
@@ -410,85 +413,71 @@ namespace lsm {
     }
 
     void WAL::DrainCas() {
-        constexpr size_t kSeg = 65536;   // 64KB：磁盘顺序写峰值点
-        // cas_leader_ 保证单消费者独占；缓冲跨 drain 调用复用容量。
+        constexpr size_t kSeg = 65536;
         std::string& buf = cas_io_buf_;
-        if (buf.capacity() < kSeg + 65536) buf.reserve(kSeg + 65536);
 
         for (;;) {
             auto [first, last] = cas_queue_.DrainAll();
             if (first != nullptr) {
-                // 释放旧 head（上一次的 last）。旧 head 若还在 cas_hold_ 里
-                // （上次空洞没刷盘），其消费者引用由刷盘后的「释放非 last」
-                // 释放——这里再减即双重释放，ref 提前归零导致写者读 done
-                // 时节点已被 delete（TSan/ASan 实测 use-after-free）。
-                if (cas_old_head_ != nullptr) {
-                    bool in_hold = false;
-                    for (auto* h : cas_hold_)
-                        if (h == cas_old_head_) { in_hold = true; break; }
-                    if (!in_hold) {
-                        if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                            delete cas_old_head_;
-                    }
+                if (cas_old_head_ != nullptr && cas_hold_head_ == nullptr) {
+                    if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                        delete cas_old_head_;
                 }
-                // 本轮节点消费者持引用 +1。
-                for (auto* n = first; ; ) {
-                    n->value.ref.fetch_add(1, std::memory_order_relaxed);
-                    cas_hold_.push_back(n);
-                    if (n == last) break;
-                    n = n->next.load(std::memory_order_acquire);
+                if (cas_hold_head_ == nullptr) cas_hold_head_ = first;
+                for (auto* node = first; ; ) {
+                    node->value.ref.fetch_add(1, std::memory_order_relaxed);
+                    if (node == last) break;
+                    node = node->next.load(std::memory_order_acquire);
                 }
-                cas_old_head_ = last;   // last 成为队列 head_，保留待下次释放
+                cas_hold_tail_ = last;
+                cas_old_head_ = last;
             }
 
-            // 带序号 tail：seq 分配顺序 = 入队顺序（FIFO），cas_hold_ 里 seq
-            // 天然按入队序连续，无需排序。
-            // 找连续前缀（从已刷水位 +1 开始），攒到 buf（最多 64KB）。
             const uint64_t start = cas_flushed_seq_.load(std::memory_order_acquire) + 1;
             size_t n = 0;
             bool full = false;
             buf.clear();
-            for (; n < cas_hold_.size(); ++n) {
-                // 已经刷过/水位前移的序号：stale，跳过（交给 n==0 分支 drop）。
-                if (cas_hold_[n]->value.seq < start) break;
-                if (cas_hold_[n]->value.seq != start + n) break;   // 空洞（防御，理论不出现）
-                if (cas_hold_[n]->value.abandon) continue;          // 占位，不落字节
-                if (buf.size() + cas_hold_[n]->value.record.size() > kSeg && n > 0) {
-                    full = true;   // 攒满 64KB，留到下批
-                    break;
+            const std::string* direct_record = nullptr;
+            auto* node = cas_hold_head_;
+            while (node != nullptr) {
+                if (node->value.seq < start) break;
+                if (node->value.seq != start + n) break;
+                if (!node->value.abandon) {
+                    const size_t record_size = node->value.record.size();
+                    if (buf.empty() && n == 0 && record_size > kSeg) {
+                        direct_record = &node->value.record;
+                        ++n;
+                        full = true;
+                        break;
+                    }
+                    if (buf.size() + record_size > kSeg && n > 0) {
+                        full = true;
+                        break;
+                    }
+                    buf.append(node->value.record);
                 }
-                buf.append(cas_hold_[n]->value.record);
+                ++n;
+                if (node == cas_hold_tail_) break;
+                node = node->next.load(std::memory_order_acquire);
             }
 
             if (n == 0) {
                 const uint64_t flushed = cas_flushed_seq_.load(std::memory_order_acquire);
-                // 已经刷过的序号还留在 hold 里（重复入队或水位被前移）不能
-                // 当成空洞死等，否则前缀永远对不齐，写者等 done 卡死。
-                if (!cas_hold_.empty() && cas_hold_.front()->value.seq <= flushed) {
-                    size_t drop = 0;
-                    while (drop < cas_hold_.size() &&
-                        cas_hold_[drop]->value.seq <= flushed) {
-                        auto* stale = cas_hold_[drop];
-                        stale->value.ok = false;
-                        stale->value.done.store(true, std::memory_order_release);
-                        if (stale != cas_old_head_) {
-                            if (stale->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                                delete stale;
-                        }
-                        ++drop;
+                while (cas_hold_head_ != nullptr &&
+                    cas_hold_head_->value.seq <= flushed) {
+                    auto* stale = cas_hold_head_;
+                    auto* next = stale == cas_hold_tail_
+                        ? nullptr : stale->next.load(std::memory_order_acquire);
+                    stale->value.ok = false;
+                    stale->value.done.store(true, std::memory_order_release);
+                    if (stale != cas_old_head_) {
+                        if (stale->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                            delete stale;
                     }
-                    cas_hold_.erase(cas_hold_.begin(), cas_hold_.begin() + static_cast<std::ptrdiff_t>(drop));
-                    continue;
+                    cas_hold_head_ = next;
+                    if (next == nullptr) cas_hold_tail_ = nullptr;
                 }
-                // 队列和 hold 都空：没有人会来补空洞，返回让外层放下 leader。
-                // 继续睡就是空转，Reset 也永远等不到 cas_leader_ 落下。
-                if (cas_hold_.empty() && cas_queue_.IsEmpty()) return;
-                // 空洞（防御分支，带序号 tail 下理论不出现）：保持 leader 身份，
-                // 在独立的 cv 上阻塞等待。★ 绝不能在此释放 cas_leader_——
-                // cas_hold_ 是 WAL 共享成员，释放 leader 后新 leader 会并发
-                // 访问 cas_hold_，与旧 leader 的残留操作构成数据竞争。
-                // ★ 也不能在组提交 mu_ 上睡：Reset 持 mu_ 等 cas_leader_，
-                //   leader 再等 mu_ 即死锁。2ms 超时兜底防丢通知。
+                if (cas_hold_head_ == nullptr && cas_queue_.IsEmpty()) return;
                 {
                     std::unique_lock<std::mutex> lk(cas_hole_mu_);
                     cas_hole_cv_.wait_for(lk, std::chrono::milliseconds(2));
@@ -497,15 +486,20 @@ namespace lsm {
             }
 
             bool need_sync = false;
-            for (size_t i = 0; i < n; ++i)
-                if (cas_hold_[i]->value.sync) { need_sync = true; break; }
-
-            // 需要 fsync 且没攒满 64KB 且队列还有节点 → 继续攒批摊销 fsync。
+            auto* sync_node = cas_hold_head_;
+            for (size_t i = 0; i < n; ++i) {
+                if (sync_node->value.sync) need_sync = true;
+                if (i + 1 < n)
+                    sync_node = sync_node->next.load(std::memory_order_acquire);
+            }
             if ((sync_ || need_sync) && !full && !cas_queue_.IsEmpty())
                 continue;
 
             Status st;
-            if (!buf.empty()) {
+            const Slice write_slice = direct_record
+                ? Slice(*direct_record) : Slice(buf);
+            const size_t write_size = write_slice.size();
+            if (write_size != 0) {
                 std::lock_guard<std::mutex> io(io_mu_);
                 if (!file_) {
                     st = Status::IOError("WAL not open");
@@ -513,7 +507,7 @@ namespace lsm {
                     const auto a0 = collect_write_path_stats_
                         ? std::chrono::steady_clock::now()
                         : std::chrono::steady_clock::time_point{};
-                    st = file_->Append(Slice(buf));
+                    st = file_->Append(write_slice);
                     if (st.ok()) {
                         if (need_sync || (sync_ && !budget_mode_)) {
                             const auto s0 = collect_write_path_stats_
@@ -525,13 +519,13 @@ namespace lsm {
                             if (st.ok() && budget_mode_)
                                 unsynced_bytes_.store(0, std::memory_order_relaxed);
                         } else if (budget_mode_) {
-                            unsynced_bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
+                            unsynced_bytes_.fetch_add(write_size, std::memory_order_relaxed);
                             sync_cv_.notify_one();
                         }
                     }
                     if (collect_write_path_stats_)
                         append_io_ns_.fetch_add(NanosSince(a0), std::memory_order_relaxed);
-                    if (st.ok()) bytes_.fetch_add(buf.size(), std::memory_order_relaxed);
+                    if (st.ok()) bytes_.fetch_add(write_size, std::memory_order_relaxed);
                 }
             }
 
@@ -543,31 +537,27 @@ namespace lsm {
             }
 
             const uint64_t end = start + n - 1;
-            if (st.ok()) {
-                cas_flushed_seq_.store(end, std::memory_order_release);
-            } else {
-                // 失败批也要推进处理水位：DB 层失败后 CompleteSequenceRange
-                // 已把该号段记为消耗（不复用），后续 seq 不能等这个永远
-                // 不会补齐的空洞（否则复查循环死锁）。失败批的字节仍在
-                // WAL（Append 先于 Sync），恢复重放可见属既有语义。
-                cas_flushed_seq_.store(end, std::memory_order_release);
-                {
-                    std::lock_guard<std::mutex> lk(mu_);
-                    last_error_ = st;
-                }
+            cas_flushed_seq_.store(end, std::memory_order_release);
+            if (!st.ok()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                last_error_ = st;
             }
-            for (size_t i = 0; i < n; ++i) {
-                cas_hold_[i]->value.ok = st.ok() && !cas_hold_[i]->value.abandon;
-                cas_hold_[i]->value.done.store(true, std::memory_order_release);
-                // 消费者释放引用（cas_old_head_=head_ 保留，下次 drain 释放）。
-                if (cas_hold_[i] != cas_old_head_) {
-                    if (cas_hold_[i]->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                        delete cas_hold_[i];
-                }
-            }
-            cas_hold_.erase(cas_hold_.begin(), cas_hold_.begin() + n);
 
-            return;   // 刷了一次，交外层复查（或继续竞争）
+            auto* completed = cas_hold_head_;
+            for (size_t i = 0; i < n; ++i) {
+                auto* next = completed == cas_hold_tail_
+                    ? nullptr : completed->next.load(std::memory_order_acquire);
+                completed->value.ok = st.ok() && !completed->value.abandon;
+                completed->value.done.store(true, std::memory_order_release);
+                if (completed != cas_old_head_) {
+                    if (completed->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                        delete completed;
+                }
+                completed = next;
+            }
+            cas_hold_head_ = completed;
+            if (completed == nullptr) cas_hold_tail_ = nullptr;
+            return;
         }
     }
 
