@@ -860,9 +860,6 @@ static void TestRepeatedKeyAcrossDataBlocks() {
     SafeRemoveAll(opt.db_path);
 }
 
-// 验证意图: 连续 3 轮"开库→写→flush→关库"后文件号分配不回退、
-// 不冲突（MANIFEST 持久化 next_file_number），第 4 次打开全部数据可读。
-// 守护文件号单调性——号段回退会导致新 SST 覆盖旧文件。
 // 验证意图: SST 点查的 inline scratch 与长 key overflow fallback 均正确；
 // 多个长公共前缀 key 跨 restart 点时仍能准确 Seek。
 static void TestLongUserKeysAcrossRestartPoints() {
@@ -908,6 +905,9 @@ static void TestLongUserKeysAcrossRestartPoints() {
     SafeRemoveAll(opt.db_path);
 }
 
+// 验证意图: 连续 3 轮"开库→写→flush→关库"后文件号分配不回退、
+// 不冲突（MANIFEST 持久化 next_file_number），第 4 次打开全部数据可读。
+// 守护文件号单调性——号段回退会导致新 SST 覆盖旧文件。
 static void TestFileNumbersSurviveMultipleRestarts() {
     lsm::Options opt;
     opt.db_path = FreshPath("file_numbers");
