@@ -15,9 +15,9 @@
 //                                    （装填先于开库，首键即被杀，确认清单为空）
 //   sst_partial / sst_after        : SST 建表写一半 / 全量写完被杀（孤儿表）
 //   manifest_partial / manifest_after : MANIFEST 记录写一半 / 全量未 Sync 被杀
-//   current_before / current_after : CURRENT 原子切换前 / 后被杀
+//   current_before / current_after : CURRENT 原子切换前 / 后被杀\n//   wal_budget_confirmed           : CAS 预算模式 Put 返回后立即进程退出，确认写必须保留
 //
-// 用法: lsm_crash_test <worker_exe 路径> [case 号 1..8]
+// 用法: lsm_crash_test <worker_exe 路径> [case 号 1..11]
 //   CTest 注册为 add_test(NAME crash COMMAND lsm_crash_test
 //   $<TARGET_FILE:lsm_crash_worker>)；不传 case 号则八模式全跑。
 // 注意事项: 每模式独立目录 temp/lsm_crash_tests/<mode>；驱动先建空库
