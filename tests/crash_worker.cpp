@@ -8,7 +8,7 @@
 //
 // 用法: lsm_crash_worker <db_dir> <mode> <side_file>
 //   mode 取值（11 组合）:
- //     wal_partial / wal_after / wal_budget_confirmed
+ //     wal_partial / wal_after
  //     sst_partial / sst_after
  //     manifest_partial / manifest_after
  //     current_before / current_after
