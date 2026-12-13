@@ -64,6 +64,8 @@ namespace lsm {
             // hist[8] = 条数 >= 8 的批次数。用于跟踪组提交聚合度，确认
             // 「每批 1 条、批次数 ≈ 记录数」的未聚合现象。
             uint64_t batch_size_hist[9] = { 0 };
+            // 追加在末尾以保持既有聚合初始化的字段顺序。
+            uint64_t sync_calls = 0;       // 实际 Sync 调用次数（用于确定性验证预算刷盘）
         };
 
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
@@ -241,6 +243,7 @@ namespace lsm {
         std::atomic<uint64_t> queue_wait_ns_{ 0 };
         std::atomic<uint64_t> append_io_ns_{ 0 };
         std::atomic<uint64_t> sync_ns_{ 0 };
+        std::atomic<uint64_t> sync_calls_{ 0 };
         std::atomic<uint64_t> batches_{ 0 };
         std::atomic<uint64_t> records_{ 0 };
         // 批次大小直方图：batch_size_hist_[i] = 恰好 i 条的批次数（i=1..7），

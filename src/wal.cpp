@@ -527,6 +527,8 @@ namespace lsm {
                             const auto s0 = collect_write_path_stats_
                                 ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
+                            if (collect_write_path_stats_)
+                                sync_calls_.fetch_add(1, std::memory_order_relaxed);
                             st = file_->Sync();
                             if (collect_write_path_stats_)
                                 sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
@@ -1227,7 +1229,11 @@ namespace lsm {
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
-            if (st.ok()) st = file_->Sync();
+            if (st.ok()) {
+                if (collect_write_path_stats_)
+                    sync_calls_.fetch_add(1, std::memory_order_relaxed);
+                st = file_->Sync();
+            }
             if (collect_write_path_stats_)
                 sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
             if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
@@ -1312,6 +1318,8 @@ namespace lsm {
         // 避免每个 10ms 窗口都对目录做一次 FlushFileBuffers。
         const auto sync_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (collect_write_path_stats_)
+            sync_calls_.fetch_add(1, std::memory_order_relaxed);
         Status st = sealed->Sync();
         if (collect_write_path_stats_)
             sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
@@ -1394,6 +1402,8 @@ namespace lsm {
             if (batch_sync || (sync_ && !budget_mode_)) {
                 const auto sync_started = collect_write_path_stats_
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                if (collect_write_path_stats_)
+                    sync_calls_.fetch_add(1, std::memory_order_relaxed);
                 st = file_->Sync();
                 if (collect_write_path_stats_)
                     sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
@@ -1424,6 +1434,7 @@ namespace lsm {
         stats.queue_wait_ns = queue_wait_ns_.load(std::memory_order_relaxed);
         stats.append_io_ns = append_io_ns_.load(std::memory_order_relaxed);
         stats.sync_ns = sync_ns_.load(std::memory_order_relaxed);
+        stats.sync_calls = sync_calls_.load(std::memory_order_relaxed);
         stats.batches = batches_.load(std::memory_order_relaxed);
         stats.records = records_.load(std::memory_order_relaxed);
         stats.segment_dirs = segment_dirs_.load(std::memory_order_relaxed);
@@ -1488,6 +1499,8 @@ namespace lsm {
                 return drain;
             }
             if (budget_mode_) {
+                if (collect_write_path_stats_)
+                    sync_calls_.fetch_add(1, std::memory_order_relaxed);
                 Status synced = file_->Sync();
                 if (!synced.ok()) {
                     last_error_ = synced;
