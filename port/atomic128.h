@@ -112,7 +112,7 @@ inline bool Cas128(Uint128* p, Uint128* expected, const Uint128& desired) noexce
         : [ok] "=q"(ok), "+d"(edx), "+a"(eax), [mem] "+m"(*p)
         : "b"(static_cast<unsigned long long>(desired.lo)),
           "c"(static_cast<unsigned long long>(desired.hi))
-        : "cc");
+        : "cc", "memory");
     expected->lo = eax;
     expected->hi = edx;
     return ok != 0;
