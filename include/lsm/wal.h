@@ -254,8 +254,8 @@ namespace lsm {
         // 避免 DrainCas 在已取得队列所有权后因 push_back 扩容抛异常。
         MpscQueue<CasNode>::Node* cas_hold_head_ = nullptr;
         MpscQueue<CasNode>::Node* cas_hold_tail_ = nullptr;
-        // DrainCas 仅由持有 cas_leader_ 的单一消费者访问；复用批次编码缓冲，
-        // 避免每次 leader drain 都重新申请/释放约 128 KiB 临时内存。
+        // DrainCas 仅由持有 cas_leader_ 的单一消费者访问；构造期预留批次缓冲，
+        // 普通批次不扩容，超大单条记录直接写入节点缓冲。
         std::string cas_io_buf_;
         MpscQueue<CasNode>::Node* cas_old_head_ = nullptr;  // 上一次 drain 的 last（head_，待释放）
         std::atomic<uint64_t> cas_flushed_seq_{ 0 };    // 已刷连续前缀水位
