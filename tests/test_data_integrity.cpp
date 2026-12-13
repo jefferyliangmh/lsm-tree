@@ -21,8 +21,11 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <future>
 #include <map>
 #include <memory>
@@ -786,6 +789,75 @@ static void TestSstMetadataCorruption() {
     }
 }
 
+// ---------------- 补充: 旧版无 trailer Meta SST 向后兼容 ----------------
+static void TestLegacyMetaWithoutTrailerCompatibility() {
+    std::printf("=== Legacy SST Meta without CRC trailer compatibility ===\n");
+    TmpDir dir("lsm_integrity_legacy_meta");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        CHECK(db.Put("legacy-key", "base").ok(), "legacy meta fixture base Put");
+        CHECK(db.Merge("legacy-key", "-operand").ok(), "legacy meta fixture Merge");
+        CHECK(db.Flush().ok(), "legacy meta fixture Flush");
+    }
+
+    bool converted = false;
+    for (const auto& entry : fs::directory_iterator(dir.p)) {
+        if (entry.path().extension() != ".sst") continue;
+        const std::string path = entry.path().string();
+        std::ifstream in(path, std::ios::binary);
+        if (!in) continue;
+        std::string bytes((std::istreambuf_iterator<char>(in)),
+            std::istreambuf_iterator<char>());
+        in.close();
+        if (bytes.size() < 44) continue;
+
+        // Footer: index_off/index_size/bloom_off/bloom_size + magic + meta_off/meta_size.
+        const size_t footer = bytes.size() - 44;
+        uint64_t index_off = 0, bloom_off = 0;
+        uint32_t meta_off = 0, meta_size = 0;
+        std::memcpy(&index_off, bytes.data() + footer, sizeof(index_off));
+        std::memcpy(&bloom_off, bytes.data() + footer + 16, sizeof(bloom_off));
+        std::memcpy(&meta_off, bytes.data() + footer + 36, sizeof(meta_off));
+        std::memcpy(&meta_size, bytes.data() + footer + 40, sizeof(meta_size));
+        if (meta_off == 0 || meta_size == 0) continue;
+
+        const uint64_t meta_end = static_cast<uint64_t>(meta_off) + meta_size;
+        if (meta_end + 5 != bloom_off || meta_end + 5 > footer) continue;
+        // New format trailer is exactly 5 bytes: compression type 0 + CRC32C.
+        if (static_cast<uint8_t>(bytes[static_cast<size_t>(meta_end)]) != 0) continue;
+
+        // Recreate the legacy layout: remove the trailer and shift all following
+        // regions (Bloom, Index, Footer) left by five bytes. Footer remains 44B.
+        bytes.erase(static_cast<size_t>(meta_end), 5);
+        if (index_off < 5 || bloom_off < 5 || bytes.size() < 44) continue;
+        index_off -= 5;
+        bloom_off -= 5;
+        const size_t new_footer = bytes.size() - 44;
+        std::memcpy(bytes.data() + new_footer, &index_off, sizeof(index_off));
+        std::memcpy(bytes.data() + new_footer + 16, &bloom_off, sizeof(bloom_off));
+
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) continue;
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        if (out.good()) converted = true;
+    }
+    CHECK(converted, "fixture converted to legacy Meta payload without trailer");
+
+    {
+        lsm::DB reopened(opt);
+        reopened.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        std::string value;
+        const lsm::Status status = reopened.Get("legacy-key", &value);
+        CHECK(status.ok() && value == "base-operand",
+            "legacy Meta SST without CRC trailer remains readable");
+    }
+}
+
 // ---------------- 跨配置差分（metamorphic 思想） ----------------
 // 同一固定种子随机序列跑多个配置，全量校验结果必须一致。
 static void RunConfigDiffOne(lsm::Options opt, Model& m, const char* label) {
@@ -1015,6 +1087,7 @@ int main() {
     TestDeleteRangePersistent();
     TestIteratorFrozenView();
     TestSstMetadataCorruption();
+    TestLegacyMetaWithoutTrailerCompatibility();
     TestConfigDifferential();
     TestMultiRestart();
     TestSnapshotCombo();
