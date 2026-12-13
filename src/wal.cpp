@@ -548,8 +548,16 @@ namespace lsm {
                                 if (st.ok() && budget_mode_)
                                     unsynced_bytes_.store(0, std::memory_order_relaxed);
                             } else if (budget_mode_) {
-                                unsynced_bytes_.fetch_add(write_size, std::memory_order_relaxed);
-                                sync_cv_.notify_one();
+                                // CAS leader must uphold the same budget-mode contract as
+                                // FlushBatch: Append may only copy into BufferedWritableFile's
+                                // userspace buffer. A successful Put must drain those bytes to
+                                // the OS before it is acknowledged; the background thread owns
+                                // the later fsync (power-loss durability), not this userspace drain.
+                                st = file_->Flush();
+                                if (st.ok()) {
+                                    unsynced_bytes_.fetch_add(write_size, std::memory_order_relaxed);
+                                    sync_cv_.notify_one();
+                                }
                             }
                         }
                         if (collect_write_path_stats_)
