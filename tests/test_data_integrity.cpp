@@ -85,9 +85,13 @@ struct Model {
     void Put(const std::string& k, const std::string& v) { kv[k] = v; hist[k] += 'P'; }
     void Delete(const std::string& k) { kv.erase(k); hist[k] += 'D'; }
     void DeleteRange(const std::string& b, const std::string& e) {
-        for (auto it = kv.lower_bound(b); it != kv.end() && it->first < e; )
+        for (auto it = kv.lower_bound(b); it != kv.end() && it->first < e; ) {
+            // Record the range tombstone in every key history it actually removes.
+            // Storing 'R' only under the range start loses per-key provenance and
+            // can misclassify a later Merge chain as merge-only.
+            hist[it->first] += 'R';
             it = kv.erase(it);
-        hist[b] += 'R';
+        }
     }
     void Merge(const std::string& k, const std::string& v) { kv[k] += v; hist[k] += 'M'; }
 };
