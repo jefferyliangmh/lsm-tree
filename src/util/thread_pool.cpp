@@ -38,6 +38,9 @@ namespace util {
     // 功能: 关闭池：置 stopping_ → 唤醒全部工作线程 → join → 清空线程表。
     // 已入队任务仍执行完；重复调用幂等（joinable 判断防二次 join）。
     void ThreadPool::Shutdown() {
+        // Only one caller may join/clear threads_ at a time. Submit remains
+        // independently synchronized by mu_ and rejects work after stopping_.
+        std::lock_guard shutdown_lk(shutdown_mu_);
         {
             std::lock_guard lk(mu_);
             stopping_ = true;
