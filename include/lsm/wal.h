@@ -250,9 +250,12 @@ namespace lsm {
         // CAS leader 快速路径成员（tuning_.cas_leader 开启时使用）。
         MpscQueue<CasNode> cas_queue_;                  // 无锁队列（多生产者单消费者）
         std::atomic<bool> cas_leader_{ false };         // leader 标志（写者 CAS 竞争）
-        std::vector<MpscQueue<CasNode>::Node*> cas_hold_;  // leader 本地 pending（FIFO 入队序即 seq 序，无需排序）
-        // DrainCas 仅由持有 cas_leader_ 的单一消费者访问；复用批次编码缓冲，
-        // 避免每次 leader drain 都重新申请/释放约 128 KiB 临时内存。
+        // 消费者待刷节点直接沿 MPSC Node::next 串联；不再用 vector 暂存，
+        // 避免 DrainCas 在已取得队列所有权后因 push_back 扩容抛异常。
+        MpscQueue<CasNode>::Node* cas_hold_head_ = nullptr;
+        MpscQueue<CasNode>::Node* cas_hold_tail_ = nullptr;
+        // DrainCas 仅由持有 cas_leader_ 的单一消费者访问；构造期预留批次缓冲，
+        // 普通批次不扩容，超大单条记录直接写入节点缓冲。
         std::string cas_io_buf_;
         MpscQueue<CasNode>::Node* cas_old_head_ = nullptr;  // 上一次 drain 的 last（head_，待释放）
         std::atomic<uint64_t> cas_flushed_seq_{ 0 };    // 已刷连续前缀水位
