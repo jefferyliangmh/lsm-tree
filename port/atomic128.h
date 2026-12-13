@@ -131,7 +131,23 @@ inline void Store128(Uint128* p, const Uint128& v) noexcept {
 class Atomic128 {
 public:
     explicit Atomic128(Uint128 v = Uint128{}) noexcept : v_(v) {
+        // ThreadSanitizer cannot observe the acquire/release semantics inside
+        // the hand-written cmpxchg16b/SSE assembly above. Use the existing
+        // mutex-backed implementation in sanitizer builds so TSan sees the
+        // synchronization edges and can still check the queue's node lifetime
+        // and next-pointer protocol. Optimized non-sanitized builds keep the
+        // lock-free 128-bit fast path.
+#if defined(__SANITIZE_THREAD__)
+        use_fast_ = false;
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+        use_fast_ = false;
+#else
         use_fast_ = HasCx16();
+#endif
+#else
+        use_fast_ = HasCx16();
+#endif
     }
 
     Uint128 Load(std::memory_order) const noexcept {
