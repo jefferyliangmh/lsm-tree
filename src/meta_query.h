@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 #include "lsm/slice.h"
+#include "lsm/meta_block.h"
 
 namespace lsm {
 
@@ -65,7 +66,6 @@ namespace lsm {
         // 返回 true 表示有 operand（out 已填充）。
         inline bool MetaCollectOperands(const SuperVersion* sv, const Slice& key,
             uint64_t snap, uint64_t min_seq, std::vector<std::string>* out) {
-            // 快路径：SST 无 meta 且 memtable 无 meta 时直接返回。
             const bool sst_has_meta = sv->meta_merge_operand_count.load(
                 std::memory_order_acquire) != 0;
             bool mem_has_meta = false;
@@ -73,37 +73,33 @@ namespace lsm {
             for (const auto& imm : sv->immutable_mems)
                 if (imm && imm->HasMeta()) { mem_has_meta = true; break; }
             if (!sst_has_meta && !mem_has_meta) return false;
-            const size_t before = out->size();
-            // SST：从最底层向上（旧 → 新）；SST 返回 seq 降序，逐层 reverse 得旧→新。
+
+            // Layer/file order is not a chronology guarantee. Keep seq until all
+            // sources are visited, then sort globally oldest-to-newest.
+            std::vector<MergeOperand> operands;
             if (sv->version) {
-                const auto& levels = sv->version->levels;
-                for (int level = static_cast<int>(levels.size()) - 1; level >= 0; --level) {
-                    std::vector<std::string> sst_ops;
-                    if (level == 0) {
-                        for (auto it = levels[level].rbegin(); it != levels[level].rend(); ++it) {
-                            if (it->has_meta && it->reader)
-                                it->reader->MetaCollectMergeOperands(key, snap, min_seq, &sst_ops);
-                        }
+                for (const auto& level_files : sv->version->levels) {
+                    for (const auto& file : level_files) {
+                        if (file.has_meta && file.reader)
+                            file.reader->MetaCollectMergeOperands(key, snap, min_seq, &operands);
                     }
-                    else {
-                        for (const auto& f : levels[level]) {
-                            if (f.has_meta && f.reader)
-                                f.reader->MetaCollectMergeOperands(key, snap, min_seq, &sst_ops);
-                        }
-                    }
-                    std::reverse(sst_ops.begin(), sst_ops.end());
-                    out->insert(out->end(), sst_ops.begin(), sst_ops.end());
                 }
             }
-            // immutable（旧 → 新）：immutable_mems 存储为新→旧，反向遍历得旧→新。
-            for (auto it = sv->immutable_mems.rbegin();
-                it != sv->immutable_mems.rend(); ++it) {
-                if (*it) (*it)->MetaCollectMergeOperands(key, snap, min_seq, out);
+            for (const auto& imm : sv->immutable_mems) {
+                if (imm)
+                    imm->MetaCollectMergeOperands(key, snap, min_seq, &operands);
             }
-            // mutable（最新，最后追加）。
             if (sv->mutable_mem)
-                sv->mutable_mem->MetaCollectMergeOperands(key, snap, min_seq, out);
-            return out->size() > before;
+                sv->mutable_mem->MetaCollectMergeOperands(key, snap, min_seq, &operands);
+
+            if (operands.empty()) return false;
+            std::sort(operands.begin(), operands.end(),
+                [](const MergeOperand& a, const MergeOperand& b) {
+                    return a.seq < b.seq;
+                });
+            for (const auto& operand : operands)
+                out->push_back(operand.operand);
+            return true;
         }
 
     } // namespace detail

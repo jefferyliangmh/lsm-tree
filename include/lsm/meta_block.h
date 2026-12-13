@@ -170,7 +170,7 @@ namespace lsm {
         // （早于 base/删除的 operand 已被覆盖，不参与合并）。
         // 返回 true 表示有 operand（out 已填充），false 表示无。
         bool CollectMergeOperands(const Slice& user_key, uint64_t snap_seq,
-            uint64_t min_seq, std::vector<std::string>* out) const {
+            uint64_t min_seq, std::vector<MergeOperand>* out) const {
             if (merge_operands_.empty()) return false;
             // 二分找第一个 user_key >= key 的位置
             size_t lo = 0, hi = merge_operands_.size();
@@ -186,7 +186,7 @@ namespace lsm {
                 const auto& mo = merge_operands_[i];
                 if (Slice(mo.user_key).compare(user_key) != 0) break;
                 if (mo.seq > snap_seq || mo.seq <= min_seq) continue;
-                out->push_back(mo.operand);
+                out->push_back(mo);
                 found = true;
             }
             return found;
@@ -216,7 +216,7 @@ namespace lsm {
                 if (!DecodeU64(p, end, mo.seq)) return false;
                 merge_operands_.push_back(std::move(mo));
             }
-            return true;
+            return p == end;
         }
 
         static uint32_t DecodeU32(const char*& p) {

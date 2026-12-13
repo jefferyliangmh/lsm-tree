@@ -320,7 +320,7 @@ namespace lsm {
         // 检查 key 是否被 seq <= snap_seq 的 range tombstone 覆盖
         uint64_t MetaIsCoveredByRangeTombstone(const Slice& key, uint64_t snap_seq);
         // 收集 user_key 的所有 min_seq < seq <= snap_seq 的 merge operand
-        bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq, uint64_t min_seq, std::vector<std::string>* out);
+        bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq, uint64_t min_seq, std::vector<MergeOperand>* out);
         // 获取 meta block 中的所有 range tombstone（供 compaction 归并）
         const std::vector<RangeTombstone>* MetaRangeTombstones();
         // 获取 meta block 中的所有 merge operand（供 compaction 归并）
@@ -400,8 +400,11 @@ namespace lsm {
 
         // Meta block: range tombstone + merge operand（独立于 data block）
         uint32_t                meta_off_ = 0;    // Meta block 偏移（0=无，旧文件兼容）
-        uint32_t                meta_size_ = 0;   // Meta block 字节数
-        std::string             meta_buf_;        // Meta block 原始字节（EnsureMetaLoaded 填充）
+        uint32_t                meta_size_ = 0;   // Meta block 载荷字节数（不含 trailer）
+        bool                    meta_crc_present_ = false; // false=旧版无 trailer
+        std::once_flag          meta_load_once_;  // 并发首次加载只执行一次
+        Status                  meta_status_;     // 损坏/I/O 不得伪装成无 meta
+        std::string             meta_buf_;        // Meta block 原始载荷
         std::unique_ptr<MetaBlockReader> meta_reader_;  // 解析后的 meta block（懒加载）
     };
 

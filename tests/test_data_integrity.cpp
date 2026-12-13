@@ -249,6 +249,48 @@ static void TestMergeGetPressure() {
         "#2 Merge+Get/Flush/Compaction 压力下全量一致");
 }
 
+// ---------------- 专项 2b: meta-only SST + 跨文件 Merge 顺序 ----------------
+static void TestMergeOnlySstAndGlobalOperandOrder() {
+    std::printf("=== Merge-only SST + 跨文件 operand 全局顺序 ===\\n");
+    TmpDir dir("lsm_integrity_merge_only");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 2;
+    const std::string expected = "base012345";
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        CHECK(db.Merge("only_merge", "orphan").ok(), "纯 Merge key 写入");
+        CHECK(db.Flush().ok(), "纯 Merge key 刷盘");
+        std::string value;
+        lsm::Status s = db.Get("only_merge", &value);
+        CHECK(s.ok() && value == "orphan", "meta-only SST 的 operand 可读");
+        CHECK(db.Put("ordered", "base").ok(), "跨 SST Merge 测试建立 base");
+        CHECK(db.Flush().ok(), "跨 SST Merge 测试固化 base");
+        for (int i = 0; i < 6; ++i) {
+            CHECK(db.Merge("ordered", std::to_string(i)).ok(), "写入分代 Merge operand");
+            CHECK(db.Flush().ok(), "分代 Merge operand 单独刷盘");
+        }
+        s = db.Get("ordered", &value);
+        CHECK(s.ok() && value == expected, "跨 SST Merge operand 按全局 seq 顺序合并");
+        CHECK(db.Compact().ok(), "meta-only / 多 SST operand Compaction");
+        s = db.Get("ordered", &value);
+        CHECK(s.ok() && value == expected, "Compaction 后 Merge operand 未丢失/重排");
+        s = db.Get("only_merge", &value);
+        CHECK(s.ok() && value == "orphan", "Compaction 后纯 Merge key 未丢失");
+    }
+    {
+        lsm::DB db2(opt);
+        db2.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        std::string value;
+        lsm::Status s = db2.Get("ordered", &value);
+        CHECK(s.ok() && value == expected, "重开后跨 SST Merge 顺序完整");
+        s = db2.Get("only_merge", &value);
+        CHECK(s.ok() && value == "orphan", "重开后 meta-only Merge key 完整");
+    }
+}
+
 // ---------------- 专项 3: CompactionFilter 丢弃最新值 + 下层旧值（#3） ----------------
 // Filter 丢弃最新值后不写墓碑 → 下层更旧 Put 复活。用户视角：被过滤的 key
 // 应整体消失（或按文档语义），不应悄悄取回更旧的值。
@@ -257,10 +299,10 @@ struct DropLatestFilter : lsm::CompactionFilter {
     // 下沉到 L1（不在第二阶段 input），第二阶段 intra-L0 丢 v2 时 v1 复活。
     // calls 计数：证明场景真的触发了 intra-L0（未触发时不得把「缺陷不存在」
     // 误报为「已修复」——以错验错风险点）。
-    mutable int calls = 0;
+    mutable std::atomic<int> calls{ 0 };
     bool Filter(int level, const lsm::Slice& /*key*/,
         const lsm::Slice& /*value*/) const override {
-        if (level == 0) ++calls;
+        if (level == 0) calls.fetch_add(1, std::memory_order_relaxed);
         return level == 0;
     }
     const char* Name() const override { return "DropLatestFilter"; }
@@ -296,9 +338,10 @@ static void TestCompactionFilterDropLatest() {
         lsm::Status s = db.Get("fk", &v);
         // 三态判定：只有 Filter 真的被调用过（intra-L0 实际触发）才能断言，
         // 未触发不得把「缺陷不存在」误报为「已修复」（以错验错风险点）。
-        if (filter->calls == 0) {
-            std::printf("  [skip ] #3 场景未触发（intra-L0 未跑，Filter 调用数=0）——不判定，留待二期调度控制\n");
-        } else {
+        CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
+            "#3 intra-L0 CompactionFilter 场景确实触发");
+        CHECK(s.IsNotFound(),
+            "#3 过滤最新值后必须保留遮蔽标记，不能复活 L1 旧值"); else {
             CHECK_BUG(s.ok() && v == "v1",
                 "#3 被过滤 key 不应取回更旧值",
                 "Get 取到下层旧值 v1（st=" + s.ToString() + "）——Filter 丢弃最新值后旧值复活");
@@ -412,16 +455,20 @@ static void CorruptByte(const std::string& path, uint64_t off, uint8_t v) {
     fwrite(&v, 1, 1, f);
     fclose(f);
 }
-static void FlipByte(const std::string& path, uint64_t off) {
+static bool FlipByte(const std::string& path, uint64_t off) {
     FILE* f = fopen(path.c_str(), "r+b");
-    if (!f) return;
-    fseek(f, (long)off, SEEK_SET);
-    uint8_t b = 0;
-    fread(&b, 1, 1, f);
-    b ^= 0xFF;
-    fseek(f, (long)off, SEEK_SET);
-    fwrite(&b, 1, 1, f);
+    if (!f) return false;
+    bool ok = false;
+    if (fseek(f, static_cast<long>(off), SEEK_SET) == 0) {
+        uint8_t b = 0;
+        if (fread(&b, 1, 1, f) == 1) {
+            b ^= 0xFF;
+            ok = fseek(f, static_cast<long>(off), SEEK_SET) == 0 &&
+                fwrite(&b, 1, 1, f) == 1;
+        }
+    }
     fclose(f);
+    return ok;
 }
 
 static void TestSstMetadataCorruption() {
@@ -466,7 +513,8 @@ static void TestSstMetadataCorruption() {
             "#6 footer 偏移篡改不应静默错读",
             err);
     }
-    // 场景 B：meta 区字节翻转（DeleteRange/Merge 元数据损坏应被发现）。
+    // 场景 B：确实写出 Merge meta block，再翻转 payload 字节。
+    // 新格式含 CRC32C trailer；损坏的 meta 必须在 SST 打开阶段被拒绝。
     {
         TmpDir dir("lsm_integrity_meta");
         lsm::Options opt;
@@ -474,31 +522,40 @@ static void TestSstMetadataCorruption() {
         opt.memtable_entries = 100;
         {
             lsm::DB db(opt);
-            db.Put("mk", "value");
-            db.Flush();
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            db.Put("mk", "base");
+            db.Merge("mk", "operand");
+            CHECK(db.Flush().ok(), "#6 创建带 Merge meta 的 SST");
         }
+        bool flipped = false;
         for (auto& e : fs::directory_iterator(dir.p)) {
             if (e.path().extension() != ".sst") continue;
-            std::string p = e.path().string();
-            uint64_t sz = fs::file_size(e.path());
-            // meta_off 在 footer+36（4B）、meta_size 在 footer+40（4B）。
+            const std::string p = e.path().string();
+            const uint64_t sz = fs::file_size(e.path());
+            if (sz < 44) continue;
             uint32_t meta_off = 0, meta_size = 0;
             FILE* f = fopen(p.c_str(), "rb");
-            fseek(f, (long)(sz - 44 + 36), SEEK_SET);
-            fread(&meta_off, 4, 1, f);
-            fread(&meta_size, 4, 1, f);
-            fclose(f);
-            if (meta_size > 0) FlipByte(p, meta_off);   // 翻 meta 区首字节
+            if (!f) continue;
+            if (fseek(f, static_cast<long>(sz - 44 + 36), SEEK_SET) == 0 &&
+                fread(&meta_off, 4, 1, f) == 1 &&
+                fread(&meta_size, 4, 1, f) == 1) {
+                fclose(f);
+                if (meta_off != 0 && meta_size > 0)
+                    flipped = FlipByte(p, static_cast<uint64_t>(meta_off) + 1) || flipped;
+            } else {
+                fclose(f);
+            }
         }
-        lsm::Status s;
-        std::string v;
-        {
+        CHECK(flipped, "#6 测试确实翻转了真实 meta payload 字节");
+        bool rejected = false;
+        try {
             lsm::DB db2(opt);
-            s = db2.Get("mk", &v);
+            std::string value;
+            (void)db2.Get("mk", &value);
+        } catch (const std::exception&) {
+            rejected = true;
         }
-        CHECK_BUG(s.IsCorruption() || (s.ok() && v == "value"),
-            "#6 meta 字节翻转应被 CRC 发现",
-            "meta 翻转后静默: " + s.ToString());
+        CHECK(rejected, "#6 meta CRC 损坏必须在打开时响亮拒绝");
     }
     // 场景 C：数据块字节翻转的正向验证——块 CRC 应响亮拦截（防回归）。
     // 评估人审查更正: 原「4096=压缩类型字节」近似不成立（LZ4 压缩 6000 个
@@ -762,6 +819,7 @@ static void TestSingleKeyChain() {
 int main() {
     TestWalSyncFailureThreeFacts();
     TestMergeGetPressure();
+    TestMergeOnlySstAndGlobalOperandOrder();
     TestCompactionFilterDropLatest();
     TestDeleteRangePersistent();
     TestIteratorFrozenView();

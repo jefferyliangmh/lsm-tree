@@ -1868,6 +1868,31 @@ namespace lsm {
             std::vector<RangeTombstone> rts;
             std::vector<MergeOperand> mos;
             pending.memtable->GetMetaForFlush(&rts, &mos);
+            // Meta-only SSTs still need a user-key interval in Version metadata.
+            auto include_meta_key = [&](const std::string& key) {
+                const std::string low = MakeInternalKey(
+                    key, kMaxSequenceNumber, ValueType::kValue);
+                const std::string high = MakeInternalKey(
+                    key, 0, ValueType::kDeletion);
+                if (first) {
+                    *smallest = low;
+                    *largest = high;
+                    first = false;
+                }
+                else {
+                    if (CompareUserKeys(UserKeyOf(Slice(*smallest)), Slice(key)) > 0)
+                        *smallest = low;
+                    if (CompareUserKeys(UserKeyOf(Slice(*largest)), Slice(key)) < 0)
+                        *largest = high;
+                }
+            };
+            for (const auto& rt : rts) {
+                include_meta_key(rt.begin_key);
+                include_meta_key(rt.end_key);
+            }
+            for (const auto& mo : mos)
+                include_meta_key(mo.user_key);
+
             // range tombstone 按 begin_key 升序写入
             std::sort(rts.begin(), rts.end(),
                 [](const RangeTombstone& a, const RangeTombstone& b) {
