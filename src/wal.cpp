@@ -1443,11 +1443,11 @@ namespace lsm {
         }
     }
 
-    // WAL 轮转：等组提交与 CAS 快速路径完全排空后重建文件。
-    // 两条路径都要等空：legacy 路径等「无 leader、两路队列皆空、票号追平」；
-    // CAS 路径等「cas_leader_ 释放、队列无在途节点、cas_hold_ 无暂存」。
-    // 缺任一路都会让 Reset 换文件后，在途写者把记录写进已废弃的缓冲。
-    // reset_waiters_ 计数让 PublishProgress 知道需要 notify_all 唤醒本等待。
+    // WAL 轮转：先在 mu_ 下关闭 CAS 写者准入，再等待已准入 CAS 写者退出；
+    // 同时等待 legacy 组提交 leader、待刷队列和锁外编码票号全部排空。
+    // 准入计数覆盖 CAS 写者从取号前到完成/释放引用，避免 Reset 与新 leader
+    // 并发访问消费者私有的 head_/cas_hold_，也避免错过 leader 完成通知。
+    // reset_waiters_ 仍用于通知 legacy 组提交路径上的等待者。
     Status WAL::Reset() {
         std::unique_lock lk(mu_);
         // Close CAS admission before inspecting drain state. In-flight accounting
@@ -1473,6 +1473,8 @@ namespace lsm {
         --reset_waiters_;
 
         std::lock_guard<std::mutex> io(io_mu_);
+        // 换文件前先排空用户态缓冲；预算模式下还要 fsync，避免截断丢失
+        // 已经返回给调用方、但尚未持久化的记录。
         if (file_) {
             Status drain = file_->Flush();
             if (!drain.ok()) {
