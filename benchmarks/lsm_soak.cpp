@@ -426,6 +426,17 @@ int main(int argc, char** argv) {
         cfg.vmin < 8 || cfg.vmax < cfg.vmin) {
         std::fprintf(stderr, "invalid config\n"); PrintUsage(); return 2;
     }
+    // The deterministic writer/verification mapping assumes each writer owns
+    // exactly keys/threads keys and revisits them at that fixed stride.
+    // Reject unsupported key-space shapes rather than silently mis-verifying
+    // the final state (or dividing by a zero stride when keys < threads).
+    const uint64_t writer_count = static_cast<uint64_t>(cfg.threads);
+    if (cfg.keys < writer_count || cfg.keys % writer_count != 0) {
+        std::fprintf(stderr,
+            "invalid config: --keys must be >= --threads and divisible by --threads\n");
+        PrintUsage();
+        return 2;
+    }
     if (cfg.dir.empty()) {
 #ifdef _WIN32
         char tmp[MAX_PATH] = {};
