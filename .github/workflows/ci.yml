@@ -14,18 +14,32 @@ on:
 jobs:
   windows-msvc:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Configure (MSVC x64)
-        run: cmake -S . -B build-msvc -A x64
-      - name: Build (Release, all targets)
-        run: cmake --build build-msvc --config Release --parallel
-      - name: Regressions (含磁盘格式守护)
-        run: ctest --test-dir build-msvc -C Release --output-on-failure
-      - name: lsm_tune quick smoke
+      # Never reuse artifacts from an earlier build: stale objects/CMake cache can
+      # hide missing dependencies and make Windows-only failures non-reproducible.
+      - name: Clean Windows build and test outputs
+        shell: pwsh
         run: |
-          mkdir out/ci -Force
-          build-msvc/Release/lsm_tune.exe --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
+          if (Test-Path build-msvc) { Remove-Item build-msvc -Recurse -Force }
+          if (Test-Path out/ci) { Remove-Item out/ci -Recurse -Force }
+          New-Item -ItemType Directory -Force out/ci | Out-Null
+      - name: Configure (MSVC x64, clean)
+        timeout-minutes: 5
+        run: cmake -S . -B build-msvc -A x64
+      - name: Build (Release, all targets, clean)
+        timeout-minutes: 8
+        run: cmake --build build-msvc --config Release --parallel
+      # Bound each test so a deadlock or stalled worker cannot leave CI running
+      # indefinitely. CTest terminates an individual test at the 90-second limit.
+      - name: Regressions (short bounded run, 含磁盘格式守护)
+        timeout-minutes: 5
+        run: ctest --test-dir build-msvc -C Release --output-on-failure --timeout 90
+      - name: lsm_tune quick smoke (bounded)
+        timeout-minutes: 3
+        run: |
+          build-msvc/Release/lsm_tune.exe --mode quick --threads 4 --db-root out/ci/tune_db --out out/ci/tune_smoke.json
 
   linux-gcc:
     runs-on: ubuntu-latest
