@@ -1184,8 +1184,13 @@ namespace lsm {
                 //
                 // 性能收益: 实测 L0 文件数 ≥3 时，读 p99 从 113µs 降到 ~33µs
                 // （Bloom 拒绝的文件不再阻塞候选文件的 I/O 路径）。
-                std::vector<size_t> candidates; // 候选文件在 l0 中的下标（已按降序）
-                candidates.reserve(l0.size());
+                // L0 通常只有少量文件。用栈内候选数组覆盖常见情况，避免每次
+                // 点查都为 candidates.reserve(l0.size()) 做一次堆分配；只有候选
+                // 数超过内联容量时才启用溢出 vector。两个序列拼接后保持原扫描顺序。
+                constexpr size_t kInlineCandidates = 16;
+                size_t inline_candidates[kInlineCandidates];
+                size_t inline_count = 0;
+                std::vector<size_t> overflow_candidates;
 
                 for (size_t i = 0; i < l0.size(); ++i) {
                     auto& f = l0[i];
@@ -1202,26 +1207,36 @@ namespace lsm {
                         f.reader->RecordBloomReject();
                         continue;
                     }
-                    candidates.push_back(i);
+                    if (inline_count < kInlineCandidates)
+                        inline_candidates[inline_count++] = i;
+                    else
+                        overflow_candidates.push_back(i);
                 }
 
-                // 阶段 2: 对候选文件按降序（新→旧）执行完整 Get（I/O + 块内 Seek）
+                // 阶段 2: 按原顺序执行完整 Get（I/O + 块内 Seek）。
                 // 候选集已过滤掉 Bloom 拒绝的文件，只对可能命中的文件做 I/O。
                 // 命中或 IO 错误终止。
-                for (size_t idx : candidates) {
+                const auto try_l0_candidate = [&](size_t idx) {
                     auto& f = l0[idx];
                     auto r = f.reader->Get(Slice(key), snap);
                     if (!r.status.ok()) {
                         read_status = r.status;
-                        break;
+                        return true;
                     }
                     if (r.found) {
                         found = true;
                         type = r.type;
                         found_seq = r.seq;
                         if (type == ValueType::kValue) *value = std::move(r.value);
-                        break;
+                        return true;
                     }
+                    return false;
+                };
+                for (size_t i = 0; i < inline_count; ++i)
+                    if (try_l0_candidate(inline_candidates[i])) break;
+                if (!found && read_status.ok()) {
+                    for (size_t idx : overflow_candidates)
+                        if (try_l0_candidate(idx)) break;
                 }
             }
 
