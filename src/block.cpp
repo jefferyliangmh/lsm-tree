@@ -216,85 +216,92 @@ namespace lsm {
     // 返回: true 命中；false 未命中或块损坏（输出参数未写）。
     // 线程安全: 只读，可并发；局部 prev_key/current_key 为调用栈私有。
     // 注意: 命中只保证 key >= target，调用方还须核对 user_key 是否相等。
-    bool Block::Seek(const Slice& target, std::string* key, Slice* value) const {
-        // 分支: 构造期已判定元数据非法的块直接拒绝。
-        if (num_restarts_ == 0) return false;
+    bool Block::Seek(const Slice& target, SeekScratch* scratch,
+        Slice* key, Slice* value) const {
+        if (!scratch || !key || !value || num_restarts_ == 0) return false;
 
-        // ========================================================================
-        // 第 1 步：restart 数组二分（在 restart 点上）
-        //
-        // 这里对 mid_key 调用 CompareInternal，会自动走 SIMD 加速的
-        // CompareUserKeys 路径（key ≥ 16 字节时一次比较 16 字节）。
-        // ========================================================================
+        // 第 1 步：restart 数组二分。restart key 的 shared_len 必为 0，
+        // 因此可以直接用块内 Slice 比较，无需重建完整 key。
         uint32_t left = 0, right = num_restarts_ - 1;
-        // 循环: 上取整二分，收敛到「最后一个 restart key < target」的下标 left。
-        // 终止条件: left==right。mid_key < target → 答案在 mid 及其右侧（left=mid，
-        // 上取整保证不死循环）；否则答案在 mid 左侧（right=mid-1）。
         while (left < right) {
             uint32_t mid = (left + right + 1) / 2;
-            uint32_t region_offset = 0;  // 第 mid 个重启点在块内的字节偏移
+            uint32_t region_offset = 0;
             std::memcpy(&region_offset,
                 data_.data() + restarts_offset_ + mid * 4, 4);
 
             uint32_t s = 0, ns = 0, vl = 0, koff = 0, noff = 0;
-            if (!DecodeEntry(region_offset, &s, &ns, &vl, &koff, &noff))
+            if (!DecodeEntry(region_offset, &s, &ns, &vl, &koff, &noff) || s != 0)
                 return false;
-
-            // 关键: 重启点 shared==0，后缀即完整 key，无需重建前缀即可比较。
             Slice mid_key(data_.data() + koff, ns);
             if (CompareInternal(mid_key, target) < 0) left = mid;
             else right = mid - 1;
         }
 
-        // ========================================================================
-        // 第 2 步：从 restart 起点线性扫描
-        //
-        // 优化点：
-        //   - prev_key / current_key 都预留 capacity，避免每次迭代重新分配
-        //   - resize + memcpy + append 比 assign + append 更快（复用已有 buffer）
-        //   - swap(prev_key, current_key) 避免 std::string 拷贝
-        //   - CompareInternal 内部走 SIMD 加速的 user_key 比较
-        // ========================================================================
-        uint32_t offset = 0;  // 定位到的重启点起始偏移，线性扫描游标
+        uint32_t offset = 0;
         std::memcpy(&offset, data_.data() + restarts_offset_ + left * 4, 4);
 
-        // prev_key/current_key: 前缀重建的工作缓冲；预留 64B 覆盖常见 key 长度，
-        // 栈上私有，无并发问题。
-        std::string prev_key;
-        std::string current_key;
-        prev_key.reserve(64);
-        current_key.reserve(64);
+        // 两个槽位交替保存前一条与当前条 internal key。常见 key 完全落在
+        // inline_keys，不触发堆分配；超长 key 才使用对应 overflow string。
+        constexpr size_t kInline = SeekScratch::kInlineKeyBytes;
+        size_t prev_size = 0;
+        unsigned prev_slot = 0;
+        unsigned current_slot = 1;
 
-        // 循环: 从重启点起逐条重建完整 key（前缀 shared 字节取自 prev_key +
-        // 本条后缀），直到首个 >= target 的条目。终止条件: 命中返回、
-        // 解码失败返回，或游标越过 entry 区（该重启段内无 >= target 的 key，
-        // 因二分已锁定段，扫完即整体未命中）。
         while (offset < restarts_offset_) {
-            uint32_t s = 0, ns = 0, vl = 0, koff = 0, noff = 0;
-            if (!DecodeEntry(offset, &s, &ns, &vl, &koff, &noff)) return false;
+            uint32_t shared = 0, non_shared = 0, value_len = 0;
+            uint32_t key_offset = 0, next_offset = 0;
+            if (!DecodeEntry(offset, &shared, &non_shared, &value_len,
+                &key_offset, &next_offset))
+                return false;
+            if (shared > prev_size ||
+                static_cast<size_t>(non_shared) >
+                    (std::numeric_limits<size_t>::max)() - shared)
+                return false;
 
-            // 复用 current_key 的 buffer（resize 不释放已有 capacity）
-            current_key.resize(s);
-            if (s > 0) std::memcpy(&current_key[0], prev_key.data(), s);
-            current_key.append(data_.data() + koff, ns);
+            const size_t current_size = static_cast<size_t>(shared) + non_shared;
+            char* current_data = nullptr;
+            if (current_size <= kInline) {
+                current_data = scratch->inline_keys[current_slot].data();
+            } else {
+                auto& overflow = scratch->overflow_keys[current_slot];
+                overflow.resize(current_size);
+                current_data = overflow.data();
+            }
 
-            // 分支: internal key 至少含 8 字节 seq/type tag，短于 8 即损坏。
-            if (current_key.size() < 8) return false;
+            if (shared > 0) {
+                const char* prev_data = prev_size <= kInline
+                    ? scratch->inline_keys[prev_slot].data()
+                    : scratch->overflow_keys[prev_slot].data();
+                std::memcpy(current_data, prev_data, shared);
+            }
+            if (non_shared > 0)
+                std::memcpy(current_data + shared, data_.data() + key_offset, non_shared);
 
-            Slice current_key_slice(current_key);
-            // 分支: 首个 >= target 即 lower_bound 命中；key move 给调用方，
-            // value 直接指向块内字节（零拷贝，Block 由 shared_ptr 保活）。
-            if (CompareInternal(current_key_slice, target) >= 0) {
-                *key = std::move(current_key);
-                *value = Slice(data_.data() + koff + ns, vl);
+            if (current_size < 8) return false;
+            Slice current_key(current_data, current_size);
+            if (CompareInternal(current_key, target) >= 0) {
+                *key = current_key;
+                *value = Slice(data_.data() + key_offset + non_shared, value_len);
                 return true;
             }
 
-            // swap 而非赋值：O(1) 交换缓冲，本条 key 成为下条的前缀来源。
-            prev_key.swap(current_key);
-            offset = noff;
+            prev_size = current_size;
+            prev_slot = current_slot;
+            current_slot = 1u - current_slot;
+            offset = next_offset;
         }
         return false;
+    }
+
+    // 兼容原有 string 输出接口；SST 点查直接使用上面的 caller-owned scratch
+    // 重载，避免为重建 key 的两个临时工作缓冲和结果 key 分配堆内存。
+    bool Block::Seek(const Slice& target, std::string* key, Slice* value) const {
+        if (!key || !value) return false;
+        SeekScratch scratch;
+        Slice found_key;
+        if (!Seek(target, &scratch, &found_key, value)) return false;
+        key->assign(found_key.data(), found_key.size());
+        return true;
     }
 
 } // namespace lsm
