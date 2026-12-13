@@ -873,7 +873,7 @@ static void TestLongUserKeysAcrossRestartPoints() {
     opt.block_cache_capacity = 1024 * 1024;
     const std::string prefix(280, 'p');
     std::vector<std::pair<std::string, std::string>> pairs;
-    pairs.reserve(40);
+    pairs.reserve(42);
     {
         lsm::DB db(opt);
         for (int i = 0; i < 40; ++i) {
@@ -884,8 +884,14 @@ static void TestLongUserKeysAcrossRestartPoints() {
             pairs.emplace_back(key, value);
             CHECK(db.Put(key, value).ok());
         }
+        // 探测键长度分别为 256（inline 最后一字节）和 257（overflow 首字节）。
+        pairs.emplace_back(std::string(248, 'i'), "inline-boundary");
+        CHECK(db.Put(pairs.back().first, pairs.back().second).ok());
+        pairs.emplace_back(std::string(249, 'j'), "overflow-boundary");
+        CHECK(db.Put(pairs.back().first, pairs.back().second).ok());
+
         CHECK(db.Flush().ok());
-        for (int i : { 0, 15, 16, 31, 32, 39 }) {
+        for (int i : { 0, 15, 16, 31, 32, 39, 40, 41 }) {
             std::string value;
             CHECK(db.Get(pairs[static_cast<size_t>(i)].first, &value).ok());
             CHECK(value == pairs[static_cast<size_t>(i)].second);
@@ -893,7 +899,7 @@ static void TestLongUserKeysAcrossRestartPoints() {
     }
     {
         lsm::DB db(opt);
-        for (int i : { 0, 15, 16, 31, 32, 39 }) {
+        for (int i : { 0, 15, 16, 31, 32, 39, 40, 41 }) {
             std::string value;
             CHECK(db.Get(pairs[static_cast<size_t>(i)].first, &value).ok());
             CHECK(value == pairs[static_cast<size_t>(i)].second);
