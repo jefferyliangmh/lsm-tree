@@ -1229,9 +1229,11 @@ namespace lsm {
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
-            if (st.ok()) if (collect_write_path_stats_)
-                                sync_calls_.fetch_add(1, std::memory_order_relaxed);
-                            st = file_->Sync();
+            if (st.ok()) {
+                if (collect_write_path_stats_)
+                    sync_calls_.fetch_add(1, std::memory_order_relaxed);
+                st = file_->Sync();
+            }
             if (collect_write_path_stats_)
                 sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
             if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
