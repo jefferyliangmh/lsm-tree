@@ -33,6 +33,7 @@
 #include "lsm/metrics.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
