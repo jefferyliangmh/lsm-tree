@@ -942,14 +942,14 @@ private:
             return res;
         }
         const bool bloom_said_yes = !bloom_.Empty();
-        if (bloom_said_yes && telemetry_)
+        if (bloom_said_yes && telemetry)
             telemetry->bloom_hits.fetch_add(1, std::memory_order_relaxed);
 
         size_t idx = FindIndexPos(user_key);
         // 分支: 索引为空（idx 越界）→ 无数据块可查；Bloom 说有可能却
         // 无索引，计一次误报。
         if (idx >= index_.size()) {
-            if (bloom_said_yes && telemetry_)
+            if (bloom_said_yes && telemetry)
                 telemetry->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
@@ -1013,7 +1013,7 @@ private:
         }
         // 分支: 全部候选块落空 → key 无可见版本（Bloom 误报计数）。
         if (!seek_ok) {
-            if (bloom_said_yes && telemetry_)
+            if (bloom_said_yes && telemetry)
                 telemetry->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
@@ -1021,7 +1021,7 @@ private:
         // 分支: Seek 落点的 user key 不等于目标 → 命中的是相邻更大的
         // key，本文件无目标 key 的可见版本（Bloom 误报计数）。
         if (UserKeyOf(found_key).compare(user_key) != 0) {
-            if (bloom_said_yes && telemetry_)
+            if (bloom_said_yes && telemetry)
                 telemetry->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
