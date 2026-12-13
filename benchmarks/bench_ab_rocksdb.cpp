@@ -404,7 +404,9 @@ static void ConfigureRocks(rocksdb::Options* opt, const Params& p, Mode mode) {
     // Compare our experimental CLOCK against RocksDB's currently recommended
     // lock-free HyperClockCache, using the same capacity and block workload.
     if (mode == Mode::kMatchedClockHcc) {
-        rocksdb::HyperClockCacheOptions hcc(kCacheBytes, 0, kCacheShardBits);
+        // Keep HCC's recommended adaptive shard sizing (minimum ~32MiB/shard);
+        // forcing the LRU shard count would defeat one of HCC's design choices.
+        rocksdb::HyperClockCacheOptions hcc(kCacheBytes, 0, -1);
         table.block_cache = hcc.MakeSharedCache();
     } else {
         table.block_cache = rocksdb::NewLRUCache(kCacheBytes, kCacheShardBits, false, 0.0);
@@ -430,7 +432,7 @@ static void PrintConfig(const Params& p, Mode mode) {
         std::printf("  both: bloom=%d bit/key  cache=%lluB shard_bits=%d ours_policy=%s rocks_policy=%s  block=%zu restart=%d\n",
             kBloomBits, static_cast<unsigned long long>(kCacheBytes), kCacheShardBits,
             (mode == Mode::kMatchedClock || mode == Mode::kMatchedClockHcc) ? "CLOCK" : "LRU",
-            mode == Mode::kMatchedClockHcc ? "HyperClockCache" : "LRU", kBlockSize, kRestart);
+            mode == Mode::kMatchedClockHcc ? "HyperClockCache(default shards)" : "LRU", kBlockSize, kRestart);
         std::printf("  both: compression=none  mmap=off  direct_io=off  checksum=crc32c  bg_jobs=%d (1 flush + %d compact)\n",
             1 + CompactThreads(p), CompactThreads(p));
         std::printf("  rocks L0 slowdown=%d stop=%d (default 20/36 would stall after one 64MiB flush of 2MiB files)\n",
