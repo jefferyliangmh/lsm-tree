@@ -562,10 +562,10 @@ static void TestCompactionFilterSnapshotPreservation() {
     opt.compaction_filter = filter;
 
     lsm::DB db(opt);
-    db.Put("snap-filter", "old-value");
+    CHECK(db.Put("snap-filter", "old-value").ok(), "bottommost filter test old value Put");
     CHECK(db.Flush().ok(), "bottommost filter test flush old value");
     auto snap = db.GetSnapshot();
-    db.Put("snap-filter", "new-value");
+    CHECK(db.Put("snap-filter", "new-value").ok(), "bottommost filter test new value Put");
     CHECK(db.Flush().ok(), "bottommost filter test flush new value");
     CHECK(db.Compact().ok(), "bottommost filter test bottommost compaction");
 
