@@ -53,8 +53,17 @@ jobs:
           cmake --build build-linux --target lsm_bench_ab --parallel
           # 4 x 200k keys x 512B values gives a keyspace larger than the 256MiB block cache.
           # Three alternating rounds reduce order bias; this is still a CI comparison, not a disk-latency claim.
-          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched
-          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci recommended
+          set -o pipefail
+          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched | tee out/ci/rocksdb-ab-matched.log
+          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci recommended | tee out/ci/rocksdb-ab-recommended.log
+      - name: Archive RocksDB A/B results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rocksdb-ab-${{ github.sha }}
+          path: out/ci/rocksdb-ab-*.log
+          if-no-files-found: warn
+          retention-days: 30
 
   # 并发正确性门禁：TSan 跑 MPSC 队列、CAS leader 组提交以及 DB 数据完整性/
   # Merge+Get/Flush/Compaction/快照注册与 CompactionFilter 协调专项。
