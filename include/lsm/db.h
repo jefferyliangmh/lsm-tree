@@ -7,8 +7,8 @@
 // 设计要点:
 //   - 写路径：Put/Delete/Write 统一走 WriteInternal（P1-7）→ 背压 →
 //     WAL 组提交（leader/follower）→ memtable Add → 阈值触发轮转。
-//   - 读路径：Get 走 SuperVersion 无锁读视图（mem/imm/version 引用组合），
-//     快照序列号 acquire 读（5.5），全程不拿写锁，是读吞吐核心。
+//   - 读路径：Get/MultiGet 先固定 SuperVersion，再 acquire 读取连续完成水位，
+//     避免并发批次乱序完成时暴露部分 WriteBatch；全程不拿写锁。
 //   - 背压三档：immutable ≥ stop 阻塞等 flush；immutable ≥ slowdown 且 L0
 //     文件数达到 max(level0_trigger*2, 4) 才短睡（L0 健康时不因队列到 2
 //     就每个 Put 睡 1ms）；compaction backlog 超限再短睡。P1-5 用原子镜像
