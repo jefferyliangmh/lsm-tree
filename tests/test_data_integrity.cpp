@@ -485,9 +485,14 @@ static void TestSnapshotCreationDuringCompactionFilter() {
         return;
     }
 
-    auto snapshot_future = std::async(std::launch::async, [&db] {
+    std::promise<void> snapshot_thread_started;
+    auto snapshot_started = snapshot_thread_started.get_future();
+    auto snapshot_future = std::async(std::launch::async, [&db, &snapshot_thread_started] {
+        snapshot_thread_started.set_value();
         return db.GetSnapshot();
     });
+    // Ensure the worker has started before measuring whether GetSnapshot is gated.
+    snapshot_started.wait();
     const bool snapshot_was_blocked =
         snapshot_future.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
 
