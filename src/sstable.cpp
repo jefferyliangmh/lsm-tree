@@ -924,7 +924,7 @@ private:
     // 用途: L0 预过滤路径中 Bloom 拒绝的文件不进入 Get()，通过此方法
     //   递增计数器保持统计口径一致。
     void TableReader::RecordBloomReject() const {
-        if (telemetry_) {
+        if (filter_telemetry()) {
             telemetry_->lookups.fetch_add(1, std::memory_order_relaxed);
             telemetry_->bloom_rejects.fetch_add(1, std::memory_order_relaxed);
         }
