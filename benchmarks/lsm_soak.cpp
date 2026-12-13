@@ -37,6 +37,7 @@
 // ============================================================================
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +69,21 @@
 #endif
 
 namespace {
+
+#if defined(__GNUC__) || defined(__clang__)
+    __attribute__((format(printf, 2, 3)))
+#endif
+    void SoakLog(FILE* report, const char* fmt, ...) {
+        va_list stdout_args;
+        va_start(stdout_args, fmt);
+        va_list report_args;
+        va_copy(report_args, stdout_args);
+        std::vprintf(fmt, stdout_args);
+        if (report) std::vfprintf(report, fmt, report_args);
+        va_end(report_args);
+        va_end(stdout_args);
+    }
+
 
 #ifdef _WIN32
     // ---------------- 崩溃现场转储（排查偶发段错误用） ----------------
@@ -431,12 +447,8 @@ int main(int argc, char** argv) {
         report = std::fopen(cfg.report.c_str(), "w");
         if (!report) { std::fprintf(stderr, "cannot open report %s\n", cfg.report.c_str()); return 2; }
     }
-    auto log = [&](const char* fmt, auto... args) {
-        std::printf(fmt, args...);
-        if (report) std::fprintf(report, fmt, args...);
-    };
 
-    log("[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d dir=%s\n",
+    SoakLog(report, "[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d dir=%s\n",
         cfg.seconds, static_cast<unsigned long long>(cfg.keys), cfg.threads,
         cfg.read_pct, cfg.vmin, cfg.vmax, cfg.sync ? 1 : 0, cfg.dir.c_str());
 
@@ -463,7 +475,7 @@ int main(int argc, char** argv) {
         // 重开校验段同样要重设）。
         db->SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
     } catch (const std::exception& e) {
-        log("[soak] open failed: %s\n", e.what());
+        SoakLog(report, "[soak] open failed: %s\n", e.what());
         return 1;
     }
 
@@ -496,7 +508,7 @@ int main(int argc, char** argv) {
 
     // ---------------- 周期采样（主线程） ----------------
     std::vector<Sample> samples;
-    log("[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles\n");
+    SoakLog(report, "[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles\n");
     int sample_round = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::seconds(cfg.sample_secs));
@@ -518,7 +530,7 @@ int main(int argc, char** argv) {
         s.rss_bytes = ProcessRSS();
         s.handles = ProcessHandles();
         samples.push_back(s);
-        log("[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
+        SoakLog(report, "[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
             s.elapsed_s,
             static_cast<unsigned long long>(s.puts), static_cast<unsigned long long>(s.gets),
             static_cast<unsigned long long>(s.flushes), static_cast<unsigned long long>(s.compactions),
@@ -532,13 +544,13 @@ int main(int argc, char** argv) {
                 if (st.level_files[i] == 0) continue;
                 lv += " L" + std::to_string(i) + "=" + std::to_string(st.level_files[i]);
             }
-            log("[levels]%s\n", lv.c_str());
+            SoakLog(report, "[levels]%s\n", lv.c_str());
         }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。
         {
             FdBreakdown fb = SampleFdBreakdown();
-            log("[fd] sst_live=%llu sst_deleted=%llu wal_live=%llu wal_deleted=%llu other=%llu\n",
+            SoakLog(report, "[fd] sst_live=%llu sst_deleted=%llu wal_live=%llu wal_deleted=%llu other=%llu\n",
                 static_cast<unsigned long long>(fb.sst_live),
                 static_cast<unsigned long long>(fb.sst_deleted),
                 static_cast<unsigned long long>(fb.wal_live),
@@ -558,7 +570,7 @@ int main(int argc, char** argv) {
     }
     uint64_t total_reads = reader_ops.load();
     double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-    log("[soak] load done: writes=%llu reads=%llu wall=%.1fs write_ops/s=%.0f read_ops/s=%.0f errors=%llu\n",
+    SoakLog(report, "[soak] load done: writes=%llu reads=%llu wall=%.1fs write_ops/s=%.0f read_ops/s=%.0f errors=%llu\n",
         static_cast<unsigned long long>(total_writes), static_cast<unsigned long long>(total_reads),
         wall, static_cast<double>(total_writes) / wall, static_cast<double>(total_reads) / wall,
         static_cast<unsigned long long>(errors.load()));
@@ -569,23 +581,23 @@ int main(int argc, char** argv) {
     lsm::Status fs = db->Flush();
     lsm::Status cs = db->Compact();
     if (!fs.ok() || !cs.ok()) {
-        log("[soak] final flush/compact failed: %s / %s\n", fs.ToString().c_str(), cs.ToString().c_str());
+        SoakLog(report, "[soak] final flush/compact failed: %s / %s\n", fs.ToString().c_str(), cs.ToString().c_str());
         errors.fetch_add(1);
     }
     uint64_t bad_live = VerifyAll(db.get(), cfg, per_thread);
-    log("[soak] live verify: keys=%llu bad=%llu\n",
+    SoakLog(report, "[soak] live verify: keys=%llu bad=%llu\n",
         static_cast<unsigned long long>(cfg.keys), static_cast<unsigned long long>(bad_live));
 
     // ---------------- 静止态句柄观测（诊断） ----------------
     // 负载结束 + Flush/Compact 收敛后，句柄应回落至「存活 SST + 少量固定
     // 句柄」量级（几十）；若仍挂数百且 deleted 分量大 → 释放在途滞留；
     // 若存活 SST 分量本身就数百 → 文件真实堆积。仅供判读，不参与判定。
-    log("[soak] post-load handles=%llu\n",
+    SoakLog(report, "[soak] post-load handles=%llu\n",
         static_cast<unsigned long long>(ProcessHandles()));
 #ifndef _WIN32
     {
         FdBreakdown fb = SampleFdBreakdown();
-        log("[fd-post] sst_live=%llu sst_deleted=%llu wal_live=%llu wal_deleted=%llu other=%llu\n",
+        SoakLog(report, "[fd-post] sst_live=%llu sst_deleted=%llu wal_live=%llu wal_deleted=%llu other=%llu\n",
             static_cast<unsigned long long>(fb.sst_live),
             static_cast<unsigned long long>(fb.sst_deleted),
             static_cast<unsigned long long>(fb.wal_live),
@@ -602,10 +614,10 @@ int main(int argc, char** argv) {
         // 重开必须重设 MergeOperator（用户配置不持久化），否则 Merge 链无法合并。
         db2.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
         bad_reopen = VerifyAll(&db2, cfg, per_thread);
-        log("[soak] reopen verify: keys=%llu bad=%llu\n",
+        SoakLog(report, "[soak] reopen verify: keys=%llu bad=%llu\n",
             static_cast<unsigned long long>(cfg.keys), static_cast<unsigned long long>(bad_reopen));
     } catch (const std::exception& e) {
-        log("[soak] reopen failed: %s\n", e.what());
+        SoakLog(report, "[soak] reopen failed: %s\n", e.what());
     }
 
     // ---------------- 趋势判定与总结 ----------------
@@ -614,9 +626,9 @@ int main(int argc, char** argv) {
     bool h_ok = TrendOK(samples, false, 1.20, 64, &h_a, &h_b);
     bool pass = errors.load() == 0 && bad_live == 0 && bad_reopen == 0 && rss_ok && h_ok;
 
-    log("[soak] rss trend: first_half=%.1fMiB second_half=%.1fMiB -> %s\n",
+    SoakLog(report, "[soak] rss trend: first_half=%.1fMiB second_half=%.1fMiB -> %s\n",
         rss_a / (1024.0 * 1024.0), rss_b / (1024.0 * 1024.0), rss_ok ? "OK" : "GROWING");
-    log("[soak] handle trend: first_half=%.0f second_half=%.0f -> %s\n",
+    SoakLog(report, "[soak] handle trend: first_half=%.0f second_half=%.0f -> %s\n",
         h_a, h_b, h_ok ? "OK" : "LEAKING");
     // DoD E.2 归档：compaction backlog 峰值（排队深度）、immutable 峰值、
     // 待归并字节峰值、磁盘数据量峰值（空间放大观测）。
@@ -629,11 +641,11 @@ int main(int argc, char** argv) {
             pending_peak = (std::max)(pending_peak, s.pending_bytes);
             bytes_peak = (std::max)(bytes_peak, s.level_bytes_total);
         }
-        log("[soak] peaks: compact_q=%zu imm=%zu pending_bytes=%llu sst_bytes=%.1fMiB\n",
+        SoakLog(report, "[soak] peaks: compact_q=%zu imm=%zu pending_bytes=%llu sst_bytes=%.1fMiB\n",
             cq_peak, imm_peak, static_cast<unsigned long long>(pending_peak),
             static_cast<double>(bytes_peak) / (1024.0 * 1024.0));
     }
-    log("[soak] RESULT: %s (errors=%llu live_bad=%llu reopen_bad=%llu rss=%s handles=%s)\n",
+    SoakLog(report, "[soak] RESULT: %s (errors=%llu live_bad=%llu reopen_bad=%llu rss=%s handles=%s)\n",
         pass ? "PASS" : "FAIL",
         static_cast<unsigned long long>(errors.load()),
         static_cast<unsigned long long>(bad_live),
