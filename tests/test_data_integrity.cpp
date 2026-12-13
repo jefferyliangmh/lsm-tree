@@ -587,20 +587,25 @@ static void TestDeleteRangePersistent() {
     Model m;
     {
         lsm::DB db(opt);
+        int runtime_bad = 0;
         for (int i = 0; i < 200; ++i) {
             const std::string k = "r" + std::to_string(i);
-            db.Put(k, "v");
-            m.Put(k, "v");
+            const lsm::Status st = db.Put(k, "v");
+            if (st.ok()) m.Put(k, "v");
+            else { ++runtime_bad; std::printf("  [range] Put failed: %s\\n", st.ToString().c_str()); }
         }
-        db.DeleteRange("r0", "r200");
-        m.DeleteRange("r0", "r200");
+        const lsm::Status range_status = db.DeleteRange("r0", "r200");
+        if (range_status.ok()) m.DeleteRange("r0", "r200");
+        else { ++runtime_bad; std::printf("  [range] DeleteRange failed: %s\\n", range_status.ToString().c_str()); }
         for (int round = 0; round < 5; ++round) {
-            db.Flush();
-            db.Compact();
+            const lsm::Status flush = db.Flush();
+            if (!flush.ok()) { ++runtime_bad; std::printf("  [range] Flush failed: %s\\n", flush.ToString().c_str()); }
+            const lsm::Status compact = db.Compact();
+            if (!compact.ok()) { ++runtime_bad; std::printf("  [range] Compact failed: %s\\n", compact.ToString().c_str()); }
         }
         // 功能面：删除持久、不复活。
         const int bad = VerifyAll(db, m, "#4 多轮 compact");
-        CHECK(bad == 0, "#4 DeleteRange 多轮 compaction 后不复活（功能面）");
+        CHECK(bad == 0 && runtime_bad == 0, "#4 DeleteRange 多轮 compaction 后不复活（功能面）");
     }
     {
         lsm::DB db2(opt);
@@ -624,12 +629,19 @@ static void TestIteratorFrozenView() {
     opt.immutable_stop_threshold = 64;
     lsm::DB db(opt);
     Model m;
+    int setup_errors = 0;
     for (int i = 0; i < 500; ++i) {
         const std::string k = "base_" + std::to_string(i);
-        db.Put(k, "v");
-        m.Put(k, "v");
+        const lsm::Status st = db.Put(k, "v");
+        if (st.ok()) m.Put(k, "v");
+        else { ++setup_errors; std::printf("  [iterator] setup Put failed: %s\\n", st.ToString().c_str()); }
     }
-    db.Flush();   // 基线落盘，后续写全进 mutable（迭代器抓 mutable 的场景）
+    const lsm::Status baseline_flush = db.Flush();
+    if (!baseline_flush.ok()) {
+        ++setup_errors;
+        std::printf("  [iterator] baseline Flush failed: %s\\n", baseline_flush.ToString().c_str());
+    }
+    CHECK(setup_errors == 0, "#5 迭代器基线写入与 Flush 成功");
     // 创建迭代器（捕获 seq）。
     auto it = db.NewIterator();
     std::atomic<bool> stop{ false };
@@ -650,12 +662,20 @@ static void TestIteratorFrozenView() {
     // 迭代器遍历：看到的键必须 == 创建时点模型（创建后写入的键不可见）。
     it->SeekToFirst();
     std::map<std::string, std::string> actual;
+    bool iterator_order_ok = true;
+    std::string previous;
+    bool have_previous = false;
     while (it->Valid()) {
-        actual[std::string(it->Key().data(), it->Key().size())] =
-            std::string(it->Value().data(), it->Value().size());
+        const std::string key(it->Key().data(), it->Key().size());
+        const std::string value(it->Value().data(), it->Value().size());
+        if (have_previous && !(previous < key)) iterator_order_ok = false;
+        if (!actual.emplace(key, value).second) iterator_order_ok = false;
+        previous = key;
+        have_previous = true;
         it->Next();
     }
-    bool frozen_ok = true;
+    if (!it->status().ok()) iterator_order_ok = false;
+    bool frozen_ok = iterator_order_ok && setup_errors == 0;
     std::string stray;
     for (const auto& kv : actual) {
         auto mit = m.kv.find(kv.first);
@@ -665,7 +685,7 @@ static void TestIteratorFrozenView() {
     for (const auto& kv : m.kv) {
         if (actual.find(kv.first) == actual.end()) { frozen_ok = false; stray = kv.first; break; }
     }
-    CHECK(frozen_ok, "#5 创建后写入的键不可见（seq 过滤正常）");
+    CHECK(frozen_ok, "#5 创建后写入的键不可见、顺序严格且无重复（seq 过滤正常）");
     CHECK(writer_errors.load() == 0, "#5 并发写无错误");
 }
 
@@ -709,8 +729,8 @@ static void TestSstMetadataCorruption() {
         opt.memtable_entries = 100;
         {
             lsm::DB db(opt);
-            db.Put("ck", "value");
-            db.Flush();
+            CHECK(db.Put("ck", "value").ok(), "#6 footer fixture Put 成功");
+            CHECK(db.Flush().ok(), "#6 footer fixture Flush 成功");
         }
         bool flipped = false;
         for (auto& e : fs::directory_iterator(dir.p)) {
@@ -749,8 +769,8 @@ static void TestSstMetadataCorruption() {
         {
             lsm::DB db(opt);
             db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
-            db.Put("mk", "base");
-            db.Merge("mk", "operand");
+            CHECK(db.Put("mk", "base").ok(), "#6 meta fixture base Put 成功");
+            CHECK(db.Merge("mk", "operand").ok(), "#6 meta fixture Merge 成功");
             CHECK(db.Flush().ok(), "#6 创建带 Merge meta 的 SST");
         }
         bool flipped = false;
@@ -800,8 +820,8 @@ static void TestSstMetadataCorruption() {
         opt.memtable_entries = 100;
         {
             lsm::DB db(opt);
-            db.Put("tk", std::string(6000, 'x'));   // 大 value 写满第一块
-            db.Flush();
+            CHECK(db.Put("tk", std::string(6000, 'x')).ok(), "#6 DataBlock fixture Put 成功");
+            CHECK(db.Flush().ok(), "#6 DataBlock fixture Flush 成功");
         }
         bool flipped = false;
         for (auto& e : fs::directory_iterator(dir.p)) {
@@ -1086,15 +1106,18 @@ static void TestSpecialValues() {
         lsm::DB db(opt);
         // 大值（跨多块）。
         const std::string big(3 * 4096, 'B');
-        CHECK(db.Put("big", big).ok(), "特殊值: 大 value Put");
-        m.Put("big", big);
+        const lsm::Status big_status = db.Put("big", big);
+        CHECK(big_status.ok(), "特殊值: 大 value Put");
+        if (big_status.ok()) m.Put("big", big);
         // 空值。
-        CHECK(db.Put("empty", "").ok(), "特殊值: 空 value Put");
-        m.Put("empty", "");
+        const lsm::Status empty_status = db.Put("empty", "");
+        CHECK(empty_status.ok(), "特殊值: 空 value Put");
+        if (empty_status.ok()) m.Put("empty", "");
         // 二进制 key（含 '\0' 和 0xFF）。
         const std::string binkey("bin\0key\xFF", 9);
-        CHECK(db.Put(binkey, "bv").ok(), "特殊值: 二进制 key Put");
-        m.Put(binkey, "bv");
+        const lsm::Status binary_status = db.Put(binkey, "bv");
+        CHECK(binary_status.ok(), "特殊值: 二进制 key Put");
+        if (binary_status.ok()) m.Put(binkey, "bv");
         CHECK(db.Flush().ok(), "特殊值: Flush");
         CHECK(db.Compact().ok(), "特殊值: Compact");
     }
