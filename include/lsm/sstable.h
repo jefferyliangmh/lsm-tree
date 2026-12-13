@@ -314,8 +314,16 @@ namespace lsm {
         uint64_t FileNumber() const noexcept { return file_number_; }  // 文件号（缓存键成分）
         const std::string& Path() const noexcept { return path_; }     // 文件路径
 
-        // Meta block 快路径: true = SST 含 meta block（range tombstone 或 merge operand）
+        // Meta block 快路径: true = SST 含 range tombstone 或 Merge operand。
         bool HasMeta() const noexcept { return meta_off_ != 0; }
+        // 细分类型快路径。TableReader::Open/OpenBatch 已在发布前完成 meta 加载，
+        // 因此以下只读访问不触发 I/O，也不会与首次加载并发。
+        bool HasRangeTombstones() const noexcept {
+            return meta_reader_ && !meta_reader_->RangeTombstones().empty();
+        }
+        bool HasMergeOperands() const noexcept {
+            return meta_reader_ && !meta_reader_->MergeOperands().empty();
+        }
 
         // Meta block 查询接口（懒加载，首次调用时读取并解析）
         // 检查 key 是否被 seq <= snap_seq 的 range tombstone 覆盖

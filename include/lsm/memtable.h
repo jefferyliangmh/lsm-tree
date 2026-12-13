@@ -153,6 +153,15 @@ namespace lsm {
             std::lock_guard<std::mutex> lk(meta_mu_);
             return !meta_range_tombstones_.empty() || !meta_merge_operands_.empty();
         }
+        // 精确类型快路径：读路径分别判断是否需要查询 tombstone / Merge meta。
+        bool HasRangeTombstones() const {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            return !meta_range_tombstones_.empty();
+        }
+        bool HasMergeOperands() const {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            return !meta_merge_operands_.empty();
+        }
         // Add 是否内部自带并发保护：跳表路径 true（分片锁）；flat 路径 false，
         // 须由上层 DB::memtable_mu_ 串行化写者。
         bool IsThreadSafeAdd() const noexcept {

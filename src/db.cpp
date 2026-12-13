@@ -694,21 +694,28 @@ namespace lsm {
         size_t l0_files = 0;
         size_t rt_count = 0, mo_count = 0;
         if (sv->version) {
-            if (!sv->version->levels.empty()) {
+            if (!sv->version->levels.empty())
                 l0_files = sv->version->levels[0].size();
-                for (const auto& f : sv->version->levels[0])
-                    if (f.has_meta) { rt_count++; mo_count++; }
+            // Count each meta source by its actual payload type. Treating every
+            // meta-only SST as both types forced Merge-only databases to scan all
+            // meta blocks for range tombstones on every point lookup (and vice versa).
+            for (const auto& level : sv->version->levels) {
+                for (const auto& f : level) {
+                    if (!f.has_meta || !f.reader) continue;
+                    if (f.reader->HasRangeTombstones()) ++rt_count;
+                    if (f.reader->HasMergeOperands()) ++mo_count;
+                }
             }
-            for (int lv = 1; lv < (int)sv->version->levels.size(); ++lv)
-                for (const auto& f : sv->version->levels[lv])
-                    if (f.has_meta) { rt_count++; mo_count++; }
         }
-        // memtable meta 快路径: HasMeta 检查（轻量，内部加锁）
-        if (sv->mutable_mem && sv->mutable_mem->HasMeta()) {
-            rt_count++; mo_count++;
+        if (sv->mutable_mem) {
+            if (sv->mutable_mem->HasRangeTombstones()) ++rt_count;
+            if (sv->mutable_mem->HasMergeOperands()) ++mo_count;
         }
-        for (const auto& imm : sv->immutable_mems)
-            if (imm && imm->HasMeta()) { rt_count++; mo_count++; }
+        for (const auto& imm : sv->immutable_mems) {
+            if (!imm) continue;
+            if (imm->HasRangeTombstones()) ++rt_count;
+            if (imm->HasMergeOperands()) ++mo_count;
+        }
         sv->meta_range_tombstone_count.store(rt_count,
             std::memory_order_release);
         sv->meta_merge_operand_count.store(mo_count,
