@@ -447,6 +447,16 @@ namespace lsm {
                     if (buf.empty() && n == 0 && record_size > kSeg) {
                         direct_record = &node->value.record;
                         ++n;
+                        // 原拼接路径会把超大记录后紧邻的 abandon 占位也纳入
+                        // 同一批（它们不增加字节，但参与 sync 与批次计数）。
+                        auto* tail = node;
+                        while (tail != cas_hold_tail_) {
+                            auto* next = tail->next.load(std::memory_order_acquire);
+                            if (next->value.seq != start + n || !next->value.abandon)
+                                break;
+                            ++n;
+                            tail = next;
+                        }
                         full = true;
                         break;
                     }
