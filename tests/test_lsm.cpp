@@ -903,6 +903,33 @@ static void TestLongUserKeysAcrossRestartPoints() {
         }
     }
     SafeRemoveAll(opt.db_path);
+
+    // 超长同一 user key 的多个版本被小 block_size 拆到不同数据块；
+    // 继续验证 caller-owned overflow scratch 在跨块补查时保持有效。
+    lsm::Options multi_opt = opt;
+    multi_opt.db_path = FreshPath("long_hot_key_blocks");
+    multi_opt.block_size = 96;
+    const std::string hot_key = std::string(280, 'h') + "hot";
+    const std::string latest = "revision-39" + std::string(20, 'x');
+    {
+        lsm::DB db(multi_opt);
+        for (int i = 0; i < 40; ++i) {
+            CHECK(db.Put(hot_key,
+                "revision-" + std::to_string(i) + std::string(20, 'x')).ok());
+            CHECK(db.Put("side-" + std::to_string(i), "side-value").ok());
+        }
+        CHECK(db.Flush().ok());
+        std::string value;
+        CHECK(db.Get(hot_key, &value).ok());
+        CHECK(value == latest);
+    }
+    {
+        lsm::DB db(multi_opt);
+        std::string value;
+        CHECK(db.Get(hot_key, &value).ok());
+        CHECK(value == latest);
+    }
+    SafeRemoveAll(multi_opt.db_path);
 }
 
 // 验证意图: 连续 3 轮"开库→写→flush→关库"后文件号分配不回退、
