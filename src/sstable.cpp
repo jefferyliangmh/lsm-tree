@@ -924,31 +924,33 @@ private:
     // 用途: L0 预过滤路径中 Bloom 拒绝的文件不进入 Get()，通过此方法
     //   递增计数器保持统计口径一致。
     void TableReader::RecordBloomReject() const {
-        if (filter_telemetry()) {
-            telemetry_->lookups.fetch_add(1, std::memory_order_relaxed);
-            telemetry_->bloom_rejects.fetch_add(1, std::memory_order_relaxed);
+        FilterTelemetry* telemetry = filter_telemetry();
+        if (telemetry) {
+            telemetry->lookups.fetch_add(1, std::memory_order_relaxed);
+            telemetry->bloom_rejects.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
     TableReader::Result TableReader::Get(const Slice& user_key,
         uint64_t snapshot_seq) const {
         Result res;
-        if (telemetry_) telemetry_->lookups.fetch_add(1, std::memory_order_relaxed);
+        FilterTelemetry* telemetry = filter_telemetry();
+        if (telemetry) telemetry->lookups.fetch_add(1, std::memory_order_relaxed);
         // 分支: Bloom 明确否定 → 直接返回不存在，零磁盘 I/O（快路径）。
         if (!bloom_.Empty() && !bloom_.MightContain(user_key)) {
-            if (telemetry_) telemetry_->bloom_rejects.fetch_add(1, std::memory_order_relaxed);
+            if (telemetry) telemetry->bloom_rejects.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
         const bool bloom_said_yes = !bloom_.Empty();
         if (bloom_said_yes && telemetry_)
-            telemetry_->bloom_hits.fetch_add(1, std::memory_order_relaxed);
+            telemetry->bloom_hits.fetch_add(1, std::memory_order_relaxed);
 
         size_t idx = FindIndexPos(user_key);
         // 分支: 索引为空（idx 越界）→ 无数据块可查；Bloom 说有可能却
         // 无索引，计一次误报。
         if (idx >= index_.size()) {
             if (bloom_said_yes && telemetry_)
-                telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);
+                telemetry->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
 
@@ -1012,7 +1014,7 @@ private:
         // 分支: 全部候选块落空 → key 无可见版本（Bloom 误报计数）。
         if (!seek_ok) {
             if (bloom_said_yes && telemetry_)
-                telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);
+                telemetry->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
 
@@ -1020,7 +1022,7 @@ private:
         // key，本文件无目标 key 的可见版本（Bloom 误报计数）。
         if (UserKeyOf(found_key).compare(user_key) != 0) {
             if (bloom_said_yes && telemetry_)
-                telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);
+                telemetry->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
         }
 
@@ -1030,7 +1032,7 @@ private:
         uint64_t tag = DecodeFixed64BE(found_key.data() + found_key.size() - 8);
         res.type = static_cast<ValueType>(tag & 0xFF);
         res.seq = tag >> 8;
-        if (telemetry_) telemetry_->found.fetch_add(1, std::memory_order_relaxed);
+        if (telemetry) telemetry->found.fetch_add(1, std::memory_order_relaxed);
         return res;
     }
 
