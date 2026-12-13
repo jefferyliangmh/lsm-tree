@@ -499,9 +499,9 @@ static void TestSnapshotCreationDuringCompactionFilter() {
         snapshot_future.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
 
     filter->Release();
-    // Compact() waits for any in-flight background job, then drains remaining work.
-    CHECK(db.Compact().ok(), "snapshot/compaction drain completes");
-
+    // The background compaction releases the shared gate when its commit finishes;
+    // waiting on the future observes that exact boundary without scheduling another
+    // compaction while an exclusive snapshot registration is already queued.
     auto snap = snapshot_future.get();
     CHECK(snapshot_was_blocked,
         "GetSnapshot waits while compaction has sampled active snapshots");
