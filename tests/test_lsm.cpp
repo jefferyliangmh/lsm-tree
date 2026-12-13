@@ -370,6 +370,12 @@ static void TestWritePathDiagnostics() {
         CHECK(stats.write_path.wal_append_ns > 0);
         CHECK(stats.write_path.wal_append_io_ns > 0);
         CHECK(stats.write_path.memtable_add_ns > 0);
+        // Flush forces the active table into the immutable queue and publishes
+        // it, validating the high-resolution queue-latency instrumentation.
+        CHECK(db.Flush().ok());
+        const auto flushed_stats = db.GetStats();
+        CHECK(flushed_stats.write_path.flush_mutex_wait_ns > 0);
+        CHECK(flushed_stats.write_path.immutable_publish_ns > 0);
     }
     SafeRemoveAll(path);
 }
