@@ -1476,25 +1476,6 @@ namespace lsm {
         return detail::MetaRangeTombstoneSeq(sv, Slice(key), snap_seq);
     }
 
-    // Merge Operator: 检查 key 是否有 merge operand
-    // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）。
-    // 收集时保留全局 seq，最后按 seq 升序排序并去重；物理层级/文件号不代表
-    // 跨文件写入先后，不能直接把 L0/L1/immutable 的遍历顺序当成 Merge 时间顺序。
-    bool DB::TryMerge(SuperVersion* sv, const std::string& key,
-        uint64_t snap_seq, uint64_t min_seq, bool has_base,
-        const std::string& base_value, std::string* out_value) const {
-        if (!impl_->merge_op_) return false;
-        MergeOperator::MergeInput input;
-        input.has_base = has_base;
-        if (has_base) input.base_value = base_value;
-        // 委托 meta 查询原语收集 operand（唯一实现，含快路径 + 旧→新顺序）。
-        if (!detail::MetaCollectOperands(sv, Slice(key), snap_seq, min_seq,
-            &input.operands)) {
-            return false;
-        }
-        return impl_->merge_op_->FullMerge(input, out_value);
-    }
-
     // 序列号全部完成 memtable 插入（或失败记为已消耗），快照不覆盖在途
     // 号段，内容一经固定不再变化；在途批完成后快照读结果也不变（其
     // 序列号 > 快照值，被 MVCC 过滤）。水位可保守滞后于最大完成序号
