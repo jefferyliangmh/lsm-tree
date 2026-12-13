@@ -19,6 +19,7 @@
 //   导致双重释放）。读快照需要活着的 DB，应在 DB 析构前释放全部快照。
 // ============================================================================
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -35,18 +36,24 @@ namespace lsm {
         void Add(uint64_t seq) {
             std::lock_guard<std::mutex> lk(mu_);
             seqs_.insert(seq);
+            count_.fetch_add(1, std::memory_order_relaxed);
         }
         // 功能: 注销一个快照序列号（只删一个实例，重复值逐个注销）。
         // 线程安全: 持锁；值不存在时静默（防御重复释放）。
         void Remove(uint64_t seq) {
             std::lock_guard<std::mutex> lk(mu_);
             auto it = seqs_.find(seq);
-            if (it != seqs_.end()) seqs_.erase(it);
+            if (it != seqs_.end()) {
+                seqs_.erase(it);
+                count_.fetch_sub(1, std::memory_order_relaxed);
+            }
         }
         // 功能: 当前活跃快照数。线程安全: 持锁。
-        size_t Count() const {
-            std::lock_guard<std::mutex> lk(mu_);
-            return seqs_.size();
+        size_t Count() const noexcept {
+            // Writers only need a conservative "any snapshot is active?" test.
+            // Avoid taking the registry mutex on every WriteInternal batch;
+            // Sorted() keeps using mu_ for the exact compaction snapshot list.
+            return count_.load(std::memory_order_relaxed);
         }
         // 功能: 升序导出全部活跃快照序列号（compaction 保留判定用）。
         // 原理: multiset 本身有序，直接拷贝；调用方拿到的是瞬时快照，
@@ -61,6 +68,7 @@ namespace lsm {
     private:
         mutable std::mutex mu_;       // 保护 seqs_
         std::multiset<uint64_t> seqs_;  // 活跃快照序列号（有序，允许重复）
+        std::atomic<size_t> count_{ 0 }; // Count() 热路径快照计数镜像
     };
 
     // 读快照句柄：创建时固定序列号，析构自动注销（防泄漏）。

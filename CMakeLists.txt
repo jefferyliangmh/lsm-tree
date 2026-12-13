@@ -1,8 +1,8 @@
 # ============================================================================
 # 文件: CMakeLists.txt
 # 模块: 顶层构建脚本（lsm_tree_v2）
-# 职责: 定义静态库 lsm、6 个测试目标、8 个基准目标与调参工具 lsm_tune；平台分派、
-#       SIMD 编译单元局部指令集、UTF-8 源码编码保障。
+# 职责: 定义静态库 lsm、单元/专项/恢复/数据完整性测试、性能基准与调参工具；
+#       平台分派、SIMD 编译单元局部指令集、UTF-8 源码编码保障。
 #
 # 设计要点:
 #   - 平台判断约束: 全仓库只允许 port/port.h 与本文件出现平台分支；
@@ -16,13 +16,10 @@
 #   - /utf-8 必须: 源码含中文注释（UTF-8 无 BOM），MSVC 默认按本地
 #     代码页解释源码会报 C4819 甚至误编译；/utf-8 同时指定源码与
 #     执行字符集为 UTF-8。GCC/Clang 默认 UTF-8 无需开关。
-#   - 目标构成: lsm(静态库) + lsm_test/lsm_crc32c_test/lsm_hash_test/
-#     lsm_concurrent_write_test/lsm_p1_test/lsm_test_advanced(测试，
-#     注册 CTest) + lsm_bench/lsm_bench_mt/lsm_crc32c_bench/
-#     lsm_hash_bench/lsm_bench_amp/lsm_bench_memtable/
-#     lsm_bench_external/lsm_bench_write_contention(基准) +
-#     lsm_tune(本机自动调参工具) +
-#     lsm_bench_ab(可选，找到 RocksDB 才构建的 A/B 对比基准)。
+#   - 目标构成: lsm(静态库) + tests/ 下单元、并发、WAL/MANIFEST 恢复、快照、
+#     Checkpoint、CompactionFilter、模型一致性、边界及数据完整性等测试目标
+#     （均注册 CTest）+ benchmarks/ 下性能基准、压力/长稳、诊断和调参工具；
+#     lsm_bench_ab 为可选目标，只有检测到 RocksDB 开发包才构建。
 # 注意事项: 默认 Release（性能验收口径）；C++20 必须（atomic::wait 等）。
 # ============================================================================
 cmake_minimum_required(VERSION 3.20)
@@ -150,16 +147,45 @@ endif()
 
 if(LSM_ENABLE_LZ4)
     find_package(lz4 CONFIG QUIET)
-    if(lz4_FOUND)
-        target_link_libraries(lsm PRIVATE lz4::lz4)
+
+    # Exported target names differ between LZ4 distributions. The upstream
+    # CMake package exports the LZ4:: namespace (shared/static variants);
+    # some packages also provide lz4::lz4. Select only a target that exists.
+    set(_lsm_lz4_target "")
+    foreach(_candidate IN ITEMS
+        LZ4::lz4_shared
+        LZ4::lz4_static
+        LZ4::lz4
+        lz4::lz4
+    )
+        if(TARGET ${_candidate})
+            set(_lsm_lz4_target ${_candidate})
+            break()
+        endif()
+    endforeach()
+
+    if(_lsm_lz4_target)
+        target_link_libraries(lsm PRIVATE ${_lsm_lz4_target})
         target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
-        message(STATUS "C.5: liblz4 found (native SIMD-accelerated LZ4 enabled)")
-    elseif(LSM_HAS_LZ4_LOCAL)
-        target_include_directories(lsm PRIVATE ${LSM_COMPRESSION_INCLUDE_DIRS})
-        target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
-        message(STATUS "C.5: using vendored liblz4 (third_party/lz4)")
+        message(STATUS "C.5: native liblz4 enabled via ${_lsm_lz4_target}")
     else()
-        message(STATUS "C.5: liblz4 not found: using built-in high-performance LZ4 (scalar)")
+        # A config package may set lz4_FOUND without exporting the target
+        # name expected by this project. Fall back to the portable
+        # header/library pair before using the vendored or scalar backend.
+        find_path(LSM_LZ4_INCLUDE_DIR NAMES lz4.h)
+        find_library(LSM_LZ4_LIBRARY NAMES lz4)
+        if(LSM_LZ4_INCLUDE_DIR AND LSM_LZ4_LIBRARY)
+            target_include_directories(lsm PRIVATE ${LSM_LZ4_INCLUDE_DIR})
+            target_link_libraries(lsm PRIVATE ${LSM_LZ4_LIBRARY})
+            target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
+            message(STATUS "C.5: native liblz4 enabled via find_path/find_library")
+        elseif(LSM_HAS_LZ4_LOCAL)
+            target_include_directories(lsm PRIVATE ${LSM_COMPRESSION_INCLUDE_DIRS})
+            target_compile_definitions(lsm PRIVATE LSM_HAS_LZ4)
+            message(STATUS "C.5: using vendored liblz4 (third_party/lz4)")
+        else()
+            message(STATUS "C.5: liblz4 not found: using built-in high-performance LZ4 (scalar)")
+        endif()
     endif()
 endif()
 

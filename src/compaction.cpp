@@ -739,6 +739,7 @@ namespace lsm {
         // 旧 operand。无快照最底层（is_bottommost && snaps.empty()）可安全丢弃这些 operand，
         // 其余场景保守保留（快照读可能需要）。此 map 记录「输出 key → 最新数据区记录 seq」。
         std::map<std::string, uint64_t> latest_data_seq;
+        bool metadata_written = false;
 
         // B.3: 快照保留游标——active_snapshots 升序；snap_idx 指向「尚未被
         // 任何已保留记录覆盖」的最大快照下标+1（初始 = snaps.size()）。
@@ -755,11 +756,9 @@ namespace lsm {
         // 则删除，NotFound 容忍（可能根本没落过盘）。
         auto finalize_output = [&]() -> Status {
             // 分支: 空输出 → 删文件不登记（避免 MANIFEST 出现零记录 SST）。
-            if (!out_has_entry) {
-                builder.reset();
-                Status st = FileSystem::Default()->DeleteFile(out_path);
-                return st.IsNotFound() ? Status::OK() : st;
-            }
+            const bool had_data_entries = out_has_entry;
+            bool output_has_meta = false;
+            const bool write_meta_this_file = !metadata_written;
             // 归并输入 SST 的 meta block 到输出 SST:
             // range tombstone 和 merge operand 需要从输入文件传递到输出文件。
             // 收集所有输入 SST 的 meta 数据，合并后写入当前 builder。
@@ -773,15 +772,43 @@ namespace lsm {
                     const auto* mos = reader->MetaMergeOperands();
                     if (mos) all_mos.insert(all_mos.end(), mos->begin(), mos->end());
                 }
-                if (!all_rts.empty()) {
+                // Expand Version key bounds to cover metadata as well as data.
+                auto include_meta_key = [&](const std::string& key, uint64_t seq) {
+                    const std::string low = MakeInternalKey(
+                        key, kMaxSequenceNumber, ValueType::kValue);
+                    const std::string high = MakeInternalKey(
+                        key, 0, ValueType::kDeletion);
+                    if (!out_has_entry) {
+                        out_smallest = low;
+                        out_largest = high;
+                        out_has_entry = true;
+                    }
+                    else {
+                        if (CompareUserKeys(UserKeyOf(Slice(out_smallest)), Slice(key)) > 0)
+                            out_smallest = low;
+                        if (CompareUserKeys(UserKeyOf(Slice(out_largest)), Slice(key)) < 0)
+                            out_largest = high;
+                    }
+                    if (seq > out_max_seq) out_max_seq = seq;
+                };
+                if (write_meta_this_file) {
+                    for (const auto& rt : all_rts) {
+                        include_meta_key(rt.begin_key, rt.seq);
+                        include_meta_key(rt.end_key, rt.seq);
+                    }
+                    for (const auto& mo : all_mos)
+                        include_meta_key(mo.user_key, mo.seq);
+                }
+                if (write_meta_this_file && !all_rts.empty()) {
                     std::sort(all_rts.begin(), all_rts.end(),
                         [](const RangeTombstone& a, const RangeTombstone& b) {
                             return a.begin_key < b.begin_key;
                         });
                     for (const auto& rt : all_rts)
                         builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                    output_has_meta = true;
                 }
-                if (!all_mos.empty()) {
+                if (write_meta_this_file && !all_mos.empty()) {
                     std::sort(all_mos.begin(), all_mos.end(),
                         [](const MergeOperand& a, const MergeOperand& b) {
                             if (a.user_key != b.user_key) return a.user_key < b.user_key;
@@ -840,6 +867,7 @@ namespace lsm {
                             if (all_merged) {
                                 // 合并后 seq 用最大的（最新），保持 newest-wins 语义。
                                 builder->AddMergeOperand(key, cur, kept.front().seq);
+                                output_has_meta = true;
                                 i = j;
                                 continue;
                             }
@@ -847,9 +875,16 @@ namespace lsm {
                         // 不合并（无 merge_op / PartialMerge 不支持 / 有快照）：原样写（seq 降序）。
                         for (const auto& mo : kept)
                             builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                        output_has_meta = true;
                         i = j;
                     }
                 }
+            }
+            if (output_has_meta) metadata_written = true;
+            if (!had_data_entries && !output_has_meta) {
+                builder.reset();
+                Status empty_st = FileSystem::Default()->DeleteFile(out_path);
+                return empty_st.IsNotFound() ? Status::OK() : empty_st;
             }
             Status st = builder->Finish();
             if (!st.ok()) return st;
@@ -990,7 +1025,11 @@ namespace lsm {
                 if (c.Type() == ValueType::kValue) {
                     // Compaction Filter：仅对最新版本（new_user_key）裁决，
                     // 返回 true = 丢弃（不写入输出）。旧版本（snapshot_kept）不触碰。
-                    const bool filtered = new_user_key && opt.compaction_filter &&
+                    const bool snapshot_needs_value = new_user_key &&
+                        std::any_of(snaps.begin(), snaps.end(),
+                            [cur_seq](uint64_t snap) { return snap >= cur_seq; });
+                    const bool filtered = new_user_key && !snapshot_needs_value &&
+                        opt.compaction_filter &&
                         opt.compaction_filter->Filter(input.to_level, uk, c.Value());
                     if (!filtered) {
                         if (!out_has_entry) {
@@ -1000,6 +1039,22 @@ namespace lsm {
                         out_largest.assign(c.Key().data(), c.Key().size());
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;  // C3
                         builder->Add(c.Key(), c.Value());
+                        ++total_written;
+                    }
+                    else if (!input.is_bottommost || !snaps.empty()) {
+                        // A filter drop is a logical deletion. Keep a tombstone
+                        // unless all lower levels are part of this compaction,
+                        // otherwise an older value outside the inputs can reappear.
+                        const std::string tombstone_ikey = MakeInternalKey(
+                            std::string(uk.data(), uk.size()), cur_seq,
+                            ValueType::kDeletion);
+                        if (!out_has_entry) {
+                            out_smallest = tombstone_ikey;
+                            out_has_entry = true;
+                        }
+                        out_largest = tombstone_ikey;
+                        if (cur_seq > out_max_seq) out_max_seq = cur_seq;
+                        builder->Add(Slice(tombstone_ikey), Slice());
                         ++total_written;
                     }
                 }
@@ -1070,10 +1125,15 @@ namespace lsm {
                 bounds.push_back(std::string(uk0.data(), uk0.size()));
             }
         }
-        if (bounds.empty()) return Status::OK();
-        // meta 预热：TableReader::EnsureMetaLoaded 非线程安全（并发首载写
-        // meta_reader_/meta_buf_），先串行触发加载——并行段 finalize 时
-        // meta_reader_ 已就绪直接返回，避免数据竞争。
+        if (bounds.empty()) {
+            // Metadata-only SSTs have no data iterator keys, but still carry
+            // Merge operands / range tombstones. Serial finalization preserves them.
+            return Run(input, readers, output_dir, allocate_file_number,
+                opt, merge_op, outputs);
+        }
+        // meta 预热：EnsureMetaLoaded uses call_once for safe concurrent first use.
+        // Warm the input meta before launching segment workers so they reuse the
+        // already parsed immutable vectors and do not contend on the first read.
         for (const auto& r : readers) {
             if (!r) continue;
             (void)r->MetaRangeTombstones();
@@ -1173,15 +1233,14 @@ namespace lsm {
         size_t total_written = 0;
         std::map<std::string, uint64_t> dropped_tombstone_keys;
         std::map<std::string, uint64_t> latest_data_seq;
+        bool metadata_written = false;
         const std::vector<uint64_t>& snaps = input.active_snapshots;
         size_t snap_idx = snaps.size();
 
         auto finalize_output = [&]() -> Status {
-            if (!out_has_entry) {
-                builder.reset();
-                Status st = FileSystem::Default()->DeleteFile(out_path);
-                return st.IsNotFound() ? Status::OK() : st;
-            }
+            const bool had_data_entries = out_has_entry;
+            bool output_has_meta = false;
+            const bool write_meta_this_file = seg_start.empty() && !metadata_written;
             {
                 std::vector<RangeTombstone> all_rts;
                 std::vector<MergeOperand> all_mos;
@@ -1192,15 +1251,43 @@ namespace lsm {
                     const auto* mos = reader->MetaMergeOperands();
                     if (mos) all_mos.insert(all_mos.end(), mos->begin(), mos->end());
                 }
-                if (!all_rts.empty()) {
+                // Expand Version key bounds to cover metadata as well as data.
+                auto include_meta_key = [&](const std::string& key, uint64_t seq) {
+                    const std::string low = MakeInternalKey(
+                        key, kMaxSequenceNumber, ValueType::kValue);
+                    const std::string high = MakeInternalKey(
+                        key, 0, ValueType::kDeletion);
+                    if (!out_has_entry) {
+                        out_smallest = low;
+                        out_largest = high;
+                        out_has_entry = true;
+                    }
+                    else {
+                        if (CompareUserKeys(UserKeyOf(Slice(out_smallest)), Slice(key)) > 0)
+                            out_smallest = low;
+                        if (CompareUserKeys(UserKeyOf(Slice(out_largest)), Slice(key)) < 0)
+                            out_largest = high;
+                    }
+                    if (seq > out_max_seq) out_max_seq = seq;
+                };
+                if (write_meta_this_file) {
+                    for (const auto& rt : all_rts) {
+                        include_meta_key(rt.begin_key, rt.seq);
+                        include_meta_key(rt.end_key, rt.seq);
+                    }
+                    for (const auto& mo : all_mos)
+                        include_meta_key(mo.user_key, mo.seq);
+                }
+                if (write_meta_this_file && !all_rts.empty()) {
                     std::sort(all_rts.begin(), all_rts.end(),
                         [](const RangeTombstone& a, const RangeTombstone& b) {
                             return a.begin_key < b.begin_key;
                         });
                     for (const auto& rt : all_rts)
                         builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                    output_has_meta = true;
                 }
-                if (!all_mos.empty()) {
+                if (write_meta_this_file && !all_mos.empty()) {
                     std::sort(all_mos.begin(), all_mos.end(),
                         [](const MergeOperand& a, const MergeOperand& b) {
                             if (a.user_key != b.user_key) return a.user_key < b.user_key;
@@ -1209,16 +1296,7 @@ namespace lsm {
                     const bool can_drop = input.is_bottommost && snaps.empty();
                     for (size_t i = 0; i < all_mos.size(); ) {
                         const std::string& key = all_mos[i].user_key;
-                        // 段过滤：operand 只属于覆盖它的段（[seg_start, seg_end)），
-                        // 防止每段重复写同一 operand（重复导致读路径合并出重复值）。
-                        if (!seg_start.empty() && Slice(key).compare(Slice(seg_start)) < 0) {
-                            ++i;
-                            continue;
-                        }
-                        if (!seg_end.empty() && Slice(key).compare(Slice(seg_end)) >= 0) {
-                            ++i;
-                            continue;
-                        }
+                        // The first segment owns the complete metadata set.
                         size_t j = i;
                         while (j < all_mos.size() && all_mos[j].user_key == key) ++j;
                         uint64_t drop_below = 0;
@@ -1253,15 +1331,23 @@ namespace lsm {
                             }
                             if (all_merged) {
                                 builder->AddMergeOperand(key, cur, kept.front().seq);
+                                output_has_meta = true;
                                 i = j;
                                 continue;
                             }
                         }
                         for (const auto& mo : kept)
                             builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                        output_has_meta = true;
                         i = j;
                     }
                 }
+            }
+            if (output_has_meta) metadata_written = true;
+            if (!had_data_entries && !output_has_meta) {
+                builder.reset();
+                Status empty_st = FileSystem::Default()->DeleteFile(out_path);
+                return empty_st.IsNotFound() ? Status::OK() : empty_st;
             }
             Status st = builder->Finish();
             if (!st.ok()) return st;
@@ -1324,7 +1410,11 @@ namespace lsm {
                 if (new_user_key)
                     latest_data_seq[std::string(uk.data(), uk.size())] = cur_seq;
                 if (c.Type() == ValueType::kValue) {
-                    const bool filtered = new_user_key && opt.compaction_filter &&
+                    const bool snapshot_needs_value = new_user_key &&
+                        std::any_of(snaps.begin(), snaps.end(),
+                            [cur_seq](uint64_t snap) { return snap >= cur_seq; });
+                    const bool filtered = new_user_key && !snapshot_needs_value &&
+                        opt.compaction_filter &&
                         opt.compaction_filter->Filter(input.to_level, uk, c.Value());
                     if (!filtered) {
                         if (!out_has_entry) {
@@ -1334,6 +1424,22 @@ namespace lsm {
                         out_largest.assign(c.Key().data(), c.Key().size());
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;
                         builder->Add(c.Key(), c.Value());
+                        ++total_written;
+                    }
+                    else if (!input.is_bottommost || !snaps.empty()) {
+                        // A filter drop is a logical deletion. Keep a tombstone
+                        // unless all lower levels are part of this compaction,
+                        // otherwise an older value outside the inputs can reappear.
+                        const std::string tombstone_ikey = MakeInternalKey(
+                            std::string(uk.data(), uk.size()), cur_seq,
+                            ValueType::kDeletion);
+                        if (!out_has_entry) {
+                            out_smallest = tombstone_ikey;
+                            out_has_entry = true;
+                        }
+                        out_largest = tombstone_ikey;
+                        if (cur_seq > out_max_seq) out_max_seq = cur_seq;
+                        builder->Add(Slice(tombstone_ikey), Slice());
                         ++total_written;
                     }
                 } else {

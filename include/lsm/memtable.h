@@ -131,13 +131,13 @@ namespace lsm {
         }
         // 收集 user_key 的所有 min_seq < seq <= snap_seq 的 merge operand
         bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq,
-            uint64_t min_seq, std::vector<std::string>* out) const {
+            uint64_t min_seq, std::vector<MergeOperand>* out) const {
             std::lock_guard<std::mutex> lk(meta_mu_);
             bool found = false;
             for (const auto& mo : meta_merge_operands_) {
                 if (mo.seq > snap_seq || mo.seq <= min_seq) continue;
                 if (mo.user_key != user_key) continue;
-                out->push_back(mo.operand);
+                out->push_back(mo);
                 found = true;
             }
             return found;
@@ -152,6 +152,15 @@ namespace lsm {
         bool HasMeta() const {
             std::lock_guard<std::mutex> lk(meta_mu_);
             return !meta_range_tombstones_.empty() || !meta_merge_operands_.empty();
+        }
+        // 精确类型快路径：读路径分别判断是否需要查询 tombstone / Merge meta。
+        bool HasRangeTombstones() const {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            return !meta_range_tombstones_.empty();
+        }
+        bool HasMergeOperands() const {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            return !meta_merge_operands_.empty();
         }
         // Add 是否内部自带并发保护：跳表路径 true（分片锁）；flat 路径 false，
         // 须由上层 DB::memtable_mu_ 串行化写者。

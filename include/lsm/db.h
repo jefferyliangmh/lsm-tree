@@ -204,9 +204,9 @@ namespace lsm {
         // 线程安全: 可并发，读路径不拿写锁（GetReadView 无全局锁，只做
         // hazard + 引用计数；用完必须 Unref）。
         Status Get(const std::string& key, std::string* value);
-        // MultiGet: 批量点查——一次获取多个 key，共享一次 SuperVersion ref/unref，
-        // 减少 GetReadView 的锁开销。返回与 keys 等长的结果向量（RVO 零拷贝），
-        // results[i] 对应 keys[i] 的查询结果（OK/NotFound/IOError）。
+        // MultiGet: 批量点查——一次获取多个 key，共享一次 SuperVersion 视图获取、
+        // hazard 发布/复核与 Ref/Unref，避免每个 key 重复做视图交接。
+        // 返回与 keys 等长的结果向量（RVO 零拷贝），results[i] 对应 keys[i]。
         // 线程安全: 可并发，与 Get 相同的读路径，仅共享视图获取。
         std::vector<std::pair<Status, std::string>> MultiGet(
             const std::vector<std::string>& keys);
@@ -222,7 +222,8 @@ namespace lsm {
         // 水位以下的所有序列号均已完成 memtable 插入）并登记注册表。
         // 返回: RAII 快照句柄（shared_ptr），析构自动从注册表注销、防泄漏；
         //   无需手动释放，切勿 delete（Snapshot 对象由 shared_ptr 管理）。
-        // 线程安全: 可并发。
+        // 线程安全: 可并发；创建时与写路径用 write_mu_ 建立原子边界，
+        //   并等待进行中的 compaction 完成，避免 Filter 在快照注册后丢弃其可见值。
         // 注意: 快照仅进程内有效（不写盘）；重开库后旧句柄不得再用于读。
         //   长期持有快照会阻止 compaction 回收对应旧版本（空间放大），
         //   用完尽快释放；GetStats().active_snapshots 可观测活跃数。
@@ -472,13 +473,6 @@ namespace lsm {
         // 序列号（0 = 无覆盖）。查询 memtable meta 区域 + SST meta block。
         uint64_t IsCoveredByRangeTombstone(SuperVersion* sv, const std::string& key,
             uint64_t snap_seq) const;
-        // Merge Operator 辅助: 检查 key 是否有 seq <= snap_seq 的 merge operand。
-        // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）。
-        // 如果有，收集所有 operand + 基础值（base_value 来自 memtable/SST 查找的
-        //   最近 Put），调用 MergeOperator::FullMerge 计算最终值。
-        bool TryMerge(SuperVersion* sv, const std::string& key, uint64_t snap_seq,
-            uint64_t min_seq, bool has_base, const std::string& base_value,
-            std::string* out_value) const;
         // 功能: 用当前 mem/imm/version 组合新建 SuperVersion 并 Install 给
         // version_mgr_（旧视图延迟到无读者时释放）。
         // 线程安全: 名字中 Locked 指调用方须持 memtable_mu_（构造后/轮转/flush 路径）。

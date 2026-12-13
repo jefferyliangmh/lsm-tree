@@ -44,6 +44,7 @@
 | --- | --- | --- |
 | `rotate_mu_` | 轮转串行化 | mutex |
 | `write_mu_` | 写路径共享 / 轮转指针替换独占 | shared_mutex |
+| `snapshot_compaction_mu_` | 快照注册独占；compaction 从快照采样到提交期间共享持有（含并行 Run 解锁窗口） | shared_mutex |
 | `memtable_mu_` | immutable 队列与指针 | mutex |
 | `flush_mu_` | flush 串行 | mutex |
 | `compaction_mu_` | compaction 串行 | mutex |
@@ -63,7 +64,8 @@
 - DB 写：`write_mu_`(shared) → `memtable_mu_`（慢路径 Add）。
 - DB 轮转：`rotate_mu_` → `write_mu_`(unique) → `memtable_mu_`（指针替换段）。
 - DB 后台：`background_mu_` → `memtable_mu_`（BackgroundLoop）。
-- DB compaction：`compaction_mu_` → `flush_mu_`（若嵌套，必须此序）。
+- DB compaction：`compaction_mu_` → `snapshot_compaction_mu_`（shared，覆盖快照采样至提交）→ `flush_mu_`（若嵌套，必须此序）。
+- DB snapshot：`snapshot_compaction_mu_`（unique）→ `write_mu_`（unique）；新快照不会插入已采样但尚未提交的 compaction 窗口。
 
 隔离原则（避免跨锁嵌套）：
 

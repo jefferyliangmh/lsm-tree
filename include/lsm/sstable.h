@@ -5,8 +5,9 @@
 //   顺序迭代（Iterator）、批量打开（OpenBatch）与数据块预取（PrefetchDataBlocks）。
 //
 // 设计要点:
-//   - 磁盘布局: 数据块序列 + Bloom 块 + Index 块 + Footer(44B)，每数据块带
-//     5 字节 trailer（1B 压缩类型恒 0 + 4B crc32c），见下方布局图。
+//   - 磁盘布局: 数据块序列 + 可选 Meta payload/trailer + Bloom + Index + Footer(44B)。
+//     DataBlock 与新格式 Meta block 均使用 5 字节 trailer（1B 类型 + 4B CRC32C）。
+//     旧 SST 的 Meta payload 紧邻 Bloom、无 trailer；读端按 Footer 偏移关系识别。
 //   - 读路径: Bloom 先挡不存在的 key → 索引二分定位块 → block cache 命中或
 //     读盘校验 crc → 块内 Seek；ReadBlock 用 eager Insert 同锁拿 Block 句柄。
 //   - OpenBatch: AsyncIOBackend 分两批并行读全部 Footer 与 Bloom+Index，
@@ -313,14 +314,22 @@ namespace lsm {
         uint64_t FileNumber() const noexcept { return file_number_; }  // 文件号（缓存键成分）
         const std::string& Path() const noexcept { return path_; }     // 文件路径
 
-        // Meta block 快路径: true = SST 含 meta block（range tombstone 或 merge operand）
+        // Meta block 快路径: true = SST 含 range tombstone 或 Merge operand。
         bool HasMeta() const noexcept { return meta_off_ != 0; }
+        // 细分类型快路径。TableReader::Open/OpenBatch 已在发布前完成 meta 加载，
+        // 因此以下只读访问不触发 I/O，也不会与首次加载并发。
+        bool HasRangeTombstones() const noexcept {
+            return meta_reader_ && !meta_reader_->RangeTombstones().empty();
+        }
+        bool HasMergeOperands() const noexcept {
+            return meta_reader_ && !meta_reader_->MergeOperands().empty();
+        }
 
         // Meta block 查询接口（懒加载，首次调用时读取并解析）
         // 检查 key 是否被 seq <= snap_seq 的 range tombstone 覆盖
         uint64_t MetaIsCoveredByRangeTombstone(const Slice& key, uint64_t snap_seq);
         // 收集 user_key 的所有 min_seq < seq <= snap_seq 的 merge operand
-        bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq, uint64_t min_seq, std::vector<std::string>* out);
+        bool MetaCollectMergeOperands(const Slice& user_key, uint64_t snap_seq, uint64_t min_seq, std::vector<MergeOperand>* out);
         // 获取 meta block 中的所有 range tombstone（供 compaction 归并）
         const std::vector<RangeTombstone>* MetaRangeTombstones();
         // 获取 meta block 中的所有 merge operand（供 compaction 归并）
@@ -400,8 +409,11 @@ namespace lsm {
 
         // Meta block: range tombstone + merge operand（独立于 data block）
         uint32_t                meta_off_ = 0;    // Meta block 偏移（0=无，旧文件兼容）
-        uint32_t                meta_size_ = 0;   // Meta block 字节数
-        std::string             meta_buf_;        // Meta block 原始字节（EnsureMetaLoaded 填充）
+        uint32_t                meta_size_ = 0;   // Meta block 载荷字节数（不含 trailer）
+        bool                    meta_crc_present_ = false; // false=旧版无 trailer
+        std::once_flag          meta_load_once_;  // 并发首次加载只执行一次
+        Status                  meta_status_;     // 损坏/I/O 不得伪装成无 meta
+        std::string             meta_buf_;        // Meta block 原始载荷
         std::unique_ptr<MetaBlockReader> meta_reader_;  // 解析后的 meta block（懒加载）
     };
 

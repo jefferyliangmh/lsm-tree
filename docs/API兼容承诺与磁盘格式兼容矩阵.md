@@ -1,6 +1,6 @@
 # API 兼容性承诺与磁盘格式兼容矩阵
 
-版本：v2.1 候选（2026-12-05）。
+版本：v2.1 候选（2026-12-13）。
 
 ## 1. API 兼容性承诺
 
@@ -32,14 +32,18 @@
 |---|---|---|---|
 | WAL | v2 | 外层头 8B（u32 len 最高位=v2 标志 \| u32 crc32c(payload)）；payload=marker(0xFF)+version(2)+type+u64 seq+u32 klen+u32 vlen+key+value（头 19B） | 读端兼容 legacy（无 v2 标志）；v2 字节序列逐字节不变（direct_encode 守护） |
 | MANIFEST | tag1-6 | VersionEdit 追加日志；tag6=每文件末序号（C3）；记录数/字节达阈值重写快照 | 旧编码（无 tag6）逐字节不变；孤立 tag6 判损坏 |
-| SST | footer 44B | DataBlock+5B trailer(1B 类型+4B crc32c)；Bloom；Index(u32 klen\|u64 off\|u64 size\|ikey)；footer 前 36B 有效+8B 保留清零；kSSTMagic=0x4c534d53 | footer/trailer/index 布局固定（test_p1 逐字节守护）；批收尾(FinishUnsynced+SyncAndClose)产出字节与 Finish 完全一致 |
+| SST | footer 44B | DataBlock+5B trailer(1B 类型+4B crc32c)；可选 Meta payload+5B trailer(type=0+CRC32C)；Bloom；Index；Footer 前 36B 有效+8B 保留区；kSSTMagic=0x4c534d53 | Footer 仍为 44B；无 Meta 文件与旧 DataBlock 字节不变；旧 Meta payload 紧邻 Bloom（无 trailer）仍可读；新 Meta 以 meta_end 与 bloom_off 相差 5B 识别并校验 CRC |
 | CURRENT | 文本 | "MANIFEST-<号>"，tmp+Sync+Rename+SyncDir 原子切换 | 不变 |
 
 ### 2.1 格式演进规则
-- 任何磁盘格式变更必须：① 读端兼容旧版本；② 有逐字节守护测试；
-  ③ 本文档矩阵同步更新。
-- C.5 块压缩（待引入 LZ4/Zstd）将新增块压缩类型字节，trailer 类型位
-  扩展，读端按类型分派——引入时须保持未压缩块字节不变。
+- 任何磁盘格式变更必须：① 读端兼容旧版本；② 有专项损坏注入/回归测试；
+  ③ 本文档矩阵同步更新；固定 Footer 与既有 DataBlock 字节的逐字节守护继续保留。
+- C.5 数据块压缩按 trailer 类型分派 LZ4/Zstd；类型 0 的未压缩块仍逐字节兼容。
+- Meta block 载荷编码不变；新文件在载荷后增加既有 5B trailer（type=0 + CRC32C），
+  Footer 的 meta_off/meta_size 仍指向载荷且不含 trailer。旧文件通过 meta_end == bloom_off
+  识别为无 trailer，新文件通过 meta_end + 5 == bloom_off 识别为带校验 trailer。
+- meta_off=0 仍保留为“无 Meta”标志；因此不含数据块但含 Merge/DeleteRange 元数据的 SST
+  必须先写一个未被索引引用的前缀字节，以确保 Meta payload 的物理偏移非零。
 
 ## 3. 中文注释同步
 库本体注释全中文（平台分支仅 port/port.h 与 CMakeLists.txt）；新增接口

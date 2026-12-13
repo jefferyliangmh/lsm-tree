@@ -13,14 +13,15 @@
 //       ① 遮蔽不变量：key 的可见记录 seq 必须 > 覆盖它的 range tombstone seq。
 //       ② operand 生命周期不变量：operand（seq O）只在 O > max(可见记录 seq,
 //          range tombstone seq) 时才参与合并。
-//   - 收集顺序统一为「旧 → 新」（SST 返回 seq 降序，reverse 后得旧→新；
-//     memtable 按入队序即旧→新）。
+//   - Merge operand 必须按全局 sequence 升序收集；文件号/层级顺序只代表
+//     物理布局，不保证跨文件的写入先后，不能用遍历顺序代替 sequence。
 // ============================================================================
 #pragma once
 #include <algorithm>
 #include <string>
 #include <vector>
 #include "lsm/slice.h"
+#include "lsm/meta_block.h"
 
 namespace lsm {
 
@@ -36,11 +37,12 @@ namespace lsm {
             // 快路径：SST 无 meta 且 memtable 无 meta 时直接返回（避免遍历各层）。
             const bool sst_has_meta = sv->meta_range_tombstone_count.load(
                 std::memory_order_acquire) != 0;
-            bool mem_has_meta = false;
-            if (sv->mutable_mem && sv->mutable_mem->HasMeta()) mem_has_meta = true;
+            bool mem_has_tombstones = false;
+            if (sv->mutable_mem && sv->mutable_mem->HasRangeTombstones())
+                mem_has_tombstones = true;
             for (const auto& imm : sv->immutable_mems)
-                if (imm && imm->HasMeta()) { mem_has_meta = true; break; }
-            if (!sst_has_meta && !mem_has_meta) return 0;
+                if (imm && imm->HasRangeTombstones()) { mem_has_tombstones = true; break; }
+            if (!sst_has_meta && !mem_has_tombstones) return 0;
             uint64_t max_seq = 0;
             if (sv->mutable_mem)
                 max_seq = std::max(max_seq,
@@ -65,45 +67,53 @@ namespace lsm {
         // 返回 true 表示有 operand（out 已填充）。
         inline bool MetaCollectOperands(const SuperVersion* sv, const Slice& key,
             uint64_t snap, uint64_t min_seq, std::vector<std::string>* out) {
-            // 快路径：SST 无 meta 且 memtable 无 meta 时直接返回。
             const bool sst_has_meta = sv->meta_merge_operand_count.load(
                 std::memory_order_acquire) != 0;
-            bool mem_has_meta = false;
-            if (sv->mutable_mem && sv->mutable_mem->HasMeta()) mem_has_meta = true;
+            bool mem_has_operands = false;
+            if (sv->mutable_mem && sv->mutable_mem->HasMergeOperands())
+                mem_has_operands = true;
             for (const auto& imm : sv->immutable_mems)
-                if (imm && imm->HasMeta()) { mem_has_meta = true; break; }
-            if (!sst_has_meta && !mem_has_meta) return false;
-            const size_t before = out->size();
-            // SST：从最底层向上（旧 → 新）；SST 返回 seq 降序，逐层 reverse 得旧→新。
+                if (imm && imm->HasMergeOperands()) { mem_has_operands = true; break; }
+            if (!sst_has_meta && !mem_has_operands) return false;
+
+            // Layer/file order is not a chronology guarantee. Keep seq until all
+            // sources are visited, then sort globally oldest-to-newest.
+            std::vector<MergeOperand> operands;
             if (sv->version) {
-                const auto& levels = sv->version->levels;
-                for (int level = static_cast<int>(levels.size()) - 1; level >= 0; --level) {
-                    std::vector<std::string> sst_ops;
-                    if (level == 0) {
-                        for (auto it = levels[level].rbegin(); it != levels[level].rend(); ++it) {
-                            if (it->has_meta && it->reader)
-                                it->reader->MetaCollectMergeOperands(key, snap, min_seq, &sst_ops);
-                        }
+                for (const auto& level_files : sv->version->levels) {
+                    for (const auto& file : level_files) {
+                        if (file.has_meta && file.reader)
+                            file.reader->MetaCollectMergeOperands(key, snap, min_seq, &operands);
                     }
-                    else {
-                        for (const auto& f : levels[level]) {
-                            if (f.has_meta && f.reader)
-                                f.reader->MetaCollectMergeOperands(key, snap, min_seq, &sst_ops);
-                        }
-                    }
-                    std::reverse(sst_ops.begin(), sst_ops.end());
-                    out->insert(out->end(), sst_ops.begin(), sst_ops.end());
                 }
             }
-            // immutable（旧 → 新）：immutable_mems 存储为新→旧，反向遍历得旧→新。
-            for (auto it = sv->immutable_mems.rbegin();
-                it != sv->immutable_mems.rend(); ++it) {
-                if (*it) (*it)->MetaCollectMergeOperands(key, snap, min_seq, out);
+            for (const auto& imm : sv->immutable_mems) {
+                if (imm)
+                    imm->MetaCollectMergeOperands(key, snap, min_seq, &operands);
             }
-            // mutable（最新，最后追加）。
             if (sv->mutable_mem)
-                sv->mutable_mem->MetaCollectMergeOperands(key, snap, min_seq, out);
-            return out->size() > before;
+                sv->mutable_mem->MetaCollectMergeOperands(key, snap, min_seq, &operands);
+
+            if (operands.empty()) return false;
+            std::sort(operands.begin(), operands.end(),
+                [](const MergeOperand& a, const MergeOperand& b) {
+                    return a.seq < b.seq;
+                });
+
+            // Older versions could copy the same meta records to multiple
+            // output SSTs when compaction split its data output. Sequence numbers
+            // are globally unique per logical write, so equal-sequence records
+            // for this key are physical duplicates, not distinct Merge calls.
+            // Collapse them while opening legacy databases after the upgrade.
+            bool found = false;
+            uint64_t previous_seq = 0;
+            for (const auto& operand : operands) {
+                if (found && operand.seq == previous_seq) continue;
+                out->push_back(operand.operand);
+                previous_seq = operand.seq;
+                found = true;
+            }
+            return found;
         }
 
     } // namespace detail

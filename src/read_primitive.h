@@ -43,6 +43,7 @@ namespace lsm {
         struct ResolvedValue {
             bool found = false;
             std::string value;
+            Status status;  // MergeOperator failure must reach Get/MultiGet/Iterator.
         };
 
         // 读原语：唯一实现「遮蔽不变量」+「operand 生命周期不变量」的地方。
@@ -73,7 +74,13 @@ namespace lsm {
                     MergeOperator::MergeInput in;
                     in.has_base = false;
                     in.operands = std::move(operands);
-                    if (merge_op->FullMerge(in, &out.value)) out.found = true;
+                    if (!merge_op->FullMerge(in, &out.value)) {
+                    const char* name = merge_op->Name();
+                    out.status = Status::IOError(std::string("MergeOperator::FullMerge failed: ") +
+                        (name ? name : "<unnamed>"));
+                    return out;
+                }
+                out.found = true;
                 }
                 return out;
             }
@@ -85,7 +92,13 @@ namespace lsm {
                     MergeOperator::MergeInput in;
                     in.has_base = false;
                     in.operands = std::move(operands);
-                    if (merge_op->FullMerge(in, &out.value)) out.found = true;
+                    if (!merge_op->FullMerge(in, &out.value)) {
+                        const char* name = merge_op->Name();
+                        out.status = Status::IOError(std::string("MergeOperator::FullMerge failed: ") +
+                            (name ? name : "<unnamed>"));
+                        return out;
+                    }
+                    out.found = true;
                 }
                 return out;
             }
@@ -98,7 +111,13 @@ namespace lsm {
                 in.has_base = true;
                 in.base_value = out.value;
                 in.operands = std::move(operands);
-                if (merge_op->FullMerge(in, &out.value)) out.found = true;
+                if (!merge_op->FullMerge(in, &out.value)) {
+                        const char* name = merge_op->Name();
+                        out.status = Status::IOError(std::string("MergeOperator::FullMerge failed: ") +
+                            (name ? name : "<unnamed>"));
+                        return out;
+                    }
+                    out.found = true;
             }
             out.found = true;
             return out;

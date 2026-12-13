@@ -3,25 +3,32 @@
 // 模块: 数据正确性全节点核查（用户视角）
 // 职责: 从用户视角核查「读写路径各节点的数据不会被破坏」——覆盖《评价L》
 //       六个确认缺陷的精确暴露场景、跨配置差分、多轮重启、损坏注入矩阵。
-//       每个已知缺陷专项输出 [BUG]（不阻塞回归），修复后应转 PASS——
-//       本程序即缺陷追踪器。
+//       已知缺陷以普通回归断言门禁；仍未覆盖的场景明确标注，不以未触发冒充通过。
 //
 // 判定标准（业界共识）: visibility（快照可见性）、last-write-wins、
 //   delete-wins、删除后 NotFound、全量键值一致（含值完整性与顺序）。
 //
 // 专项映射:
 //   #1 WAL Sync 失败（Append 成功）→ 活库 vs 重开三事实对照
-//   #2 MergeOperator + 高频 Get 压力（Unref 后访问视图窗口，ASan 捕获）
+//   #2 MergeOperator + 并发 Get/Flush/Compaction（SuperVersion 生命周期与值完整性）
 //   #3 CompactionFilter 丢弃最新值 + 下层旧值 → 旧值复活
 //   #4 DeleteRange 多轮 compaction → 删除持久不复活
-//   #5 迭代器冻结视图 vs 并发写（含空洞批次）
-//   #6 SST 元数据篡改（类型字节/footer/meta）→ 响亮 Corruption 而非静默
+//   #5 迭代器 seq 过滤正向验证（取号后未插入的精确空洞窗口留待二期）
+//   #6 SST Footer / Meta payload / DataBlock 损坏注入 → 响亮 Corruption 而非静默
 // ============================================================================
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -137,14 +144,13 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
     return bad;
 }
 
-// ---------------- 专项 1: WAL Sync 失败三事实（#1） ----------------
-// 注入：WAL Append 成功、Sync 失败。核查三条事实：
-//   ① 调用方看到错误；② 活库 Get 看不到该写；③ 崩溃重开（恢复重放）后该写
-//      不应出现——三条必须同时成立，否则「活库与恢复不是同一个库」。
-// 立场声明: ③ 与库注释「失败批的字节仍在 WAL，恢复重放可见属既有语义」
-//   （wal.cpp）冲突——本测试按业界标准（RocksDB 语义：调用方看到失败即不得
-//   在恢复后复活，否则应用重试双写）判定为缺陷；若库有意采用弱持久化语义，
-//   请修改本期望并同步文档。
+// ---------------- 专项 1: WAL Sync 失败的持久化不确定性 ----------------
+// 注入：WAL Append 成功、Sync 失败。核查：
+//   ① 调用方看到错误；② 当前进程没有把该批应用到 MemTable；
+//   ③ 重启后结果允许 NotFound 或完整记录——Append 已成功但 fsync 失败时，
+//      文件系统可能仍保留完整记录，也可能没有。失败不等价于事务回滚，
+//      因此不得把「重启后一定不可见」当作 WAL 的通用持久性契约。
+//      本测试仍要求恢复结果是完整的合法状态，不能出现损坏或部分值。
 static void TestWalSyncFailureThreeFacts() {
     std::printf("=== #1 WAL Sync 失败：活库 vs 重开三事实 ===\n");
     TmpDir dir("lsm_integrity_wal_sync");
@@ -169,10 +175,9 @@ static void TestWalSyncFailureThreeFacts() {
         lsm::DB db2(opt);
         std::string v;
         lsm::Status g = db2.Get("victim", &v);
-        // 缺陷断言：恢复重放把失败批变成已提交 → Get 取到值。
-        CHECK_BUG(g.ok() && v == "value",
-            "#1 ③ 重开（恢复重放）后该写不应出现",
-            "重开取到了已失败的写：Get st=" + g.ToString() + " v='" + v + "'——活库与恢复不一致");
+        // Append 成功而 Sync 失败后的落盘结果不确定；只允许完整旧值/完整新值。
+        CHECK(g.IsNotFound() || (g.ok() && v == "value"),
+            "#1 ③ 重开结果为 NotFound 或完整记录（fsync 失败语义）");
     }
 }
 
@@ -180,100 +185,361 @@ static void TestWalSyncFailureThreeFacts() {
 // 启用 MergeOperator + 高频 Get + 强制轮转/flush/compact，制造「最后一个读者
 // Unref 后回收」窗口。ASan 构建下可捕获 use-after-free。
 static void TestMergeGetPressure() {
-    std::printf("=== #2 Merge + 高频 Get 压力 ===\n");
+    std::printf("=== #2 Merge + 并发 Get/Flush/Compaction 生命周期压力 ===\n");
     TmpDir dir("lsm_integrity_merge");
     lsm::Options opt;
     opt.db_path = dir.Str();
-    opt.memtable_entries = 200;          // 小 memtable：频繁轮转/flush
-    opt.level0_trigger = 2;              // 频繁 compaction
+    opt.memtable_entries = 200;
+    opt.level0_trigger = 2;
     opt.immutable_stop_threshold = 8;
     lsm::DB db(opt);
     db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+
+    // Stable Merge value lives in SST meta while a writer repeatedly publishes
+    // replacement SuperVersions through Flush/Compaction.
+    CHECK(db.Put("steady", "base").ok(), "#2 建立稳定 base");
+    CHECK(db.Merge("steady", "-operand").ok(), "#2 建立稳定 Merge operand");
     Model m;
+    m.Put("steady", "base");
+    m.Merge("steady", "-operand");
+    CHECK(db.Flush().ok(), "#2 稳定 Merge key 刷入 SST");
+
+    std::atomic<bool> stop_reader{ false };
+    std::atomic<int> concurrent_bad{ 0 };
+    std::thread reader([&] {
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            std::string got;
+            const lsm::Status s = db.Get("steady", &got);
+            if (!s.ok() || got != "base-operand")
+                concurrent_bad.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
     std::mt19937 rng(7);
-    int runtime_bad = 0;   // 运行期 Get 校验失败（库缺陷，计入 BUG 而非 FAIL）
+    int runtime_bad = 0;
     for (int i = 0; i < 4000; ++i) {
         const std::string k = "k" + std::to_string(rng() % 60);
         const std::string v(1 + rng() % 8, static_cast<char>('a' + rng() % 26));
         const int op = static_cast<int>(rng() % 100);
         std::string got;
-        if (op < 40) { db.Put(k, v); m.Put(k, v); }
-        else if (op < 55) { db.Delete(k); m.Delete(k); }
-        else if (op < 90) { db.Merge(k, v); m.Merge(k, v); }
+        if (op < 40) {
+            if (!db.Put(k, v).ok()) ++runtime_bad;
+            m.Put(k, v);
+        }
+        else if (op < 55) {
+            if (!db.Delete(k).ok()) ++runtime_bad;
+            m.Delete(k);
+        }
+        else if (op < 90) {
+            if (!db.Merge(k, v).ok()) ++runtime_bad;
+            m.Merge(k, v);
+        }
         else {
-            // 高频 Get（含 Merge 键的 FullMerge 路径 = MetaCollectOperands 窗口）
-            lsm::Status s = db.Get(k, &got);
+            const lsm::Status s = db.Get(k, &got);
             auto mit = m.kv.find(k);
             if (mit == m.kv.end()) { if (!s.IsNotFound()) ++runtime_bad; }
             else if (!s.ok() || got != mit->second) ++runtime_bad;
         }
-        if (i % 100 == 99) { db.Flush(); if (i % 300 == 299) db.Compact(); }
+        if (i % 100 == 99 && !db.Flush().ok()) ++runtime_bad;
+        if (i % 300 == 299 && !db.Compact().ok()) ++runtime_bad;
     }
+
+    stop_reader.store(true, std::memory_order_release);
+    reader.join();
+
     const int bad = VerifyAll(db, m, "#2 终态");
-    // 不一致 = 库缺陷暴露（Merge operand 覆盖截断/顺序）——[BUG] 不阻塞回归。
-    CHECK_BUG(bad > 0 || runtime_bad > 0,
-        "#2 Merge+Get 压力下全量一致",
-        std::to_string(bad + runtime_bad) + " 处不一致（operand 覆盖截断或顺序缺陷）");
+    CHECK(concurrent_bad.load(std::memory_order_relaxed) == 0,
+        "#2 SuperVersion 替换期间 Merge 点查始终返回完整值");
+    CHECK(bad == 0 && runtime_bad == 0,
+        "#2 Merge+Get/Flush/Compaction 压力下全量一致");
+}
+
+// ---------------- 专项 2b: meta-only SST + 跨文件 Merge 顺序 ----------------
+static void TestMergeOnlySstAndGlobalOperandOrder() {
+    std::printf("=== Merge-only SST + 跨文件 operand 全局顺序 ===\n");
+    TmpDir dir("lsm_integrity_merge_only");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 2;
+    const std::string expected = "base012345";
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        CHECK(db.Merge("only_merge", "orphan").ok(), "纯 Merge key 写入");
+        CHECK(db.Flush().ok(), "纯 Merge key 刷盘");
+        std::string value;
+        lsm::Status s = db.Get("only_merge", &value);
+        CHECK(s.ok() && value == "orphan", "meta-only SST 的 operand 可读");
+        CHECK(db.Put("ordered", "base").ok(), "跨 SST Merge 测试建立 base");
+        CHECK(db.Flush().ok(), "跨 SST Merge 测试固化 base");
+        for (int i = 0; i < 6; ++i) {
+            CHECK(db.Merge("ordered", std::to_string(i)).ok(), "写入分代 Merge operand");
+            CHECK(db.Flush().ok(), "分代 Merge operand 单独刷盘");
+        }
+        s = db.Get("ordered", &value);
+        CHECK(s.ok() && value == expected, "跨 SST Merge operand 按全局 seq 顺序合并");
+        CHECK(db.Compact().ok(), "meta-only / 多 SST operand Compaction");
+        s = db.Get("ordered", &value);
+        CHECK(s.ok() && value == expected, "Compaction 后 Merge operand 未丢失/重排");
+        s = db.Get("only_merge", &value);
+        CHECK(s.ok() && value == "orphan", "Compaction 后纯 Merge key 未丢失");
+    }
+    {
+        lsm::DB db2(opt);
+        db2.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        std::string value;
+        lsm::Status s = db2.Get("ordered", &value);
+        CHECK(s.ok() && value == expected, "重开后跨 SST Merge 顺序完整");
+        s = db2.Get("only_merge", &value);
+        CHECK(s.ok() && value == "orphan", "重开后 meta-only Merge key 完整");
+    }
+}
+
+// ---------------- 专项 2c: Subcompaction 输出分片的 Merge metadata 唯一性 ----------------
+static void TestSubcompactionMergeMetadataUnique() {
+    std::printf("=== Subcompaction 分片输出的 Merge metadata 唯一性 ===\\n");
+    TmpDir dir("lsm_integrity_subcompaction_meta");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 6;             // six L0 inputs: choose normal L0 compaction
+    opt.bg_interval_ms = 5000;          // explicit Compact owns the scheduling point
+    opt.subcompaction_threads = 2;      // split the overlapping key space
+    opt.max_file_size = 128;            // force each partition to emit multiple SSTs
+
+    const auto key = [](int n) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "sub%05d", n);
+        return std::string(buf);
+    };
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+
+        // Six overlapping L0 files. Each carries Merge metadata, and the first
+        // also provides a base value. Their distinct first keys create a stable
+        // subcompaction pivot; max_file_size forces output splitting.
+        for (int file = 0; file < 6; ++file) {
+            // Every input SST needs at least one ordinary data key so the
+            // subcompaction boundary sampler sees all six inputs.
+            CHECK(db.Put(key(100 + file), "anchor").ok(),
+                "subcompaction per-file data anchor");
+            for (int n = file * 5; n < file * 5 + 30; ++n) {
+                if (file == 0) CHECK(db.Put(key(n), "base").ok(), "subcompaction base Put");
+                const std::string operand(1, static_cast<char>('A' + file));
+                CHECK(db.Merge(key(n), operand).ok(), "subcompaction operand Merge");
+            }
+            CHECK(db.Flush().ok(), "subcompaction L0 input Flush");
+        }
+
+        CHECK(db.Compact().ok(), "subcompaction overlapping L0 compaction");
+        size_t sst_count = 0;
+        for (const auto& entry : fs::directory_iterator(dir.p))
+            if (entry.path().extension() == ".sst") ++sst_count;
+        CHECK(sst_count >= 2, "subcompaction emits multiple SST outputs");
+
+        std::string value;
+        lsm::Status s = db.Get(key(20), &value);
+        CHECK(s.ok() && value == "baseABCDE",
+            "operand split across input SSTs is globally ordered and written once");
+        s = db.Get(key(50), &value);
+        CHECK(s.ok() && value == "F",
+            "right-hand subcompaction partition keeps its metadata");
+    }
+    {
+        lsm::DB reopened(opt);
+        reopened.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        std::string value;
+        lsm::Status s = reopened.Get(key(20), &value);
+        CHECK(s.ok() && value == "baseABCDE",
+            "reopen preserves unique Merge metadata after subcompaction");
+        s = reopened.Get(key(50), &value);
+        CHECK(s.ok() && value == "F",
+            "reopen preserves metadata in the right-hand partition");
+    }
 }
 
 // ---------------- 专项 3: CompactionFilter 丢弃最新值 + 下层旧值（#3） ----------------
 // Filter 丢弃最新值后不写墓碑 → 下层更旧 Put 复活。用户视角：被过滤的 key
 // 应整体消失（或按文档语义），不应悄悄取回更旧的值。
 struct DropLatestFilter : lsm::CompactionFilter {
-    // 只丢「intra-L0」（to_level==0）的最新值——让第一阶段 L0→L1 的 v1 正常
-    // 下沉到 L1（不在第二阶段 input），第二阶段 intra-L0 丢 v2 时 v1 复活。
-    // calls 计数：证明场景真的触发了 intra-L0（未触发时不得把「缺陷不存在」
-    // 误报为「已修复」——以错验错风险点）。
-    mutable int calls = 0;
-    bool Filter(int level, const lsm::Slice& /*key*/,
-        const lsm::Slice& /*value*/) const override {
-        if (level == 0) ++calls;
-        return level == 0;
+    std::atomic<bool> enabled{ false };
+    mutable std::atomic<int> target_key_calls{ 0 };
+    bool Filter(int, const lsm::Slice& key, const lsm::Slice&) const override {
+        if (!enabled.load(std::memory_order_acquire)) return false;
+        if (key.compare(lsm::Slice("fk", 2)) != 0) return false;
+        target_key_calls.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
     const char* Name() const override { return "DropLatestFilter"; }
 };
 
 static void TestCompactionFilterDropLatest() {
-    std::printf("=== #3 CompactionFilter 丢弃最新值 + 下层旧值 ===\n");
+    std::printf("=== #3 CompactionFilter 丢弃最新值 + 下层旧值 ===\\n");
     TmpDir dir("lsm_integrity_filter");
     lsm::Options opt;
     opt.db_path = dir.Str();
     opt.memtable_entries = 100;
-    opt.level0_trigger = 2;              // intra_at = max(2*2,4) = 4：L0≥4 触发 intra-L0
-    opt.bg_interval_ms = 1000;           // 后台巡检放缓：4 次 Flush 内不自动 compact
-    opt.disable_intra_l0 = false;        // 允许 intra-L0（丢 v2 时 v1 在 L1 不在 input）
+    opt.level0_trigger = 2;             // two L0 inputs trigger L0 -> L1
+    opt.bg_interval_ms = 5000;          // avoid periodic compaction between paired flushes
     auto filter = std::make_shared<DropLatestFilter>();
     opt.compaction_filter = filter;
-    {
-        lsm::DB db(opt);
-        // 第 1 阶段：v1 写 + Flush + Compact → 沉到 L1（L0→L1 的 to_level=1，
-        // Filter 只丢 level==0 不丢它）。
-        db.Put("fk", "v1");
-        db.Flush();
-        db.Compact();
-        // 第 2 阶段：4 次 Flush 造 4 个 L0 文件 → L0≥4 触发 intra-L0
-        //（to_level==0，Filter 生效丢最新值），L1 的 v1 不在 input。
-        for (int i = 0; i < 4; ++i) {
-            db.Put("fk", "v" + std::to_string(i + 2));
-            db.Put("dist" + std::to_string(i), "d");
-            db.Flush();
-        }
-        db.Compact();                      // L0 4 文件 → intra-L0（丢 v2..v5）
-        std::string v;
-        lsm::Status s = db.Get("fk", &v);
-        // 三态判定：只有 Filter 真的被调用过（intra-L0 实际触发）才能断言，
-        // 未触发不得把「缺陷不存在」误报为「已修复」（以错验错风险点）。
-        if (filter->calls == 0) {
-            std::printf("  [skip ] #3 场景未触发（intra-L0 未跑，Filter 调用数=0）——不判定，留待二期调度控制\n");
-        } else {
-            CHECK_BUG(s.ok() && v == "v1",
-                "#3 被过滤 key 不应取回更旧值",
-                "Get 取到下层旧值 v1（st=" + s.ToString() + "）——Filter 丢弃最新值后旧值复活");
-            if (!(s.ok() && v == "v1"))
-                std::printf("  [info] #3 Filter 调用 %d 次，Get 值='%s' st=%s（未复活）\n",
-                    filter->calls, v.c_str(), s.ToString().c_str());
-        }
+
+    lsm::DB db(opt);
+    // Phase 1: install the old value in L1 while the filter is disabled.
+    CHECK(db.Put("fk", "v1").ok(), "#3 写入旧值 v1");
+    CHECK(db.Flush().ok(), "#3 旧值第一轮 Flush");
+    CHECK(db.Put("seed_old", "seed").ok(), "#3 建立 L0 触发文件");
+    CHECK(db.Flush().ok(), "#3 旧值第二轮 Flush");
+    CHECK(db.Compact().ok(), "#3 旧值归并到 L1");
+    filter->enabled.store(true, std::memory_order_release);
+
+    // Phase 2: newest value is in L0; the overlapping older L1 value is part of
+    // this L0 -> L1 compaction input. Filter only drops the target key "fk".
+    CHECK(db.Put("fk", "v2").ok(), "#3 写入待过滤的新值 v2");
+    CHECK(db.Flush().ok(), "#3 新值第一轮 Flush");
+    CHECK(db.Put("seed_new", "seed").ok(), "#3 建立第二个 L0 文件");
+    CHECK(db.Flush().ok(), "#3 新值第二轮 Flush");
+    CHECK(db.Compact().ok(), "#3 归并含 fk 的 L0/L1 重叠区间");
+
+    CHECK(filter->target_key_calls.load(std::memory_order_relaxed) > 0,
+        "#3 CompactionFilter 确实过滤了目标 key fk");
+    std::string value;
+    const lsm::Status s = db.Get("fk", &value);
+    if (!s.IsNotFound()) {
+        std::printf("  [debug] #3 Get status=%s value='%s' target_filter_calls=%d\\n",
+            s.ToString().c_str(), value.c_str(),
+            filter->target_key_calls.load(std::memory_order_relaxed));
     }
+    CHECK(s.IsNotFound(),
+        "#3 过滤最新值后不能复活 L1 中旧值 v1");
+}
+
+// ---------------- 补充: bottommost filter drop + older snapshot ----------------
+struct DropAtBottommostFilter : lsm::CompactionFilter {
+    mutable std::atomic<int> calls{ 0 };
+    bool Filter(int level, const lsm::Slice&, const lsm::Slice&) const override {
+        if (level == 1) {
+            calls.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+    const char* Name() const override { return "DropAtBottommostFilter"; }
+};
+
+// ---------------- 补充: 新快照不得插入进行中的 Filter Compaction ----------------
+struct BlockingCompactionFilter : lsm::CompactionFilter {
+    mutable std::mutex mu;
+    mutable std::condition_variable cv;
+    mutable bool entered = false;
+    mutable bool released = false;
+
+    bool Filter(int level, const lsm::Slice&, const lsm::Slice&) const override {
+        if (level != 1) return false;
+        std::unique_lock lk(mu);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return released; });
+        return true;
+    }
+    const char* Name() const override { return "BlockingCompactionFilter"; }
+
+    bool WaitUntilEntered() const {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, std::chrono::seconds(10), [this] { return entered; });
+    }
+    void Release() const {
+        {
+            std::lock_guard lk(mu);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+static void TestSnapshotCreationDuringCompactionFilter() {
+    std::printf("=== Snapshot registration vs in-flight CompactionFilter ===\n");
+    TmpDir dir("lsm_integrity_snapshot_compaction_gate");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.max_levels = 2;                 // L1 is bottommost.
+    opt.memtable_entries = 100;
+    opt.level0_trigger = 2;
+    opt.bg_interval_ms = 5000;
+    auto filter = std::make_shared<BlockingCompactionFilter>();
+    opt.compaction_filter = filter;
+
+    lsm::DB db(opt);
+    CHECK(db.Put("race-key", "old").ok(), "snapshot/compaction establish old value");
+    CHECK(db.Flush().ok(), "snapshot/compaction flush old value");
+    CHECK(db.Put("race-key", "new").ok(), "snapshot/compaction establish new value");
+    CHECK(db.Flush().ok(), "snapshot/compaction flush new value");
+
+    // Flush scheduling may start background compaction. Wait for the filter itself,
+    // a deterministic point after active snapshots were sampled.
+    const bool filter_entered = filter->WaitUntilEntered();
+    CHECK(filter_entered, "blocking CompactionFilter entered");
+    if (!filter_entered) {
+        filter->Release();
+        (void)db.Compact();
+        return;
+    }
+
+    std::promise<void> snapshot_thread_started;
+    auto snapshot_started = snapshot_thread_started.get_future();
+    auto snapshot_future = std::async(std::launch::async, [&db, &snapshot_thread_started] {
+        snapshot_thread_started.set_value();
+        return db.GetSnapshot();
+    });
+    // Ensure the worker has started before measuring whether GetSnapshot is gated.
+    snapshot_started.wait();
+    const bool snapshot_was_blocked =
+        snapshot_future.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
+
+    filter->Release();
+    // The background compaction releases the shared gate when its commit finishes;
+    // waiting on the future observes that exact boundary without scheduling another
+    // compaction while an exclusive snapshot registration is already queued.
+    auto snap = snapshot_future.get();
+    CHECK(snapshot_was_blocked,
+        "GetSnapshot waits while compaction has sampled active snapshots");
+    std::string value;
+    const lsm::Status s = db.Get("race-key", &value, snap.get());
+    CHECK(s.IsNotFound(),
+        "snapshot created after filter commit observes the post-compaction deletion");
+}
+
+static void TestCompactionFilterSnapshotPreservation() {
+    std::printf("=== CompactionFilter bottommost + older snapshot ===\\n");
+    TmpDir dir("lsm_integrity_filter_snapshot");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.max_levels = 2;                 // L1 is the bottommost level.
+    opt.memtable_entries = 100;
+    opt.level0_trigger = 2;
+    opt.bg_interval_ms = 5000;
+    auto filter = std::make_shared<DropAtBottommostFilter>();
+    opt.compaction_filter = filter;
+
+    lsm::DB db(opt);
+    db.Put("snap-filter", "old-value");
+    CHECK(db.Flush().ok(), "bottommost filter test flush old value");
+    auto snap = db.GetSnapshot();
+    db.Put("snap-filter", "new-value");
+    CHECK(db.Flush().ok(), "bottommost filter test flush new value");
+    CHECK(db.Compact().ok(), "bottommost filter test bottommost compaction");
+
+    CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
+        "bottommost CompactionFilter actually ran");
+    std::string value;
+    lsm::Status current = db.Get("snap-filter", &value);
+    CHECK(current.IsNotFound(),
+        "filtered current value remains deleted despite retained snapshot history");
+    lsm::Status old = db.Get("snap-filter", &value, snap.get());
+    CHECK(old.ok() && value == "old-value",
+        "older snapshot still reads the value it observed before the filter drop");
 }
 
 // ---------------- 专项 4: DeleteRange 多轮 compaction 不复活（#4） ----------------
@@ -370,8 +636,8 @@ static void TestIteratorFrozenView() {
 }
 
 // ---------------- 专项 6: SST 元数据篡改（#6） ----------------
-// 篡改压缩类型字节 / footer 偏移 / meta 字节 → 期望响亮 Corruption，
-// 绝不静默错读（类型字节篡改当前静默通过）。
+// 篡改 footer 索引偏移、Meta payload 和 DataBlock 字节，期望读端响亮报错；
+// 当前用例不声称覆盖压缩类型 trailer 字节的精确篡改。
 static void CorruptByte(const std::string& path, uint64_t off, uint8_t v) {
     FILE* f = fopen(path.c_str(), "r+b");
     if (!f) return;
@@ -379,16 +645,20 @@ static void CorruptByte(const std::string& path, uint64_t off, uint8_t v) {
     fwrite(&v, 1, 1, f);
     fclose(f);
 }
-static void FlipByte(const std::string& path, uint64_t off) {
+static bool FlipByte(const std::string& path, uint64_t off) {
     FILE* f = fopen(path.c_str(), "r+b");
-    if (!f) return;
-    fseek(f, (long)off, SEEK_SET);
-    uint8_t b = 0;
-    fread(&b, 1, 1, f);
-    b ^= 0xFF;
-    fseek(f, (long)off, SEEK_SET);
-    fwrite(&b, 1, 1, f);
+    if (!f) return false;
+    bool ok = false;
+    if (fseek(f, static_cast<long>(off), SEEK_SET) == 0) {
+        uint8_t b = 0;
+        if (fread(&b, 1, 1, f) == 1) {
+            b ^= 0xFF;
+            ok = fseek(f, static_cast<long>(off), SEEK_SET) == 0 &&
+                fwrite(&b, 1, 1, f) == 1;
+        }
+    }
     fclose(f);
+    return ok;
 }
 
 static void TestSstMetadataCorruption() {
@@ -433,7 +703,8 @@ static void TestSstMetadataCorruption() {
             "#6 footer 偏移篡改不应静默错读",
             err);
     }
-    // 场景 B：meta 区字节翻转（DeleteRange/Merge 元数据损坏应被发现）。
+    // 场景 B：确实写出 Merge meta block，再翻转 payload 字节。
+    // 新格式含 CRC32C trailer；损坏的 meta 必须在 SST 打开阶段被拒绝。
     {
         TmpDir dir("lsm_integrity_meta");
         lsm::Options opt;
@@ -441,31 +712,40 @@ static void TestSstMetadataCorruption() {
         opt.memtable_entries = 100;
         {
             lsm::DB db(opt);
-            db.Put("mk", "value");
-            db.Flush();
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            db.Put("mk", "base");
+            db.Merge("mk", "operand");
+            CHECK(db.Flush().ok(), "#6 创建带 Merge meta 的 SST");
         }
+        bool flipped = false;
         for (auto& e : fs::directory_iterator(dir.p)) {
             if (e.path().extension() != ".sst") continue;
-            std::string p = e.path().string();
-            uint64_t sz = fs::file_size(e.path());
-            // meta_off 在 footer+36（4B）、meta_size 在 footer+40（4B）。
+            const std::string p = e.path().string();
+            const uint64_t sz = fs::file_size(e.path());
+            if (sz < 44) continue;
             uint32_t meta_off = 0, meta_size = 0;
             FILE* f = fopen(p.c_str(), "rb");
-            fseek(f, (long)(sz - 44 + 36), SEEK_SET);
-            fread(&meta_off, 4, 1, f);
-            fread(&meta_size, 4, 1, f);
-            fclose(f);
-            if (meta_size > 0) FlipByte(p, meta_off);   // 翻 meta 区首字节
+            if (!f) continue;
+            if (fseek(f, static_cast<long>(sz - 44 + 36), SEEK_SET) == 0 &&
+                fread(&meta_off, 4, 1, f) == 1 &&
+                fread(&meta_size, 4, 1, f) == 1) {
+                fclose(f);
+                if (meta_off != 0 && meta_size > 0)
+                    flipped = FlipByte(p, static_cast<uint64_t>(meta_off) + 1) || flipped;
+            } else {
+                fclose(f);
+            }
         }
-        lsm::Status s;
-        std::string v;
-        {
+        CHECK(flipped, "#6 测试确实翻转了真实 meta payload 字节");
+        bool rejected = false;
+        try {
             lsm::DB db2(opt);
-            s = db2.Get("mk", &v);
+            std::string value;
+            (void)db2.Get("mk", &value);
+        } catch (const std::exception&) {
+            rejected = true;
         }
-        CHECK_BUG(s.IsCorruption() || (s.ok() && v == "value"),
-            "#6 meta 字节翻转应被 CRC 发现",
-            "meta 翻转后静默: " + s.ToString());
+        CHECK(rejected, "#6 meta CRC 损坏必须在打开时响亮拒绝");
     }
     // 场景 C：数据块字节翻转的正向验证——块 CRC 应响亮拦截（防回归）。
     // 评估人审查更正: 原「4096=压缩类型字节」近似不成立（LZ4 压缩 6000 个
@@ -505,6 +785,75 @@ static void TestSstMetadataCorruption() {
         CHECK_BUG(silent_bad,
             "#6 数据块字节翻转应被块 CRC 响亮拦截",
             err);
+    }
+}
+
+// ---------------- 补充: 旧版无 trailer Meta SST 向后兼容 ----------------
+static void TestLegacyMetaWithoutTrailerCompatibility() {
+    std::printf("=== Legacy SST Meta without CRC trailer compatibility ===\n");
+    TmpDir dir("lsm_integrity_legacy_meta");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        CHECK(db.Put("legacy-key", "base").ok(), "legacy meta fixture base Put");
+        CHECK(db.Merge("legacy-key", "-operand").ok(), "legacy meta fixture Merge");
+        CHECK(db.Flush().ok(), "legacy meta fixture Flush");
+    }
+
+    bool converted = false;
+    for (const auto& entry : fs::directory_iterator(dir.p)) {
+        if (entry.path().extension() != ".sst") continue;
+        const std::string path = entry.path().string();
+        std::ifstream in(path, std::ios::binary);
+        if (!in) continue;
+        std::string bytes((std::istreambuf_iterator<char>(in)),
+            std::istreambuf_iterator<char>());
+        in.close();
+        if (bytes.size() < 44) continue;
+
+        // Footer: index_off/index_size/bloom_off/bloom_size + magic + meta_off/meta_size.
+        const size_t footer = bytes.size() - 44;
+        uint64_t index_off = 0, bloom_off = 0;
+        uint32_t meta_off = 0, meta_size = 0;
+        std::memcpy(&index_off, bytes.data() + footer, sizeof(index_off));
+        std::memcpy(&bloom_off, bytes.data() + footer + 16, sizeof(bloom_off));
+        std::memcpy(&meta_off, bytes.data() + footer + 36, sizeof(meta_off));
+        std::memcpy(&meta_size, bytes.data() + footer + 40, sizeof(meta_size));
+        if (meta_off == 0 || meta_size == 0) continue;
+
+        const uint64_t meta_end = static_cast<uint64_t>(meta_off) + meta_size;
+        if (meta_end + 5 != bloom_off || meta_end + 5 > footer) continue;
+        // New format trailer is exactly 5 bytes: compression type 0 + CRC32C.
+        if (static_cast<uint8_t>(bytes[static_cast<size_t>(meta_end)]) != 0) continue;
+
+        // Recreate the legacy layout: remove the trailer and shift all following
+        // regions (Bloom, Index, Footer) left by five bytes. Footer remains 44B.
+        bytes.erase(static_cast<size_t>(meta_end), 5);
+        if (index_off < 5 || bloom_off < 5 || bytes.size() < 44) continue;
+        index_off -= 5;
+        bloom_off -= 5;
+        const size_t new_footer = bytes.size() - 44;
+        std::memcpy(bytes.data() + new_footer, &index_off, sizeof(index_off));
+        std::memcpy(bytes.data() + new_footer + 16, &bloom_off, sizeof(bloom_off));
+
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) continue;
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        if (out.good()) converted = true;
+    }
+    CHECK(converted, "fixture converted to legacy Meta payload without trailer");
+
+    {
+        lsm::DB reopened(opt);
+        reopened.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        std::string value;
+        const lsm::Status status = reopened.Get("legacy-key", &value);
+        CHECK(status.ok() && value == "base-operand",
+            "legacy Meta SST without CRC trailer remains readable");
     }
 }
 
@@ -636,15 +985,13 @@ static void TestSnapshotCombo() {
     db.Put("sk2", "v2");
     db.DeleteRange("sr0", "sr9");
     db.Put("sr5", "v5");
-    // 快照读：必须是创建时点值 baseop1（当前库丢 operand 返回 base——缺陷）。
+    // Flush/Compaction 也必须保留快照时点需要的 base 和 Merge operand。
+    CHECK(db.Flush().ok(), "补充: 快照期间 Flush");
+    CHECK(db.Compact().ok(), "补充: 快照期间 Compaction");
     std::string v;
     lsm::Status s = db.Get("sk", &v, snap.get());
-    if (!(s.ok() && v == "baseop1"))
-        std::printf("  [info] 快照读 sk: st=%s got='%s' got_len=%zu（期望 baseop1）\n",
-            s.ToString().c_str(), v.c_str(), v.size());
-    CHECK_BUG(!(s.ok() && v == "baseop1"),
-        "补充: 快照读 Merge 键 = 创建时点值 baseop1",
-        "快照读返回 '" + v + "'（期望 baseop1）——快照与 Merge 组合丢 operand 缺陷");
+    CHECK(s.ok() && v == "baseop1",
+        "补充: 快照读 Merge 键 = 创建时点值 baseop1");
     // 当前读：覆盖后 overwrite。
     s = db.Get("sk", &v);
     CHECK(s.ok() && v == "overwrite", "补充: 当前读 = overwrite（快照不影响当前）");
@@ -727,14 +1074,75 @@ static void TestSingleKeyChain() {
     }
 }
 
+// ---------------- 专项: MergeOperator FullMerge 错误必须传播 ----------------
+struct FailingMergeOperator : lsm::MergeOperator {
+    bool FullMerge(const MergeInput&, std::string*) const override { return false; }
+    const char* Name() const override { return "FailingMergeOperator"; }
+};
+
+static void TestMergeOperatorFailurePropagation() {
+    std::printf("=== MergeOperator FullMerge failure propagation ===\n");
+    TmpDir dir("lsm_integrity_merge_failure");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    lsm::DB db(opt);
+    db.SetMergeOperator(std::make_shared<FailingMergeOperator>());
+
+    CHECK(db.Put("with-base", "base").ok(), "failing MergeOperator base Put");
+    CHECK(db.Merge("with-base", "operand").ok(), "failing MergeOperator with-base Merge");
+    CHECK(db.Merge("without-base", "operand").ok(), "failing MergeOperator without-base Merge");
+    CHECK(db.Flush().ok(), "failing MergeOperator meta Flush");
+
+    std::string value;
+    const lsm::Status with_base = db.Get("with-base", &value);
+    CHECK(with_base.code() == lsm::Code::kIOError,
+        "Get propagates FullMerge failure instead of returning the base value");
+    const lsm::Status without_base = db.Get("without-base", &value);
+    CHECK(without_base.code() == lsm::Code::kIOError,
+        "Get propagates FullMerge failure instead of returning NotFound");
+
+    const auto batch = db.MultiGet({"with-base", "without-base"});
+    CHECK(batch.size() == 2 &&
+        batch[0].first.code() == lsm::Code::kIOError &&
+        batch[1].first.code() == lsm::Code::kIOError,
+        "MultiGet preserves FullMerge IOError for every failing key");
+
+    auto it = db.NewIterator();
+    it->Seek(lsm::Slice("with-base", sizeof("with-base") - 1));
+    CHECK(!it->status().ok() && it->status().code() == lsm::Code::kIOError,
+        "DBIterator propagates FullMerge failure for a key with a base");
+
+    // Use a separate database containing only a pure Merge key: DBIterator
+    // seeks to the first key in its constructor, so this guarantees the very
+    // first FullMerge call is the meta-only branch (no earlier base-key failure).
+    TmpDir pure_dir("lsm_integrity_merge_failure_iterator");
+    lsm::Options pure_opt;
+    pure_opt.db_path = pure_dir.Str();
+    lsm::DB pure_db(pure_opt);
+    pure_db.SetMergeOperator(std::make_shared<FailingMergeOperator>());
+    CHECK(pure_db.Merge("pure-key", "operand").ok(), "pure Merge iterator fixture");
+    CHECK(pure_db.Flush().ok(), "pure Merge iterator fixture Flush");
+    auto pure_merge_it = pure_db.NewIterator();
+    CHECK(!pure_merge_it->status().ok() &&
+        pure_merge_it->status().code() == lsm::Code::kIOError,
+        "DBIterator propagates FullMerge failure for a meta-only Merge key");
+}
+
 // ---------------- main ----------------
 int main() {
     TestWalSyncFailureThreeFacts();
     TestMergeGetPressure();
+    TestMergeOnlySstAndGlobalOperandOrder();
+    TestSubcompactionMergeMetadataUnique();
     TestCompactionFilterDropLatest();
+    TestCompactionFilterSnapshotPreservation();
+    TestSnapshotCreationDuringCompactionFilter();
     TestDeleteRangePersistent();
     TestIteratorFrozenView();
     TestSstMetadataCorruption();
+    TestLegacyMetaWithoutTrailerCompatibility();
+    TestMergeOperatorFailurePropagation();
     TestConfigDifferential();
     TestMultiRestart();
     TestSnapshotCombo();

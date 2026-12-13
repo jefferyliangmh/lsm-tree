@@ -5,8 +5,8 @@
 //       索引二分 + 块内 Seek）、顺序迭代器、批量并行打开与数据块预取。
 //
 // 设计要点（磁盘格式，禁止改动，test_p1 逐字节守护）:
-//   - 文件布局: [DataBlock 0..N-1][Bloom Block][Index Block][Footer 44B]
-//     每个 DataBlock 尾随 kBlockTrailerSize=5 字节 trailer：
+//   - 文件布局: [DataBlock 0..N-1][可选 Meta payload+trailer][Bloom][Index][Footer 44B]
+//     DataBlock 与新格式 Meta block 尾随 kBlockTrailerSize=5 字节 trailer：
 //     1B 压缩类型（0=不压缩,1=LZ4,2=Zstd）+ 4B crc32c（小端）。
 //     Index 每项: u32 klen | u64 block_offset | u64 block_size | ikey。
 //     Footer 44B: u64 index_off | index_size | bloom_off | bloom_size |
@@ -517,11 +517,36 @@ private:
         uint32_t meta_size = 0;
         if (!meta_.Empty()) {
             std::string meta_data = meta_.Finish();
+            if (offset_ == 0) {
+                // Footer reserves meta_off=0 to mean "no meta". A memtable
+                // containing only Merge/DeleteRange records has no data block,
+                // so reserve one unreferenced byte to keep the real meta offset
+                // non-zero without changing any data-block encoding.
+                const char prefix = 0;
+                st = file_->AppendAt(Slice(&prefix, 1), offset_);
+                if (!st.ok()) return st;
+                ++offset_;
+            }
+            if (offset_ > (std::numeric_limits<uint32_t>::max)() ||
+                meta_data.size() > (std::numeric_limits<uint32_t>::max)())
+                return Status::InvalidArgument("SST meta block exceeds format limits");
+
             meta_off = static_cast<uint32_t>(offset_);
             meta_size = static_cast<uint32_t>(meta_data.size());
             st = file_->AppendAt(Slice(meta_data), offset_);
             if (!st.ok()) return st;
             offset_ += meta_data.size();
+
+            // The Footer remains 44 bytes. New meta blocks reuse the standard
+            // 5-byte type/CRC trailer immediately before bloom_off. Legacy files
+            // are identified by meta_end == bloom_off.
+            char trailer[kBlockTrailerSize] = {};
+            trailer[0] = static_cast<char>(CompressionType::kNone);
+            const uint32_t crc = CRC32C::Compute(meta_data.data(), meta_data.size());
+            std::memcpy(trailer + 1, &crc, sizeof(crc));
+            st = file_->AppendAt(Slice(trailer, kBlockTrailerSize), offset_);
+            if (!st.ok()) return st;
+            offset_ += kBlockTrailerSize;
         }
 
         uint64_t bloom_off = offset_;
@@ -652,6 +677,8 @@ private:
         }
 
         if (!r->ParseMeta()) return nullptr;
+        r->EnsureMetaLoaded();
+        if (!r->meta_status_.ok()) return nullptr;
         return r;
     }
 
@@ -694,7 +721,23 @@ private:
         //（保留区全零，此时 meta_size 必须同为 0）；否则区间必须完整落在文件内，
         // 防损坏 footer 的 meta 指针导致越界读或按 meta_size 分配巨量内存（OOM）。
         if ((meta_off_ == 0) != (meta_size_ == 0)) return false;
-        if (meta_off_ != 0 && !InRange(meta_off_, meta_size_, file_size_)) return false;
+        meta_crc_present_ = false;
+        if (meta_off_ != 0) {
+            if (!InRange(meta_off_, meta_size_, file_size_)) return false;
+            const uint64_t meta_end = static_cast<uint64_t>(meta_off_) + meta_size_;
+            if (meta_end == bloom_off) {
+                meta_crc_present_ = false; // legacy file
+            }
+            else if (meta_end + kBlockTrailerSize == bloom_off) {
+                meta_crc_present_ = true;
+            }
+            else {
+                return false;
+            }
+            const uint64_t stored_size = static_cast<uint64_t>(meta_size_) +
+                (meta_crc_present_ ? kBlockTrailerSize : 0);
+            if (!InRange(meta_off_, stored_size, file_size_)) return false;
+        }
 
         // 分支: 元数据区间必须完整落在文件内（防损坏偏移导致越界读）。
         if (!InRange(index_off, index_size, file_size_)) return false;
@@ -703,7 +746,8 @@ private:
         bloom_off_ = bloom_off;
         bloom_size_ = bloom_size;
         // data_end_: 数据区上界 = bloom 区起点（数据块必须在其之前）。
-        data_end_ = bloom_off;
+        // Data blocks end before metadata, not merely before Bloom.
+        data_end_ = meta_off_ != 0 ? meta_off_ : bloom_off;
         if (data_end_ > file_size_) data_end_ = file_size_;
 
         // 分支: 有 bloom 区则整块读入常驻内存（点查每 key 都要探测，
@@ -1400,6 +1444,7 @@ private:
             uint64_t index_off = 0, index_size = 0;
             uint64_t bloom_off = 0, bloom_size = 0;
             uint32_t meta_off = 0, meta_size = 0;   // meta block 指针（Footer 保留区）
+            bool meta_crc_present = false;
             std::string payload_buf;
         };
         std::vector<Ctx> ctxs(paths.size());
@@ -1558,10 +1603,29 @@ private:
                 std::memcpy(&ctxs[i].meta_size, f + 40, 4);
                 if (magic != kSSTMagic ||
                     (ctxs[i].meta_off == 0) != (ctxs[i].meta_size == 0) ||
-                    (ctxs[i].meta_off != 0 && !InRange(ctxs[i].meta_off, ctxs[i].meta_size, ctxs[i].file_size)) ||
                     !InRange(ctxs[i].index_off, ctxs[i].index_size, ctxs[i].file_size) ||
                     !InRange(ctxs[i].bloom_off, ctxs[i].bloom_size, ctxs[i].file_size))
                     return Status::Corruption("invalid SST footer: " + paths[i]);
+                ctxs[i].meta_crc_present = false;
+                if (ctxs[i].meta_off != 0) {
+                    if (!InRange(ctxs[i].meta_off, ctxs[i].meta_size, ctxs[i].file_size))
+                        return Status::Corruption("invalid SST meta bounds: " + paths[i]);
+                    const uint64_t meta_end =
+                        static_cast<uint64_t>(ctxs[i].meta_off) + ctxs[i].meta_size;
+                    if (meta_end == ctxs[i].bloom_off) {
+                        ctxs[i].meta_crc_present = false; // legacy file
+                    }
+                    else if (meta_end + kBlockTrailerSize == ctxs[i].bloom_off) {
+                        ctxs[i].meta_crc_present = true;
+                    }
+                    else {
+                        return Status::Corruption("invalid SST meta trailer: " + paths[i]);
+                    }
+                    const uint64_t stored_size = static_cast<uint64_t>(ctxs[i].meta_size) +
+                        (ctxs[i].meta_crc_present ? kBlockTrailerSize : 0);
+                    if (!InRange(ctxs[i].meta_off, stored_size, ctxs[i].file_size))
+                        return Status::Corruption("SST meta trailer out of bounds: " + paths[i]);
+                }
             }
         }
 
@@ -1611,15 +1675,19 @@ private:
                 tr->file_size_ = ctxs[i].file_size;
                 tr->bloom_off_ = ctxs[i].bloom_off;
                 tr->bloom_size_ = ctxs[i].bloom_size;
-                tr->data_end_ = std::min<uint64_t>(ctxs[i].bloom_off,
+                tr->data_end_ = std::min<uint64_t>(
+                    ctxs[i].meta_off != 0 ? ctxs[i].meta_off : ctxs[i].bloom_off,
                     ctxs[i].file_size);
                 tr->meta_off_ = ctxs[i].meta_off;
                 tr->meta_size_ = ctxs[i].meta_size;
+                tr->meta_crc_present_ = ctxs[i].meta_crc_present;
 
                 if (!tr->InitFromPayload(ctxs[i].payload_buf, payload_starts[i],
                     ctxs[i].bloom_off, ctxs[i].bloom_size,
                     ctxs[i].index_off, ctxs[i].index_size))
                     return Status::Corruption("invalid SST index or bloom data: " + paths[i]);
+                tr->EnsureMetaLoaded();
+                if (!tr->meta_status_.ok()) return tr->meta_status_;
                 (*results)[i] = std::move(tr);
                 ++loaded;
             }
@@ -1696,29 +1764,53 @@ private:
 
     // Meta block 懒加载: 首次查询时读取并解析
     void TableReader::EnsureMetaLoaded() {
-        if (meta_reader_) return;
-        if (meta_off_ == 0) return;
-        // 读取 meta block 字节
-        // Read 可能返回指向内部缓冲（如 mmap）的 Slice，也可能写入 scratch。
-        // 两种情况都要处理: 如果 result 指向 scratch 之外，需要拷贝到 meta_buf_。
-        Slice result;
-        meta_buf_ = std::string(meta_size_, '\0');
-        Status st = file_->Read(meta_off_, meta_size_, &result, meta_buf_.data());
-        if (!st.ok() || result.size() != meta_size_) {
-            meta_buf_.clear();
-            return;
-        }
-        if (result.data() != meta_buf_.data()) {
-            std::memcpy(meta_buf_.data(), result.data(), meta_size_);
-        }
-        meta_reader_ = std::make_unique<MetaBlockReader>(
-            Slice(meta_buf_.data(), meta_size_));
-        if (!meta_reader_->Valid()) {
-            meta_reader_.reset();
-            meta_buf_.clear();
-        }
-    }
+        std::call_once(meta_load_once_, [this] {
+            if (meta_off_ == 0) return;
+            const uint64_t read_size = static_cast<uint64_t>(meta_size_) +
+                (meta_crc_present_ ? kBlockTrailerSize : 0);
+            if (read_size > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+                meta_status_ = Status::Corruption("SST meta block size overflow");
+                return;
+            }
+            std::string stored(static_cast<size_t>(read_size), '\0');
+            Slice result;
+            Status st = file_->Read(meta_off_, read_size, &result, stored.data());
+            if (!st.ok()) {
+                meta_status_ = st;
+                return;
+            }
+            if (result.size() != read_size) {
+                meta_status_ = Status::Corruption("short SST meta block read");
+                return;
+            }
+            if (result.data() != stored.data())
+                std::memcpy(stored.data(), result.data(), static_cast<size_t>(read_size));
 
+            meta_buf_.assign(stored.data(), meta_size_);
+            if (meta_crc_present_) {
+                const char* trailer = stored.data() + meta_size_;
+                if (static_cast<uint8_t>(trailer[0]) !=
+                    static_cast<uint8_t>(CompressionType::kNone)) {
+                    meta_status_ = Status::Corruption("unsupported SST meta compression type");
+                    return;
+                }
+                uint32_t expected_crc = 0;
+                std::memcpy(&expected_crc, trailer + 1, sizeof(expected_crc));
+                if (CRC32C::Compute(meta_buf_.data(), meta_buf_.size()) != expected_crc) {
+                    meta_status_ = Status::Corruption("SST meta block CRC32C mismatch");
+                    return;
+                }
+            }
+
+            meta_reader_ = std::make_unique<MetaBlockReader>(
+                Slice(meta_buf_.data(), meta_buf_.size()));
+            if (!meta_reader_->Valid()) {
+                meta_reader_.reset();
+                meta_buf_.clear();
+                meta_status_ = Status::Corruption("invalid SST meta block payload");
+            }
+        });
+    }
     uint64_t TableReader::MetaIsCoveredByRangeTombstone(const Slice& key,
         uint64_t snap_seq) {
         EnsureMetaLoaded();
@@ -1727,7 +1819,7 @@ private:
     }
 
     bool TableReader::MetaCollectMergeOperands(const Slice& user_key,
-        uint64_t snap_seq, uint64_t min_seq, std::vector<std::string>* out) {
+        uint64_t snap_seq, uint64_t min_seq, std::vector<MergeOperand>* out) {
         EnsureMetaLoaded();
         if (!meta_reader_) return false;
         return meta_reader_->CollectMergeOperands(user_key, snap_seq, min_seq, out);

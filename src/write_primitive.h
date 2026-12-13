@@ -11,9 +11,9 @@
 //   不同步。此处是唯一实现，消除重复。
 //
 // 不变量（规范，本原语是唯一执行点）:
-//   operand 生命周期不变量：Put（kValue）与 Delete（kDeletion）都是完整覆盖 /
-//   删除，必须清除该 key 在 memtable 内的旧 merge operand；SST 内的旧 operand
-//   由读路径 min_seq 过滤 + compaction 联动丢弃兜底（跨 memtable 无法在此清除）。
+//   Put/Delete 覆盖当前视图中较早的 operand。没有活跃快照时立即清理本
+//   MemTable 的旧 operand；存在活跃快照时暂留历史，读路径按 seq 过滤，
+//   后续 compaction 在快照释放后回收。SST 内跨文件 operand 同样按 seq 过滤。
 //   Merge（kMerge）与 RangeDelete（kRangeDeletion）只写 meta 区（不进数据序列）。
 // ============================================================================
 #pragma once
@@ -27,7 +27,8 @@ namespace lsm {
 
         // 写原语：应用一条写操作到 memtable，维护数据区 + meta 区联动。
         inline void ApplyWrite(MemTable* mem, RecordType type, const std::string& key,
-            const std::string& value, uint64_t seq) {
+            const std::string& value, uint64_t seq,
+            bool preserve_snapshot_merge_operands = false) {
             switch (type) {
             case RecordType::kRangeDeletion:
                 mem->AddRangeTombstone(key, value, seq);
@@ -36,11 +37,16 @@ namespace lsm {
                 mem->AddMergeOperand(key, value, seq);
                 break;
             case RecordType::kDeletion:
-                mem->ClearMergeOperands(key);   // 删除清除旧 operand
+                // With a live snapshot, an older operand may be part of that
+                // snapshot's value. Keep it; the seq filter and compaction will
+                // discard it when it is no longer visible to any snapshot.
+                if (!preserve_snapshot_merge_operands)
+                    mem->ClearMergeOperands(key);
                 mem->Add(seq, key, value, ValueType::kDeletion);
                 break;
             default:  // RecordType::kValue（Put）
-                mem->ClearMergeOperands(key);   // 覆盖清除旧 operand
+                if (!preserve_snapshot_merge_operands)
+                    mem->ClearMergeOperands(key);
                 mem->Add(seq, key, value, ValueType::kValue);
                 break;
             }

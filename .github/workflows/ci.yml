@@ -1,10 +1,9 @@
 # ============================================================================
 # 文件: .github/workflows/ci.yml
-# 用途: A.2 CI 流水线定义（Windows MSVC + Linux GCC 双矩阵）。
-#       本机无远端仓库，此文件为「接入即生效」的预置件：推送到 GitHub 后自动启用；
-#       当前本地门禁由 .githooks/pre-commit + scripts/ci_local.bat 承担。
-# 门禁: 编译 → 全部回归（含 test_p1 磁盘格式逐字节守护）→ lsm_tune quick 冒烟；
-#       任一失败阻断合入。MinGW/wine64 为可选第三矩阵，暂不启用。
+# 用途: GitHub Actions CI 流水线（Windows MSVC + Linux GCC + Linux TSan）。
+# 门禁: 编译 → 全部 CTest 回归（含磁盘格式、数据完整性）→ lsm_tune quick；
+#       Linux 另跑 RocksDB A/B smoke 和 MPSC/并发写/DB 数据完整性 TSan 冒烟。
+#       任一步失败均使对应平台 job 失败；MinGW/wine64 目前未纳入必需矩阵。
 # ============================================================================
 name: ci
 
@@ -42,6 +41,9 @@ jobs:
         run: |
           mkdir -p out/ci
           ./build-linux/lsm_tune --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
+      - name: lsm_soak write-path profile smoke
+        run: |
+          ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile
       # io_uring 可用性由 CMake 探测（HAS_LIBURING）；基线补测见 scripts/linux_baseline.sh
       - name: RocksDB A/B smoke (matched + recommended)
         run: |
@@ -52,17 +54,19 @@ jobs:
           ./build-linux/lsm_bench_ab 4 20000 64 0 1 /tmp/ab_ci matched
           ./build-linux/lsm_bench_ab 4 20000 64 0 1 /tmp/ab_ci recommended
 
-  # 并发正确性门禁：TSan 跑 MPSC 队列与 CAS leader 组提交的核心并发路径。
-  # 小规模冒烟（4 线程 2 万），halt_on_error 检测到数据竞争即以非零退出。
+  # 并发正确性门禁：TSan 跑 MPSC 队列、CAS leader 组提交以及 DB 数据完整性/
+  # Merge+Get/Flush/Compaction/快照注册与 CompactionFilter 协调专项。
+  # 小规模冒烟（4 线程 2 万）加确定性数据完整性用例；race 即失败。
   linux-tsan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Configure (TSan, Debug)
         run: cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
-      - name: Build (concurrency targets)
-        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt --parallel
-      - name: TSan smoke (MPSC + 并发写/读)
+      - name: Build (concurrency and data-integrity targets)
+        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt lsm_data_integrity --parallel
+      - name: TSan smoke (MPSC + 并发写/读 + DB 数据完整性)
         run: |
           ./build-tsan/lsm_mpsc_queue_test
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_bench_mt 4 20000 10000 0 /tmp/tsan_db 1
+          TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_data_integrity

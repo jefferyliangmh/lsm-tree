@@ -213,6 +213,11 @@ namespace lsm {
         std::atomic<size_t> l0_file_count_{ 0 };
         uint64_t mutable_log_number_ = 0;
         uint64_t current_wal_number_ = 0;
+        // Snapshot registration excludes compaction for the entire compaction
+        // transaction, including periods where compaction_mu_ is temporarily released
+        // for parallel Run workers. This prevents a new snapshot from appearing after
+        // the active-snapshot list was captured but before a CompactionFilter drops data.
+        mutable std::shared_mutex snapshot_compaction_mu_;
         mutable std::shared_mutex write_mu_;
         std::mutex rotate_mu_;
         std::mutex flush_mu_;
@@ -689,21 +694,28 @@ namespace lsm {
         size_t l0_files = 0;
         size_t rt_count = 0, mo_count = 0;
         if (sv->version) {
-            if (!sv->version->levels.empty()) {
+            if (!sv->version->levels.empty())
                 l0_files = sv->version->levels[0].size();
-                for (const auto& f : sv->version->levels[0])
-                    if (f.has_meta) { rt_count++; mo_count++; }
+            // Count each meta source by its actual payload type. Treating every
+            // meta-only SST as both types forced Merge-only databases to scan all
+            // meta blocks for range tombstones on every point lookup (and vice versa).
+            for (const auto& level : sv->version->levels) {
+                for (const auto& f : level) {
+                    if (!f.has_meta || !f.reader) continue;
+                    if (f.reader->HasRangeTombstones()) ++rt_count;
+                    if (f.reader->HasMergeOperands()) ++mo_count;
+                }
             }
-            for (int lv = 1; lv < (int)sv->version->levels.size(); ++lv)
-                for (const auto& f : sv->version->levels[lv])
-                    if (f.has_meta) { rt_count++; mo_count++; }
         }
-        // memtable meta 快路径: HasMeta 检查（轻量，内部加锁）
-        if (sv->mutable_mem && sv->mutable_mem->HasMeta()) {
-            rt_count++; mo_count++;
+        if (sv->mutable_mem) {
+            if (sv->mutable_mem->HasRangeTombstones()) ++rt_count;
+            if (sv->mutable_mem->HasMergeOperands()) ++mo_count;
         }
-        for (const auto& imm : sv->immutable_mems)
-            if (imm && imm->HasMeta()) { rt_count++; mo_count++; }
+        for (const auto& imm : sv->immutable_mems) {
+            if (!imm) continue;
+            if (imm->HasRangeTombstones()) ++rt_count;
+            if (imm->HasMergeOperands()) ++mo_count;
+        }
         sv->meta_range_tombstone_count.store(rt_count,
             std::memory_order_release);
         sv->meta_merge_operand_count.store(mo_count,
@@ -890,6 +902,12 @@ namespace lsm {
             // SkipList 分片自带锁，可并发 Add；AppendOnly 表必须整体串行。
             const auto add_started = impl_->opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            // The shared write lock prevents a new snapshot from registering
+            // until this batch completes. A concurrent snapshot release can only
+            // make this conservative flag retain extra history, never lose history.
+            const bool preserve_snapshot_merge_operands =
+                impl_->snapshots_->Count() != 0;
+
             if (impl_->mutable_mem_->IsThreadSafeAdd()) {
                 // 快路径（SkipList 分片表）: 不抢 impl_->memtable_mu_，分片内部锁
                 // 已保证并发安全，实测 memtable_lock 等待恒 0。
@@ -898,7 +916,7 @@ namespace lsm {
                 // 委托写原语应用每条记录（唯一实现数据区 + meta 区联动）。
                 for (const auto& e : entries) {
                     detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                        e.key, e.value, seq);
+                        e.key, e.value, seq, preserve_snapshot_merge_operands);
                     ++seq;
                 }
                 if (impl_->opt_.collect_write_path_stats)
@@ -929,7 +947,7 @@ namespace lsm {
                 // 委托写原语应用每条记录（唯一实现数据区 + meta 区联动）。
                 for (const auto& e : entries) {
                     detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                        e.key, e.value, seq);
+                        e.key, e.value, seq, preserve_snapshot_merge_operands);
                     ++seq;
                 }
                 if (impl_->opt_.collect_write_path_stats)
@@ -1083,7 +1101,12 @@ namespace lsm {
         uint64_t snap_seq) {
         // 取读视图并 Ref；引用计数保证视图内的 memtable/Version 在本次
         // 查询期间不被回收。
-        SuperVersion* sv = impl_->version_mgr_.GetReadView();
+        auto unref_view = [](SuperVersion* view) noexcept {
+            if (view) view->Unref();
+        };
+        std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
+            impl_->version_mgr_.GetReadView(), unref_view);
+        SuperVersion* sv = view_guard.get();
         // 快照序列号：两参版为当前 impl_->seq_（acquire），快照版为句柄固定值。
         // memtable 与 SST 都按「seq <= snap_seq 的最新记录」过滤（MVCC）。
         const uint64_t snap = snap_seq;
@@ -1283,9 +1306,8 @@ namespace lsm {
             }
         }
 
-        // 关键: 查询结束必须 Unref；最后一个引用释放后由后台
-        // PurgeObsolete 真正 delete，读者路径自身不做回收。
-        sv->Unref();
+        // view_guard 保持 SuperVersion 存活到 ResolveWithMeta 完成：
+        // operand 收集仍会访问该视图的 MemTable/SST meta；函数退出时 RAII Unref。
         impl_->stats_.gets.fetch_add(1, std::memory_order_relaxed);
         if (!read_status.ok()) return read_status;
         // 读原语：遮蔽 + merge 合并（唯一实现，见 read_primitive.h 的两条不变量）。
@@ -1296,6 +1318,7 @@ namespace lsm {
         hit.value = found ? std::move(*value) : std::string{};
         const auto resolved = detail::ResolveWithMeta(
             sv, impl_->merge_op_.get(), Slice(key), snap, hit, tombstone_seq);
+        if (!resolved.status.ok()) return resolved.status;
         if (resolved.found) {
             *value = std::move(resolved.value);
             return Status::OK();
@@ -1435,6 +1458,7 @@ namespace lsm {
         hit.value = found ? std::move(*value) : std::string{};
         const auto resolved = detail::ResolveWithMeta(
             sv, impl_->merge_op_.get(), Slice(key), snap, hit, tombstone_seq);
+        if (!resolved.status.ok()) { *status = resolved.status; return; }
         if (resolved.found) {
             *value = std::move(resolved.value);
             *status = Status::OK();
@@ -1452,24 +1476,6 @@ namespace lsm {
         return detail::MetaRangeTombstoneSeq(sv, Slice(key), snap_seq);
     }
 
-    // Merge Operator: 检查 key 是否有 merge operand
-    // 查询 memtable meta 区域 + SST meta block（不再使用 DB 层列表）
-    // operand 收集顺序: L1+(旧) → L0(中) → immutable → mutable(新)，各层旧→新
-    bool DB::TryMerge(SuperVersion* sv, const std::string& key,
-        uint64_t snap_seq, uint64_t min_seq, bool has_base,
-        const std::string& base_value, std::string* out_value) const {
-        if (!impl_->merge_op_) return false;
-        MergeOperator::MergeInput input;
-        input.has_base = has_base;
-        if (has_base) input.base_value = base_value;
-        // 委托 meta 查询原语收集 operand（唯一实现，含快路径 + 旧→新顺序）。
-        if (!detail::MetaCollectOperands(sv, Slice(key), snap_seq, min_seq,
-            &input.operands)) {
-            return false;
-        }
-        return impl_->merge_op_->FullMerge(input, out_value);
-    }
-
     // 序列号全部完成 memtable 插入（或失败记为已消耗），快照不覆盖在途
     // 号段，内容一经固定不再变化；在途批完成后快照读结果也不变（其
     // 序列号 > 快照值，被 MVCC 过滤）。水位可保守滞后于最大完成序号
@@ -1479,8 +1485,16 @@ namespace lsm {
     // 「seq<=各活跃快照的边界版」，S 的可见版本必在其中；Run 期间新建
     // 快照的 seq 更大，其可见版本即最新版，无需与归并加锁耦合。
     std::shared_ptr<const Snapshot> DB::GetSnapshot() {
+        // Snapshot registration is serialized against both write-side operand
+        // pruning and compaction. Compaction holds snapshot_compaction_mu_ shared
+        // from snapshot capture through commit; exclusive acquisition here prevents
+        // a snapshot from being registered in the middle of a filter/compaction run.
+        std::unique_lock compaction_gate(impl_->snapshot_compaction_mu_);
+        std::unique_lock write_gate(impl_->write_mu_);
+        const uint64_t snapshot_seq =
+            impl_->completed_seq_.load(std::memory_order_acquire);
         return std::shared_ptr<const Snapshot>(
-            new Snapshot(impl_->snapshots_, impl_->completed_seq_.load(std::memory_order_acquire)));
+            new Snapshot(impl_->snapshots_, snapshot_seq));
     }
 
     // 计划 C.6: DB 级归并迭代器工厂。取读视图（Ref 由迭代器接管，析构 Unref）；
@@ -1851,6 +1865,31 @@ namespace lsm {
             std::vector<RangeTombstone> rts;
             std::vector<MergeOperand> mos;
             pending.memtable->GetMetaForFlush(&rts, &mos);
+            // Meta-only SSTs still need a user-key interval in Version metadata.
+            auto include_meta_key = [&](const std::string& key) {
+                const std::string low = MakeInternalKey(
+                    key, kMaxSequenceNumber, ValueType::kValue);
+                const std::string high = MakeInternalKey(
+                    key, 0, ValueType::kDeletion);
+                if (first) {
+                    *smallest = low;
+                    *largest = high;
+                    first = false;
+                }
+                else {
+                    if (CompareUserKeys(UserKeyOf(Slice(*smallest)), Slice(key)) > 0)
+                        *smallest = low;
+                    if (CompareUserKeys(UserKeyOf(Slice(*largest)), Slice(key)) < 0)
+                        *largest = high;
+                }
+            };
+            for (const auto& rt : rts) {
+                include_meta_key(rt.begin_key);
+                include_meta_key(rt.end_key);
+            }
+            for (const auto& mo : mos)
+                include_meta_key(mo.user_key);
+
             // range tombstone 按 begin_key 升序写入
             std::sort(rts.begin(), rts.end(),
                 [](const RangeTombstone& a, const RangeTombstone& b) {
@@ -2584,6 +2623,10 @@ namespace lsm {
     //       （所有层都达标）或单轮模式做完一轮；单轮内任一 DoCompaction
     //       失败立即上抛，已完成的轮次不回滚（各自已独立提交）。
     Status DB::CompactLocked(TimedCompactionLock* owner, bool drain) {
+        // Keep the active-snapshot set stable from job preparation through commit.
+        // TimedCompactionLock may release compaction_mu_ while parallel workers run;
+        // this separate shared gate remains held and excludes GetSnapshot registration.
+        std::shared_lock snapshot_compaction_guard(impl_->snapshot_compaction_mu_);
         while (true) {
             // 数据竞争修复（Linux TSan 实测）: 观测比值不得回填共享 impl_->opt_——
             // flush 线程 TableBuildOptions 在 impl_->flush_mu_ 下整拷 impl_->opt_，与这里的
