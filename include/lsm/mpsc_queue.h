@@ -24,6 +24,8 @@
 // ============================================================================
 #pragma once
 #include <atomic>
+#include <limits>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -83,16 +85,31 @@ namespace lsm {
         // 原子地占用 [first, first+n) 连续序号段，批内不被其他写者穿插。
         // last 是批尾节点（批内链由调用方在编码后链接）。返回前驱 + 批首序号。
         // CAS 失败时 pause 退避：lock cmpxchg16b 高竞争下总线争抢，退避降低争抢。
-        BatchTicket PushReserveBatch(Node* last, size_t n) {
+        bool TryPushReserveBatch(Node* last, size_t n, BatchTicket* ticket) {
+            if (!last || !ticket || n == 0) return false;
             last->next.store(nullptr, std::memory_order_relaxed);
             port::Uint128 old = tail_.Load(std::memory_order_relaxed);
-            port::Uint128 neu = PackTail(last, old.hi + n);
             int spins = 0;
-            while (!tail_.CompareExchangeWeak(old, neu, std::memory_order_acq_rel)) {
-                neu.hi = old.hi + n;
+            constexpr uint64_t kMaxSequence =
+                (std::numeric_limits<uint64_t>::max)() - 1; // max is reserved as exhausted sentinel
+            for (;;) {
+                if (old.hi >= kMaxSequence ||
+                    n > static_cast<size_t>(kMaxSequence - old.hi))
+                    return false;
+                port::Uint128 neu = PackTail(last, old.hi + static_cast<uint64_t>(n));
+                if (tail_.CompareExchangeWeak(old, neu, std::memory_order_acq_rel)) {
+                    *ticket = { UnpackNode(old), old.hi + 1 };
+                    return true;
+                }
                 if (++spins > 8) port::SpinRelax();
             }
-            return { UnpackNode(old), old.hi + 1 };
+        }
+
+        BatchTicket PushReserveBatch(Node* last, size_t n) {
+            BatchTicket ticket;
+            if (!TryPushReserveBatch(last, n, &ticket))
+                throw std::overflow_error("MPSC sequence space exhausted");
+            return ticket;
         }
 
         // 链接前驱（写者编码完成后调用，release 发布）。

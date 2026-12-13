@@ -30,6 +30,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -492,6 +493,59 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case8: sequence exhaustion is rejected without wrapping or consuming a range.
+    // Both the ticket/CV allocator and the CAS/MPSC allocator must share the same
+    // usable sequence domain; UINT64_MAX is reserved as the exhausted sentinel.
+    // ------------------------------------------------------------------------
+    void TestSequenceExhaustion() {
+        const auto max_seq = (std::numeric_limits<uint64_t>::max)();
+        for (bool cas : { false, true }) {
+            const fs::path dir = Root() / (cas ? "seq_cas" : "seq_cv");
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            lsm::WAL::Tuning tuning;
+            tuning.cas_leader = cas;
+
+            {
+                lsm::WAL wal((dir / "at_max.log").generic_string(), false,
+                    max_seq, false, tuning);
+                uint64_t seq = 99;
+                auto st = wal.Append("key", "value", lsm::RecordType::kValue, &seq, false);
+                Check(!st.ok() && seq == 0,
+                    cas ? "case8 CAS single write rejects exhausted sequence"
+                        : "case8 CV single write rejects exhausted sequence");
+            }
+
+            {
+                lsm::WAL wal((dir / "batch.log").generic_string(), false,
+                    max_seq - 1, false, tuning);
+                std::vector<lsm::WriteBatch::Entry> batch = {
+                    { lsm::RecordType::kValue, "a", "1" },
+                    { lsm::RecordType::kValue, "b", "2" }
+                };
+                uint64_t first = 99;
+                auto st = wal.AppendBatch(batch, &first, false);
+                Check(!st.ok() && first == 0,
+                    cas ? "case8 CAS batch rejects range crossing exhaustion"
+                        : "case8 CV batch rejects range crossing exhaustion");
+
+                uint64_t seq = 0;
+                st = wal.Append("last-valid", "value", lsm::RecordType::kValue, &seq, false);
+                Check(st.ok() && seq == max_seq - 1,
+                    cas ? "case8 CAS failed batch consumes no sequence"
+                        : "case8 CV failed batch consumes no sequence");
+
+                seq = 99;
+                st = wal.Append("after", "value", lsm::RecordType::kValue, &seq, false);
+                Check(!st.ok() && seq == 0,
+                    cas ? "case8 CAS allocator remains exhausted without wrap"
+                        : "case8 CV allocator remains exhausted without wrap");
+            }
+            fs::remove_all(dir);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -503,6 +557,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 5) { Step("case5 db point-in-time"); TestDbPointInTime(); }
     if (only == 0 || only == 6) { Step("case6 db absolute"); TestDbAbsolute(); }
     if (only == 0 || only == 7) { Step("case7 db default only"); TestDbDefaultOnly(); }
+    if (only == 0 || only == 8) { Step("case8 sequence exhaustion"); TestSequenceExhaustion(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
