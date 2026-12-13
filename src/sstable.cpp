@@ -959,24 +959,36 @@ private:
         // 在 user_key 升序 / seq 降序的块内序里排在该 user key 全部
         // seq <= snapshot_seq 记录之前，Seek 落点即快照可见的最新版本。
         // 无快照（kMaxSequenceNumber）时与原「seq 取 56 位上限」探测一致。
-        std::string probe;
-        probe.reserve(user_key.size() + 8);
-        probe.append(user_key.data(), user_key.size());
-        char seq_buf[8];
-        EncodeFixed64BE(seq_buf,
+        // 常见 key 的探测键直接放在栈缓冲；超长 user key 才走 string fallback。
+        constexpr size_t kInlineProbeBytes = 256;
+        std::array<char, kInlineProbeBytes> probe_inline{};
+        std::string probe_overflow;
+        const size_t probe_size = user_key.size() + 8;
+        char* probe_data = nullptr;
+        if (probe_size <= probe_inline.size()) {
+            probe_data = probe_inline.data();
+        } else {
+            probe_overflow.resize(probe_size);
+            probe_data = probe_overflow.data();
+        }
+        if (!user_key.empty())
+            std::memcpy(probe_data, user_key.data(), user_key.size());
+        EncodeFixed64BE(probe_data + user_key.size(),
             (snapshot_seq << 8) | static_cast<uint8_t>(ValueType::kValue));
-        probe.append(seq_buf, 8);
+        const Slice probe(probe_data, probe_size);
 
-        std::string found_key;
+        // found_key 指向 seek_scratch 的 caller-owned 缓冲，整个 Get 调用期间有效。
+        Block::SeekScratch seek_scratch;
+        Slice found_key;
         Slice found_value;
-        bool seek_ok = block->Seek(Slice(probe), &found_key, &found_value);
+        bool seek_ok = block->Seek(probe, &seek_scratch, &found_key, &found_value);
 
         // 分支: 候选块内 Seek 落空或落点 user key 不符 → 目标键的可见记录
         // 可能落在后续块（索引以块首 key 分隔存在边界情形；B.3 多版本保留
         // 后同一 user key 的记录可能跨块切分）→ 逐块补查后续块，直到命中
         // 或越过该 user key 的区间（块首 user key 更大即终止）。
         // 无快照时每个 user key 至多一条记录，首块即命中，循环至多一轮。
-        while (!seek_ok || UserKeyOf(Slice(found_key)).compare(user_key) != 0) {
+        while (!seek_ok || UserKeyOf(found_key).compare(user_key) != 0) {
             if (idx + 1 >= index_.size()) break;   // 无后续块可查
             ++idx;
             // 分支: 下一块首键的 user key 已大于目标 → 目标记录不可能在
@@ -985,7 +997,7 @@ private:
             std::shared_ptr<Block> next;
             res.status = ReadBlock(index_[idx].handle, &next);
             if (!res.status.ok()) return res;
-            seek_ok = next->Seek(Slice(probe), &found_key, &found_value);
+            seek_ok = next->Seek(probe, &seek_scratch, &found_key, &found_value);
             if (seek_ok) block = std::move(next);
         }
         // 分支: 全部候选块落空 → key 无可见版本（Bloom 误报计数）。
@@ -997,7 +1009,7 @@ private:
 
         // 分支: Seek 落点的 user key 不等于目标 → 命中的是相邻更大的
         // key，本文件无目标 key 的可见版本（Bloom 误报计数）。
-        if (UserKeyOf(Slice(found_key)).compare(user_key) != 0) {
+        if (UserKeyOf(found_key).compare(user_key) != 0) {
             if (bloom_said_yes && telemetry_)
                 telemetry_->false_positives.fetch_add(1, std::memory_order_relaxed);
             return res;
