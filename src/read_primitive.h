@@ -75,12 +75,12 @@ namespace lsm {
                     in.has_base = false;
                     in.operands = std::move(operands);
                     if (!merge_op->FullMerge(in, &out.value)) {
-                        const char* name = merge_op->Name();
-                        out.status = Status::IOError(std::string("MergeOperator::FullMerge failed: ") +
-                            (name ? name : "<unnamed>"));
-                        return out;
-                    }
-                    out.found = true;
+                    const char* name = merge_op->Name();
+                    out.status = Status::IOError(std::string("MergeOperator::FullMerge failed: ") +
+                        (name ? name : "<unnamed>"));
+                    return out;
+                }
+                out.found = true;
                 }
                 return out;
             }
