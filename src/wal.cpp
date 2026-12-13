@@ -744,64 +744,81 @@ namespace lsm {
         for (const auto& e : entries)
             batch_bytes += kV2HeaderSize + e.key.size() + e.value.size();
         if (tuning_.direct_encode && batch_bytes >= kParallelEncodeBytes) {
+            Status encode_error(Code::kIOError);
+            std::string* combined = nullptr;
             lk.unlock();
-            std::string& combined = WalEncodeBuf();
-            uint64_t seq = first;
-            for (const auto& e : entries)
-                EncodeRecord(&combined, seq++, e.type, e.key, e.value);
+            try {
+                std::string& encoded = WalEncodeBuf();
+                uint64_t seq = first;
+                for (const auto& e : entries)
+                    EncodeRecord(&encoded, seq++, e.type, e.key, e.value);
+                combined = &encoded;
+            } catch (...) {
+                lk.lock();
+                WaitAppendTurn(lk, my_ticket);
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
+            }
             lk.lock();
             WaitAppendTurn(lk, my_ticket);
-            if (!last_error_.ok()) {
-                append_ticket_.store(my_ticket + 1, std::memory_order_release);
-                PublishProgress();
-                return last_error_;
+            if (!last_error_.ok())
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
+            try {
+                active_buf_.append(*combined);
+            } catch (...) {
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
-            active_buf_.append(combined);
             pending_records_ += entries.size();
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
             NotifyCvIfWaiters();
         }
         else if (tuning_.direct_encode) {
+            Status encode_error(Code::kIOError);
             WaitAppendTurn(lk, my_ticket);
-            if (!last_error_.ok()) {
-                append_ticket_.store(my_ticket + 1, std::memory_order_release);
-                PublishProgress();
-                return last_error_;
+            if (!last_error_.ok())
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
+            try {
+                uint64_t seq = first;
+                for (const auto& e : entries)
+                    EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
+            } catch (...) {
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
-            uint64_t seq = first;
-            for (const auto& e : entries)
-                EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
             pending_records_ += entries.size();
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
             NotifyCvIfWaiters();
         }
         else {
             // legacy 编码路径：逐条编码再拼接成 combined，输出字节与就地路径相同。
-            std::string combined;
-            uint64_t seq = first;
-            size_t total = 0;
-            for (const auto& e : entries)
-                total += 8 + kV2HeaderSize + e.key.size() + e.value.size();
-            combined.reserve(total);
-            for (const auto& e : entries) {
-                std::string payload;
-                payload.reserve(kV2HeaderSize + e.key.size() + e.value.size());
-                payload.push_back(static_cast<char>(kWalV2Marker));
-                payload.push_back(static_cast<char>(kWalV2Version));
-                payload.push_back(static_cast<char>(e.type));
-                PutU64LE(&payload, seq++);
-                PutU32LE(&payload, static_cast<uint32_t>(e.key.size()));
-                PutU32LE(&payload, static_cast<uint32_t>(e.value.size()));
-                payload.append(e.key);
-                payload.append(e.value);
-                const uint32_t crc = CRC32C::Compute(payload.data(), payload.size());
-                const uint32_t length =
-                    static_cast<uint32_t>(payload.size()) | kWalV2Flag;
-                combined.append(reinterpret_cast<const char*>(&length), sizeof(length));
-                combined.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
-                combined.append(payload);
+            Status encode_error(Code::kIOError);
+            try {
+                std::string combined;
+                uint64_t seq = first;
+                size_t total = 0;
+                for (const auto& e : entries)
+                    total += 8 + kV2HeaderSize + e.key.size() + e.value.size();
+                combined.reserve(total);
+                for (const auto& e : entries) {
+                    std::string payload;
+                    payload.reserve(kV2HeaderSize + e.key.size() + e.value.size());
+                    payload.push_back(static_cast<char>(kWalV2Marker));
+                    payload.push_back(static_cast<char>(kWalV2Version));
+                    payload.push_back(static_cast<char>(e.type));
+                    PutU64LE(&payload, seq++);
+                    PutU32LE(&payload, static_cast<uint32_t>(e.key.size()));
+                    PutU32LE(&payload, static_cast<uint32_t>(e.value.size()));
+                    payload.append(e.key);
+                    payload.append(e.value);
+                    const uint32_t crc = CRC32C::Compute(payload.data(), payload.size());
+                    const uint32_t length =
+                        static_cast<uint32_t>(payload.size()) | kWalV2Flag;
+                    combined.append(reinterpret_cast<const char*>(&length), sizeof(length));
+                    combined.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
+                    combined.append(payload);
+                }
+                pending_.push_back({ std::move(combined), my_ticket });
+            } catch (...) {
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
-            pending_.push_back({ std::move(combined), my_ticket });
             pending_records_ += entries.size();
             // legacy 在同一临界区里领票并入队，没有锁外窗口。
             append_ticket_.store(next_ticket_, std::memory_order_release);
@@ -964,41 +981,56 @@ namespace lsm {
         // 走锁外编码，mu_ 只用于 append 已编码字节（短临界区）。
         // 磁盘字节与锁内编码逐字节相同。
         if (tuning_.direct_encode) {
+            Status encode_error(Code::kIOError);
+            std::string* record = nullptr;
             lk.unlock();
-            std::string& record = WalEncodeBuf();
-            EncodeRecord(&record, assigned_sequence, type, key, value);
+            try {
+                std::string& encoded = WalEncodeBuf();
+                EncodeRecord(&encoded, assigned_sequence, type, key, value);
+                record = &encoded;
+            } catch (...) {
+                lk.lock();
+                WaitAppendTurn(lk, my_ticket);
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
+            }
             lk.lock();
             WaitAppendTurn(lk, my_ticket);
-            if (!last_error_.ok()) {
-                append_ticket_.store(my_ticket + 1, std::memory_order_release);
-                PublishProgress();
-                return last_error_;
+            if (!last_error_.ok())
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
+            try {
+                active_buf_.append(*record);
+            } catch (...) {
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
-            active_buf_.append(record);
             ++pending_records_;
             append_ticket_.store(my_ticket + 1, std::memory_order_release);
             NotifyCvIfWaiters();
         }
         else {
-            std::string payload;
-            payload.reserve(static_cast<size_t>(payload_size));
-            payload.push_back(static_cast<char>(kWalV2Marker));
-            payload.push_back(static_cast<char>(kWalV2Version));
-            payload.push_back(static_cast<char>(type));
-            PutU64LE(&payload, assigned_sequence);
-            PutU32LE(&payload, static_cast<uint32_t>(key.size()));
-            PutU32LE(&payload, static_cast<uint32_t>(value.size()));
-            payload.append(key);
-            payload.append(value);
+            Status encode_error(Code::kIOError);
+            try {
+                std::string payload;
+                payload.reserve(static_cast<size_t>(payload_size));
+                payload.push_back(static_cast<char>(kWalV2Marker));
+                payload.push_back(static_cast<char>(kWalV2Version));
+                payload.push_back(static_cast<char>(type));
+                PutU64LE(&payload, assigned_sequence);
+                PutU32LE(&payload, static_cast<uint32_t>(key.size()));
+                PutU32LE(&payload, static_cast<uint32_t>(value.size()));
+                payload.append(key);
+                payload.append(value);
 
-            const uint32_t crc = CRC32C::Compute(payload.data(), payload.size());
-            const uint32_t length = static_cast<uint32_t>(payload.size()) | kWalV2Flag;
-            std::string record;
-            record.reserve(8 + payload.size());
-            record.append(reinterpret_cast<const char*>(&length), sizeof(length));
-            record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
-            record.append(payload);
-            pending_.push_back({ std::move(record), my_ticket });
+                const uint32_t crc = CRC32C::Compute(payload.data(), payload.size());
+                const uint32_t length = static_cast<uint32_t>(payload.size()) | kWalV2Flag;
+                std::string record;
+                record.reserve(8 + payload.size());
+                record.append(reinterpret_cast<const char*>(&length), sizeof(length));
+                record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
+                record.append(payload);
+                pending_.push_back({ std::move(record), my_ticket });
+            } catch (...) {
+                return FailLegacyTicketLocked(my_ticket, &encode_error);
+            }
             ++pending_records_;
             append_ticket_.store(next_ticket_, std::memory_order_release);
         }
@@ -1109,6 +1141,16 @@ namespace lsm {
         active_buf_.clear();
         pending_records_ = 0;
         pending_sync_ = false;
+    }
+
+    // mu_ held and append_ticket_ == my_ticket: fail this producer ticket
+    // in order, then wake the next encoder. This closes a ticket hole without
+    // skipping tickets whose direct encoders are still running.
+    Status WAL::FailLegacyTicketLocked(uint64_t my_ticket, Status* error) {
+        FailLegacyQueueLocked(error);
+        append_ticket_.store(my_ticket + 1, std::memory_order_release);
+        PublishProgress();
+        return last_error_;
     }
 
     // 在 mu_ 内发布进度镜像，然后唤醒 cv 等待者。
