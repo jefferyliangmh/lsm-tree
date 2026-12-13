@@ -7,12 +7,12 @@
 //       tests/test_crash.cpp 以子进程方式拉起，崩溃后驱动重开库校验。
 //
 // 用法: lsm_crash_worker <db_dir> <mode> <side_file>
-//   mode 取值（10 组合）:
+//   mode 取值（11 组合）:
 //     wal_partial / wal_after / sst_partial / sst_after /
 //     manifest_partial / manifest_after / current_before / current_after
 //     见下方各分支。另两个不走故障注入、在布置完成后 _Exit(3)：
 //     seq_compact : compaction 提交时 memtable 仍有未刷盘键，崩溃后必须都能读回
-//     seq_rotate  : 异步轮转的 SyncDir 窗口内继续写入，崩溃后序号不得拒开、键不丢
+//     seq_rotate  : 异步轮转的 SyncDir 窗口内继续写入，崩溃后序号不得拒开、键不丢\n////     wal_budget_confirmed : CAS + 64KiB 用户态缓冲 + 预算同步，Put 返回后立即进程退出
 //
 // 确认协议（关键）: 每次 Put 返回 OK 后，立刻把键号追加进 side_file（库目录
 //   之外）并 fflush——side_file 里的键 = "已向用户确认"的键。崩溃后驱动
@@ -330,7 +330,7 @@ int main(int argc, char** argv) {
     lsm::Options opt;
     opt.db_path = db_dir;
     opt.sync_wal = true;                       // 确认即持久化
-    opt.wal_sync_interval_us = 0;              // 严格每批 fsync（库默认已改预算 10ms）
+    opt.wal_sync_interval_us = 0;              // 普通崩溃矩阵使用严格每批 fsync
     opt.memtable_bytes = 64ull * 1024 * 1024;  // 不自动轮转
     opt.file_number_reservation_size = 1;      // 取号即追加预留记录（确定性）
     opt.manifest_compaction_records = 3;       // 第三条记录后触发快照重写
@@ -343,8 +343,23 @@ int main(int argc, char** argv) {
     if (!side) return 1;
 
     try {
+        if (mode == "wal_budget_confirmed") {
+            // 回归：预算模式下 Put 返回意味着 WAL 至少已从用户态缓冲排入内核，
+            // 因此单纯进程崩溃（不执行析构、不等待后台 fsync）不得丢失确认写。
+            // 保留默认 CAS leader，并明确启用 64KiB BufferedWritableFile。
+            opt.wal_cas = true;
+            opt.wal_sync_interval_us = 60'000'000; // 60s，确保后台时间预算不会先到期
+            opt.wal_bytes_per_sync = 0;
+            opt.write_buffer_bytes = 64 * 1024;
+            lsm::DB budget_db(opt);
+            if (!PutConfirmed(budget_db, side, 0).ok()) return 1;
+            std::fprintf(stderr,
+                "[crash-worker] wal_budget_confirmed: Put returned OK; immediate _Exit\n");
+            std::_Exit(3); // 不析构 DB，不 Flush，不等待后台线程
+        }
+
         if (mode == "wal_partial" || mode == "wal_after") {
-            // 时点①: WAL 追加中途。★装填必须先于开库：WAL 写句柄在 DB 构造
+            // 时点①: WAL 追加中途.★装填必须先于开库：WAL 写句柄在 DB 构造
             // 时创建并长期持有，开库后再替换默认文件系统包不到既有句柄。
             // 空库开库路径对 ".log" 只有 NewAppendableFile/Read（均非 kAppend），
             // 不会提前消耗注入点；首个 Put 的组提交 Append 即命中。
