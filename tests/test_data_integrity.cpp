@@ -906,17 +906,26 @@ static void RunConfigDiffOne(lsm::Options opt, Model& m, const char* label) {
         const std::string k = "x" + std::to_string(rng() % 300);
         const std::string v(1 + rng() % 16, static_cast<char>('a' + rng() % 26));
         const int op = static_cast<int>(rng() % 100);
-        if (op < 40) { db.Put(k, v); m.Put(k, v); }
-        else if (op < 52) { db.Delete(k); m.Delete(k); }
+        if (op < 40) {
+            const auto st = db.Put(k, v);
+            if (st.ok()) m.Put(k, v); else { ++g_fail; std::printf("  [diff] Put failed: %s\\n", st.ToString().c_str()); }
+        }
+        else if (op < 52) {
+            const auto st = db.Delete(k);
+            if (st.ok()) m.Delete(k); else { ++g_fail; std::printf("  [diff] Delete failed: %s\\n", st.ToString().c_str()); }
+        }
         else if (op < 60) {
             const std::string k2 = "x" + std::to_string(rng() % 300);
             if (k != k2) {
                 const std::string b = k < k2 ? k : k2, e = k < k2 ? k2 : k;
-                db.DeleteRange(b, e);
-                m.DeleteRange(b, e);
+                const auto st = db.DeleteRange(b, e);
+                if (st.ok()) m.DeleteRange(b, e); else { ++g_fail; std::printf("  [diff] DeleteRange failed: %s\\n", st.ToString().c_str()); }
             }
         }
-        else if (op < 70) { db.Merge(k, v); m.Merge(k, v); }
+        else if (op < 70) {
+            const auto st = db.Merge(k, v);
+            if (st.ok()) m.Merge(k, v); else { ++g_fail; std::printf("  [diff] Merge failed: %s\\n", st.ToString().c_str()); }
+        }
         else {
             std::string got;
             lsm::Status s = db.Get(k, &got);
@@ -924,7 +933,14 @@ static void RunConfigDiffOne(lsm::Options opt, Model& m, const char* label) {
             if (mit == m.kv.end()) { if (!s.IsNotFound()) ++g_fail; }
             else if (!s.ok() || got != mit->second) ++g_fail;
         }
-        if (i % 200 == 199) { db.Flush(); if (i % 400 == 399) db.Compact(); }
+        if (i % 200 == 199) {
+            const auto flush = db.Flush();
+            if (!flush.ok()) { ++g_fail; std::printf("  [diff] Flush failed: %s\\n", flush.ToString().c_str()); }
+            if (i % 400 == 399) {
+                const auto compact = db.Compact();
+                if (!compact.ok()) { ++g_fail; std::printf("  [diff] Compact failed: %s\\n", compact.ToString().c_str()); }
+            }
+        }
     }
     const int bad = VerifyAll(db, m, label);
     CHECK(bad == 0, std::string("跨配置差分 [") + label + "] 全量一致");
@@ -974,15 +990,24 @@ static void TestMultiRestart() {
                 const std::string k = "r" + std::to_string(rng() % 250);
                 const std::string v(1 + rng() % 10, static_cast<char>('a' + rng() % 26));
                 const int op = static_cast<int>(rng() % 100);
-                if (op < 45) { db.Put(k, v); m.Put(k, v); }
-                else if (op < 60) { db.Delete(k); m.Delete(k); }
-                else if (op < 70) { db.Merge(k, v); m.Merge(k, v); }
+                if (op < 45) {
+                    const auto st = db.Put(k, v);
+                    if (st.ok()) m.Put(k, v); else { ++g_fail; std::printf("  [restart] Put failed: %s\\n", st.ToString().c_str()); }
+                }
+                else if (op < 60) {
+                    const auto st = db.Delete(k);
+                    if (st.ok()) m.Delete(k); else { ++g_fail; std::printf("  [restart] Delete failed: %s\\n", st.ToString().c_str()); }
+                }
+                else if (op < 70) {
+                    const auto st = db.Merge(k, v);
+                    if (st.ok()) m.Merge(k, v); else { ++g_fail; std::printf("  [restart] Merge failed: %s\\n", st.ToString().c_str()); }
+                }
                 else if (op < 75) {
                     const std::string k2 = "r" + std::to_string(rng() % 250);
                     if (k != k2) {
                         const std::string b = k < k2 ? k : k2, e = k < k2 ? k2 : k;
-                        db.DeleteRange(b, e);
-                        m.DeleteRange(b, e);
+                        const auto st = db.DeleteRange(b, e);
+                        if (st.ok()) m.DeleteRange(b, e); else { ++g_fail; std::printf("  [restart] DeleteRange failed: %s\\n", st.ToString().c_str()); }
                     }
                 } else {
                     std::string got;
@@ -992,7 +1017,8 @@ static void TestMultiRestart() {
                     else if (!s.ok() || got != mit->second) ++g_fail;
                 }
             }
-            db.Flush();
+            const auto flush = db.Flush();
+            if (!flush.ok()) { ++g_fail; std::printf("  [restart] Flush failed: %s\\n", flush.ToString().c_str()); }
         }   // 关闭
         {
             lsm::DB db2(opt);
