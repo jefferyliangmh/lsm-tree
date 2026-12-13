@@ -100,46 +100,64 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
     auto it = db.NewIterator();
     it->SeekToFirst();
     std::map<std::string, std::string> actual;
+    std::string previous_key;
+    bool have_previous = false;
     while (it->Valid()) {
-        actual[std::string(it->Key().data(), it->Key().size())] =
-            std::string(it->Value().data(), it->Value().size());
+        const std::string key(it->Key().data(), it->Key().size());
+        const std::string value(it->Value().data(), it->Value().size());
+
+        // map 会静默覆盖重复键，因此必须在插入前单独检查重复与严格递增顺序。
+        if (have_previous && !(previous_key < key)) {
+            std::printf("  [verify] %s: 迭代器顺序错误/重复键 prev_len=%zu key_len=%zu\n",
+                tag, previous_key.size(), key.size());
+            ++bad;
+        }
+        if (!actual.emplace(key, value).second) {
+            std::printf("  [verify] %s: 迭代器重复返回同一 key（len=%zu）\n",
+                tag, key.size());
+            ++bad;
+        }
+        previous_key = key;
+        have_previous = true;
         it->Next();
     }
-    if (!it->status().ok()) { std::printf("  [verify] %s: 迭代错误\n", tag); ++bad; }
+    if (!it->status().ok()) {
+        std::printf("  [verify] %s: 迭代错误: %s\n", tag, it->status().ToString().c_str());
+        ++bad;
+    }
+
+    // 点查与迭代器是两条独立读路径：对模型中的每个 key 都执行 Get，
+    // 不再只在迭代器缺键时才点查，避免其中一条路径静默错误被另一条掩盖。
     for (const auto& kv : m.kv) {
-        auto a = actual.find(kv.first);
-        if (a == actual.end()) {
-            // 不在迭代器输出：可能纯 Merge 键——点查验证 FullMerge。
-            std::string got;
-            lsm::Status s = db.Get(kv.first, &got);
-            if (!s.ok() || got != kv.second) {
-                std::printf("  [verify] %s: 键 %s 缺失且点查不符 st=%s hist=[%s] got_len=%zu want_len=%zu\n",
-                    tag, kv.first.c_str(), s.ToString().c_str(),
-                    m.hist.count(kv.first) ? m.hist.at(kv.first).c_str() : "",
-                    got.size(), kv.second.size());
-                ++bad;
-            }
-        } else if (a->second != kv.second) {
-            auto hex = [](const std::string& s) {
-                std::string h;
-                for (size_t i = 0; i < s.size() && i < 16; ++i) {
-                    char b[8];
-                    snprintf(b, sizeof(b), "%02x", (unsigned char)s[i]);
-                    h += b;
-                }
-                return h;
-            };
-            std::printf("  [verify] %s: 键 %s 值不符 hist=[%s] got_len=%zu want_len=%zu got=%s want=%s\n",
-                tag, kv.first.c_str(),
-                m.hist.count(kv.first) ? m.hist.at(kv.first).c_str() : "",
-                a->second.size(), kv.second.size(),
-                hex(a->second).c_str(), hex(kv.second).c_str());
+        std::string point_value;
+        const lsm::Status point_status = db.Get(kv.first, &point_value);
+        if (!point_status.ok() || point_value != kv.second) {
+            std::printf("  [verify] %s: 点查不符 key_len=%zu st=%s got_len=%zu want_len=%zu hist=[%s]\n",
+                tag, kv.first.size(), point_status.ToString().c_str(),
+                point_value.size(), kv.second.size(),
+                m.hist.count(kv.first) ? m.hist.at(kv.first).c_str() : "");
+            ++bad;
+        }
+
+        const auto iter = actual.find(kv.first);
+        if (iter != actual.end() && iter->second != kv.second) {
+            std::printf("  [verify] %s: 迭代器值不符 key_len=%zu got_len=%zu want_len=%zu hist=[%s]\n",
+                tag, kv.first.size(), iter->second.size(), kv.second.size(),
+                m.hist.count(kv.first) ? m.hist.at(kv.first).c_str() : "");
+            ++bad;
+        }
+        // 缺失迭代项仍允许纯 Merge-only key（operand 只存于 meta 区）；
+        // 点查已在上面独立验证其 FullMerge 结果。
+    }
+
+    for (const auto& kv : actual) {
+        if (m.kv.find(kv.first) == m.kv.end()) {
+            std::printf("  [verify] %s: 迭代器出现模型之外的 key（len=%zu）\n",
+                tag, kv.first.size());
             ++bad;
         }
     }
-    for (const auto& kv : actual)
-        if (m.kv.find(kv.first) == m.kv.end()) ++bad;
-    if (bad) std::printf("  [verify] %s: 不一致 %d 处（model=%zu actual=%zu）\n",
+    if (bad) std::printf("  [verify] %s: 不一致 %d 处（model=%zu iterator=%zu）\n",
         tag, bad, m.kv.size(), actual.size());
     return bad;
 }
@@ -678,12 +696,14 @@ static void TestSstMetadataCorruption() {
             db.Put("ck", "value");
             db.Flush();
         }
+        bool flipped = false;
         for (auto& e : fs::directory_iterator(dir.p)) {
             if (e.path().extension() != ".sst") continue;
-            std::string p = e.path().string();
-            uint64_t sz = fs::file_size(e.path());
-            FlipByte(p, sz - 44 + 7);   // index_off 最低字节翻转（小偏移扰动）
+            const uint64_t sz = fs::file_size(e.path());
+            if (sz < 44) continue;
+            flipped = FlipByte(e.path().string(), sz - 44 + 7) || flipped;
         }
+        CHECK(flipped, "#6 footer 测试确实改写了 SST 索引偏移字节");
         bool silent_bad = false;
         std::string err;
         {
@@ -738,14 +758,18 @@ static void TestSstMetadataCorruption() {
         }
         CHECK(flipped, "#6 测试确实翻转了真实 meta payload 字节");
         bool rejected = false;
+        std::string reject_reason;
         try {
             lsm::DB db2(opt);
             std::string value;
-            (void)db2.Get("mk", &value);
-        } catch (const std::exception&) {
+            const lsm::Status status = db2.Get("mk", &value);
+            rejected = status.IsCorruption();
+            reject_reason = status.ToString();
+        } catch (const std::exception& e) {
             rejected = true;
+            reject_reason = e.what();
         }
-        CHECK(rejected, "#6 meta CRC 损坏必须在打开时响亮拒绝");
+        CHECK(rejected, std::string("#6 meta CRC 损坏必须响亮拒绝: ") + reject_reason);
     }
     // 场景 C：数据块字节翻转的正向验证——块 CRC 应响亮拦截（防回归）。
     // 评估人审查更正: 原「4096=压缩类型字节」近似不成立（LZ4 压缩 6000 个
@@ -763,12 +787,14 @@ static void TestSstMetadataCorruption() {
             db.Put("tk", std::string(6000, 'x'));   // 大 value 写满第一块
             db.Flush();
         }
-        bool silent_bad = false;
-        std::string err;
+        bool flipped = false;
         for (auto& e : fs::directory_iterator(dir.p)) {
             if (e.path().extension() != ".sst") continue;
-            FlipByte(e.path().string(), 16);   // 第一块块体内部字节翻转
+            flipped = FlipByte(e.path().string(), 16) || flipped; // 第一块块体内部字节翻转
         }
+        CHECK(flipped, "#6 DataBlock 测试确实翻转了 SST 字节");
+        bool silent_bad = false;
+        std::string err;
         {
             try {
                 lsm::DB db2(opt);
