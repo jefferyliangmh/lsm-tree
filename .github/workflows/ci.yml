@@ -2,7 +2,7 @@
 # 文件: .github/workflows/ci.yml
 # 用途: GitHub Actions CI 流水线（Windows MSVC + Linux GCC + Linux TSan）。
 # 门禁: 编译 → 全部 CTest 回归（含磁盘格式、数据完整性）→ lsm_tune quick；
-#       Linux 另跑 RocksDB A/B smoke 和 MPSC/并发写/DB 数据完整性 TSan 冒烟。
+#       Linux 另跑多轮 RocksDB A/B 与 MPSC/并发写/DB 数据完整性 TSan 冒烟。
 #       任一步失败均使对应平台 job 失败；MinGW/wine64 目前未纳入必需矩阵。
 # ============================================================================
 name: ci
@@ -45,14 +45,16 @@ jobs:
         run: |
           ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile
       # io_uring 可用性由 CMake 探测（HAS_LIBURING）；基线补测见 scripts/linux_baseline.sh
-      - name: RocksDB A/B smoke (matched + recommended)
+      - name: RocksDB A/B (matched + recommended, 3 rounds, >256MiB keyspace)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq librocksdb-dev
           cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
           cmake --build build-linux --target lsm_bench_ab --parallel
-          ./build-linux/lsm_bench_ab 4 20000 64 0 1 /tmp/ab_ci matched
-          ./build-linux/lsm_bench_ab 4 20000 64 0 1 /tmp/ab_ci recommended
+          # 4 x 200k keys x 512B values gives a keyspace larger than the 256MiB block cache.
+          # Three alternating rounds reduce order bias; this is still a CI comparison, not a disk-latency claim.
+          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched
+          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci recommended
 
   # 并发正确性门禁：TSan 跑 MPSC 队列、CAS leader 组提交以及 DB 数据完整性/
   # Merge+Get/Flush/Compaction/快照注册与 CompactionFilter 协调专项。
