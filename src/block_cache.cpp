@@ -135,7 +135,9 @@ namespace lsm {
                 // 惰性：仅更新 raw data，Block 留待首次 Lookup 命中时构造。
                 it->second.block.reset();
             }
-            it->second.referenced.store(true, std::memory_order_relaxed);
+            // CLOCK: replacement is a new residency event. Only eager inserts are
+            // immediately consumed by a caller; lazy prefetch remains unreferenced.
+            it->second.referenced.store(eager, std::memory_order_relaxed);
             if (!use_clock_policy_)
                 s.lru.splice(s.lru.begin(), s.lru, it->second.lru_pos);
             return it->second.block;
@@ -187,7 +189,8 @@ namespace lsm {
             s.clock_hand = s.lru.begin();
         Entry e;
         e.data = std::move(block_data);
-        e.referenced.store(false, std::memory_order_relaxed);
+        // A synchronously consumed block gets a second chance; a lazy prefetch does not.
+        e.referenced.store(eager, std::memory_order_relaxed);
         if (eager) e.block = std::make_shared<Block>(e.data);
         e.charge = charge;
         e.lru_pos = s.lru.begin();  // 记住链表节点位置，供 O(1) splice/erase
