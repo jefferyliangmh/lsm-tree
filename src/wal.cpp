@@ -449,15 +449,19 @@ namespace lsm {
                         ++n;
                         // 原拼接路径会把超大记录后紧邻的 abandon 占位也纳入
                         // 同一批（它们不增加字节，但参与 sync 与批次计数）。
+                        // 只有 hold 链中确有下一条数据记录时才标记 full；若链尾
+                        // 仍可能有在途 producer，保留原来的 sync 聚批等待行为。
                         auto* tail = node;
                         while (tail != cas_hold_tail_) {
                             auto* next = tail->next.load(std::memory_order_acquire);
-                            if (next->value.seq != start + n || !next->value.abandon)
+                            if (next->value.seq != start + n) break;
+                            if (!next->value.abandon) {
+                                full = true;
                                 break;
+                            }
                             ++n;
                             tail = next;
                         }
-                        full = true;
                         break;
                     }
                     if (buf.size() + record_size > kSeg && n > 0) {
