@@ -966,16 +966,24 @@ private:
         std::string probe_overflow;
         const size_t probe_size = user_key.size() + 8;
         char* probe_data = nullptr;
+        const uint64_t probe_tag =
+            (snapshot_seq << 8) | static_cast<uint8_t>(ValueType::kValue);
         if (probe_size <= probe_inline.size()) {
             probe_data = probe_inline.data();
+            if (!user_key.empty())
+                std::memcpy(probe_data, user_key.data(), user_key.size());
+            EncodeFixed64BE(probe_data + user_key.size(), probe_tag);
         } else {
-            probe_overflow.resize(probe_size);
+            // Long-key fallback preserves the old reserve+append behavior instead
+            // of zero-filling the entire overflow buffer with resize().
+            probe_overflow.reserve(probe_size);
+            if (!user_key.empty())
+                probe_overflow.append(user_key.data(), user_key.size());
+            char seq_buf[8];
+            EncodeFixed64BE(seq_buf, probe_tag);
+            probe_overflow.append(seq_buf, sizeof(seq_buf));
             probe_data = probe_overflow.data();
         }
-        if (!user_key.empty())
-            std::memcpy(probe_data, user_key.data(), user_key.size());
-        EncodeFixed64BE(probe_data + user_key.size(),
-            (snapshot_seq << 8) | static_cast<uint8_t>(ValueType::kValue));
         const Slice probe(probe_data, probe_size);
 
         // found_key 指向 seek_scratch 的 caller-owned 缓冲，整个 Get 调用期间有效。
