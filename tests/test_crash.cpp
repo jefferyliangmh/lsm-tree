@@ -315,7 +315,7 @@ namespace {
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
-            "usage: lsm_crash_test <worker_exe> [case 1..10]\n");
+            "usage: lsm_crash_test <worker_exe> [case 1..11]\n");
         return 1;
     }
     const fs::path worker_exe = fs::path(argv[1]);
