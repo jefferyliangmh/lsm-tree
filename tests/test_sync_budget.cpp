@@ -93,6 +93,8 @@ int main() {
         // Correctness/performance-mode contract is verified by deterministic
         // Sync call counts; wall-clock ratios are too sensitive to CI disk and
         // scheduler noise, so timings remain diagnostic output only.
+        Check(strict_sync_calls >= 2000,
+            "strict mode Syncs each append before returning");
         Check(strict_sync_calls > budget_sync_calls,
             "budget mode performs fewer Sync calls than strict mode");
     }
