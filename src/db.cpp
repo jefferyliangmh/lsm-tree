@@ -213,6 +213,11 @@ namespace lsm {
         std::atomic<size_t> l0_file_count_{ 0 };
         uint64_t mutable_log_number_ = 0;
         uint64_t current_wal_number_ = 0;
+        // Snapshot registration excludes compaction for the entire compaction
+        // transaction, including periods where compaction_mu_ is temporarily released
+        // for parallel Run workers. This prevents a new snapshot from appearing after
+        // the active-snapshot list was captured but before a CompactionFilter drops data.
+        mutable std::shared_mutex snapshot_compaction_mu_;
         mutable std::shared_mutex write_mu_;
         std::mutex rotate_mu_;
         std::mutex flush_mu_;
@@ -1489,11 +1494,12 @@ namespace lsm {
     // 「seq<=各活跃快照的边界版」，S 的可见版本必在其中；Run 期间新建
     // 快照的 seq 更大，其可见版本即最新版，无需与归并加锁耦合。
     std::shared_ptr<const Snapshot> DB::GetSnapshot() {
-        // Snapshot registration is an atomic boundary with respect to WriteInternal:
-        // writes hold write_mu_ shared and may prune old MemTable operands only when
-        // no snapshot is active. The exclusive lock prevents a snapshot from being
-        // created between that check and the corresponding Put/Delete.
-        std::unique_lock snapshot_gate(impl_->write_mu_);
+        // Snapshot registration is serialized against both write-side operand
+        // pruning and compaction. Compaction holds snapshot_compaction_mu_ shared
+        // from snapshot capture through commit; exclusive acquisition here prevents
+        // a snapshot from being registered in the middle of a filter/compaction run.
+        std::unique_lock compaction_gate(impl_->snapshot_compaction_mu_);
+        std::unique_lock write_gate(impl_->write_mu_);
         const uint64_t snapshot_seq =
             impl_->completed_seq_.load(std::memory_order_acquire);
         return std::shared_ptr<const Snapshot>(
@@ -2626,6 +2632,10 @@ namespace lsm {
     //       （所有层都达标）或单轮模式做完一轮；单轮内任一 DoCompaction
     //       失败立即上抛，已完成的轮次不回滚（各自已独立提交）。
     Status DB::CompactLocked(TimedCompactionLock* owner, bool drain) {
+        // Keep the active-snapshot set stable from job preparation through commit.
+        // TimedCompactionLock may release compaction_mu_ while parallel workers run;
+        // this separate shared gate remains held and excludes GetSnapshot registration.
+        std::shared_lock snapshot_compaction_guard(impl_->snapshot_compaction_mu_);
         while (true) {
             // 数据竞争修复（Linux TSan 实测）: 观测比值不得回填共享 impl_->opt_——
             // flush 线程 TableBuildOptions 在 impl_->flush_mu_ 下整拷 impl_->opt_，与这里的

@@ -19,11 +19,14 @@
 // ============================================================================
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
@@ -423,6 +426,83 @@ struct DropAtBottommostFilter : lsm::CompactionFilter {
     }
     const char* Name() const override { return "DropAtBottommostFilter"; }
 };
+
+// ---------------- 补充: 新快照不得插入进行中的 Filter Compaction ----------------
+struct BlockingCompactionFilter : lsm::CompactionFilter {
+    mutable std::mutex mu;
+    mutable std::condition_variable cv;
+    mutable bool entered = false;
+    mutable bool released = false;
+
+    bool Filter(int level, const lsm::Slice&, const lsm::Slice&) const override {
+        if (level != 1) return false;
+        std::unique_lock lk(mu);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return released; });
+        return true;
+    }
+    const char* Name() const override { return "BlockingCompactionFilter"; }
+
+    bool WaitUntilEntered() const {
+        std::unique_lock lk(mu);
+        return cv.wait_for(lk, std::chrono::seconds(10), [this] { return entered; });
+    }
+    void Release() const {
+        {
+            std::lock_guard lk(mu);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+static void TestSnapshotCreationDuringCompactionFilter() {
+    std::printf("=== Snapshot registration vs in-flight CompactionFilter ===\n");
+    TmpDir dir("lsm_integrity_snapshot_compaction_gate");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.max_levels = 2;                 // L1 is bottommost.
+    opt.memtable_entries = 100;
+    opt.level0_trigger = 2;
+    opt.bg_interval_ms = 5000;
+    auto filter = std::make_shared<BlockingCompactionFilter>();
+    opt.compaction_filter = filter;
+
+    lsm::DB db(opt);
+    CHECK(db.Put("race-key", "old").ok(), "snapshot/compaction establish old value");
+    CHECK(db.Flush().ok(), "snapshot/compaction flush old value");
+    CHECK(db.Put("race-key", "new").ok(), "snapshot/compaction establish new value");
+    CHECK(db.Flush().ok(), "snapshot/compaction flush new value");
+
+    // Flush scheduling may start background compaction. Wait for the filter itself,
+    // a deterministic point after active snapshots were sampled.
+    const bool filter_entered = filter->WaitUntilEntered();
+    CHECK(filter_entered, "blocking CompactionFilter entered");
+    if (!filter_entered) {
+        filter->Release();
+        (void)db.Compact();
+        return;
+    }
+
+    auto snapshot_future = std::async(std::launch::async, [&db] {
+        return db.GetSnapshot();
+    });
+    const bool snapshot_was_blocked =
+        snapshot_future.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
+
+    filter->Release();
+    // Compact() waits for any in-flight background job, then drains remaining work.
+    CHECK(db.Compact().ok(), "snapshot/compaction drain completes");
+
+    auto snap = snapshot_future.get();
+    CHECK(snapshot_was_blocked,
+        "GetSnapshot waits while compaction has sampled active snapshots");
+    std::string value;
+    const lsm::Status s = db.Get("race-key", &value, snap.get());
+    CHECK(s.IsNotFound(),
+        "snapshot created after filter commit observes the post-compaction deletion");
+}
 
 static void TestCompactionFilterSnapshotPreservation() {
     std::printf("=== CompactionFilter bottommost + older snapshot ===\\n");
@@ -926,6 +1006,7 @@ int main() {
     TestSubcompactionMergeMetadataUnique();
     TestCompactionFilterDropLatest();
     TestCompactionFilterSnapshotPreservation();
+    TestSnapshotCreationDuringCompactionFilter();
     TestDeleteRangePersistent();
     TestIteratorFrozenView();
     TestSstMetadataCorruption();

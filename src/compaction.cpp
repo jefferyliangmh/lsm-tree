@@ -1131,9 +1131,9 @@ namespace lsm {
             return Run(input, readers, output_dir, allocate_file_number,
                 opt, merge_op, outputs);
         }
-        // meta 预热：TableReader::EnsureMetaLoaded 非线程安全（并发首载写
-        // meta_reader_/meta_buf_），先串行触发加载——并行段 finalize 时
-        // meta_reader_ 已就绪直接返回，避免数据竞争。
+        // meta 预热：EnsureMetaLoaded uses call_once for safe concurrent first use.
+        // Warm the input meta before launching segment workers so they reuse the
+        // already parsed immutable vectors and do not contend on the first read.
         for (const auto& r : readers) {
             if (!r) continue;
             (void)r->MetaRangeTombstones();
