@@ -3,19 +3,18 @@
 // 模块: 数据正确性全节点核查（用户视角）
 // 职责: 从用户视角核查「读写路径各节点的数据不会被破坏」——覆盖《评价L》
 //       六个确认缺陷的精确暴露场景、跨配置差分、多轮重启、损坏注入矩阵。
-//       每个已知缺陷专项输出 [BUG]（不阻塞回归），修复后应转 PASS——
-//       本程序即缺陷追踪器。
+//       已知缺陷以普通回归断言门禁；仍未覆盖的场景明确标注，不以未触发冒充通过。
 //
 // 判定标准（业界共识）: visibility（快照可见性）、last-write-wins、
 //   delete-wins、删除后 NotFound、全量键值一致（含值完整性与顺序）。
 //
 // 专项映射:
 //   #1 WAL Sync 失败（Append 成功）→ 活库 vs 重开三事实对照
-//   #2 MergeOperator + 高频 Get 压力（Unref 后访问视图窗口，ASan 捕获）
+//   #2 MergeOperator + 并发 Get/Flush/Compaction（SuperVersion 生命周期与值完整性）
 //   #3 CompactionFilter 丢弃最新值 + 下层旧值 → 旧值复活
 //   #4 DeleteRange 多轮 compaction → 删除持久不复活
-//   #5 迭代器冻结视图 vs 并发写（含空洞批次）
-//   #6 SST 元数据篡改（类型字节/footer/meta）→ 响亮 Corruption 而非静默
+//   #5 迭代器 seq 过滤正向验证（取号后未插入的精确空洞窗口留待二期）
+//   #6 SST Footer / Meta payload / DataBlock 损坏注入 → 响亮 Corruption 而非静默
 // ============================================================================
 #include <atomic>
 #include <chrono>
@@ -637,8 +636,8 @@ static void TestIteratorFrozenView() {
 }
 
 // ---------------- 专项 6: SST 元数据篡改（#6） ----------------
-// 篡改压缩类型字节 / footer 偏移 / meta 字节 → 期望响亮 Corruption，
-// 绝不静默错读（类型字节篡改当前静默通过）。
+// 篡改 footer 索引偏移、Meta payload 和 DataBlock 字节，期望读端响亮报错；
+// 当前用例不声称覆盖压缩类型 trailer 字节的精确篡改。
 static void CorruptByte(const std::string& path, uint64_t off, uint8_t v) {
     FILE* f = fopen(path.c_str(), "r+b");
     if (!f) return;
