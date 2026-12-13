@@ -150,20 +150,15 @@ static int VerifyAll(lsm::DB& db, const Model& m, const char* tag) {
                 m.hist.count(kv.first) ? m.hist.at(kv.first).c_str() : "");
             ++bad;
         }
-        // 仅允许“历史完全由 Merge 构成”的 key 不出现在迭代器中：
-        // 这类 key 的 operand 暂存在 meta 区，Get 会执行 FullMerge。
-        // 普通 Put/Delete 后重写等已物化 key 若从迭代器缺失，必须报错。
+        // DBIterator 会从 MemTable/SST 的 Merge metadata 收集 meta-only key，
+        // 并通过 FullMerge 输出；因此纯 Merge key 也必须出现在迭代器中。
+        // 不允许用“未物化”豁免掩盖迭代器漏键。
         if (iter == actual.end()) {
             const auto hist_it = m.hist.find(kv.first);
-            const bool merge_only = hist_it != m.hist.end() &&
-                !hist_it->second.empty() &&
-                hist_it->second.find_first_not_of('M') == std::string::npos;
-            if (!merge_only) {
-                std::printf("  [verify] %s: 迭代器漏掉已物化 key（len=%zu hist=[%s])\n",
-                    tag, kv.first.size(),
-                    hist_it == m.hist.end() ? "" : hist_it->second.c_str());
-                ++bad;
-            }
+            std::printf("  [verify] %s: 迭代器漏掉模型 key（len=%zu hist=[%s])\n",
+                tag, kv.first.size(),
+                hist_it == m.hist.end() ? "" : hist_it->second.c_str());
+            ++bad;
         }
     }
 
@@ -1201,7 +1196,7 @@ static void TestSingleKeyChain() {
     {
         lsm::DB db2(opt);
         db2.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
-        // 单 key：直接 Get 对比（迭代器可能不输出纯 Merge 键）。
+        // 单 key：直接 Get 对比；纯 Merge 键的迭代器覆盖由 VerifyAll / failure test 验证。
         std::string got;
         lsm::Status s = db2.Get("chain", &got);
         auto mit = m.kv.find("chain");
