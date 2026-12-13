@@ -1318,6 +1318,7 @@ namespace lsm {
         hit.value = found ? std::move(*value) : std::string{};
         const auto resolved = detail::ResolveWithMeta(
             sv, impl_->merge_op_.get(), Slice(key), snap, hit, tombstone_seq);
+        if (!resolved.status.ok()) return resolved.status;
         if (resolved.found) {
             *value = std::move(resolved.value);
             return Status::OK();
@@ -1457,6 +1458,7 @@ namespace lsm {
         hit.value = found ? std::move(*value) : std::string{};
         const auto resolved = detail::ResolveWithMeta(
             sv, impl_->merge_op_.get(), Slice(key), snap, hit, tombstone_seq);
+        if (!resolved.status.ok()) { *status = resolved.status; return; }
         if (resolved.found) {
             *value = std::move(resolved.value);
             *status = Status::OK();
