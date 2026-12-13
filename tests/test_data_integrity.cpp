@@ -1111,7 +1111,13 @@ static void TestMergeOperatorFailurePropagation() {
     auto it = db.NewIterator();
     it->Seek("with-base");
     CHECK(!it->status().ok() && it->status().code() == lsm::Code::kIOError,
-        "DBIterator reports FullMerge failure through status()");
+        "DBIterator propagates FullMerge failure for a key with a base");
+
+    auto pure_merge_it = db.NewIterator();
+    pure_merge_it->Seek("without-base");
+    CHECK(!pure_merge_it->status().ok() &&
+        pure_merge_it->status().code() == lsm::Code::kIOError,
+        "DBIterator propagates FullMerge failure for a meta-only Merge key");
 }
 
 // ---------------- main ----------------
