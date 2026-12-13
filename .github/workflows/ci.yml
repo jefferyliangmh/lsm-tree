@@ -1,10 +1,9 @@
 # ============================================================================
 # 文件: .github/workflows/ci.yml
-# 用途: A.2 CI 流水线定义（Windows MSVC + Linux GCC 双矩阵）。
-#       本机无远端仓库，此文件为「接入即生效」的预置件：推送到 GitHub 后自动启用；
-#       当前本地门禁由 .githooks/pre-commit + scripts/ci_local.bat 承担。
-# 门禁: 编译 → 全部回归（含 test_p1 磁盘格式逐字节守护）→ lsm_tune quick 冒烟；
-#       任一失败阻断合入。MinGW/wine64 为可选第三矩阵，暂不启用。
+# 用途: GitHub Actions CI 流水线（Windows MSVC + Linux GCC + Linux TSan）。
+# 门禁: 编译 → 全部 CTest 回归（含磁盘格式、数据完整性）→ lsm_tune quick；
+#       Linux 另跑 RocksDB A/B smoke 和 MPSC/并发写/DB 数据完整性 TSan 冒烟。
+#       任一步失败均使对应平台 job 失败；MinGW/wine64 目前未纳入必需矩阵。
 # ============================================================================
 name: ci
 
