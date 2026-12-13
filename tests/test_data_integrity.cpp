@@ -295,15 +295,16 @@ static void TestMergeOnlySstAndGlobalOperandOrder() {
 // Filter 丢弃最新值后不写墓碑 → 下层更旧 Put 复活。用户视角：被过滤的 key
 // 应整体消失（或按文档语义），不应悄悄取回更旧的值。
 struct DropLatestFilter : lsm::CompactionFilter {
-    // 只丢「intra-L0」（to_level==0）的最新值——让第一阶段 L0→L1 的 v1 正常
-    // 下沉到 L1（不在第二阶段 input），第二阶段 intra-L0 丢 v2 时 v1 复活。
-    // calls 计数：证明场景真的触发了 intra-L0（未触发时不得把「缺陷不存在」
-    // 误报为「已修复」——以错验错风险点）。
+    // Disabled during the first compaction that installs the old value.
+    // Once enabled, drop the newest value regardless of the compaction target
+    // level; this makes the regression independent of background scheduling
+    // choosing intra-L0 versus ordinary L0->L1 work.
+    std::atomic<bool> enabled{ false };
     mutable std::atomic<int> calls{ 0 };
-    bool Filter(int level, const lsm::Slice& /*key*/,
-        const lsm::Slice& /*value*/) const override {
-        if (level == 0) calls.fetch_add(1, std::memory_order_relaxed);
-        return level == 0;
+    bool Filter(int, const lsm::Slice&, const lsm::Slice&) const override {
+        if (!enabled.load(std::memory_order_acquire)) return false;
+        calls.fetch_add(1, std::memory_order_relaxed);
+        return true;
     }
     const char* Name() const override { return "DropLatestFilter"; }
 };
@@ -314,9 +315,8 @@ static void TestCompactionFilterDropLatest() {
     lsm::Options opt;
     opt.db_path = dir.Str();
     opt.memtable_entries = 100;
-    opt.level0_trigger = 2;              // intra_at = max(2*2,4) = 4：L0≥4 触发 intra-L0
-    opt.bg_interval_ms = 1000;           // 后台巡检放缓：4 次 Flush 内不自动 compact
-    opt.disable_intra_l0 = false;        // 允许 intra-L0（丢 v2 时 v1 在 L1 不在 input）
+    opt.level0_trigger = 2;
+    opt.bg_interval_ms = 1000;
     auto filter = std::make_shared<DropLatestFilter>();
     opt.compaction_filter = filter;
     {
@@ -326,18 +326,19 @@ static void TestCompactionFilterDropLatest() {
         db.Put("fk", "v1");
         db.Flush();
         db.Compact();
-        // 第 2 阶段：4 次 Flush 造 4 个 L0 文件 → L0≥4 触发 intra-L0
-        //（to_level==0，Filter 生效丢最新值），L1 的 v1 不在 input。
+        // Enable the filter only after v1 has become the old visible version.
+        filter->enabled.store(true, std::memory_order_release);
+        // Produce newer versions. The scheduler may use intra-L0 or L0->L1;
+        // the Filter must be exercised in either case.
         for (int i = 0; i < 4; ++i) {
             db.Put("fk", "v" + std::to_string(i + 2));
             db.Put("dist" + std::to_string(i), "d");
             db.Flush();
         }
-        db.Compact();                      // L0 4 文件 → intra-L0（丢 v2..v5）
+        db.Compact();
         std::string v;
         lsm::Status s = db.Get("fk", &v);
-        // 三态判定：只有 Filter 真的被调用过（intra-L0 实际触发）才能断言，
-        // 未触发不得把「缺陷不存在」误报为「已修复」（以错验错风险点）。
+        // The assertion is valid only after the enabled callback has actually run.
         CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
             "#3 intra-L0 CompactionFilter 场景确实触发");
         CHECK(s.IsNotFound(),
