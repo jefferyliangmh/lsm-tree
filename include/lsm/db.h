@@ -334,9 +334,9 @@ namespace lsm {
             std::shared_ptr<MemTable> memtable;   // 冻结表（shared_ptr 让读视图可继续引用）
             uint64_t minimum_log_number = 0;      // 覆盖本表数据的最低 WAL 代际；刷完即可删更旧 WAL
             uint64_t last_sequence = 0;           // 本表最大序列号；提交 VersionEdit 时写入 MANIFEST
-            // C2 计时：入队时刻（steady_clock 纪元毫秒；0=未记录，如恢复期）。
+            // C2 计时：入队时刻（steady_clock 纪元纳秒；0=未记录，如恢复期）。
             // flush 弹出时据此累计「入队→发布」延迟，仅统计开关打开时非零。
-            int64_t enqueued_ms = 0;
+            int64_t enqueued_ns = 0;
         };
 
         // 功能: 背压闸门。原理: 三档判定——immutable ≥ stop 阻塞等 flush
