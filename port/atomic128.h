@@ -4,13 +4,13 @@
 // 模块: 平台层（128 位原子 lock-free 特化）
 // 职责: 提供 16 字节原子的 lock-free load/store/CAS。x86-64 上 MSVC 用
 //   _InterlockedCompareExchange128、GCC/Clang 用 lock cmpxchg16b 内联汇编，
-//   配合 SSE 对齐 16 字节读写（Intel SDM 保证对齐 16B 访问原子），摆脱
+//   配合 SSE 对齐 16 字节读写（仅在 CPUID 报告 CX16 + AVX 时使用），摆脱
 //   std::atomic 对 16 字节结构的 libatomic/内部锁回退。
 //
 // CPU 兼容性:
-//   - cmpxchg16b 需 CPUID ECX[13]（CX16，Nehalem 2008 起所有 x86-64 支持）。
-//     运行时检测一次（静态缓存）；不支持的老 CPU 自动回退 mutex + 普通 16
-//     字节读写（不依赖 libatomic，老机器/云端均无需装包）。
+//   - cmpxchg16b 需 CPUID ECX[13]（CX16）；SSE MOVDQA 的 16B 原子 load/store
+//     还要求 CPUID ECX[28]（AVX），不能仅凭 CX16 就启用。运行时检测一次；
+//     不满足完整条件时回退 mutex（不依赖 libatomic）。
 //   - ARM64 本轮回退 mutex；LDXP/STXP 或 LSE CASP 特化留待后续。
 //   - 非 x86-64 一律回退 mutex。
 //
@@ -55,6 +55,32 @@ inline bool HasCx16() noexcept {
     return has;
 }
 
+// MOVDQA aligned 16-byte load/store is only guaranteed atomic on processors
+// that advertise AVX, in addition to the CX16 support needed by CMPXCHG16B.
+// The fast path is x86-64 only; 32-bit and other targets always use the mutex.
+inline bool HasAtomic128LoadStore() noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    static const bool has = []() noexcept {
+        uint32_t ecx = 0;
+#if defined(_MSC_VER)
+        int regs[4] = { 0 };
+        __cpuidex(regs, 1, 0);
+        ecx = static_cast<uint32_t>(regs[2]);
+#elif defined(__GNUC__) || defined(__clang__)
+        __asm__ __volatile__("cpuid" : "=c"(ecx) : "a"(1) : "ebx", "edx");
+#else
+        return false;
+#endif
+        constexpr uint32_t kCx16 = 1u << 13;
+        constexpr uint32_t kAvx = 1u << 28;
+        return (ecx & (kCx16 | kAvx)) == (kCx16 | kAvx);
+    }();
+    return has;
+#else
+    return false;
+#endif
+}
+
 // 自旋让出（CAS 循环失败退避用）：x86 pause，其余空操作。
 inline void SpinRelax() noexcept {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
@@ -96,6 +122,7 @@ inline bool Cas128(Uint128* p, Uint128* expected, const Uint128& desired) noexce
 }
 
 // lock-free 128 位 load（16 字节对齐 SSE 读；x86 TSO 下天然 acquire）。
+// Load/store compiler barriers complement the x86 hardware ordering.
 inline Uint128 Load128(const Uint128* p) noexcept {
 #if defined(_MSC_VER) && defined(_M_X64)
     Uint128 r;
@@ -105,7 +132,7 @@ inline Uint128 Load128(const Uint128* p) noexcept {
     return r;
 #elif defined(__GNUC__) && defined(__x86_64__)
     Uint128 r;
-    __asm__ __volatile__("movdqa %[m], %[d]" : [d] "=x"(r) : [m] "m"(*p));
+    __asm__ __volatile__("movdqa %[m], %[d]" : [d] "=x"(r) : [m] "m"(*p) : "memory");
     return r;
 #else
     return Uint128{};   // 非 x86-64：Load128 不启用（Atomic128 走 slow_ 回退）
@@ -119,13 +146,13 @@ inline void Store128(Uint128* p, const Uint128& v) noexcept {
     _mm_store_si128(reinterpret_cast<__m128i*>(p),
         _mm_load_si128(reinterpret_cast<const __m128i*>(&v)));
 #elif defined(__GNUC__) && defined(__x86_64__)
-    __asm__ __volatile__("movdqa %[s], %[m]" : [m] "=m"(*p) : [s] "x"(v));
+    __asm__ __volatile__("movdqa %[s], %[m]" : [m] "=m"(*p) : [s] "x"(v) : "memory");
 #else
     (void)p; (void)v;   // 非 x86-64：Store128 不启用（Atomic128 走 slow_ 回退）
 #endif
 }
 
-// 128 位原子的统一封装：特化可用（x86-64 + CX16）走 lock-free 路径，
+// 128 位原子的统一封装：特化可用（x86-64 + CX16 + AVX）走 lock-free 路径，
 // 否则回退 mutex + 普通 16 字节读写（不依赖 std::atomic<16B>/libatomic）。
 // 与 std::atomic 兼容的常用接口。
 class Atomic128 {
@@ -143,10 +170,10 @@ public:
 #if __has_feature(thread_sanitizer)
         use_fast_ = false;
 #else
-        use_fast_ = HasCx16();
+        use_fast_ = HasAtomic128LoadStore();
 #endif
 #else
-        use_fast_ = HasCx16();
+        use_fast_ = HasAtomic128LoadStore();
 #endif
     }
 
