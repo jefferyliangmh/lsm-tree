@@ -341,6 +341,11 @@ static void TestCompactionFilterDropLatest() {
         // The assertion is valid only after the enabled callback has actually run.
         CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
             "#3 intra-L0 CompactionFilter 场景确实触发");
+        if (!s.IsNotFound()) {
+            std::printf("  [debug] #3 Get status=%s value='%s' calls=%d\\n",
+                s.ToString().c_str(), v.c_str(),
+                filter->calls.load(std::memory_order_relaxed));
+        }
         CHECK(s.IsNotFound(),
             "#3 过滤最新值后必须保留遮蔽标记，不能复活 L1 旧值");
     }
