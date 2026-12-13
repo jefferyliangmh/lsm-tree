@@ -204,9 +204,9 @@ namespace lsm {
         // 线程安全: 可并发，读路径不拿写锁（GetReadView 无全局锁，只做
         // hazard + 引用计数；用完必须 Unref）。
         Status Get(const std::string& key, std::string* value);
-        // MultiGet: 批量点查——一次获取多个 key，共享一次 SuperVersion ref/unref，
-        // 减少 GetReadView 的锁开销。返回与 keys 等长的结果向量（RVO 零拷贝），
-        // results[i] 对应 keys[i] 的查询结果（OK/NotFound/IOError）。
+        // MultiGet: 批量点查——一次获取多个 key，共享一次 SuperVersion 视图获取、
+        // hazard 发布/复核与 Ref/Unref，避免每个 key 重复做视图交接。
+        // 返回与 keys 等长的结果向量（RVO 零拷贝），results[i] 对应 keys[i]。
         // 线程安全: 可并发，与 Get 相同的读路径，仅共享视图获取。
         std::vector<std::pair<Status, std::string>> MultiGet(
             const std::vector<std::string>& keys);
