@@ -224,6 +224,7 @@ static void TestConcurrentBatchAtomicVisibility() {
     opt.memtable_entries = 1000000;
     opt.memtable_bytes = 1024ull * 1024 * 1024;
     opt.immutable_stop_threshold = 16;
+    opt.collect_write_path_stats = true;  // exposes WAL record count before MemTable apply
     lsm::DB db(opt);
 
     lsm::WriteBatch batch;
