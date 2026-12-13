@@ -860,6 +860,78 @@ static void TestRepeatedKeyAcrossDataBlocks() {
     SafeRemoveAll(opt.db_path);
 }
 
+// 验证意图: SST 点查的 inline scratch 与长 key overflow fallback 均正确；
+// 多个长公共前缀 key 跨 restart 点时仍能准确 Seek。
+static void TestLongUserKeysAcrossRestartPoints() {
+    lsm::Options opt;
+    opt.db_path = FreshPath("long_user_keys_restart");
+    opt.memtable_entries = 1000;
+    opt.block_size = 2048;
+    opt.block_cache_capacity = 1024 * 1024;
+    const std::string prefix(280, 'p');
+    std::vector<std::pair<std::string, std::string>> pairs;
+    pairs.reserve(42);
+    {
+        lsm::DB db(opt);
+        for (int i = 0; i < 40; ++i) {
+            char suffix[8];
+            std::snprintf(suffix, sizeof(suffix), "%05d", i);
+            std::string key = prefix + suffix;
+            std::string value = "long-value-" + std::to_string(i);
+            pairs.emplace_back(key, value);
+            CHECK(db.Put(key, value).ok());
+        }
+        // 探测键长度分别为 256（inline 最后一字节）和 257（overflow 首字节）。
+        pairs.emplace_back(std::string(248, 'z'), "inline-boundary");
+        CHECK(db.Put(pairs.back().first, pairs.back().second).ok());
+        pairs.emplace_back(std::string(249, 'z'), "overflow-boundary");
+        CHECK(db.Put(pairs.back().first, pairs.back().second).ok());
+
+        CHECK(db.Flush().ok());
+        for (int i : { 0, 15, 16, 31, 32, 39, 40, 41 }) {
+            std::string value;
+            CHECK(db.Get(pairs[static_cast<size_t>(i)].first, &value).ok());
+            CHECK(value == pairs[static_cast<size_t>(i)].second);
+        }
+    }
+    {
+        lsm::DB db(opt);
+        for (int i : { 0, 15, 16, 31, 32, 39, 40, 41 }) {
+            std::string value;
+            CHECK(db.Get(pairs[static_cast<size_t>(i)].first, &value).ok());
+            CHECK(value == pairs[static_cast<size_t>(i)].second);
+        }
+    }
+    SafeRemoveAll(opt.db_path);
+
+    // 超长同一 user key 的多个版本被小 block_size 拆到不同数据块；
+    // 继续验证 caller-owned overflow scratch 在跨块补查时保持有效。
+    lsm::Options multi_opt = opt;
+    multi_opt.db_path = FreshPath("long_hot_key_blocks");
+    multi_opt.block_size = 96;
+    const std::string hot_key = std::string(280, 'h') + "hot";
+    const std::string latest = "revision-39" + std::string(20, 'x');
+    {
+        lsm::DB db(multi_opt);
+        for (int i = 0; i < 40; ++i) {
+            CHECK(db.Put(hot_key,
+                "revision-" + std::to_string(i) + std::string(20, 'x')).ok());
+            CHECK(db.Put("side-" + std::to_string(i), "side-value").ok());
+        }
+        CHECK(db.Flush().ok());
+        std::string value;
+        CHECK(db.Get(hot_key, &value).ok());
+        CHECK(value == latest);
+    }
+    {
+        lsm::DB db(multi_opt);
+        std::string value;
+        CHECK(db.Get(hot_key, &value).ok());
+        CHECK(value == latest);
+    }
+    SafeRemoveAll(multi_opt.db_path);
+}
+
 // 验证意图: 连续 3 轮"开库→写→flush→关库"后文件号分配不回退、
 // 不冲突（MANIFEST 持久化 next_file_number），第 4 次打开全部数据可读。
 // 守护文件号单调性——号段回退会导致新 SST 覆盖旧文件。
@@ -1746,6 +1818,7 @@ int main() {
     RunTest("Leveled non-overlap", TestLeveledNoOverlap);
     RunTest("Model operations and restart", TestModelBasedOperationsAndRestart);
     RunTest("Repeated key across blocks", TestRepeatedKeyAcrossDataBlocks);
+    RunTest("Long user keys across restart points", TestLongUserKeysAcrossRestartPoints);
     RunTest("File number recovery", TestFileNumbersSurviveMultipleRestarts);
     RunTest("Flush failure preservation", TestFlushFailurePreservesWrites);
     RunTest("Missing manifest SST", TestMissingManifestSstIsNotSilentlySalvaged);
