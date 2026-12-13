@@ -34,7 +34,7 @@
 // 用法:
 //   lsm_bench_ab [threads=8] [keys_per_thread=200000] [value_size=64]
 //                [sync=0] [rounds=5] [compaction_threads=-1] [root_dir]
-//                [mode=matched|matched-clock|recommended|both]
+//                [mode=matched|matched-clock|matched-clock-hcc|recommended|both]
 //   mode 可以写在任意参数位置。compaction_threads 只在 matched 里同时作用于
 //   两边（-1 = 1 个 flush + 1 个 compaction）。第 6 个参数如果不是整数，
 //   按旧文档把它当成 root_dir。
@@ -84,7 +84,7 @@ constexpr int kCacheShardBits = 8;
 constexpr int kSampleInterval = 64;
 constexpr uint64_t kRecommendedMemBudget = 512 * kMiB;
 
-enum class Mode { kMatched, kRecommended, kMatchedClock };
+enum class Mode { kMatched, kRecommended, kMatchedClock, kMatchedClockHcc };
 
 struct Params {
     int threads = 8;
@@ -145,6 +145,7 @@ static int L0StopFiles() {
 
 static const char* ModeName(Mode m) {
     if (m == Mode::kRecommended) return "recommended";
+    if (m == Mode::kMatchedClockHcc) return "matched-clock-hcc";
     return m == Mode::kMatchedClock ? "matched-clock" : "matched";
 }
 
@@ -335,7 +336,7 @@ static void ConfigureOur(lsm::Options* opt, const Params& p, Mode mode, const st
     // sync=true：关掉预算刷盘，返回前 fsync，对齐 RocksDB WriteOptions.sync。
     opt->wal_sync_interval_us = 0;
     opt->wal_bytes_per_sync = 0;
-    opt->block_cache_use_clock = mode == Mode::kMatchedClock;
+    opt->block_cache_use_clock = mode == Mode::kMatchedClock || mode == Mode::kMatchedClockHcc;
     if (mode == Mode::kRecommended) return;
 
     opt->memtable_bytes = static_cast<size_t>(kMemtableBytes);
@@ -400,7 +401,14 @@ static void ConfigureRocks(rocksdb::Options* opt, const Params& p, Mode mode) {
     }
 
     rocksdb::BlockBasedTableOptions table;
-    table.block_cache = rocksdb::NewLRUCache(kCacheBytes, kCacheShardBits, false, 0.0);
+    // Compare our experimental CLOCK against RocksDB's currently recommended
+    // lock-free HyperClockCache, using the same capacity and block workload.
+    if (mode == Mode::kMatchedClockHcc) {
+        rocksdb::HyperClockCacheOptions hcc(kCacheBytes, 0, kCacheShardBits);
+        table.block_cache = hcc.MakeSharedCache();
+    } else {
+        table.block_cache = rocksdb::NewLRUCache(kCacheBytes, kCacheShardBits, false, 0.0);
+    }
     table.filter_policy.reset(rocksdb::NewBloomFilterPolicy(kBloomBits));
     table.cache_index_and_filter_blocks = false;
     if (mode != Mode::kRecommended) {
@@ -419,9 +427,10 @@ static void PrintConfig(const Params& p, Mode mode) {
             static_cast<unsigned long long>(kMemtableBytes), kMaxWriteBuffers, kL0Trigger,
             static_cast<unsigned long long>(kSstBytes), static_cast<unsigned long long>(kL1Bytes),
             kLevelMultiplier);
-        std::printf("  both: bloom=%d bit/key  cache=%lluB shard_bits=%d ours_policy=%s rocks_policy=LRU  block=%zu restart=%d\n",
+        std::printf("  both: bloom=%d bit/key  cache=%lluB shard_bits=%d ours_policy=%s rocks_policy=%s  block=%zu restart=%d\n",
             kBloomBits, static_cast<unsigned long long>(kCacheBytes), kCacheShardBits,
-            mode == Mode::kMatchedClock ? "CLOCK" : "LRU", kBlockSize, kRestart);
+            (mode == Mode::kMatchedClock || mode == Mode::kMatchedClockHcc) ? "CLOCK" : "LRU",
+            mode == Mode::kMatchedClockHcc ? "HyperClockCache" : "LRU", kBlockSize, kRestart);
         std::printf("  both: compression=none  mmap=off  direct_io=off  checksum=crc32c  bg_jobs=%d (1 flush + %d compact)\n",
             1 + CompactThreads(p), CompactThreads(p));
         std::printf("  rocks L0 slowdown=%d stop=%d (default 20/36 would stall after one 64MiB flush of 2MiB files)\n",
@@ -839,7 +848,7 @@ static int RunMode(const Params& p, Mode mode, const Prepared& w) {
 static void Usage() {
     std::fprintf(stderr,
         "usage: lsm_bench_ab [threads=8] [keys_per_thread=200000] [value_size=64] [sync=0] [rounds=5]\n"
-        "                    [compaction_threads=-1] [root_dir] [mode=matched|matched-clock|recommended|both]\n"
+        "                    [compaction_threads=-1] [root_dir] [mode=matched|matched-clock|matched-clock-hcc|recommended|both]\n"
         "mode may appear anywhere. compaction_threads is matched-mode only and applies to both engines.\n");
 }
 
@@ -853,12 +862,13 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-h" || a == "--help") { Usage(); return 0; }
-        if (a == "matched" || a == "matched-clock" || a == "recommended" || a == "both") {
+        if (a == "matched" || a == "matched-clock" || a == "matched-clock-hcc" || a == "recommended" || a == "both") {
             if (mode_set) { Usage(); return 2; }
             mode_set = true;
             both = a == "both";
             if (a == "recommended") p.mode = Mode::kRecommended;
             else if (a == "matched-clock") p.mode = Mode::kMatchedClock;
+            else if (a == "matched-clock-hcc") p.mode = Mode::kMatchedClockHcc;
             continue;
         }
         positional.push_back(a);

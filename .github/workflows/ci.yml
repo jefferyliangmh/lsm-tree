@@ -58,6 +58,8 @@ jobs:
           ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci recommended | tee out/ci/rocksdb-ab-recommended.log
           # Experimental CLOCK cache: same matched workload/RocksDB LRU baseline, only our cache policy changes.
           ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched-clock | tee out/ci/rocksdb-ab-matched-clock.log
+          # Compare our CLOCK implementation against RocksDB's recommended lock-free HyperClockCache.
+          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched-clock-hcc | tee out/ci/rocksdb-ab-matched-clock-hcc.log
       - name: Archive RocksDB A/B results
         if: always()
         uses: actions/upload-artifact@v4
