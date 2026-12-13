@@ -304,7 +304,11 @@ namespace lsm {
         node->value.sync = sync;
         node->value.done.store(false, std::memory_order_relaxed);
         node->value.ok = false;
-        MpscQueue<CasNode>::BatchTicket ticket = cas_queue_.PushReserve(node);
+        MpscQueue<CasNode>::BatchTicket ticket;
+        if (!cas_queue_.TryPushReserveBatch(node, 1, &ticket)) {
+            delete node;
+            return Status::IOError("WAL sequence space exhausted");
+        }
         const uint64_t seq = ticket.first;
         if (sequence) *sequence = seq;
         node->value.seq = seq;
@@ -586,8 +590,11 @@ namespace lsm {
             }
             // 带序号 tail：整批一次入队预留（CAS 原子占用 [first, first+n)），
             // 批内 seq 连续、不被其他写者穿插，天然无空洞。
-            MpscQueue<CasNode>::BatchTicket bt =
-                cas_queue_.PushReserveBatch(nodes.back(), entries.size());
+            MpscQueue<CasNode>::BatchTicket bt;
+            if (!cas_queue_.TryPushReserveBatch(nodes.back(), entries.size(), &bt)) {
+                for (auto* n : nodes) delete n;
+                return Status::IOError("WAL sequence space exhausted");
+            }
             const uint64_t first = bt.first;
             if (first_sequence) *first_sequence = first;
             for (size_t i = 0; i < entries.size(); ++i) {
@@ -671,7 +678,13 @@ namespace lsm {
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
         if (!last_error_.ok()) return last_error_;
 
-        const uint64_t first = next_sequence_.fetch_add(entries.size(),
+        const uint64_t first = next_sequence_.load(std::memory_order_relaxed);
+        constexpr uint64_t kMaxSequence =
+            (std::numeric_limits<uint64_t>::max)() - 1; // max is reserved as exhausted sentinel
+        if (first > kMaxSequence ||
+            entries.size() > static_cast<size_t>(kMaxSequence - first + 1))
+            return Status::IOError("WAL sequence space exhausted");
+        next_sequence_.store(first + static_cast<uint64_t>(entries.size()),
             std::memory_order_relaxed);
         if (first_sequence) *first_sequence = first;
         const uint64_t my_ticket = next_ticket_++;
@@ -875,8 +888,12 @@ namespace lsm {
             mutex_wait_ns_.fetch_add(NanosSince(lock_started), std::memory_order_relaxed);
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
         if (!last_error_.ok()) return last_error_;
-        const uint64_t assigned_sequence = next_sequence_.fetch_add(1,
-            std::memory_order_relaxed);
+        const uint64_t assigned_sequence = next_sequence_.load(std::memory_order_relaxed);
+        constexpr uint64_t kMaxSequence =
+            (std::numeric_limits<uint64_t>::max)() - 1; // max is reserved as exhausted sentinel
+        if (assigned_sequence > kMaxSequence)
+            return Status::IOError("WAL sequence space exhausted");
+        next_sequence_.store(assigned_sequence + 1, std::memory_order_relaxed);
         if (sequence) *sequence = assigned_sequence;
 
         const uint64_t my_ticket = next_ticket_++;
