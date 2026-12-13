@@ -882,9 +882,9 @@ static void TestLongUserKeysAcrossRestartPoints() {
             CHECK(db.Put(key, value).ok());
         }
         // 探测键长度分别为 256（inline 最后一字节）和 257（overflow 首字节）。
-        pairs.emplace_back(std::string(248, 'i'), "inline-boundary");
+        pairs.emplace_back(std::string(248, 'z'), "inline-boundary");
         CHECK(db.Put(pairs.back().first, pairs.back().second).ok());
-        pairs.emplace_back(std::string(249, 'j'), "overflow-boundary");
+        pairs.emplace_back(std::string(249, 'z'), "overflow-boundary");
         CHECK(db.Put(pairs.back().first, pairs.back().second).ok());
 
         CHECK(db.Flush().ok());
