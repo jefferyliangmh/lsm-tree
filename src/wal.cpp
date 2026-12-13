@@ -528,8 +528,8 @@ namespace lsm {
                                 ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
                             if (collect_write_path_stats_)
-                    sync_calls_.fetch_add(1, std::memory_order_relaxed);
-                st = file_->Sync();
+                                sync_calls_.fetch_add(1, std::memory_order_relaxed);
+                            st = file_->Sync();
                             if (collect_write_path_stats_)
                                 sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
                             if (st.ok() && budget_mode_)
@@ -1403,8 +1403,8 @@ namespace lsm {
                 const auto sync_started = collect_write_path_stats_
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (collect_write_path_stats_)
-                                sync_calls_.fetch_add(1, std::memory_order_relaxed);
-                            st = file_->Sync();
+                    sync_calls_.fetch_add(1, std::memory_order_relaxed);
+                st = file_->Sync();
                 if (collect_write_path_stats_)
                     sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
                 if (!st.ok()) return st;
