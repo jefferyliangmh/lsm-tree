@@ -301,7 +301,7 @@ static void TestSubcompactionMergeMetadataUnique() {
     opt.level0_trigger = 6;             // six L0 inputs: choose normal L0 compaction
     opt.bg_interval_ms = 5000;          // explicit Compact owns the scheduling point
     opt.subcompaction_threads = 2;      // split the overlapping key space
-    opt.max_file_size = 1024;           // force each partition to emit multiple SSTs
+    opt.max_file_size = 128;            // force each partition to emit multiple SSTs
 
     const auto key = [](int n) {
         char buf[32];
@@ -316,6 +316,10 @@ static void TestSubcompactionMergeMetadataUnique() {
         // also provides a base value. Their distinct first keys create a stable
         // subcompaction pivot; max_file_size forces output splitting.
         for (int file = 0; file < 6; ++file) {
+            // Every input SST needs at least one ordinary data key so the
+            // subcompaction boundary sampler sees all six inputs.
+            CHECK(db.Put(key(100 + file), "anchor").ok(),
+                "subcompaction per-file data anchor");
             for (int n = file * 5; n < file * 5 + 30; ++n) {
                 if (file == 0) CHECK(db.Put(key(n), "base").ok(), "subcompaction base Put");
                 const std::string operand(1, static_cast<char>('A' + file));
