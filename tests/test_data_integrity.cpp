@@ -341,15 +341,52 @@ static void TestCompactionFilterDropLatest() {
         CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
             "#3 intra-L0 CompactionFilter 场景确实触发");
         CHECK(s.IsNotFound(),
-            "#3 过滤最新值后必须保留遮蔽标记，不能复活 L1 旧值"); else {
-            CHECK_BUG(s.ok() && v == "v1",
-                "#3 被过滤 key 不应取回更旧值",
-                "Get 取到下层旧值 v1（st=" + s.ToString() + "）——Filter 丢弃最新值后旧值复活");
-            if (!(s.ok() && v == "v1"))
-                std::printf("  [info] #3 Filter 调用 %d 次，Get 值='%s' st=%s（未复活）\n",
-                    filter->calls, v.c_str(), s.ToString().c_str());
-        }
+            "#3 过滤最新值后必须保留遮蔽标记，不能复活 L1 旧值")
     }
+}
+
+// ---------------- 补充: bottommost filter drop + older snapshot ----------------
+struct DropAtBottommostFilter : lsm::CompactionFilter {
+    mutable std::atomic<int> calls{ 0 };
+    bool Filter(int level, const lsm::Slice&, const lsm::Slice&) const override {
+        if (level == 1) {
+            calls.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        return false;
+    }
+    const char* Name() const override { return "DropAtBottommostFilter"; }
+};
+
+static void TestCompactionFilterSnapshotPreservation() {
+    std::printf("=== CompactionFilter bottommost + older snapshot ===\\n");
+    TmpDir dir("lsm_integrity_filter_snapshot");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.max_levels = 2;                 // L1 is the bottommost level.
+    opt.memtable_entries = 100;
+    opt.level0_trigger = 2;
+    opt.bg_interval_ms = 5000;
+    auto filter = std::make_shared<DropAtBottommostFilter>();
+    opt.compaction_filter = filter;
+
+    lsm::DB db(opt);
+    db.Put("snap-filter", "old-value");
+    CHECK(db.Flush().ok(), "bottommost filter test flush old value");
+    auto snap = db.GetSnapshot();
+    db.Put("snap-filter", "new-value");
+    CHECK(db.Flush().ok(), "bottommost filter test flush new value");
+    CHECK(db.Compact().ok(), "bottommost filter test bottommost compaction");
+
+    CHECK(filter->calls.load(std::memory_order_relaxed) > 0,
+        "bottommost CompactionFilter actually ran");
+    std::string value;
+    lsm::Status current = db.Get("snap-filter", &value);
+    CHECK(current.IsNotFound(),
+        "filtered current value remains deleted despite retained snapshot history");
+    lsm::Status old = db.Get("snap-filter", &value, snap.get());
+    CHECK(old.ok() && value == "old-value",
+        "older snapshot still reads the value it observed before the filter drop");
 }
 
 // ---------------- 专项 4: DeleteRange 多轮 compaction 不复活（#4） ----------------
@@ -821,6 +858,7 @@ int main() {
     TestMergeGetPressure();
     TestMergeOnlySstAndGlobalOperandOrder();
     TestCompactionFilterDropLatest();
+    TestCompactionFilterSnapshotPreservation();
     TestDeleteRangePersistent();
     TestIteratorFrozenView();
     TestSstMetadataCorruption();
