@@ -37,11 +37,12 @@ namespace lsm {
             // 快路径：SST 无 meta 且 memtable 无 meta 时直接返回（避免遍历各层）。
             const bool sst_has_meta = sv->meta_range_tombstone_count.load(
                 std::memory_order_acquire) != 0;
-            bool mem_has_meta = false;
-            if (sv->mutable_mem && sv->mutable_mem->HasMeta()) mem_has_meta = true;
+            bool mem_has_tombstones = false;
+            if (sv->mutable_mem && sv->mutable_mem->HasRangeTombstones())
+                mem_has_tombstones = true;
             for (const auto& imm : sv->immutable_mems)
-                if (imm && imm->HasMeta()) { mem_has_meta = true; break; }
-            if (!sst_has_meta && !mem_has_meta) return 0;
+                if (imm && imm->HasRangeTombstones()) { mem_has_tombstones = true; break; }
+            if (!sst_has_meta && !mem_has_tombstones) return 0;
             uint64_t max_seq = 0;
             if (sv->mutable_mem)
                 max_seq = std::max(max_seq,
@@ -68,11 +69,12 @@ namespace lsm {
             uint64_t snap, uint64_t min_seq, std::vector<std::string>* out) {
             const bool sst_has_meta = sv->meta_merge_operand_count.load(
                 std::memory_order_acquire) != 0;
-            bool mem_has_meta = false;
-            if (sv->mutable_mem && sv->mutable_mem->HasMeta()) mem_has_meta = true;
+            bool mem_has_operands = false;
+            if (sv->mutable_mem && sv->mutable_mem->HasMergeOperands())
+                mem_has_operands = true;
             for (const auto& imm : sv->immutable_mems)
-                if (imm && imm->HasMeta()) { mem_has_meta = true; break; }
-            if (!sst_has_meta && !mem_has_meta) return false;
+                if (imm && imm->HasMergeOperands()) { mem_has_operands = true; break; }
+            if (!sst_has_meta && !mem_has_operands) return false;
 
             // Layer/file order is not a chronology guarantee. Keep seq until all
             // sources are visited, then sort globally oldest-to-newest.
