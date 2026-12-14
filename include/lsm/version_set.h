@@ -173,6 +173,17 @@ namespace lsm {
         Status LogAndApply(VersionEdit* edit,
             const std::vector<std::shared_ptr<TableReader>>& readers);
 
+        // Deterministic test hook: fail before candidate Version construction,
+        // i.e. before any MANIFEST bytes are appended.
+        static void FailNextCandidatePreparationForTesting() noexcept {
+            fail_next_candidate_preparation_for_testing_.store(true,
+                std::memory_order_release);
+        }
+        static bool CandidatePreparationFailurePendingForTesting() noexcept {
+            return fail_next_candidate_preparation_for_testing_.load(
+                std::memory_order_acquire);
+        }
+
         // 功能: 取当前版本快照（shared_ptr 共享所有权）。
         // 原理: 仅在取指针瞬间持 mu_；返回后 Version 不可变，读者全程无锁。
         std::shared_ptr<const Version> Current() const;
@@ -256,6 +267,7 @@ namespace lsm {
         uint64_t manifest_records_ = 0;  // 记录条数（Recover 后为回放条数）
         uint64_t manifest_bytes_ = 0;    // 字节数（含每条 2 个 u32 头开销）
         FilterTelemetry* filter_telemetry_ = nullptr;  // 遥测（裸指针，外部持有生命周期）
+        inline static std::atomic<bool> fail_next_candidate_preparation_for_testing_{ false };
     };
 
 } // namespace lsm
