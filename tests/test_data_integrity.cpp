@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "lsm/db.h"
+#include "lsm/meta_block.h"
 #include "lsm/compaction_filter.h"
 #include "lsm/merge_operator.h"
 #include "lsm/options.h"
@@ -987,6 +988,57 @@ static void TestCompactionFilterSnapshotPreservation() {
         "older snapshot still reads the value it observed before the filter drop");
 }
 
+// ---------------- 补充: Meta range tombstone prefix index 与格式校验 ----------------
+static void TestMetaRangeTombstoneIndex() {
+    std::printf("=== Meta range tombstone prefix index ===\\n");
+    lsm::MetaBlockBuilder builder;
+    builder.AddRangeTombstone({ "", "a", 200000 });
+    builder.AddRangeTombstone({ "a", "zzzz", 100000 });
+    for (int i = 0; i < 4096; ++i) {
+        char begin[32], end[32];
+        std::snprintf(begin, sizeof(begin), "r%05d", i);
+        std::snprintf(end, sizeof(end), "r%05d", i + 1);
+        builder.AddRangeTombstone({ begin, end, static_cast<uint64_t>(i + 1) });
+    }
+
+    const std::string payload = builder.Finish();
+    lsm::MetaBlockReader reader(lsm::Slice(payload));
+    CHECK(reader.Valid(), "meta index: valid sorted tombstones parse");
+    if (reader.Valid()) {
+        CHECK(reader.IsCoveredByRangeTombstone(lsm::Slice(""), 300000) == 200000,
+            "meta index: empty key and half-open lower boundary");
+        CHECK(reader.IsCoveredByRangeTombstone(lsm::Slice("r02000"), 5000) == 2001,
+            "meta index: snapshot excludes newer overlapping tombstone");
+        CHECK(reader.IsCoveredByRangeTombstone(lsm::Slice("r02000"), 200000) == 100000,
+            "meta index: overlapping long interval wins by maximum sequence");
+        CHECK(reader.IsCoveredByRangeTombstone(lsm::Slice("zzzz"), 300000) == 0,
+            "meta index: upper boundary is exclusive");
+    }
+
+    lsm::MetaBlockBuilder unsorted;
+    unsorted.AddRangeTombstone({ "z", "zz", 2 });
+    unsorted.AddRangeTombstone({ "a", "b", 1 });
+    const std::string unsorted_payload = unsorted.Finish();
+    lsm::MetaBlockReader unsorted_reader(lsm::Slice(unsorted_payload));
+    CHECK(!unsorted_reader.Valid(),
+        "meta index: reject unsorted tombstones required by binary search");
+
+    lsm::MetaBlockBuilder invalid_range;
+    invalid_range.AddRangeTombstone({ "b", "a", 1 });
+    const std::string invalid_range_payload = invalid_range.Finish();
+    lsm::MetaBlockReader invalid_range_reader(lsm::Slice(invalid_range_payload));
+    CHECK(!invalid_range_reader.Valid(),
+        "meta index: reject empty or reversed half-open intervals");
+
+    lsm::MetaBlockBuilder unsorted_operands;
+    unsorted_operands.AddMergeOperand({ "k", "new", 2 });
+    unsorted_operands.AddMergeOperand({ "k", "old", 3 });
+    const std::string unsorted_operands_payload = unsorted_operands.Finish();
+    lsm::MetaBlockReader unsorted_operands_reader(lsm::Slice(unsorted_operands_payload));
+    CHECK(!unsorted_operands_reader.Valid(),
+        "meta index: reject operands not ordered newest-first per key");
+}
+
 // ---------------- 专项 4: DeleteRange 多轮 compaction 不复活（#4） ----------------
 static void TestDeleteRangePersistent() {
     std::printf("=== #4 DeleteRange 多轮 compaction 不复活 ===\n");
@@ -1692,6 +1744,7 @@ int main() {
     TestCompactionFilterDropLatest();
     TestCompactionFilterSnapshotPreservation();
     TestSnapshotCreationDuringCompactionFilter();
+    TestMetaRangeTombstoneIndex();
     TestDeleteRangePersistent();
     TestIteratorFrozenView();
     TestSstMetadataCorruption();
