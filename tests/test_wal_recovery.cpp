@@ -27,7 +27,7 @@
 //   case15: CAS AppendBatch 在序号预留前分配失败（包括部分节点已创建）——不消耗序号，重试成功。
 //   case16: WAL v2 序列号 0（即使 CRC 正确）在三种恢复模式下均视为损坏。
 //   case17: 不同 WAL 代际之间序列号回退——DB 必须拒绝打开，不得静默跳过记录。
-// 注意事项: 可传 argv[1]=1..17 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..18 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -596,10 +596,10 @@ namespace {
     // ------------------------------------------------------------------------
     // case8: sequence exhaustion is rejected without wrapping or consuming a range.
     // Both the ticket/CV allocator and the CAS/MPSC allocator must share the same
-    // usable sequence domain; UINT64_MAX is reserved as the exhausted sentinel.
+    // usable sequence domain; kMaxSequenceNumber is the 56-bit internal-key probe sentinel.
     // ------------------------------------------------------------------------
     void TestSequenceExhaustion() {
-        const auto max_seq = (std::numeric_limits<uint64_t>::max)();
+        const auto max_seq = lsm::kMaxSequenceNumber;
         for (bool cas : { false, true }) {
             const fs::path dir = Root() / (cas ? "seq_cas" : "seq_cv");
             fs::remove_all(dir);
@@ -1268,6 +1268,42 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case18: the reserved 56-bit internal-key probe sequence cannot appear in
+    // a WAL record even when the outer CRC is valid.
+    // ------------------------------------------------------------------------
+    void TestInternalKeySequenceSentinelRejected() {
+        const fs::path dir = Root() / "internal_key_sequence_sentinel";
+        fs::remove_all(dir);
+        const fs::path wal_path = dir / "wal.log";
+        std::string bytes;
+        EncodeV2(&bytes, lsm::kMaxSequenceNumber,
+            lsm::ValueType::kValue, Key(0), Val(0));
+        WriteBytes(wal_path, bytes);
+
+        for (const auto mode : {
+                lsm::WalRecoveryMode::kTolerateCorruptedTail,
+                lsm::WalRecoveryMode::kAbsoluteConsistency}) {
+            lsm::WAL wal(wal_path.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> records;
+            const auto status = wal.Recover(0, &records, mode, nullptr);
+            Check(status.IsCorruption() && records.empty(),
+                mode == lsm::WalRecoveryMode::kTolerateCorruptedTail
+                    ? "case18 tolerate rejects reserved 56-bit sequence sentinel"
+                    : "case18 absolute rejects reserved 56-bit sequence sentinel");
+        }
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> records;
+            bool stopped = false;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kPointInTime, &stopped);
+            Check(status.ok() && stopped && records.empty(),
+                "case18 point-in-time stops before reserved 56-bit sequence sentinel");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1289,6 +1325,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 15) { Step("case15 CAS batch pre-sequence allocation failure"); TestCasAppendBatchPreSequenceAllocationFailureIsRetryable(); }
     if (only == 0 || only == 16) { Step("case16 zero sequence rejected"); TestZeroSequenceRejected(); }
     if (only == 0 || only == 17) { Step("case17 cross-generation sequence regression rejected"); TestDbRejectsCrossGenerationSequenceRegression(); }
+    if (only == 0 || only == 18) { Step("case18 56-bit sequence sentinel rejected"); TestInternalKeySequenceSentinelRejected(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
