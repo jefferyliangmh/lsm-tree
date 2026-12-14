@@ -162,7 +162,8 @@ namespace lsm {
                 // Every earlier tombstone has begin_key <= key. If the maximum
                 // end key in this prefix is <= key, no earlier interval can
                 // cover key, so the backward scan can stop safely.
-                if (Slice(prefix_max_end_keys_[index]).compare(key) <= 0)
+                const size_t max_end_index = prefix_max_end_indices_[index];
+                if (Slice(range_tombstones_[max_end_index].end_key).compare(key) <= 0)
                     break;
                 const auto& rt = range_tombstones_[index];
                 if (rt.seq > snap_seq) continue;
@@ -205,7 +206,6 @@ namespace lsm {
             // Range tombstone 区
             if (end - p < 4) return false;
             uint32_t rt_count = DecodeU32(p);
-            std::string prefix_max_end;
             for (uint32_t i = 0; i < rt_count; ++i) {
                 RangeTombstone rt;
                 if (!DecodeString(p, end, rt.begin_key)) return false;
@@ -220,11 +220,14 @@ namespace lsm {
                     Slice(range_tombstones_.back().begin_key).compare(
                         Slice(rt.begin_key)) > 0)
                     return false;
-                if (range_tombstones_.empty() ||
-                    Slice(prefix_max_end).compare(Slice(rt.end_key)) < 0)
-                    prefix_max_end = rt.end_key;
+                size_t prefix_max_end_index = i == 0
+                    ? 0 : prefix_max_end_indices_.back();
+                if (i == 0 ||
+                    Slice(range_tombstones_[prefix_max_end_index].end_key).compare(
+                        Slice(rt.end_key)) < 0)
+                    prefix_max_end_index = i;
                 range_tombstones_.push_back(std::move(rt));
-                prefix_max_end_keys_.push_back(prefix_max_end);
+                prefix_max_end_indices_.push_back(prefix_max_end_index);
             }
             // Merge operand 区
             if (end - p < 4) return false;
@@ -278,9 +281,8 @@ namespace lsm {
         Slice data_;
         bool valid_ = false;
         std::vector<RangeTombstone> range_tombstones_;
-        // Prefix maximum end key enables early termination of backwards interval
-        // scans for the common case of disjoint or short-lived range tombstones.
-        std::vector<std::string> prefix_max_end_keys_;
+        // Index of the maximum end key in each prefix; avoids per-entry string copies.
+        std::vector<size_t> prefix_max_end_indices_;
         std::vector<MergeOperand>   merge_operands_;
     };
 
