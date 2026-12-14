@@ -27,6 +27,7 @@
 #pragma once
 
 #include "lsm/slice.h"
+#include "lsm/sequence_number.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -211,6 +212,8 @@ namespace lsm {
                 if (!DecodeString(p, end, rt.begin_key)) return false;
                 if (!DecodeString(p, end, rt.end_key)) return false;
                 if (!DecodeU64(p, end, rt.seq)) return false;
+                if (rt.seq == 0 || rt.seq > kMaxAssignableSequenceNumber)
+                    return false;
                 // Lookup uses binary search by begin_key and relies on valid
                 // half-open intervals. Reject malformed ordering instead of
                 // silently returning incomplete coverage results.
@@ -237,6 +240,8 @@ namespace lsm {
                 if (!DecodeString(p, end, mo.user_key)) return false;
                 if (!DecodeString(p, end, mo.operand)) return false;
                 if (!DecodeU64(p, end, mo.seq)) return false;
+                if (mo.seq == 0 || mo.seq > kMaxAssignableSequenceNumber)
+                    return false;
                 // CollectMergeOperands binary-searches user_key and expects
                 // newest-to-oldest sequence order within each key.
                 if (!merge_operands_.empty()) {
