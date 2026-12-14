@@ -37,6 +37,7 @@
 #include <limits>
 #include <set>
 #include <map>
+#include <new>
 
 namespace lsm {
 
@@ -720,6 +721,9 @@ namespace lsm {
             ? std::max(reserved_file_number_end_, edit->NextFileNumber())
             : reserved_file_number_end_;
         try {
+            if (fail_next_candidate_preparation_for_testing_.exchange(
+                    false, std::memory_order_acq_rel))
+                throw std::bad_alloc();
             new_version = std::make_shared<Version>(*current_);
             std::vector<bool> touched;
             const auto touch = [&touched](int level) {
