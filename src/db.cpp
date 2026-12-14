@@ -1044,8 +1044,13 @@ namespace lsm {
                 // apply the batch to MemTable; mark its range consumed for the
                 // watermark, preserve the active WAL, and require reopen.
                 impl_->memtable_apply_failed_.store(true, std::memory_order_release);
-                CompleteSequenceRange(s, s + entries.size() - 1);
+                wal_range_pending_apply = s;
+                // CompleteSequenceRange owns the reserved-slot decrement once
+                // entered. Disarm the guard first so an exception after that
+                // decrement cannot make its destructor subtract the slot twice.
                 completion_slot.Release();
+                CompleteSequenceRange(s, s + entries.size() - 1);
+                wal_range_pending_apply = 0;
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
                 return Status(Code::kIOError);
@@ -1057,8 +1062,13 @@ namespace lsm {
                 // 错误分支: WAL 已分配号段但写盘失败——数据不会进 memtable，
                 // 但号段必须记为已消耗，防止后续写入复用造成序列号冲突。
                 if (s != 0) {
-                    CompleteSequenceRange(s, s + entries.size() - 1);
+                    // A failed WAL append still consumes its assigned sequence
+                    // range. If publishing that gap itself throws, the outer
+                    // boundary freezes the DB rather than reusing the sequence.
+                    wal_range_pending_apply = s;
                     completion_slot.Release();
+                    CompleteSequenceRange(s, s + entries.size() - 1);
+                    wal_range_pending_apply = 0;
                 }
                 else {
                     completion_slot.Cancel();
@@ -1113,8 +1123,11 @@ namespace lsm {
                 // C0.1: 批内插入全部完成 → 登记区间 [s, last]：推进 impl_->seq_
                 //（只前进不后退，release 与读侧 acquire 配对 5.5）并把连续
                 // 完成前缀吸收进快照水位（乱序批由挂起集合补发）。
-                CompleteSequenceRange(s, s + entries.size() - 1);
+                // Transfer the reservation to CompleteSequenceRange before
+                // entering it; the guard must not decrement a slot that the
+                // completion path may already have consumed if it throws.
                 completion_slot.Release();
+                CompleteSequenceRange(s, s + entries.size() - 1);
                 wal_range_pending_apply = 0;
                 batch_completed = true;
                 // 轮转阈值: 条数 >= memtable_entries 或字节 >= memtable_bytes
