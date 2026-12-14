@@ -15,8 +15,26 @@ namespace util {
     ThreadPool::ThreadPool(int threads, std::string name) : name_(std::move(name)) {
         if (threads < 1) threads = 1;
         threads_.reserve(static_cast<size_t>(threads));
-        for (int i = 0; i < threads; ++i)
-            threads_.emplace_back([this] { Worker(); });
+        try {
+            for (int i = 0; i < threads; ++i)
+                threads_.emplace_back([this] { Worker(); });
+        }
+        catch (...) {
+            // A partially constructed pool already owns worker threads. They
+            // wait on cv_ and do not observe jthread stop tokens, so merely
+            // unwinding threads_ would deadlock while joining them. Publish the
+            // normal shutdown condition, wake every worker, and join explicitly
+            // before rethrowing the original construction failure.
+            {
+                std::lock_guard lk(mu_);
+                stopping_ = true;
+            }
+            cv_.notify_all();
+            for (auto& thread : threads_) {
+                if (thread.joinable()) thread.join();
+            }
+            throw;
+        }
     }
 
     // 析构兜底关闭：保证线程全部 join，不泄漏（jthread 析构还会自动 join 兜底）。
