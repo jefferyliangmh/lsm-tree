@@ -107,16 +107,10 @@ namespace lsm {
         void AddMergeOperand(const std::string& key, const std::string& operand,
             uint64_t seq) {
             std::lock_guard<std::mutex> lk(meta_mu_);
-            // Delete 时清除该 key 的旧 operand（重置 merge 链）
+            // Historical operands are immutable after publication. Put/Delete
+            // supersede them by sequence number; reclamation is deferred until
+            // the memtable is no longer reachable by any pinned read view.
             meta_merge_operands_.push_back({ key, operand, seq });
-        }
-        void ClearMergeOperands(const std::string& key) {
-            std::lock_guard<std::mutex> lk(meta_mu_);
-            meta_merge_operands_.erase(
-                std::remove_if(meta_merge_operands_.begin(),
-                    meta_merge_operands_.end(),
-                    [&](const MergeOperand& mo) { return mo.user_key == key; }),
-                meta_merge_operands_.end());
         }
         // 返回覆盖 key 的最大 seq <= snap_seq 的 range tombstone 序列号（0 = 无覆盖）
         uint64_t MetaIsCoveredByRangeTombstone(const Slice& key,
