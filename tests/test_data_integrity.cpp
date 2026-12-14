@@ -216,7 +216,7 @@ static void TestWalSyncFailureThreeFacts() {
 // watermark is published. Inject failure after the pre-reserved slot is consumed;
 // the active WAL must remain authoritative and reopen must replay the whole batch.
 static void TestCompletionWatermarkFailureRecovery() {
-    std::printf("=== Completion watermark allocation failure recovery ===\\n");
+    std::printf("=== Completion watermark allocation failure recovery ===\n");
     TmpDir dir("lsm_integrity_completion_failure");
     lsm::Options opt;
     opt.db_path = dir.Str();
@@ -256,7 +256,7 @@ static void TestCompletionWatermarkFailureRecovery() {
 // the flush VersionEdit is durable. The previous view must stay readable, WAL
 // cleanup must be skipped, and reopening must recover the committed SST.
 static void TestSuperVersionPublicationFailureRecovery() {
-    std::printf("=== SuperVersion publication failure recovery ===\\n");
+    std::printf("=== SuperVersion publication failure recovery ===\n");
     TmpDir dir("lsm_integrity_superversion_failure");
     lsm::Options opt;
     opt.db_path = dir.Str();
