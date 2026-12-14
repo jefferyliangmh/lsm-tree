@@ -361,10 +361,12 @@ static void TestMergeGetPressure() {
             if (before & 1u) continue;
             std::string got;
             const lsm::Status s = db.Get("steady", &got);
+            // Sample the expected operand count before the closing epoch read.
+            // A writer starting after that closing read must not make this
+            // already-stable observation compare against a future merge count.
+            const uint64_t expected = steady_merges.load(std::memory_order_acquire);
             const uint64_t after = steady_epoch.load(std::memory_order_seq_cst);
             if (before != after || (after & 1u)) continue;
-
-            const uint64_t expected = steady_merges.load(std::memory_order_acquire);
             size_t actual = 0;
             size_t pos = 0;
             while ((pos = got.find("-race", pos)) != std::string::npos) {
