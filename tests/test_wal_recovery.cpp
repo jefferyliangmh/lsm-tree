@@ -23,7 +23,8 @@
 //   case12: DB 层 CAS 写者在领取序列号前分配失败，释放 completion slot 且不冻结后续写入。
 //   case13: DB 在 WAL 之前预留 completion vector 时 bad_alloc，返回 Status，不领取序列号，
 //           后续写入可重试且恢复数据完整。
-// 注意事项: 可传 argv[1]=1..13 单跑某个 case；默认全跑。磁盘格式常量与
+//   case14: completion slot 已释放而水位发布抛 bad_alloc——写入不可见、DB 冻结，重开从 WAL 恢复。
+// 注意事项: 可传 argv[1]=1..14 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -948,6 +949,63 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case14: CompleteSequenceRange 在消费 completion slot 后、发布连续水位前
+    // 抛 bad_alloc。Write 必须返回 IOError，当前进程不可见该批并拒绝后续写；
+    // 析构不能 Flush 掉未完成批，重开必须从 WAL 恢复完整值。
+    // ------------------------------------------------------------------------
+    void TestCompletionWatermarkFailureAfterSlotReleaseFreezesAndRecovers() {
+        const fs::path dir = Root() / "completion_watermark_after_slot_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+
+        {
+            lsm::DB db(opt);
+            lsm::WriteBatch batch;
+            batch.Put("watermark-pending", "durable-value");
+            lsm::DB::FailNextCompletionRangeAfterSlotReleaseForTesting();
+
+            lsm::Status write_status;
+            bool escaped = false;
+            try {
+                write_status = db.Write(batch);
+            }
+            catch (...) {
+                escaped = true;
+            }
+            Check(!escaped,
+                "case14 completion watermark bad_alloc is converted to Status");
+            Check(!write_status.ok(),
+                "case14 write is not acknowledged before contiguous watermark publication");
+
+            std::string value;
+            Check(db.Get("watermark-pending", &value).IsNotFound(),
+                "case14 value above unpublished watermark stays invisible");
+            lsm::WriteBatch later;
+            later.Put("must-not-append", "value");
+            Check(!db.Write(later).ok(),
+                "case14 DB freezes later writes after watermark publication failure");
+        }
+        {
+            lsm::DB reopened(opt);
+            std::string value;
+            Check(reopened.Get("watermark-pending", &value).ok() &&
+                  value == "durable-value",
+                "case14 reopen replays the complete WAL batch");
+            Check(reopened.Get("must-not-append", &value).IsNotFound(),
+                "case14 rejected later write is absent after reopen");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -965,6 +1023,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 11) { Step("case11 legacy producer allocation failure"); TestLegacyProducerAllocationFailure(); }
     if (only == 0 || only == 12) { Step("case12 DB pre-sequence allocation failure"); TestDbPreSequenceWalAllocationFailureDoesNotFreeze(); }
     if (only == 0 || only == 13) { Step("case13 DB completion reservation failure"); TestDbCompletionReservationFailureDoesNotEscapeOrFreeze(); }
+    if (only == 0 || only == 14) { Step("case14 DB completion watermark publication failure"); TestCompletionWatermarkFailureAfterSlotReleaseFreezesAndRecovers(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
