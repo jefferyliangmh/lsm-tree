@@ -2941,10 +2941,18 @@ namespace lsm {
         if (impl_->shutdown_.load(std::memory_order_acquire) ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
         impl_->compaction_running_.fetch_add(1, std::memory_order_acq_rel);
+        struct CompactionRunningGuard {
+            std::atomic<int>& running;
+            ~CompactionRunningGuard() {
+                running.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        } running_guard{ impl_->compaction_running_ };
         if (impl_->flush_running_.load(std::memory_order_acquire) > 0)
             impl_->stats_.overlap_events.fetch_add(1, std::memory_order_relaxed);
+        // CompactLocked and its policy/temporary-job allocations may throw.
+        // The scheduler catches that exception, but the in-flight accounting
+        // must be released here on every exit so write backpressure cannot stick.
         Status st = CompactLocked(&lk, false);
-        impl_->compaction_running_.fetch_sub(1, std::memory_order_acq_rel);
         if (!st.ok()) {
             // D.1+D.3: 统一事件通知（ERROR 日志 + 后台错误回调），并记重试冷却。
             NotifyBackgroundError(Status::IOError("background compaction stopped: " + st.ToString()));
