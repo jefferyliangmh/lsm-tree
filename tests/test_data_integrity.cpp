@@ -513,9 +513,10 @@ static void TestMergeGetPressure() {
                     ++visited;
                     it->Next();
                 }
-                if (!it->status().ok())
+                if (visited == 0 || !it->status().ok())
                     iterator_bad.fetch_add(1, std::memory_order_relaxed);
                 // Frequent scope exit exercises child-before-SuperVersion teardown.
+                std::this_thread::yield();
             }
             catch (...) {
                 iterator_bad.fetch_add(1, std::memory_order_relaxed);
