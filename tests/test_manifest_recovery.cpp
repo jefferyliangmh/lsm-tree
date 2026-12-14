@@ -28,7 +28,8 @@
 //   case13: CURRENT Rename 后 SyncDir 抛异常——状态冻结、旧视图可读，重开后数据完整。
 //   case14: MANIFEST Append 完整写入后抛异常——提交不确定，保留 WAL/SST 并重开恢复。
 //   case15: RCU Purge 准备分配失败——旧视图仍留在回收队列，后续重试成功。
-// 注意事项: 可传 argv[1]=1..15 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case16: MANIFEST 新增/删除条目层号负数或超出 max_levels——恢复必须拒绝，不能越界访问。
+// 注意事项: 可传 argv[1]=1..16 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -812,6 +813,69 @@ namespace {
         current->Unref();
     }
 
+    // ------------------------------------------------------------------------
+    // case16: Layer numbers are encoded as u32 in MANIFEST but represented as
+    // signed int in memory. Reject negative (UINT32_MAX on disk) and configured
+    // out-of-range levels before any Version vector indexing or huge resize.
+    // ------------------------------------------------------------------------
+    void TestInvalidManifestLevelsRejected() {
+        struct InvalidLevelCase {
+            const char* name;
+            bool deletion;
+            int level;
+        };
+        const InvalidLevelCase cases[] = {
+            { "negative-add", false, -1 },
+            { "negative-delete", true, -1 },
+            { "past-configured-depth", false, 7 }
+        };
+        for (const auto& test_case : cases) {
+            const fs::path dir = Root() /
+                (std::string("invalid_manifest_level_") + test_case.name);
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 1);
+
+            uint64_t file_number = 0;
+            fs::path sst_path;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() != ".sst") continue;
+                try {
+                    file_number = std::stoull(entry.path().stem().string());
+                    sst_path = entry.path();
+                    break;
+                }
+                catch (...) {}
+            }
+            Check(file_number != 0 && !sst_path.empty(),
+                std::string("case16/") + test_case.name + " 找到有效 SST");
+            if (file_number == 0 || sst_path.empty()) {
+                fs::remove_all(dir);
+                continue;
+            }
+
+            lsm::VersionEdit invalid;
+            if (test_case.deletion) {
+                invalid.DeleteFile(test_case.level, file_number);
+            }
+            else {
+                invalid.AddFile(test_case.level, file_number, "", "",
+                    fs::file_size(sst_path));
+            }
+            const fs::path manifest = ManifestPath(dir);
+            const std::string before = ReadBytes(manifest);
+            AppendBytes(manifest, EncodeRecord(invalid));
+            const std::string corrupted = ReadBytes(manifest);
+
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                std::string("case16/") + test_case.name +
+                " 非法层号拒绝恢复");
+            Check(ReadBytes(manifest) == corrupted && corrupted.size() > before.size(),
+                std::string("case16/") + test_case.name +
+                " 严格恢复失败不修改 MANIFEST 原始字节");
+            fs::remove_all(dir);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -834,6 +898,7 @@ int main(int argc, char** argv) {
         { 13, "case13 CURRENT SyncDir 抛异常后 fail-closed", TestSnapshotDirectorySyncExceptionRequiresReopen },
         { 14, "case14 MANIFEST Append 写入后异常 fail-closed", TestManifestAppendAfterWriteExceptionRequiresReopen },
         { 15, "case15 RCU Purge 准备失败保留旧视图", TestRcuPurgePreparationFailureRetainsViews },
+        { 16, "case16 MANIFEST 非法层号拒绝恢复", TestInvalidManifestLevelsRejected },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
