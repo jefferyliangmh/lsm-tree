@@ -527,7 +527,7 @@ namespace lsm {
         void LogEvent(LogLevel level, const std::string& msg) const;
         // D.3: 后台错误通知——记 ERROR 日志 + 调 background_error_handler（若设）。
         //   回调契约：内部禁止再入 DB 写接口。不改变 commit_state_uncertain 保护态。
-        void NotifyBackgroundError(const Status& st) const;
+        void NotifyBackgroundError(const Status& st) const noexcept;
 
         // 原子计数集合。全部 relaxed fetch_add/load：纯观测量，不承载数据
         // 同步；热路径开销一条 lock add。字段含义与 Stats/WritePathStats 对应。
