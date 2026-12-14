@@ -86,6 +86,11 @@ namespace util {
                 std::memory_order_release);
         }
 
+        static void DisableInstallFailureForTesting() noexcept {
+            fail_after_successful_installs_.store(
+                (std::numeric_limits<uint64_t>::max)(), std::memory_order_release);
+        }
+
         // 功能: 获取当前读视图并增加读者引用（用完必须 Unref）。
         // 线程安全: 可与 Install / PurgeObsolete / 其它 GetReadView 并发。
         T* GetReadView() {
