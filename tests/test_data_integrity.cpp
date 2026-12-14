@@ -402,7 +402,7 @@ static void TestMergeGetPressure() {
 
 // ---------------- 专项 2a: Put/Delete 与隐式读者的 Merge operand 生命周期 ----------------
 static void TestMergeOperandRetentionDuringImplicitReads() {
-    std::printf("=== Put/Delete 与隐式读者的 Merge operand 生命周期 ===\\n");
+    std::printf("=== Put/Delete 与隐式读者的 Merge operand 生命周期 ===\n");
     TmpDir dir("lsm_integrity_merge_operand_lifetime");
     lsm::Options opt;
     opt.db_path = dir.Str();
@@ -413,18 +413,20 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
 
     constexpr int kOperands = 4096;
     CHECK(db.Put("race", "base").ok(), "Merge operand 生命周期测试建立 base");
-    bool merges_ok = true;
+    lsm::WriteBatch merge_batch;
     for (int i = 0; i < kOperands; ++i)
-        if (!db.Merge("race", "x").ok()) merges_ok = false;
-    CHECK(merges_ok, "建立完整旧 Merge operand 链");
+        merge_batch.entries.push_back({ lsm::RecordType::kMerge, "race", "x" });
+    CHECK(db.Write(merge_batch).ok(), "建立完整旧 Merge operand 链");
     const std::string old_value = "base" + std::string(kOperands, 'x');
 
     std::atomic<bool> start{ false };
     std::atomic<bool> stop{ false };
+    std::atomic<int> ready{ 0 };
     std::atomic<int> bad{ 0 };
     std::vector<std::thread> readers;
     for (int t = 0; t < 4; ++t) {
         readers.emplace_back([&] {
+            ready.fetch_add(1, std::memory_order_release);
             while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
             while (!stop.load(std::memory_order_acquire)) {
                 std::string value;
@@ -435,6 +437,7 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
         });
     }
 
+    while (ready.load(std::memory_order_acquire) != 4) std::this_thread::yield();
     start.store(true, std::memory_order_release);
     const lsm::Status put_status = db.Put("race", "replacement");
     stop.store(true, std::memory_order_release);
