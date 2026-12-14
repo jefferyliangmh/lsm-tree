@@ -20,6 +20,7 @@
 #include <cstring>
 #include <string>
 #include "lsm/slice.h"
+#include "lsm/sequence_number.h"
 
 // ============================================================================
 // 平台与编译器检测
@@ -84,11 +85,6 @@ namespace lsm {
         kValue          = 1,    // 正常值
         kMaxValueType   = 0xFE, // 哨兵值（调试/边界检查）
     };
-
-    // 序列号上限（tag 高 56 位全 1）。B.3：SST 点查的「无快照」默认探测值；
-    // 实际写入的 seq 恒小于此值，故以它构造的探测键排在该 user key 全部
-    // 记录之前，Seek 落点即最新版本（与原 (max>>8)<<8 探测完全一致）。
-    inline constexpr uint64_t kMaxSequenceNumber = (uint64_t{ 1 } << 56) - 1;
 
     // 功能: 把 64 位整数按大端写入 buf（8 字节）。
     // 原理: bswap + memcpy，避免逐字节移位；memcpy 消除对齐/别名问题。
