@@ -791,6 +791,7 @@ namespace lsm {
             std::fprintf(stderr,
                 "[VersionSet] exception during post-commit MANIFEST snapshot; "
                 "reopen required: %s\n", e.what());
+            return Status(Code::kIOError);
         }
         catch (...) {
             commit_state_uncertain_ = true;
@@ -798,6 +799,7 @@ namespace lsm {
             std::fprintf(stderr,
                 "[VersionSet] unknown exception during post-commit MANIFEST "
                 "snapshot; reopen required\n");
+            return Status(Code::kIOError);
         }
         return Status::OK();
     }
