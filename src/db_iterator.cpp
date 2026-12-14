@@ -49,7 +49,16 @@ namespace lsm {
     }
 
     DBIterator::~DBIterator() {
-        if (sv_) sv_->Unref();
+        // Source iterators retain raw pointers to their MemTable/TableReader
+        // hosts. Those hosts are owned by sv_; destroy every child iterator
+        // before dropping the final SuperVersion reference, otherwise an RCU
+        // purge may reclaim the hosts while sources_ is still being destroyed.
+        sources_.clear();
+        meta_keys_.clear();
+        if (sv_) {
+            sv_->Unref();
+            sv_ = nullptr;
+        }
     }
 
     // 收集全部源，优先级新→旧：mutable(0) → immutable(1..n，新→旧) →
