@@ -16,9 +16,10 @@
 //          故障消耗后重试修复成功。
 //   case5: 尾部半写三变体（头不足 4B / v2 头缺 CRC / 头+CRC 缺载荷）均可修复。
 //   case6: 全垃圾 MANIFEST（零完整记录）——两模式都拒开，不做修复不建备份。
-//   case7: 快照重写时 CURRENT 切换失败——编辑已落旧 MANIFEST，Flush 仍成功，
-//          重开两键都在。注入器是栈对象：ScopedFileSystemOverride 不持有指针。
-// 注意事项: 可传 argv[1]=1..7 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case7: CURRENT Rename 失败——编辑已落旧 MANIFEST，Flush 仍成功并可继续写。
+//   case8: CURRENT Rename 后 SyncDir 失败——提交状态不确定，拒绝新写，但已
+//          提交数据在进程内及重开后均可读。
+// 注意事项: 可传 argv[1]=1..8 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
