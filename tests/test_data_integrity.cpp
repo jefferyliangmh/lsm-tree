@@ -361,7 +361,7 @@ static void TestMergeGetPressure() {
             if (before & 1u) continue;
             std::string got;
             const lsm::Status s = db.Get("steady", &got);
-            const uint64_t after = steady_epoch.load(std::memory_order_acquire);
+            const uint64_t after = steady_epoch.load(std::memory_order_seq_cst);
             if (before != after || (after & 1u)) continue;
 
             const uint64_t expected = steady_merges.load(std::memory_order_acquire);
