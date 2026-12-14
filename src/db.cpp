@@ -402,7 +402,7 @@ namespace lsm {
 
         // manifest_sequence: 已固化进 SST 的最大序列号，WAL 重放的幂等分界线。
         const uint64_t manifest_sequence = impl_->versions_.LastSequence();
-        if (manifest_sequence == (std::numeric_limits<uint64_t>::max)())
+        if (manifest_sequence > kMaxAssignableSequenceNumber)
             throw std::runtime_error("sequence number space exhausted");
 
         // 收集目录中的 WAL：兼容旧版单文件 "wal.log"（代际 0）、
@@ -484,7 +484,7 @@ namespace lsm {
         size_t pit_replayed_count = 0;
         for (size_t wi = 0; wi < wal_inputs.size(); ++wi) {
             const auto& input = wal_inputs[wi];
-            if (recovered_sequence == (std::numeric_limits<uint64_t>::max)())
+            if (recovered_sequence > kMaxAssignableSequenceNumber)
                 throw std::runtime_error("sequence number space exhausted");
             // B.6: 只读时用只读构造（不开追加句柄，零文件改动）；
             // Recover 同样透传 impl_->read_only_，尾部残留只忽略不截断。
@@ -2069,7 +2069,7 @@ namespace lsm {
             old_log_number = impl_->mutable_log_number_;
         }
 
-        if (last_sequence == (std::numeric_limits<uint64_t>::max)())
+        if (last_sequence > kMaxAssignableSequenceNumber)
             return Status::Corruption("sequence number space exhausted");
         // 取新文件号（WAL 与 SST 共用同一号码空间）；只持 impl_->file_number_mu_
         // 这一把小锁，不阻塞其它路径。
@@ -2150,7 +2150,7 @@ namespace lsm {
             // 新旧代际序号重叠：活读会让较新源里的旧序号盖住更新的值，崩溃
             // 重放会因序号回退拒开整库。
             const uint64_t sealed_sequence = impl_->seq_.load(std::memory_order_acquire);
-            if (sealed_sequence == (std::numeric_limits<uint64_t>::max)())
+            if (sealed_sequence > kMaxAssignableSequenceNumber)
                 return Status::Corruption("sequence number space exhausted");
             new_wal->SetNextSequence(sealed_sequence + 1);
 
