@@ -149,6 +149,28 @@ int main() {
                 "MultiGet 单键失败不影响批内其他键");
             CHECK(db.Get("a", &value).ok() && value == "one",
                 "Get/MultiGet 异常后 SuperVersion 引用仍正确释放");
+
+            lsm::DBIterator::FailNextAdvanceForTesting();
+            auto constructor_error = db.NewIterator();
+            CHECK(constructor_error && !constructor_error->Valid() &&
+                  constructor_error->status().code() == lsm::Code::kIOError,
+                "迭代器构造期间分配异常通过 status 报告");
+            auto iterator = db.NewIterator();
+            CHECK(iterator && iterator->Valid(),
+                "迭代器构造异常后 SuperVersion 引用已正确释放");
+            lsm::DBIterator::FailNextAdvanceForTesting();
+            iterator->Next();
+            CHECK(!iterator->Valid() &&
+                  iterator->status().code() == lsm::Code::kIOError,
+                "Next 分配异常通过 status 报告而不逃逸");
+            auto seek_iterator = db.NewIterator();
+            CHECK(seek_iterator && seek_iterator->Valid(),
+                "Next 异常不影响创建新的迭代器");
+            lsm::DBIterator::FailNextAdvanceForTesting();
+            seek_iterator->Seek(lsm::Slice("b"));
+            CHECK(!seek_iterator->Valid() &&
+                  seek_iterator->status().code() == lsm::Code::kIOError,
+                "Seek 分配异常通过 status 报告而不逃逸");
         }
 
         fs::remove_all(root, ec);
