@@ -1161,11 +1161,13 @@ namespace lsm {
         std::vector<std::thread> ts;
         auto run_segment = [&](size_t i) noexcept {
             try {
-                const std::string seg_start = (i == 0) ? std::string() : pivots[i - 1];
-                const std::string seg_end =
-                    (i + 1 == segs.size()) ? std::string() : pivots[i];
+                const bool has_seg_start = i != 0;
+                const std::string seg_start = has_seg_start ? pivots[i - 1] : std::string();
+                const bool has_seg_end = i + 1 != segs.size();
+                const std::string seg_end = has_seg_end ? pivots[i] : std::string();
                 segs[i].st = MergeOneSegment(input, readers, output_dir,
-                    allocate_file_number, opt, merge_op, seg_start, seg_end,
+                    allocate_file_number, opt, merge_op,
+                    has_seg_start, seg_start, has_seg_end, seg_end,
                     &segs[i].metas);
             }
             catch (const std::exception& e) {
@@ -1218,8 +1220,8 @@ namespace lsm {
         return Status::OK();
     }
 
-    // 单段归并：与 SyncCompactionIO::Run 主循环同构，但迭代器 Seek 到
-    // seg_start（空=从头）、归并到 user key >= seg_end 停止（空=到末尾）。
+    // 单段归并：与 SyncCompactionIO::Run 主循环同构；显式边界标志允许
+    // 空字符串作为合法 user key，不再与无界分区哨兵冲突。
     // meta 传递与 Run 一致：finalize 收集「所有输入」的 range tombstone 与
     // operand（跨段 tombstone 正确遮蔽），本段 dropped_tombstone_keys /
     // latest_data_seq 只覆盖本段 key（同 key 记录必同段，无跨段丢判定）。
@@ -1230,7 +1232,8 @@ namespace lsm {
         const std::function<Status(uint64_t*)>& allocate_file_number,
         const Options& opt,
         const MergeOperator* merge_op,
-        const std::string& seg_start, const std::string& seg_end,
+        bool has_seg_start, const std::string& seg_start,
+        bool has_seg_end, const std::string& seg_end,
         std::vector<VersionEdit::FileMeta>* outputs) {
         struct Cand { std::unique_ptr<TableReader::Iterator> it; };
         std::vector<Cand> cands;
@@ -1240,7 +1243,7 @@ namespace lsm {
             cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
             if (!cands.back().it->status().ok())
                 return cands.back().it->status();
-            if (!seg_start.empty())
+            if (has_seg_start)
                 cands.back().it->Seek(Slice(seg_start));
         }
 
@@ -1274,7 +1277,7 @@ namespace lsm {
         auto finalize_output = [&]() -> Status {
             const bool had_data_entries = out_has_entry;
             bool output_has_meta = false;
-            const bool write_meta_this_file = seg_start.empty() && !metadata_written;
+            const bool write_meta_this_file = !has_seg_start && !metadata_written;
             {
                 std::vector<RangeTombstone> all_rts;
                 std::vector<MergeOperand> all_mos;
@@ -1411,7 +1414,7 @@ namespace lsm {
 
             auto& c = *cands[best].it;
             // 段终点：user key >= seg_end 的记录属于下一段，停止。
-            if (!seg_end.empty()) {
+            if (has_seg_end) {
                 Slice uk = UserKeyOf(c.Key());
                 if (uk.compare(Slice(seg_end)) >= 0) break;
             }
