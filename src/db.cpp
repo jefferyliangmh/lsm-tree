@@ -3053,21 +3053,50 @@ namespace lsm {
                 {
                     owner->UnlockForParallelRun();
                     std::vector<std::thread> runners;
-                    for (size_t i = 0; i < jobs.size(); ++i) {
-                        if (is_trivial[i]) continue;
-                        // 异常兜底：线程函数逃逸异常会直接 std::terminate
-                        //（0xc0000409）。转成工单失败状态走既有失败清理路径。
-                        runners.emplace_back([this, &jobs, i] {
-                            try { RunCompactionJob(&jobs[i]); }
-                            catch (const std::exception& e) {
-                                jobs[i].status = Status::IOError(
-                                    std::string("compaction job exception: ") + e.what());
-                            } catch (...) {
-                                jobs[i].status = Status::IOError("compaction job unknown exception");
-                            }
-                        });
+                    const auto run_job = [this, &jobs](size_t index) noexcept {
+                        try {
+                            RunCompactionJob(&jobs[index]);
+                        }
+                        catch (const std::exception& e) {
+                            std::fprintf(stderr, "[DoCompaction] job %zu exception: %s\n",
+                                index, e.what());
+                            jobs[index].status = Status(Code::kIOError);
+                        }
+                        catch (...) {
+                            std::fprintf(stderr, "[DoCompaction] job %zu unknown exception\n",
+                                index);
+                            jobs[index].status = Status(Code::kIOError);
+                        }
+                    };
+
+                    // Resource exhaustion while creating helper threads must not
+                    // unwind through joinable std::thread objects (which terminates
+                    // the process). Already-started workers continue; the caller
+                    // executes this and all remaining jobs inline, then joins them.
+                    size_t next_job = 0;
+                    try {
+                        for (; next_job < jobs.size(); ++next_job) {
+                            if (is_trivial[next_job]) continue;
+                            const size_t index = next_job;
+                            runners.emplace_back([&run_job, index] { run_job(index); });
+                        }
                     }
-                    for (auto& t : runners) t.join();
+                    catch (const std::exception& e) {
+                        std::fprintf(stderr,
+                            "[DoCompaction] helper thread creation failed; running remaining jobs inline: %s\n",
+                            e.what());
+                        for (size_t i = next_job; i < jobs.size(); ++i)
+                            if (!is_trivial[i]) run_job(i);
+                    }
+                    catch (...) {
+                        std::fprintf(stderr,
+                            "[DoCompaction] helper thread creation failed; running remaining jobs inline\n");
+                        for (size_t i = next_job; i < jobs.size(); ++i)
+                            if (!is_trivial[i]) run_job(i);
+                    }
+                    for (auto& t : runners) {
+                        if (t.joinable()) t.join();
+                    }
                     owner->RelockAfterParallelRun();
                 }
 
