@@ -701,15 +701,23 @@ namespace lsm {
     //       旧视图上看不到新数据布局。同时发布 impl_->l0_file_count_，写路径背压
     //       只读这个原子，不在每个 Put 上调用 VersionSet::Current()。
     void DB::PublishSuperVersionLocked() {
+        std::vector<std::shared_ptr<MemTable>> immutable_mems;
+        immutable_mems.reserve(impl_->immutable_mems_.size());
+        for (const auto& immutable : impl_->immutable_mems_)
+            immutable_mems.push_back(immutable.memtable);
+        InstallSuperVersionLocked(impl_->mutable_mem_, immutable_mems);
+    }
+
+    void DB::InstallSuperVersionLocked(
+        const std::shared_ptr<MemTable>& mutable_mem,
+        const std::vector<std::shared_ptr<MemTable>>& immutable_mems) {
         // Keep ownership until Install has completed. Building the view or
         // reserving the RCU retirement slot may throw; neither failure may leak
         // the candidate SuperVersion.
         auto sv_owner = std::make_unique<SuperVersion>();
         auto* sv = sv_owner.get();
-        sv->mutable_mem = impl_->mutable_mem_;
-        sv->immutable_mems.reserve(impl_->immutable_mems_.size());
-        for (const auto& immutable : impl_->immutable_mems_)
-            sv->immutable_mems.push_back(immutable.memtable);
+        sv->mutable_mem = mutable_mem;
+        sv->immutable_mems = immutable_mems;
         sv->version = impl_->versions_.Current();
         size_t l0_files = 0;
         size_t rt_count = 0, mo_count = 0;
@@ -1914,25 +1922,54 @@ namespace lsm {
             if (sealed_sequence == (std::numeric_limits<uint64_t>::max)())
                 return Status::Corruption("sequence number space exhausted");
             new_wal->SetNextSequence(sealed_sequence + 1);
+
+            // Stage every potentially allocating object before changing the live
+            // memtable/WAL state. If view construction or RCU retirement reservation
+            // fails, the old mutable table and active WAL remain untouched.
+            auto next_mutable = std::make_shared<MemTable>(impl_->opt_.memtable_type,
+                MemTable::ComputeOptimalShards(impl_->opt_));
+            impl_->immutable_mems_.reserve(impl_->immutable_mems_.size() + 1);
+            std::vector<std::shared_ptr<MemTable>> next_immutables;
+            next_immutables.reserve(impl_->immutable_mems_.size() + 1);
+            for (const auto& immutable : impl_->immutable_mems_)
+                next_immutables.push_back(immutable.memtable);
+            next_immutables.push_back(old);
+            try {
+                // Publish the complete future read view first. Readers may observe
+                // it immediately; writers and maintenance are excluded by the
+                // write_mu_/memtable_mu_ locks until the no-throw state commit below.
+                InstallSuperVersionLocked(next_mutable, next_immutables);
+            }
+            catch (const std::exception& e) {
+                new_wal.reset();
+                Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
+                if (!cleanup.ok() && !cleanup.IsNotFound())
+                    std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\\n",
+                        cleanup.ToString().c_str());
+                return Status::IOError(std::string("stage memtable rotation view: ") + e.what());
+            }
+            catch (...) {
+                new_wal.reset();
+                Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
+                if (!cleanup.ok() && !cleanup.IsNotFound())
+                    std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\\n",
+                        cleanup.ToString().c_str());
+                return Status::IOError("stage memtable rotation view: unknown exception");
+            }
+
+            // No allocation is permitted below this point: queue capacity and the
+            // next mutable table were prepared above; shared_ptr/unique_ptr moves
+            // and scalar/atomic updates form the commit section.
             impl_->immutable_mems_.push_back({ old, old_log_number, sealed_sequence,
                 impl_->opt_.collect_write_path_stats ? SteadyNowMs() : 0 });
-            // release 发布计数镜像，与背压快路径的 acquire 读配对（P1-5）。
             impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
-            // 字节镜像同步累加（write_buffer_size 字节预算无锁读）。
             impl_->immutable_bytes_.fetch_add(old->Bytes(), std::memory_order_release);
             size_t queue_size = impl_->immutable_mems_.size();
             size_t peak = impl_->stats_.immutable_memtables_peak.load(std::memory_order_relaxed);
-            // CAS 循环: 只在刷新历史峰值时竞争；失败说明别人已写入更大值
-            // 或弱 CAS 伪失败，peak 被更新后重判，peak >= queue_size 即终止。
             while (peak < queue_size && !impl_->stats_.immutable_memtables_peak.compare_exchange_weak(
                 peak, queue_size, std::memory_order_relaxed)) {
             }
-            // 新空表 + 新代际号；impl_->wal_ 切换前先把旧 WAL 的累计写路径统计
-            // 转存进 DB 级计数器，否则换对象后这段历史就丢了。
-            impl_->mutable_mem_ = std::make_shared<MemTable>(impl_->opt_.memtable_type,
-                MemTable::ComputeOptimalShards(impl_->opt_));
-            impl_->mutable_log_number_ = new_log_number;
-            impl_->current_wal_number_ = new_log_number;
+            // Transfer old WAL statistics before replacing its owner.
             if (impl_->opt_.collect_write_path_stats && impl_->wal_) {
                 const auto wal_stats = impl_->wal_->GetWriteStats();
                 impl_->stats_.wal_mutex_wait_ns.fetch_add(wal_stats.mutex_wait_ns,
@@ -1952,8 +1989,8 @@ namespace lsm {
                         wal_stats.batch_size_hist[i], std::memory_order_relaxed);
             }
             impl_->wal_ = std::move(new_wal);
-            // 发布新读视图：读者从此看到新空表 + 封存队列。
-            PublishSuperVersionLocked();
+            // The staged SuperVersion is already current; the live DB pointers
+            // now match it before either lock is released.
         }
         // 唤醒背压等待者重新评估（注意: 轮转使队列变长，等待者可能继续等，
         // 真正放行靠 flush 弹出后的 notify）。
