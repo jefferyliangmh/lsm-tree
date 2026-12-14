@@ -808,7 +808,7 @@ static void TestSubcompactionMergeMetadataUnique() {
 
 // ---------------- 专项 2c-2: 跨 Subcompaction 分区的 Range Tombstone ----------------
 static void TestSubcompactionRangeTombstoneBoundary() {
-    std::printf("=== Subcompaction cross-partition range tombstone ===\\n");
+    std::printf("=== Subcompaction cross-partition range tombstone ===\n");
     TmpDir dir("lsm_integrity_subcompaction_range");
     lsm::Options opt;
     opt.db_path = dir.Str();
@@ -826,7 +826,7 @@ static void TestSubcompactionRangeTombstoneBoundary() {
     {
         lsm::DB db(opt);
         for (int file = 0; file < 5; ++file) {
-            for (int n = 0; n < 100; ++n)
+            for (int n = file * 20; n < 100; ++n)
                 CHECK(db.Put(key(n), "base-" + std::to_string(file)).ok(),
                     "range subcompaction: write overlapping base versions");
             CHECK(db.Flush().ok(), "range subcompaction: flush base L0 input");
@@ -850,12 +850,12 @@ static void TestSubcompactionRangeTombstoneBoundary() {
             "range subcompaction: compaction emitted multiple L1 partitions");
 
         std::string value;
-        for (int n : {20, 80}) {
+        for (int n : {19, 80}) {
             const lsm::Status s = db.Get(key(n), &value);
             CHECK(s.ok() && value == "base-4",
                 "range subcompaction: half-open boundary keys survive");
         }
-        for (int n : {25, 40, 79}) {
+        for (int n : {20, 25, 40, 79}) {
             const lsm::Status s = db.Get(key(n), &value);
             CHECK(s.IsNotFound(),
                 "range subcompaction: tombstone covers keys in both partitions");
@@ -866,7 +866,8 @@ static void TestSubcompactionRangeTombstoneBoundary() {
 
         for (int n : {25, 40, 50, 79}) {
             s = db.Get(key(n), &value, before_delete.get());
-            CHECK(s.ok() && value == "base-4",
+            const std::string expected = "base-" + std::to_string(n / 20);
+            CHECK(s.ok() && value == expected,
                 "range subcompaction: pre-delete snapshot retains old values");
         }
         before_delete.reset();
