@@ -29,6 +29,7 @@
 #include "lsm/env.h"
 #include "lsm/crc32c.h"
 #include "lsm/metrics.h"
+#include "lsm/sequence_number.h"
 
 #include <algorithm>
 #include <charconv>
@@ -519,6 +520,9 @@ namespace lsm {
             VersionEdit edit;
             if (!DecodeManifestRecord(data.data() + p, len, versioned, &edit))
                 return Status::Corruption("invalid MANIFEST record");
+            if (edit.HasLastSequence() &&
+                edit.LastSequence() > kMaxAssignableSequenceNumber)
+                return Status::Corruption("MANIFEST last sequence exceeds the 56-bit internal-key domain");
             const auto valid_manifest_level = [this](int level) noexcept {
                 return level >= 0 && level < opt_.max_levels;
             };
@@ -747,6 +751,9 @@ namespace lsm {
         std::shared_ptr<Version> new_version;
         const uint64_t new_last_sequence = edit->HasLastSequence()
             ? edit->LastSequence() : last_sequence_;
+        if (new_last_sequence > kMaxAssignableSequenceNumber)
+            return Status::InvalidArgument(
+                "MANIFEST last sequence exceeds the 56-bit internal-key domain");
         const uint64_t new_log_number = edit->HasLogNumber()
             ? edit->LogNumber() : log_number_;
         const uint64_t new_reserved_end = edit->HasNextFileNumber()
