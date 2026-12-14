@@ -902,11 +902,10 @@ namespace lsm {
             // SkipList 分片自带锁，可并发 Add；AppendOnly 表必须整体串行。
             const auto add_started = impl_->opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            // The shared write lock prevents a new snapshot from registering
-            // until this batch completes. A concurrent snapshot release can only
-            // make this conservative flag retain extra history, never lose history.
-            const bool preserve_snapshot_merge_operands =
-                impl_->snapshots_->Count() != 0;
+            // Merge operands are retained for the lifetime of this memtable.
+            // Snapshot count is insufficient for reclamation: implicit Get and
+            // MultiGet readers pin a SuperVersion and completed_seq without
+            // registering in SnapshotRegistry.
 
             if (impl_->mutable_mem_->IsThreadSafeAdd()) {
                 // 快路径（SkipList 分片表）: 不抢 impl_->memtable_mu_，分片内部锁
@@ -916,7 +915,7 @@ namespace lsm {
                 // 委托写原语应用每条记录（唯一实现数据区 + meta 区联动）。
                 for (const auto& e : entries) {
                     detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                        e.key, e.value, seq, preserve_snapshot_merge_operands);
+                        e.key, e.value, seq);
                     ++seq;
                 }
                 if (impl_->opt_.collect_write_path_stats)
@@ -947,7 +946,7 @@ namespace lsm {
                 // 委托写原语应用每条记录（唯一实现数据区 + meta 区联动）。
                 for (const auto& e : entries) {
                     detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                        e.key, e.value, seq, preserve_snapshot_merge_operands);
+                        e.key, e.value, seq);
                     ++seq;
                 }
                 if (impl_->opt_.collect_write_path_stats)
