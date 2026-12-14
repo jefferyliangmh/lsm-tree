@@ -123,7 +123,7 @@ namespace util {
                 std::memory_order_release);
         }
 
-        size_t PendingFreeCountForTesting() const {
+        size_t PendingFreeCountForTesting() {
             std::lock_guard<std::mutex> lk(mu_);
             return pending_free_.size();
         }
