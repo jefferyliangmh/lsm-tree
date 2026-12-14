@@ -1354,12 +1354,15 @@ namespace {
             manifest_name.pop_back();
         const fs::path manifest_path = dir / manifest_name;
         const std::string record = EncodeManifestV2(watermark);
+        const std::string manifest_before = ReadBytes(manifest_path);
         {
             std::ofstream append(manifest_path, std::ios::binary | std::ios::app);
             append.write(record.data(), static_cast<std::streamsize>(record.size()));
         }
-        Check(ReadBytes(manifest_path).size() >= record.size(),
-            "case19 valid MANIFEST watermark record appended");
+        const std::string manifest_after = ReadBytes(manifest_path);
+        Check(manifest_after.size() == manifest_before.size() + record.size() &&
+              manifest_after.compare(manifest_before.size(), record.size(), record) == 0,
+            "case19 complete CRC-valid MANIFEST watermark record appended");
 
         {
             lsm::DB db(opt);
