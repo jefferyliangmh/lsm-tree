@@ -632,10 +632,18 @@ namespace lsm {
     // 注意: 目录锁用栈上 RAII 释放，覆盖下面多条提前 return 路径。
     DB::~DB() {
         if (impl_->lock_registered_) {
-            std::lock_guard lk(g_open_dirs_mu);
-            auto it = g_open_dirs.find(impl_->lock_key_);
-            if (it != g_open_dirs.end()) {
-                if (--it->second <= 0) g_open_dirs.erase(it);
+            try {
+                std::lock_guard lk(g_open_dirs_mu);
+                auto it = g_open_dirs.find(impl_->lock_key_);
+                if (it != g_open_dirs.end()) {
+                    if (--it->second <= 0) g_open_dirs.erase(it);
+                }
+                impl_->lock_registered_ = false;
+            }
+            catch (...) {
+                // Destruction must still stop workers and release the OS lock.
+                // A stale in-process registry entry is safer than terminate.
+                std::fprintf(stderr, "[DB::~DB] open-directory registry cleanup failed\n");
             }
         }
         // 关键: 先发布关闭信号再 join——后台巡检线程与背压等待者都靠
