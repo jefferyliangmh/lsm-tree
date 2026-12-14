@@ -166,26 +166,32 @@ namespace util {
         // 功能: 扫描 pending_free_，delete 已无人引用且无 hazard 指向的旧视图。
         // 线程安全: 可与 GetReadView / Install 并发。delete 放在判定之后，
         // 判定全程持 mu_（与 slot 增长、慢路径 Ref 互斥）。
-        void PurgeObsolete() {
+        void PurgeObsolete() noexcept {
             std::vector<T*> drop;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                // Prepare all retirement output storage before erasing anything.
-                // Otherwise bad_alloc after one or more erase operations would
-                // strand removed pointers in a local vector whose destructor does
-                // not delete the retired views.
-                drop.reserve(pending_free_.size());
-                auto it = pending_free_.begin();
-                while (it != pending_free_.end()) {
-                    T* sv = *it;
-                    if (sv == current_.load(std::memory_order_seq_cst) ||
-                        !CanReclaimLocked(sv)) {
-                        ++it;
-                        continue;
+            try {
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    // Prepare all retirement output storage before erasing anything.
+                    // On allocation/locking failure, leave pending_free_ untouched;
+                    // a later purge can retry without leaking or losing any view.
+                    drop.reserve(pending_free_.size());
+                    auto it = pending_free_.begin();
+                    while (it != pending_free_.end()) {
+                        T* sv = *it;
+                        if (sv == current_.load(std::memory_order_seq_cst) ||
+                            !CanReclaimLocked(sv)) {
+                            ++it;
+                            continue;
+                        }
+                        drop.push_back(sv);
+                        it = pending_free_.erase(it);
                     }
-                    drop.push_back(sv);
-                    it = pending_free_.erase(it);
                 }
+            }
+            catch (...) {
+                // Reclamation is best-effort. Never let transient memory pressure
+                // terminate the background thread; every pointer remains queued.
+                return;
             }
             for (T* sv : drop) delete sv;
         }
