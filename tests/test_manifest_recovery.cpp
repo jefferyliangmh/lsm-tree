@@ -456,23 +456,28 @@ namespace {
         opt.memtable_entries = 100000;
         opt.file_number_reservation_size = 64;
         {
-            lsm::DB db(opt);
             auto plan = std::make_shared<test::FaultPlan>();
-            plan->Arm(test::FaultPoint::kAppend, "MANIFEST-",
-                test::FaultAction::kThrowException);
+            // The MANIFEST WritableFile is opened during DB construction, so
+            // install the decorator first. Arm only after Open/Recover completes
+            // to target the next runtime MANIFEST append, not initialization.
             test::FaultInjectingFileSystem injected(
                 lsm::FileSystem::Default(), plan);
             test::ScopedFileSystemOverride override_fs(&injected);
+            {
+                lsm::DB db(opt);
+                plan->Arm(test::FaultPoint::kAppend, "MANIFEST-",
+                    test::FaultAction::kThrowException);
 
-            Check(db.Put(Key(0), Val(0)).ok(), "case9 WAL 写入成功");
-            const lsm::Status flush = db.Flush();
-            Check(!flush.ok(), "case9 MANIFEST Append 异常转换为 IOError");
-            Check(!plan->IsArmed(), "case9 MANIFEST 异常注入已命中");
-            std::string got;
-            Check(db.Get(Key(0), &got).ok() && got == Val(0),
-                "case9 提交失败后活动 MemTable 数据仍可读");
-            Check(!db.Put(Key(1), Val(1)).ok(),
-                "case9 MANIFEST 状态不确定后拒绝后续写入");
+                Check(db.Put(Key(0), Val(0)).ok(), "case9 WAL 写入成功");
+                const lsm::Status flush = db.Flush();
+                Check(!flush.ok(), "case9 MANIFEST Append 异常转换为 IOError");
+                Check(!plan->IsArmed(), "case9 MANIFEST 异常注入已命中");
+                std::string got;
+                Check(db.Get(Key(0), &got).ok() && got == Val(0),
+                    "case9 提交失败后活动 MemTable 数据仍可读");
+                Check(!db.Put(Key(1), Val(1)).ok(),
+                    "case9 MANIFEST 状态不确定后拒绝后续写入");
+            }
         }
         {
             lsm::DB db(opt);
@@ -488,7 +493,7 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..8 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..9 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
