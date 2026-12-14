@@ -1018,8 +1018,6 @@ namespace lsm {
                 impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 completion_slot.Release();
-                wal_range_pending_apply = 0;
-                wal_range_pending_apply = 0;
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
                 return Status(Code::kIOError);
@@ -1089,6 +1087,7 @@ namespace lsm {
                 // 完成前缀吸收进快照水位（乱序批由挂起集合补发）。
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 completion_slot.Release();
+                wal_range_pending_apply = 0;
                 // 轮转阈值: 条数 >= memtable_entries 或字节 >= memtable_bytes
                 //（默认 400000 条 / 64MiB）。任一命中即触发轮转。
                 // C5: WAL 代际字节达 max_wal_bytes 也触发——限制崩溃重放体量。
@@ -1133,6 +1132,7 @@ namespace lsm {
                 // C0.1: 与快路径一致——整段插入在锁内完成后登记区间。
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 completion_slot.Release();
+                wal_range_pending_apply = 0;
                 // C5: 与快路径同一口径（含 WAL 字节上限）。
                 need_flush = impl_->mutable_mem_->Size() >= impl_->opt_.memtable_entries ||
                     impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes ||
