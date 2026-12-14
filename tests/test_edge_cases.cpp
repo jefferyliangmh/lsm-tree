@@ -171,6 +171,10 @@ int main() {
             CHECK(!seek_iterator->Valid() &&
                   seek_iterator->status().code() == lsm::Code::kIOError,
                 "Seek 分配异常通过 status 报告而不逃逸");
+            seek_iterator->Seek(lsm::Slice());
+            CHECK(!seek_iterator->Valid() &&
+                  seek_iterator->status().code() == lsm::Code::kIOError,
+                "迭代器首个错误保持粘滞，后续 Seek 不会错误恢复");
         }
 
         fs::remove_all(root, ec);
