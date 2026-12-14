@@ -991,19 +991,21 @@ namespace lsm {
                     : impl_->wal_->AppendBatch(entries, &s, sync);
             }
             catch (...) {
-                // An unexpected exception escaped WAL::Append. The sequence may
-                // already have been reserved and bytes may have reached the active
-                // WAL, so preserve that generation and require recovery on reopen.
-                // Complete the range as consumed (never apply it to MemTable) so
-                // later in-flight writers cannot leave the read watermark wedged.
-                impl_->memtable_apply_failed_.store(true, std::memory_order_release);
-                if (s != 0) {
-                    CompleteSequenceRange(s, s + entries.size() - 1);
-                    completion_slot.Release();
-                }
-                else {
+                // WAL reports its assigned sequence through s immediately after
+                // reservation. If s is still zero, the exception happened before
+                // sequence allocation and no WAL tail/state can be uncertain.
+                if (s == 0) {
                     completion_slot.Cancel();
+                    return Status(Code::kIOError);
                 }
+
+                // Once a sequence was reserved, an escaped exception may have
+                // interrupted encoding/append after the WAL state changed. Do not
+                // apply the batch to MemTable; mark its range consumed for the
+                // watermark, preserve the active WAL, and require reopen.
+                impl_->memtable_apply_failed_.store(true, std::memory_order_release);
+                CompleteSequenceRange(s, s + entries.size() - 1);
+                completion_slot.Release();
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
                 return Status(Code::kIOError);
