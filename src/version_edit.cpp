@@ -43,12 +43,12 @@ void PutStr(std::string& s, const std::string& str) {
 // 功能: 从游标 p 读 8 字节整数并前移；分支: 剩余不足 8 字节 → false（截断），
 //       p/输出值不动，调用者必须提前返回。lim 为记录末尾（不含）。
 bool GetU64(const char*& p, const char* lim, uint64_t& v) {
-    if (p + 8 > lim) return false;
+    if (static_cast<size_t>(lim - p) < 8) return false;
     std::memcpy(&v, p, 8); p += 8; return true;
 }
 // 功能: 读 4 字节整数并前移游标；不足 4 字节返回 false。
 bool GetU32(const char*& p, const char* lim, uint32_t& v) {
-    if (p + 4 > lim) return false;
+    if (static_cast<size_t>(lim - p) < 4) return false;
     std::memcpy(&v, p, 4); p += 4; return true;
 }
 // 功能: 读长度前缀字符串；分支: 长度头截断或长度超出剩余空间 → false
@@ -56,7 +56,7 @@ bool GetU32(const char*& p, const char* lim, uint32_t& v) {
 bool GetStr(const char*& p, const char* lim, std::string& s) {
     uint32_t n;
     if (!GetU32(p, lim, n)) return false;
-    if (p + n > lim) return false;
+    if (static_cast<size_t>(lim - p) < static_cast<size_t>(n)) return false;
     s.assign(p, n); p += n; return true;
 }
 } // namespace
@@ -130,7 +130,7 @@ bool VersionEdit::Decode(const char* data, size_t size) {
 
     // 循环: 逐个消费 tag+载荷；终止条件：剩余不足 4 字节（tag 头）即停，
     // 每轮按 tag 分派解析一个字段。
-    while (p + 4 <= lim) {
+    while (static_cast<size_t>(lim - p) >= 4) {
         uint32_t tag;
         std::memcpy(&tag, p, 4); p += 4;
         // 分支: tag 1/2/5 为定长 u64 元数据字段；读到即置 has_* 标志。
