@@ -805,9 +805,12 @@ namespace lsm {
     // 预算：仅 wo.sync=true 的批返回前 fsync，全局默认走后台刷盘。
     // 若在此处 OR 进全局口径，预算模式将无法区分显式要求与默认口径。
     Status DB::Put(const std::string& key, const std::string& value, const WriteOptions& wo) {
-        WriteBatch batch;
-        batch.Put(key, value);
-        return WriteInternal(batch.entries, wo.sync);
+        try {
+            WriteBatch batch;
+            batch.Put(key, value);
+            return WriteInternal(batch.entries, wo.sync);
+        }
+        catch (...) { return Status(Code::kIOError); }
     }
 
     // 功能: 删除一个 key（写入 kDeletion 墓碑，读路径遇墓碑返回 NotFound；
@@ -818,9 +821,12 @@ namespace lsm {
 
     // B.2 按批 sync 重载（语义同 Put 重载：只传显式要求 wo.sync）。
     Status DB::Delete(const std::string& key, const WriteOptions& wo) {
-        WriteBatch batch;
-        batch.Delete(key);
-        return WriteInternal(batch.entries, wo.sync);
+        try {
+            WriteBatch batch;
+            batch.Delete(key);
+            return WriteInternal(batch.entries, wo.sync);
+        }
+        catch (...) { return Status(Code::kIOError); }
     }
 
     // Range Delete: 删除 [begin_key, end_key) 区间内所有 key。
@@ -830,9 +836,12 @@ namespace lsm {
     Status DB::DeleteRange(const std::string& begin_key, const std::string& end_key) {
         if (begin_key >= end_key)
             return Status::InvalidArgument("DeleteRange: begin >= end");
-        WriteBatch batch;
-        batch.entries.push_back({ RecordType::kRangeDeletion, begin_key, end_key });
-        return WriteInternal(batch.entries, false);
+        try {
+            WriteBatch batch;
+            batch.entries.push_back({ RecordType::kRangeDeletion, begin_key, end_key });
+            return WriteInternal(batch.entries, false);
+        }
+        catch (...) { return Status(Code::kIOError); }
     }
 
     // Merge: 对 key 追加一个 merge operand。
@@ -841,9 +850,12 @@ namespace lsm {
     Status DB::Merge(const std::string& key, const std::string& value) {
         if (!impl_->merge_op_)
             return Status::InvalidArgument("Merge: no merge operator set");
-        WriteBatch batch;
-        batch.entries.push_back({ RecordType::kMerge, key, value });
-        return WriteInternal(batch.entries, false);
+        try {
+            WriteBatch batch;
+            batch.entries.push_back({ RecordType::kMerge, key, value });
+            return WriteInternal(batch.entries, false);
+        }
+        catch (...) { return Status(Code::kIOError); }
     }
 
     void DB::SetMergeOperator(std::shared_ptr<MergeOperator> op) {
@@ -890,13 +902,13 @@ namespace lsm {
         // An unexpected exception in that window must freeze the DB and leave the
         // contiguous read watermark before the batch.
         uint64_t wal_range_pending_apply = 0;
+        bool batch_completed = false;
         // B.6: 只读实例拒绝一切写入（Put/Delete/Write 全重载在此统一拦截），
         // 放在空批短路之前——只读语义优先于"空批 OK"的常规捷径。
-        if (impl_->read_only_) return Status::IOError("database is read-only");
-        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-            return Status::IOError("write path requires reopen for recovery");
-        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
-            return Status::IOError("reopen required");
+        if (impl_->read_only_) return Status(Code::kIOError);
+        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
+            impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status(Code::kIOError);
         if (entries.empty()) return Status::OK();
         // single: 单条快路径开关——走 WAL::Append 免批编码开销。
         const bool single = entries.size() == 1;
@@ -1088,6 +1100,7 @@ namespace lsm {
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 completion_slot.Release();
                 wal_range_pending_apply = 0;
+                batch_completed = true;
                 // 轮转阈值: 条数 >= memtable_entries 或字节 >= memtable_bytes
                 //（默认 400000 条 / 64MiB）。任一命中即触发轮转。
                 // C5: WAL 代际字节达 max_wal_bytes 也触发——限制崩溃重放体量。
@@ -1133,6 +1146,7 @@ namespace lsm {
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 completion_slot.Release();
                 wal_range_pending_apply = 0;
+                batch_completed = true;
                 // C5: 与快路径同一口径（含 WAL 字节上限）。
                 need_flush = impl_->mutable_mem_->Size() >= impl_->opt_.memtable_entries ||
                     impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes ||
@@ -1187,7 +1201,10 @@ namespace lsm {
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
             }
-            return Status(Code::kIOError);
+            // Once the batch watermark is published, all remaining operations
+            // are optional statistics/rotation/scheduling. Do not report an
+            // acknowledged write as failed if one of those operations throws.
+            return batch_completed ? Status::OK() : Status(Code::kIOError);
         }
     }
 
