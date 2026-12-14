@@ -1176,8 +1176,10 @@ namespace lsm {
                     impl_->stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
                         std::memory_order_relaxed);
                 // C0.1: 与快路径一致——整段插入在锁内完成后登记区间。
-                CompleteSequenceRange(s, s + entries.size() - 1);
+                // 进入 CompleteSequenceRange 后由它消费 slot；提前转移所有权，
+                // 避免水位发布异常发生在 slot 扣减之后时 RAII 再次扣减。
                 completion_slot.Release();
+                CompleteSequenceRange(s, s + entries.size() - 1);
                 wal_range_pending_apply = 0;
                 batch_completed = true;
                 // C5: 与快路径同一口径（含 WAL 字节上限）。
