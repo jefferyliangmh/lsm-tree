@@ -25,6 +25,7 @@
 //           后续写入可重试且恢复数据完整。
 //   case14: completion slot 已释放而水位发布抛 bad_alloc——写入不可见、DB 冻结，重开从 WAL 恢复。
 //   case15: CAS AppendBatch 在序号预留前分配失败（包括部分节点已创建）——不消耗序号，重试成功。
+//   case16: WAL v2 序列号 0（即使 CRC 正确）在三种恢复模式下均视为损坏。
 // 注意事项: 可传 argv[1]=1..15 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -1150,6 +1151,49 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case16: WAL v2 sequence zero is reserved and must never be accepted as a
+    // valid record. Include a following seq=1 record: the old "last != 0" guard
+    // incorrectly treated both as the first record because seq=0 left the
+    // sentinel unchanged.
+    // ------------------------------------------------------------------------
+    void TestZeroSequenceRejected() {
+        const fs::path dir = Root() / "zero_sequence";
+        fs::remove_all(dir);
+        const fs::path wal = dir / "wal.log";
+        std::string bytes;
+        EncodeV2(&bytes, 0, lsm::ValueType::kValue, Key(0), Val(0));
+        EncodeV2(&bytes, 1, lsm::ValueType::kValue, Key(1), Val(1));
+        WriteBytes(wal, bytes);
+
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> records;
+            const auto st = w.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr);
+            Check(st.IsCorruption() && records.empty(),
+                "case16 tolerate rejects zero sequence before accepting later records");
+        }
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> records;
+            const auto st = w.Recover(0, &records,
+                lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr);
+            Check(st.IsCorruption() && records.empty(),
+                "case16 absolute rejects zero sequence without modifying the WAL");
+        }
+        {
+            lsm::WAL w(wal.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> records;
+            bool stopped = false;
+            const auto st = w.Recover(0, &records,
+                lsm::WalRecoveryMode::kPointInTime, &stopped);
+            Check(st.ok() && stopped && records.empty(),
+                "case16 point-in-time stops before the zero-sequence record");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1169,6 +1213,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 13) { Step("case13 DB completion reservation failure"); TestDbCompletionReservationFailureDoesNotEscapeOrFreeze(); }
     if (only == 0 || only == 14) { Step("case14 DB completion watermark publication failure"); TestCompletionWatermarkFailureAfterSlotReleaseFreezesAndRecovers(); }
     if (only == 0 || only == 15) { Step("case15 CAS batch pre-sequence allocation failure"); TestCasAppendBatchPreSequenceAllocationFailureIsRetryable(); }
+    if (only == 0 || only == 16) { Step("case16 zero sequence rejected"); TestZeroSequenceRejected(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
