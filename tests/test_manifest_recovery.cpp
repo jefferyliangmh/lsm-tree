@@ -392,10 +392,56 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case8: CURRENT Rename 已成功，但其后的 SyncDir 失败。新旧 CURRENT
+    // 在崩溃后的持久性无法确定，因此当前实例必须 fail-closed；已同步的
+    // MANIFEST edit 与 SST 仍应保证数据在当前进程及重开后完整可读。
+    // ------------------------------------------------------------------------
+    void TestSnapshotDirectorySyncFailureRequiresReopen() {
+        const fs::path dir = Root() / "snapshot_syncdir_fail";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.manifest_compaction_records = 3;
+        opt.manifest_compaction_bytes = 0;
+        opt.file_number_reservation_size = 64;
+        opt.write_buffer_bytes = 0;
+        {
+            lsm::DB db(opt);
+            auto plan = std::make_shared<test::FaultPlan>();
+            // Flush 路径依次 SyncDir：新 WAL、SST、快照 MANIFEST、CURRENT。
+            // 放过前三次，只让 CURRENT Rename 之后的目录同步失败。
+            plan->ArmAfter(test::FaultPoint::kSyncDir, dir.generic_string(), 3);
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+            Check(db.Put(Key(0), Val(0)).ok(), "case8 写入成功");
+            const lsm::Status flush = db.Flush();
+            Check(!flush.ok(), "case8 CURRENT Rename 后 SyncDir 失败应报告不确定");
+            Check(!plan->IsArmed(), "case8 目标 SyncDir 故障已命中");
+            std::string got;
+            Check(db.Get(Key(0), &got).ok() && got == Val(0),
+                "case8 状态冻结前已提交数据在进程内可读");
+            Check(!db.Put(Key(1), Val(1)).ok(),
+                "case8 提交状态不确定后拒绝新写");
+        }
+        {
+            lsm::DB db(opt);
+            std::string got;
+            const lsm::Status st = db.Get(Key(0), &got);
+            Check(st.ok() && got == Val(0), "case8 重开后已提交数据完整可读");
+            Check(db.Get(Key(1), &got).IsNotFound(),
+                "case8 被拒绝的新写没有进入恢复结果");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..7 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..8 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
@@ -406,6 +452,7 @@ int main(int argc, char** argv) {
         { 5, "case5 尾部半写三变体", TestTailVariants },
         { 6, "case6 零完整记录拒开", TestNoValidRecords },
         { 7, "case7 快照切换失败不丢已提交数据", TestSnapshotRenameFailureKeepsData },
+        { 8, "case8 CURRENT 目录同步失败后 fail-closed", TestSnapshotDirectorySyncFailureRequiresReopen },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
