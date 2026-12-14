@@ -61,3 +61,6 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+# Keep the Linux CI entrypoint executable by Bash on every platform.
+scripts/ci_linux_local.sh text eol=lf
