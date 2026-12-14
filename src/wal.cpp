@@ -743,8 +743,7 @@ namespace lsm {
         if (!last_error_.ok()) return last_error_;
 
         const uint64_t first = next_sequence_.load(std::memory_order_relaxed);
-        constexpr uint64_t kMaxSequence =
-            (std::numeric_limits<uint64_t>::max)() - 1; // max is reserved as exhausted sentinel
+        constexpr uint64_t kMaxSequence = kMaxAssignableSequenceNumber;
         if (first == 0 || first > kMaxSequence ||
             entries.size() > static_cast<size_t>(kMaxSequence - first + 1))
             return Status::IOError("WAL sequence space exhausted");
@@ -986,8 +985,7 @@ namespace lsm {
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
         if (!last_error_.ok()) return last_error_;
         const uint64_t assigned_sequence = next_sequence_.load(std::memory_order_relaxed);
-        constexpr uint64_t kMaxSequence =
-            (std::numeric_limits<uint64_t>::max)() - 1; // max is reserved as exhausted sentinel
+        constexpr uint64_t kMaxSequence = kMaxAssignableSequenceNumber;
         if (assigned_sequence == 0 || assigned_sequence > kMaxSequence)
             return Status::IOError("WAL sequence space exhausted");
         next_sequence_.store(assigned_sequence + 1, std::memory_order_relaxed);
