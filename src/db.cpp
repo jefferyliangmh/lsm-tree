@@ -42,6 +42,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
@@ -148,6 +149,9 @@ namespace lsm {
         // 同时重放 WAL、同时追加 MANIFEST。这里补齐这一层。
         std::mutex g_open_dirs_mu;
         std::map<std::string, int> g_open_dirs;
+        // One-shot fault hook for the narrow interval after a sequence-completion
+        // reservation is consumed but before the contiguous watermark is published.
+        std::atomic<bool> g_fail_next_completion_after_slot_release{ false };
 
         // 功能: 把 db_path 规范化为同进程登记表的键。
         // 原理: weakly_canonical 允许路径尚不存在；失败时退回 lexically_normal
@@ -1255,6 +1259,9 @@ namespace lsm {
         // same mutex used by new reservations, preserving the capacity invariant.
         if (impl_->completion_slots_inflight_ > 0)
             --impl_->completion_slots_inflight_;
+        if (g_fail_next_completion_after_slot_release.exchange(
+            false, std::memory_order_acq_rel))
+            throw std::bad_alloc();
         if (last > impl_->seq_.load(std::memory_order_relaxed))
             impl_->seq_.store(last, std::memory_order_release);
         // 与水位相接（含正好接上、以及已经落在水位左侧的区间）直接前进。
@@ -1277,6 +1284,10 @@ namespace lsm {
             impl_->completed_ranges_.erase(impl_->completed_ranges_.begin());
         }
         impl_->completed_seq_.store(impl_->next_expected_ - 1, std::memory_order_release);
+    }
+
+    void DB::FailNextCompletionRangeAfterSlotReleaseForTesting() noexcept {
+        g_fail_next_completion_after_slot_release.store(true, std::memory_order_release);
     }
 
     // ============================================================================
