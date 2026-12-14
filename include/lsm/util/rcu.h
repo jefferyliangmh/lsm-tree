@@ -118,6 +118,16 @@ namespace util {
                 std::memory_order_acquire);
         }
 
+        static void FailNextPurgePreparationForTesting() noexcept {
+            fail_next_purge_preparation_for_testing_.store(true,
+                std::memory_order_release);
+        }
+
+        size_t PendingFreeCountForTesting() const {
+            std::lock_guard<std::mutex> lk(mu_);
+            return pending_free_.size();
+        }
+
         // 功能: 获取当前读视图并增加读者引用（用完必须 Unref）。
         // 线程安全: 可与 Install / PurgeObsolete / 其它 GetReadView 并发。
         T* GetReadView() {
@@ -197,6 +207,9 @@ namespace util {
                     // Build both lists completely before mutating pending_free_.
                     // reserve failures or an unexpected exception from T's
                     // reclamation predicates leave the original queue untouched.
+                    if (fail_next_purge_preparation_for_testing_.exchange(
+                            false, std::memory_order_acq_rel))
+                        throw std::bad_alloc();
                     const size_t count = pending_free_.size();
                     drop.reserve(count);
                     keep.reserve(count);
@@ -315,6 +328,7 @@ namespace util {
         inline static std::atomic<uint64_t> fail_after_successful_installs_{
             (std::numeric_limits<uint64_t>::max)() };
         inline static std::atomic<bool> fail_next_slot_registration_for_testing_{ false };
+        inline static std::atomic<bool> fail_next_purge_preparation_for_testing_{ false };
 
         static thread_local TlsList tls_;
     };
