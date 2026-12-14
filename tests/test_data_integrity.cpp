@@ -711,8 +711,8 @@ static void TestSubcompactionEmptyKeyBoundary() {
         std::string level_files;
         CHECK(db.GetProperty("lsm.level-files", &level_files).ok(),
             "empty pivot: inspect committed Version file counts");
-        CHECK(level_files.find("L0=0\\n") != std::string::npos &&
-              level_files.find("L1=1\\n") != std::string::npos,
+        CHECK(level_files.find("L0=0\n") != std::string::npos &&
+              level_files.find("L1=1\n") != std::string::npos,
             "empty pivot: adjacent segments must not duplicate the full keyspace");
 
         std::string value;
