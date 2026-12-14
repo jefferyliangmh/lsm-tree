@@ -11,9 +11,10 @@
 //   不同步。此处是唯一实现，消除重复。
 //
 // 不变量（规范，本原语是唯一执行点）:
-//   Put/Delete 覆盖当前视图中较早的 operand。没有活跃快照时立即清理本
-//   MemTable 的旧 operand；存在活跃快照时暂留历史，读路径按 seq 过滤，
-//   后续 compaction 在快照释放后回收。SST 内跨文件 operand 同样按 seq 过滤。
+//   Put/Delete 通过数据记录的 seq 覆盖较早的 operand；旧 operand 保留在
+//   MemTable 中直到该表随 SuperVersion 生命周期结束。普通隐式读者也会
+//   固定 completed_seq，因此不能仅凭 SnapshotRegistry 判断 operand 是否可回收。
+//   读路径按 base seq 过滤历史 operand，compaction 再按快照边界回收。
 //   Merge（kMerge）与 RangeDelete（kRangeDeletion）只写 meta 区（不进数据序列）。
 // ============================================================================
 #pragma once
@@ -27,8 +28,7 @@ namespace lsm {
 
         // 写原语：应用一条写操作到 memtable，维护数据区 + meta 区联动。
         inline void ApplyWrite(MemTable* mem, RecordType type, const std::string& key,
-            const std::string& value, uint64_t seq,
-            bool preserve_snapshot_merge_operands = false) {
+            const std::string& value, uint64_t seq) {
             switch (type) {
             case RecordType::kRangeDeletion:
                 mem->AddRangeTombstone(key, value, seq);
@@ -37,16 +37,13 @@ namespace lsm {
                 mem->AddMergeOperand(key, value, seq);
                 break;
             case RecordType::kDeletion:
-                // With a live snapshot, an older operand may be part of that
-                // snapshot's value. Keep it; the seq filter and compaction will
-                // discard it when it is no longer visible to any snapshot.
-                if (!preserve_snapshot_merge_operands)
-                    mem->ClearMergeOperands(key);
+                // Keep old meta immutable: implicit Get/MultiGet readers pin a
+                // SuperVersion and completed watermark without registering a Snapshot.
                 mem->Add(seq, key, value, ValueType::kDeletion);
                 break;
             default:  // RecordType::kValue（Put）
-                if (!preserve_snapshot_merge_operands)
-                    mem->ClearMergeOperands(key);
+                // The new base seq excludes older operands in the read path.
+                // Reclaiming them here would race readers pinned to the old seq.
                 mem->Add(seq, key, value, ValueType::kValue);
                 break;
             }
