@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "lsm/db.h"
 #include "lsm/merge_operator.h"
