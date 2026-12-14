@@ -26,6 +26,8 @@ namespace lsm {
         std::lock_guard lk(mu_);
         records->clear();
         if (stopped_early) *stopped_early = false;
+        if (last_sequence > kMaxAssignableSequenceNumber)
+            return Status::Corruption("WAL recovery baseline exceeds the 56-bit sequence domain");
 
         std::unique_ptr<RandomAccessFile> rf;
         Status st = FileSystem::Default()->NewRandomAccessFile(path_, &rf);
@@ -107,6 +109,7 @@ namespace lsm {
                         if (static_cast<uint64_t>(kV2HeaderSize) + key_length + value_length != length) {
                             parse_error = Status::Corruption("invalid WAL key/value lengths");
                         } else if (record.sequence == 0 ||
+                            record.sequence >= kMaxSequenceNumber ||
                             (last_record_sequence != 0 &&
                                 record.sequence <= last_record_sequence)) {
                             // Sequence zero is reserved as the "no assigned sequence"
@@ -114,7 +117,7 @@ namespace lsm {
                             // using last_record_sequence==0 alone as the "first record"
                             // marker would otherwise accept one or more zero-sequence
                             // records before the monotonicity check becomes active.
-                            parse_error = Status::Corruption("WAL sequence is zero or not increasing");
+                            parse_error = Status::Corruption("WAL sequence is outside the 56-bit domain or not increasing");
                         } else {
                             last_record_sequence = record.sequence;
                             sequence_cursor = std::max(sequence_cursor, record.sequence);
@@ -138,7 +141,7 @@ namespace lsm {
                         std::memcpy(&value_length, payload + 5, sizeof(value_length));
                         if (9ull + key_length + value_length != length) {
                             parse_error = Status::Corruption("invalid legacy WAL key/value lengths");
-                        } else if (sequence_cursor == (std::numeric_limits<uint64_t>::max)()) {
+                        } else if (sequence_cursor >= kMaxAssignableSequenceNumber) {
                             parse_error = Status::Corruption("WAL sequence space exhausted");
                         } else {
                             record.sequence = ++sequence_cursor;
@@ -203,7 +206,7 @@ namespace lsm {
                 }
             }
         }
-        if (sequence_cursor == (std::numeric_limits<uint64_t>::max)())
+        if (sequence_cursor > kMaxAssignableSequenceNumber)
             return Status::Corruption("WAL sequence space exhausted");
         // 恢复后把下一序列号抬到已见最大值之后，避免与重放记录冲突。
         uint64_t cur = next_sequence_.load(std::memory_order_relaxed);
