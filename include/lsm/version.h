@@ -42,17 +42,17 @@ namespace lsm {
         // acq_rel：与 Unref 的 acq_rel 配对，也让「Ref 发生在清 hazard 之前」
         // 对 PurgeObsolete 的计数读取可见（无锁 GetReadView 的交接，见 rcu.h）。
         // 视图内容的可见性另由 Install 的 seq_cst exchange 保证，不靠这一次 RMW。
-        void Ref() const { refs.fetch_add(1, std::memory_order_acq_rel); }
+        void Ref() const noexcept { refs.fetch_add(1, std::memory_order_acq_rel); }
         // 功能: 释放引用；返回 true 表示这是最后一个引用（归零）。
         // 原理: acq_rel 保证本线程此前的读操作先于归零完成，回收线程看到
         //   计数 0 时可安全 delete（与 PurgeObsolete 的 acquire 读配对）。
         //   归零后对象仍由 PurgeObsolete 删除，调用方不得 delete，也不得再访问。
-        bool Unref() const {
+        bool Unref() const noexcept {
             return refs.fetch_sub(1, std::memory_order_acq_rel) == 1;
         }
         // 功能: 读当前引用计数（供 RcuManager::PurgeObsolete 判断是否归零）。
         // acquire 读与 Unref 的 acq_rel 递减配对。
-        int RefCount() const {
+        int RefCount() const noexcept {
             return refs.load(std::memory_order_acquire);
         }
 
