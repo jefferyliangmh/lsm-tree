@@ -1269,12 +1269,15 @@ static void TestLegacyMetaWithoutTrailerCompatibility() {
         // New format trailer is exactly 5 bytes: compression type 0 + CRC32C.
         if (static_cast<uint8_t>(bytes[static_cast<size_t>(meta_end)]) != 0) continue;
 
-        // Recreate the legacy layout: remove the trailer and shift all following
-        // regions (Bloom, Index, Footer) left by five bytes. Footer remains 44B.
+        // Recreate the legacy layout: remove the trailer and shift Bloom/Index
+        // left by five bytes. Keep the physical SST size unchanged by retaining
+        // five padding bytes immediately before the footer; this avoids changing
+        // the MANIFEST's authoritative file_size while preserving a valid EOF footer.
         bytes.erase(static_cast<size_t>(meta_end), 5);
         if (index_off < 5 || bloom_off < 5 || bytes.size() < 44) continue;
         index_off -= 5;
         bloom_off -= 5;
+        bytes.insert(bytes.size() - 44, 5, '\0');
         const size_t new_footer = bytes.size() - 44;
         std::memcpy(bytes.data() + new_footer, &index_off, sizeof(index_off));
         std::memcpy(bytes.data() + new_footer + 16, &bloom_off, sizeof(bloom_off));
