@@ -844,7 +844,7 @@ static void TestSubcompactionRangeTombstoneBoundary() {
         CHECK(db.GetProperty("lsm.level-files", &level_files).ok(),
             "range subcompaction: inspect committed output layout");
         size_t l0 = 999, l1 = 0;
-        const int parsed = std::sscanf(level_files.c_str(), "L0=%zu\\nL1=%zu",
+        const int parsed = std::sscanf(level_files.c_str(), "L0=%zu\nL1=%zu",
             &l0, &l1);
         CHECK(parsed == 2 && l0 == 0 && l1 >= 2,
             "range subcompaction: compaction emitted multiple L1 partitions");
@@ -852,7 +852,8 @@ static void TestSubcompactionRangeTombstoneBoundary() {
         std::string value;
         for (int n : {19, 80}) {
             const lsm::Status s = db.Get(key(n), &value);
-            CHECK(s.ok() && value == "base-4",
+            const std::string expected = "base-" + std::to_string(n / 20);
+            CHECK(s.ok() && value == expected,
                 "range subcompaction: half-open boundary keys survive");
         }
         for (int n : {20, 25, 40, 79}) {
@@ -875,8 +876,8 @@ static void TestSubcompactionRangeTombstoneBoundary() {
     {
         lsm::DB reopened(opt);
         std::string value;
-        CHECK(reopened.Get(key(20), &value).ok() && value == "base-4",
-            "range subcompaction: lower boundary survives reopen");
+        CHECK(reopened.Get(key(19), &value).ok() && value == "base-0",
+            "range subcompaction: key before lower boundary survives reopen");
         CHECK(reopened.Get(key(80), &value).ok() && value == "base-4",
             "range subcompaction: upper boundary survives reopen");
         CHECK(reopened.Get(key(25), &value).IsNotFound(),
