@@ -2756,7 +2756,14 @@ namespace lsm {
             queued = impl_->scheduler_->ScheduleFlush([this] {
             struct InflightReset {
                 std::atomic<bool>& flag;
-                ~InflightReset() { flag.store(false, std::memory_order_release); }
+                bool active = true;
+                void Release() noexcept {
+                    if (active) {
+                        flag.store(false, std::memory_order_release);
+                        active = false;
+                    }
+                }
+                ~InflightReset() { Release(); }
             } reset{ impl_->flush_inflight_ };
             bool ok = false;
             try {
@@ -2769,7 +2776,7 @@ namespace lsm {
             }
             // 工单收尾: 先释放在途标志（让新投单可行），失败或关闭则停链；
             // 否则检查队列/阈值，还有活就自我续投——循环由"没活"终止。
-            impl_->flush_inflight_.store(false, std::memory_order_release);
+            reset.Release();
             if (!ok || impl_->shutdown_.load(std::memory_order_acquire)) return;
             bool more = false;
             {
@@ -2915,7 +2922,14 @@ namespace lsm {
             queued = impl_->scheduler_->ScheduleCompaction([this] {
             struct InflightReset {
                 std::atomic<bool>& flag;
-                ~InflightReset() { flag.store(false, std::memory_order_release); }
+                bool active = true;
+                void Release() noexcept {
+                    if (active) {
+                        flag.store(false, std::memory_order_release);
+                        active = false;
+                    }
+                }
+                ~InflightReset() { Release(); }
             } reset{ impl_->compaction_inflight_ };
             try {
                 CompactionWorkerBody();
@@ -2926,7 +2940,7 @@ namespace lsm {
                 NotifyBackgroundError(Status(Code::kIOError));
             }
             // 收尾: 释放在途标志；期间若又有新 pending（flush 完成等）则续投。
-            impl_->compaction_inflight_.store(false, std::memory_order_release);
+            reset.Release();
             if (!impl_->shutdown_.load(std::memory_order_acquire) &&
                 impl_->compaction_pending_.load(std::memory_order_acquire))
                 ScheduleCompactionWork();
