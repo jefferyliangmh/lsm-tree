@@ -30,7 +30,8 @@
 //   case15: RCU Purge 准备分配失败——旧视图仍留在回收队列，后续重试成功。
 //   case16: MANIFEST 新增/删除条目层号负数或超出 max_levels——恢复必须拒绝，不能越界访问。
 //   case17: CRC 正确但长度前缀大于载荷剩余字节——安全拒绝，不做越界指针运算。
-// 注意事项: 可传 argv[1]=1..17 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case18: MANIFEST LastSequence 超过 SST internal key 的 56 位可表达范围——拒绝恢复。
+// 注意事项: 可传 argv[1]=1..18 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -943,6 +944,30 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case18: LastSequence is persisted in 64 bits, but SST internal keys only
+    // encode 56 bits and reserve the all-ones value as the read probe sentinel.
+    // A CRC-valid MANIFEST must not advance the DB beyond the assignable domain.
+    // ------------------------------------------------------------------------
+    void TestManifestLastSequenceOutsideInternalKeyDomainRejected() {
+        const fs::path dir = Root() / "manifest_last_sequence_out_of_domain";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 1);
+
+        lsm::VersionEdit invalid;
+        invalid.SetLastSequence(lsm::kMaxSequenceNumber);
+        const fs::path manifest = ManifestPath(dir);
+        const std::string before = ReadBytes(manifest);
+        AppendBytes(manifest, EncodeRecord(invalid));
+        const std::string corrupted = ReadBytes(manifest);
+
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case18 MANIFEST reserved 56-bit sentinel LastSequence is rejected");
+        Check(ReadBytes(manifest) == corrupted,
+            "case18 rejected LastSequence does not rewrite MANIFEST bytes");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -967,6 +992,7 @@ int main(int argc, char** argv) {
         { 15, "case15 RCU Purge 准备失败保留旧视图", TestRcuPurgePreparationFailureRetainsViews },
         { 16, "case16 MANIFEST 非法层号拒绝恢复", TestInvalidManifestLevelsRejected },
         { 17, "case17 MANIFEST 超长字符串长度拒绝恢复", TestOversizedManifestStringLengthRejected },
+        { 18, "case18 MANIFEST 序列号超过 56 位拒绝恢复", TestManifestLastSequenceOutsideInternalKeyDomainRejected },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
