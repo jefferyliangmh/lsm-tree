@@ -209,6 +209,9 @@ namespace lsm {
         // Keep the active WAL as the recovery source and forbid rotation/flush of
         // that partially applied table until the DB is reopened and replayed.
         std::atomic<bool> memtable_apply_failed_{ false };
+        // A durable metadata change may outlive a failed read-view publication.
+        // Preserve the prior SuperVersion and reject mutations until reopen.
+        std::atomic<bool> superversion_publish_failed_{ false };
         std::shared_ptr<SnapshotRegistry> snapshots_ = std::make_shared<SnapshotRegistry>();
         mutable std::mutex memtable_mu_;
         std::shared_ptr<MemTable> mutable_mem_;
@@ -575,7 +578,9 @@ namespace lsm {
         impl_->next_expected_ = recovered_sequence + 1;
 
         // 发布首个读视图：恢复出的 memtable + MANIFEST 重建的 Version。
-        PublishSuperVersionLocked();
+        // 构造期没有旧视图可回退；发布失败必须中止打开。
+        if (!PublishSuperVersionLocked())
+            throw std::runtime_error("cannot install initial SuperVersion");
 
         // 后台流水线：flush 池与 compaction 池分离（默认各 1 线程），
         // impl_->bg_ 是周期巡检线程（兜底调度 + 回收旧视图 + 调 bloom）。
@@ -662,6 +667,11 @@ namespace lsm {
                     "[DB::~DB] memtable apply failed; preserving active WAL for recovery\n");
                 return;
             }
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) {
+                std::fprintf(stderr,
+                    "[DB::~DB] SuperVersion publication failed; skipping final flush/compaction\n");
+                return;
+            }
             // 错误分支: MANIFEST 提交状态不确定（此前 LogAndApply 半途失败）
             // 时不能再写元数据，直接跳过收尾，留给重开时恢复流程裁决。
             if (impl_->versions_.CommitStateUncertain()) return;
@@ -700,12 +710,37 @@ namespace lsm {
     // 注意: 每次轮转/flush 弹出/compaction 安装后都要调用，否则读者停留在
     //       旧视图上看不到新数据布局。同时发布 impl_->l0_file_count_，写路径背压
     //       只读这个原子，不在每个 Put 上调用 VersionSet::Current()。
-    void DB::PublishSuperVersionLocked() {
-        std::vector<std::shared_ptr<MemTable>> immutable_mems;
-        immutable_mems.reserve(impl_->immutable_mems_.size());
-        for (const auto& immutable : impl_->immutable_mems_)
-            immutable_mems.push_back(immutable.memtable);
-        InstallSuperVersionLocked(impl_->mutable_mem_, immutable_mems);
+    bool DB::PublishSuperVersionLocked() {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return false;
+        try {
+            std::vector<std::shared_ptr<MemTable>> immutable_mems;
+            immutable_mems.reserve(impl_->immutable_mems_.size());
+            for (const auto& immutable : impl_->immutable_mems_)
+                immutable_mems.push_back(immutable.memtable);
+            InstallSuperVersionLocked(impl_->mutable_mem_, immutable_mems);
+            return true;
+        }
+        catch (const std::exception& e) {
+            // Candidate construction and RCU retirement reservation happen
+            // before exchange. A throw therefore leaves the previous view intact.
+            impl_->superversion_publish_failed_.store(true, std::memory_order_release);
+            impl_->memtable_cv_.notify_all();
+            impl_->background_cv_.notify_all();
+            std::fprintf(stderr,
+                "[lsm] SuperVersion publication failed; preserving old read view, "
+                "reopen required: %s\n", e.what());
+            return false;
+        }
+        catch (...) {
+            impl_->superversion_publish_failed_.store(true, std::memory_order_release);
+            impl_->memtable_cv_.notify_all();
+            impl_->background_cv_.notify_all();
+            std::fprintf(stderr,
+                "[lsm] SuperVersion publication failed; preserving old read view, "
+                "reopen required\n");
+            return false;
+        }
     }
 
     void DB::InstallSuperVersionLocked(
@@ -855,6 +890,10 @@ namespace lsm {
         if (impl_->read_only_) return Status::IOError("database is read-only");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (entries.empty()) return Status::OK();
         // single: 单条快路径开关——走 WAL::Append 免批编码开销。
         const bool single = entries.size() == 1;
@@ -881,6 +920,8 @@ namespace lsm {
                     std::memory_order_relaxed);
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
                 return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                return Status::IOError("reopen required");
             // 拿到锁后复核 stop 阈值（默认 4）：WaitForWriteCapacity 到这里
             // 之间队列可能又被别的写者填满。
             bool capacity_available;
@@ -1687,11 +1728,17 @@ namespace lsm {
     // 注意: 快慢路径阈值判断必须一致；等待谓词都带 shutdown/uncertain 逃生口，
     //       防止关闭时写者永久滞留。
     Status DB::WaitForWriteCapacity() {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (impl_->opt_.lock_free_backpressure) {
             // 快路径：只读原子镜像。无背压时一把互斥锁都不抢，
             // 这是写路径上原来每次 Put 都要付的三把锁（版本集 / 内存表 / 线程池）。
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                return Status::IOError("reopen required");
             if (impl_->versions_.CommitStateUncertainFast())
                 return Status::IOError("database commit state is uncertain; reopen database");
             if (impl_->shutdown_.load(std::memory_order_acquire))
@@ -1729,6 +1776,7 @@ namespace lsm {
                     bytes_below) ||
                 impl_->shutdown_.load(std::memory_order_acquire) ||
                 impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
+                impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
                 impl_->versions_.CommitStateUncertain();
         };
         // stop 停等循环: 队列满则反复 wait_for；50ms 超时是防丢通知的兜底
@@ -1745,6 +1793,8 @@ namespace lsm {
             return Status::IOError("database is shutting down");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
         // slowdown 分支: 队列过了 slowdown，但 L0 还健康就直接放行。
@@ -1761,6 +1811,7 @@ namespace lsm {
                         impl_->opt_.immutable_slowdown_threshold, impl_->opt_.level0_trigger) ||
                     impl_->shutdown_.load(std::memory_order_acquire) ||
                     impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
+                    impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
                     impl_->versions_.CommitStateUncertain();
             });
             if (impl_->shutdown_.load(std::memory_order_acquire))
@@ -1782,6 +1833,7 @@ namespace lsm {
                 return backlog < impl_->opt_.max_compaction_backlog ||
                     impl_->shutdown_.load(std::memory_order_acquire) ||
                     impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
+                    impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
                     impl_->versions_.CommitStateUncertain();
             };
             if (!backlog_below()) {
@@ -1798,6 +1850,8 @@ namespace lsm {
         }
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         return Status::OK();
     }
 
@@ -1808,6 +1862,8 @@ namespace lsm {
     // 线程安全: 见下方 P1-6 锁协议；可由写者或后台 flush 线程并发调用，
     //       impl_->rotate_mu_（异步模式）或 impl_->write_mu_ 独占（同步模式）保证串行。
     Status DB::RotateMemtable() {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("refusing memtable rotation after partial WAL batch apply; reopen for recovery");
         // P1-6：async_rotation_io 开启时，把「创建新 WAL + SyncDir」这段纯 I/O
@@ -2149,6 +2205,8 @@ namespace lsm {
     //       LogAndApply + immutable 队首移除 + SuperVersion 发布持 impl_->memtable_mu_
     //       作为一个读视图事务，阻止 compaction 在提交/退队中间发布重复数据视图。
     Status DB::FlushOldestImmutable() {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
         // 快照段: 取队首及其"下一个代际"——本表刷完后，仍需重放的最小 WAL
@@ -2186,6 +2244,7 @@ namespace lsm {
         edit.AddFile(0, file_number, smallest, largest, sst_size, pending.last_sequence);
         edit.SetLastSequence(pending.last_sequence);
         edit.SetLogNumber(next_log_number);
+        bool version_committed = false;
         {
             // Serialize the durable VersionEdit with the matching immutable-queue
             // transition and SuperVersion publication. If compaction published
@@ -2199,6 +2258,7 @@ namespace lsm {
 
             st = impl_->versions_.LogAndApply(&edit, { reader });
             if (st.ok()) {
+                version_committed = true;
                 if (impl_->opt_.collect_write_path_stats && pending.enqueued_ms > 0) {
                     const int64_t delta_ms = SteadyNowMs() - pending.enqueued_ms;
                     if (delta_ms > 0)
@@ -2209,12 +2269,14 @@ namespace lsm {
                 impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
                 impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
                 impl_->immutable_bytes_.fetch_sub(pending.memtable->Bytes(), std::memory_order_release);
-                PublishSuperVersionLocked();
+                if (!PublishSuperVersionLocked())
+                    st = Status::IOError("reopen required");
             }
         }
         if (!st.ok()) {
-            // 提交失败删掉未入版本的 SST；状态不确定时保留文件待恢复裁决。
-            if (!impl_->versions_.CommitStateUncertain()) {
+            // 仅当 VersionEdit 尚未提交时才删除 SST；发布失败时 MANIFEST
+            // 已引用该文件，必须保留给当前读视图/重启恢复使用。
+            if (!version_committed && !impl_->versions_.CommitStateUncertain()) {
                 Status cleanup = FileSystem::Default()->DeleteFile(path);
                 if (!cleanup.ok() && !cleanup.IsNotFound())
                     std::fprintf(stderr, "[lsm] failed to remove uncommitted SST: %s\n",
@@ -2252,6 +2314,8 @@ namespace lsm {
     //       SyncAndClose+提交+弹队首，不等待批内其他表构建完成。每张表的
     //       MANIFEST 提交、队首移除和视图发布均在 memtable_mu_ 下原子衔接。
     Status DB::FlushImmutablesParallel(size_t max_builders, bool adaptive) {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         // Job: 一个待刷表的完整工单——输入快照 + 预分配文件号 + 构建产物。
         struct Job {
             ImmutableMemTable pending;
@@ -2400,7 +2464,8 @@ namespace lsm {
                     impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
                     impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
                     impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
-                    PublishSuperVersionLocked();
+                    if (!PublishSuperVersionLocked())
+                        return Status::IOError("reopen required");
                 }
                 impl_->memtable_cv_.notify_all();
                 impl_->stats_.flushes.fetch_add(1, std::memory_order_relaxed);
@@ -2485,6 +2550,7 @@ namespace lsm {
         for (size_t i = 0; i < jobs.size(); ++i) {
             Job& j = jobs[i];
             VersionEdit edit;
+            bool version_committed = false;
             // C3 tag6：与串行路径同一口径。
             edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
                 j.pending.last_sequence);
@@ -2499,6 +2565,7 @@ namespace lsm {
                     impl_->immutable_mems_.front().memtable != j.pending.memtable)
                     return Status::Corruption("immutable flush queue changed unexpectedly");
                 st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                if (st.ok()) version_committed = true;
                 if (!st.ok()) {
                     // Keep the queue unchanged; the caller applies the existing
                     // output cleanup policy after releasing memtable_mu_.
@@ -2514,13 +2581,15 @@ namespace lsm {
                     impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
                     impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
                     impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
-                    PublishSuperVersionLocked();
+                    if (!PublishSuperVersionLocked())
+                        st = Status::IOError("reopen required");
                 }
             }
             if (!st.ok()) {
-                // 第 i 单提交失败——前 i-1 单已提交生效（不回滚）。
-                // 状态不确定时保留文件待恢复裁决。
-                if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i);
+                // 视图发布失败时当前 SST 已由 MANIFEST 提交，不能删除；
+                // 只有未提交工单才可从当前下标起清理。
+                if (!version_committed && !impl_->versions_.CommitStateUncertain())
+                    drop_built_files(i);
                 return st;
             }
             impl_->memtable_cv_.notify_all();
@@ -2548,7 +2617,8 @@ namespace lsm {
     // 线程安全: 可并发；CAS 失败（已有在途）直接返回，活不会丢——在途
     //       工单结束时会重新检查队列。
     void DB::ScheduleFlushWork() {
-        if (impl_->shutdown_.load(std::memory_order_acquire) || !impl_->scheduler_) return;
+        if (impl_->shutdown_.load(std::memory_order_acquire) || !impl_->scheduler_ ||
+            impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         // 失败退避分支: 上次 flush 失败后设了重试时间窗（bg_interval_ms，
@@ -2674,6 +2744,7 @@ namespace lsm {
 
     // 功能: 请求 compaction：置 pending 标志并尝试投单（flush 完成后调用）。
     void DB::ScheduleCompaction() {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
         impl_->compaction_pending_.store(true, std::memory_order_release);
         ScheduleCompactionWork();
     }
@@ -2684,7 +2755,8 @@ namespace lsm {
     //       compaction 工单，工单内再由 impl_->compaction_mu_ 兜底互斥。
     // 线程安全: 可并发；投单失败回滚标志防卡死。
     void DB::ScheduleCompactionWork() {
-        if (impl_->shutdown_.load(std::memory_order_acquire) || !impl_->scheduler_) return;
+        if (impl_->shutdown_.load(std::memory_order_acquire) || !impl_->scheduler_ ||
+            impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
         // C4: 失败冷却窗口内拒绝投单（与 flush 退避同构）。pending 标志保留，
         // 窗口过后由后台巡检补投；避免盘错/损坏时高频空转重试。
         const int64_t not_before =
@@ -2741,7 +2813,8 @@ namespace lsm {
         // C2: impl_->compaction_mu_ 持有时长计时（获取等待 + 单轮归并全程）。
         TimedCompactionLock lk(impl_->compaction_mu_, impl_->stats_.compaction_lock_hold_ns,
             impl_->opt_.collect_write_path_stats);
-        if (impl_->shutdown_.load(std::memory_order_acquire)) return;
+        if (impl_->shutdown_.load(std::memory_order_acquire) ||
+            impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
         impl_->compaction_running_.fetch_add(1, std::memory_order_acq_rel);
         if (impl_->flush_running_.load(std::memory_order_acquire) > 0)
             impl_->stats_.overlap_events.fetch_add(1, std::memory_order_relaxed);
@@ -2790,6 +2863,8 @@ namespace lsm {
     Status DB::Compact() {
         // B.6: 只读实例无 compaction 语义（不写新 SST、不提交版本变更）。
         if (impl_->read_only_) return Status::IOError("database is read-only");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
         // C.1: 后台工单在并行 Run 段会临时放掉 impl_->compaction_mu_，前台若此时
@@ -2851,11 +2926,15 @@ namespace lsm {
     //       （所有层都达标）或单轮模式做完一轮；单轮内任一 DoCompaction
     //       失败立即上抛，已完成的轮次不回滚（各自已独立提交）。
     Status DB::CompactLocked(TimedCompactionLock* owner, bool drain) {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         // Keep the active-snapshot set stable from job preparation through commit.
         // TimedCompactionLock may release compaction_mu_ while parallel workers run;
         // this separate shared gate remains held and excludes GetSnapshot registration.
         std::shared_lock snapshot_compaction_guard(impl_->snapshot_compaction_mu_);
         while (true) {
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                return Status::IOError("reopen required");
             // 数据竞争修复（Linux TSan 实测）: 观测比值不得回填共享 impl_->opt_——
             // flush 线程 TableBuildOptions 在 impl_->flush_mu_ 下整拷 impl_->opt_，与这里的
             // impl_->compaction_mu_ 是不同的锁，写读并发即 data race（UB）。
@@ -2963,7 +3042,8 @@ namespace lsm {
                 // 本轮版本已变，发布新读视图让读者看到归并后的布局。
                 // L0 文件数一并写进 impl_->l0_file_count_，唤醒可能正在等 L0 降下来的写者。
                 std::lock_guard lk(impl_->memtable_mu_);
-                PublishSuperVersionLocked();
+                if (!PublishSuperVersionLocked())
+                    return Status::IOError("reopen required");
             }
             impl_->memtable_cv_.notify_all();
             if (!drain) break;   // C0.2: 后台单轮模式——一轮即返回
@@ -3167,6 +3247,8 @@ namespace lsm {
     Status DB::Flush() {
         // B.6: 只读实例无刷盘语义（不建 SST、不动 MANIFEST/WAL）。
         if (impl_->read_only_) return Status::IOError("database is read-only");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("refusing Flush after partial WAL batch apply; reopen for recovery");
         Status st = RotateMemtable();
@@ -3209,6 +3291,8 @@ namespace lsm {
         // 分支: MANIFEST 提交状态不确定——元数据可能半写，禁止复制。
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("MANIFEST commit state is uncertain; reopen database");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         if (dir.empty()) return Status::InvalidArgument("empty checkpoint directory");
         // 分支: 目标与主库同目录（规范化比较，防 "./db" 与 "db" 别名绕过）。
         if (CanonicalDbPath(dir) == CanonicalDbPath(impl_->opt_.db_path))
@@ -3357,6 +3441,10 @@ namespace lsm {
                 impl_->flush_pending_.store(false, std::memory_order_release);
             }
 
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) {
+                impl_->version_mgr_.PurgeObsolete();
+                continue;  // keep RCU reclamation alive but stop all metadata maintenance
+            }
             bool has_immutable = false;
             bool mutable_over_threshold = false;
             {
