@@ -38,6 +38,7 @@
 #include <set>
 #include <map>
 #include <new>
+#include <stdexcept>
 
 namespace lsm {
 
@@ -362,6 +363,8 @@ namespace lsm {
     VersionSet::VersionSet(std::string db_path, const Options& opt,
         std::shared_ptr<ShardedLRUCache> cache)
         : db_path_(std::move(db_path)), opt_(opt), cache_(std::move(cache)) {
+        if (opt_.max_levels <= 0)
+            throw std::invalid_argument("max_levels must be positive");
         current_ = std::make_shared<Version>();
         current_->levels.resize(opt_.max_levels);
         current_->level_disjoint.assign(opt_.max_levels, true);
