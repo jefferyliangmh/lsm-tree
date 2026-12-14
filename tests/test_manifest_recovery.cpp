@@ -26,6 +26,8 @@
 //   case12: 候选 Version 在 MANIFEST Append 前分配失败——旧视图/MANIFEST 不变，
 //           immutable 保留可重试，后续写入与重开数据完整。
 //   case13: CURRENT Rename 后 SyncDir 抛异常——状态冻结、旧视图可读，重开后数据完整。
+//   case14: MANIFEST Append 完整写入后抛异常——提交不确定，保留 WAL/SST 并重开恢复。
+//   case15: RCU Purge 准备分配失败——旧视图仍留在回收队列，后续重试成功。
 //   case14: MANIFEST Append 完整写入后抛异常——提交状态不确定，保留 WAL/SST 并重开恢复。
 // 注意事项: 可传 argv[1]=1..15 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
