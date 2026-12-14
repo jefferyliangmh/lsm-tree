@@ -477,7 +477,7 @@ namespace lsm {
         // 功能: 用当前 mem/imm/version 组合新建 SuperVersion 并 Install 给
         // version_mgr_（旧视图延迟到无读者时释放）。
         // 线程安全: 名字中 Locked 指调用方须持 memtable_mu_（构造后/轮转/flush 路径）。
-        void   PublishSuperVersionLocked();
+        bool   PublishSuperVersionLocked();
         // Install a precomputed read view for a staged memtable layout. The caller
         // holds memtable_mu_; this lets rotation publish before its noexcept commit.
         void   InstallSuperVersionLocked(const std::shared_ptr<MemTable>& mutable_mem,
