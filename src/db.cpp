@@ -944,7 +944,7 @@ namespace lsm {
         bool batch_completed = false;
         // B.6: 只读实例拒绝一切写入（Put/Delete/Write 全重载在此统一拦截），
         // 放在空批短路之前——只读语义优先于"空批 OK"的常规捷径。
-        if (impl_->read_only_) return Status(Code::kIOError);
+        if (impl_->read_only_) return Status::IOError("database is read-only");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status(Code::kIOError);
