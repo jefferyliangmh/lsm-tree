@@ -2145,8 +2145,9 @@ namespace lsm {
     // 原理: 默认路径（flush_threads=1）。只能刷队首：VersionEdit 的
     //       last_sequence/log_number 必须单调递增，MANIFEST 回放依赖提交顺序。
     // 返回: OK（含队列已空的无事可做）；构建/提交失败上抛由调用方重试。
-    // 线程安全: 调用方持 impl_->flush_mu_；内部只在快照/弹出段短暂持 impl_->memtable_mu_，
-    //       构建与提交期间不持队列锁，不阻塞前台写。
+    // 线程安全: 调用方持 impl_->flush_mu_；快照与构建在队列锁外执行。
+    //       LogAndApply + immutable 队首移除 + SuperVersion 发布持 impl_->memtable_mu_
+    //       作为一个读视图事务，阻止 compaction 在提交/退队中间发布重复数据视图。
     Status DB::FlushOldestImmutable() {
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
@@ -2248,7 +2249,8 @@ namespace lsm {
     // 注意: parallel_flush_builders>1 即选用；构建并行度受 flush_threads 上限
     //       约束（默认 1 = 本线程串行构建，只做批收尾、不抢 CPU）。
     //       adaptive=true（parallel_flush_builders<0）：就绪即落盘——逐张
-    //       SyncAndClose+提交+弹队首，不等待批内其他表构建完成。
+    //       SyncAndClose+提交+弹队首，不等待批内其他表构建完成。每张表的
+    //       MANIFEST 提交、队首移除和视图发布均在 memtable_mu_ 下原子衔接。
     Status DB::FlushImmutablesParallel(size_t max_builders, bool adaptive) {
         // Job: 一个待刷表的完整工单——输入快照 + 预分配文件号 + 构建产物。
         struct Job {
