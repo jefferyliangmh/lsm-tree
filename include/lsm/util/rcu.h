@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
+#include <new>
 #include <mutex>
 #include <vector>
 
@@ -68,6 +69,13 @@ namespace util {
 
         RcuManager(const RcuManager&) = delete;
         RcuManager& operator=(const RcuManager&) = delete;
+
+        // Deterministic allocation-failure hook for the DB integrity regression.
+        // The next Install throws before taking ownership or exchanging current_.
+        // It is deliberately one-shot and type-specific.
+        static void FailNextInstallForTesting() noexcept {
+            fail_next_install_for_testing_.store(true, std::memory_order_release);
+        }
 
         // 功能: 获取当前读视图并增加读者引用（用完必须 Unref）。
         // 线程安全: 可与 Install / PurgeObsolete / 其它 GetReadView 并发。
@@ -102,6 +110,8 @@ namespace util {
         // 原理: 先给新视图加 owner 引用，再 seq_cst 换指针，最后才 Unref 旧视图。
         //       不在这里 delete——读者可能刚 load 到旧指针、还没 Ref。
         void Install(T* new_view) {
+            if (fail_next_install_for_testing_.exchange(false, std::memory_order_acq_rel))
+                throw std::bad_alloc();
             // Reserve retirement storage before publishing. Once current_ is
             // exchanged, every remaining operation must be non-throwing: losing
             // the old view from pending_free_ would leak it, while throwing after
@@ -227,6 +237,7 @@ namespace util {
         std::atomic<T*> current_{ nullptr };
         std::atomic<uint64_t> version_{ 0 };
         std::vector<T*> pending_free_;
+        inline static std::atomic<bool> fail_next_install_for_testing_{ false };
 
         static thread_local TlsList tls_;
     };
