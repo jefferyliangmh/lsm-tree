@@ -20,7 +20,7 @@
 //   case8: CURRENT Rename 后 SyncDir 失败——提交状态不确定，拒绝新写，但已
 //          提交数据在进程内及重开后均可读。
 //   case9: MANIFEST Append 抛异常——转换为 IOError、冻结后续提交，重开从 WAL 恢复。
-// 注意事项: 可传 argv[1]=1..9 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -28,6 +28,7 @@
 #include "lsm/options_json.h"
 #include "lsm/version_edit.h"
 #include "lsm/crc32c.h"
+#include "lsm/version.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -490,6 +491,49 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case10: RCU 安装阶段确定性抛 bad_alloc。Flush 的第一次 Install 是
+    // RotateMemtable 的预发布（允许成功），第二次发生在 MANIFEST 已提交、
+    // immutable 已退队之后。旧 SuperVersion 必须继续可读，DB 必须 fail-closed，
+    // 重开后必须从已提交 SST 恢复完整数据。
+    // ------------------------------------------------------------------------
+    void TestSuperVersionInstallFailureAfterDurableFlushCommit() {
+        const fs::path dir = Root() / "superversion_install_failure";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+        opt.bg_interval_ms = 60000;  // 防止后台线程抢先消费测试中的安装故障点
+        opt.file_number_reservation_size = 64;
+        {
+            lsm::DB db(opt);
+            Check(db.Put(Key(0), Val(0)).ok(), "case10 建立 active MemTable 数据");
+            // Flush: first install stages the new mutable+immutable view during
+            // rotation; second install follows the durable SST/MANIFEST commit.
+            lsm::VersionManager::FailInstallAfterForTesting(1);
+            const lsm::Status flush = db.Flush();
+            lsm::VersionManager::DisableInstallFailureForTesting();
+            Check(!flush.ok(), "case10 durable flush 后 SuperVersion 安装失败被报告");
+            std::string got;
+            Check(db.Get(Key(0), &got).ok() && got == Val(0),
+                "case10 发布失败后旧 SuperVersion 仍完整可读");
+            Check(!db.Put(Key(1), Val(1)).ok(),
+                "case10 发布失败后拒绝后续写入");
+        }
+        {
+            lsm::DB db(opt);
+            std::string got;
+            const lsm::Status st = db.Get(Key(0), &got);
+            Check(st.ok() && got == Val(0),
+                "case10 重开后从已提交 SST 恢复完整数据");
+            Check(db.Get(Key(1), &got).IsNotFound(),
+                "case10 被拒绝的新写没有进入恢复结果");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -506,6 +550,7 @@ int main(int argc, char** argv) {
         { 7, "case7 快照切换失败不丢已提交数据", TestSnapshotRenameFailureKeepsData },
         { 8, "case8 CURRENT 目录同步失败后 fail-closed", TestSnapshotDirectorySyncFailureRequiresReopen },
         { 9, "case9 MANIFEST Append 异常后 fail-closed", TestManifestAppendExceptionRequiresReopen },
+        { 10, "case10 SuperVersion 安装失败后 fail-closed", TestSuperVersionInstallFailureAfterDurableFlushCommit },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
