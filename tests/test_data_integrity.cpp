@@ -603,6 +603,9 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
     std::atomic<bool> stop{ false };
     std::atomic<int> ready{ 0 };
     std::atomic<int> bad{ 0 };
+    std::atomic<uint64_t> read_count{ 0 };
+    std::atomic<bool> diagnostic_claimed{ false };
+    std::string first_bad_diagnostic;
     std::vector<std::thread> readers;
     for (int t = 0; t < 4; ++t) {
         readers.emplace_back([&] {
@@ -611,8 +614,22 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
             while (!stop.load(std::memory_order_acquire)) {
                 std::string value;
                 const lsm::Status status = db.Get("race", &value);
-                if (!status.ok() || (value != old_value && value != "replacement"))
+                read_count.fetch_add(1, std::memory_order_relaxed);
+                if (!status.ok() || (value != old_value && value != "replacement")) {
                     bad.fetch_add(1, std::memory_order_relaxed);
+                    bool expected = false;
+                    if (diagnostic_claimed.compare_exchange_strong(
+                            expected, true, std::memory_order_acq_rel)) {
+                        if (!status.ok()) {
+                            first_bad_diagnostic = "status=" + status.ToString();
+                        } else {
+                            first_bad_diagnostic = "unexpected value size=" +
+                                std::to_string(value.size()) + " prefix='" +
+                                value.substr(0, 24) + "' suffix='" +
+                                value.substr(value.size() > 24 ? value.size() - 24 : 0) + "'";
+                        }
+                    }
+                }
             }
         });
     }
@@ -623,6 +640,11 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
     stop.store(true, std::memory_order_release);
     for (auto& reader : readers) reader.join();
     CHECK(put_status.ok(), "覆盖旧 Merge 链的 Put 成功");
+    if (bad.load(std::memory_order_relaxed) != 0) {
+        std::printf("  [merge-race] reads=%llu bad=%d first=%s\\n",
+            static_cast<unsigned long long>(read_count.load(std::memory_order_relaxed)),
+            bad.load(std::memory_order_relaxed), first_bad_diagnostic.c_str());
+    }
     CHECK(bad.load(std::memory_order_relaxed) == 0,
         "并发隐式 Get 只观察完整旧 Merge 值或完整新 Put 值");
 
