@@ -1015,6 +1015,19 @@ static void TestMetaRangeTombstoneIndex() {
             "meta index: upper boundary is exclusive");
     }
 
+    lsm::MetaBlockBuilder disjoint_builder;
+    for (int i = 0; i < 4096; ++i) {
+        char begin[32], end[32];
+        std::snprintf(begin, sizeof(begin), "d%05d", i);
+        std::snprintf(end, sizeof(end), "d%05d", i + 1);
+        disjoint_builder.AddRangeTombstone({ begin, end, static_cast<uint64_t>(i + 1) });
+    }
+    const std::string disjoint_payload = disjoint_builder.Finish();
+    lsm::MetaBlockReader disjoint_reader{lsm::Slice(disjoint_payload)};
+    CHECK(disjoint_reader.Valid() &&
+          disjoint_reader.IsCoveredByRangeTombstone(lsm::Slice("zzzz"), 10000) == 0,
+        "meta index: disjoint intervals terminate at prefix maximum end");
+
     lsm::MetaBlockBuilder unsorted;
     unsorted.AddRangeTombstone({ "z", "zz", 2 });
     unsorted.AddRangeTombstone({ "a", "b", 1 });
