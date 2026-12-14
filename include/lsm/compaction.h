@@ -224,14 +224,15 @@ namespace lsm {
             const Options& opt,
             const MergeOperator* merge_op,
             std::vector<VersionEdit::FileMeta>* outputs);
-        // 单段归并：迭代器 Seek 到 seg_start（空=从头），归并到 seg_end（空=末尾）。
+        // 单段归并：has_seg_start/end 显式区分无界与合法空 user key。
         Status MergeOneSegment(const CompactionPolicy::Input& input,
             const std::vector<std::shared_ptr<TableReader>>& readers,
             const std::string& output_dir,
             const std::function<Status(uint64_t*)>& allocate_file_number,
             const Options& opt,
             const MergeOperator* merge_op,
-            const std::string& seg_start, const std::string& seg_end,
+            bool has_seg_start, const std::string& seg_start,
+            bool has_seg_end, const std::string& seg_end,
             std::vector<VersionEdit::FileMeta>* outputs);
     };
 
