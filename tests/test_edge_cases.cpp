@@ -117,6 +117,39 @@ int main() {
                 "SeekToFirst 到 key_0");
         }
 
+        // 测试 4：点查边界与内存分配异常。
+        {
+            lsm::Options opt;
+            opt.db_path = (root / "db4").string();
+            lsm::DB db(opt);
+            CHECK(db.Put("a", "one").ok(), "点查异常测试写 a");
+            CHECK(db.Put("b", "two").ok(), "点查异常测试写 b");
+
+            CHECK(db.Get("a", nullptr).code() == lsm::Code::kInvalidArgument,
+                "Get 命中键时拒绝空输出指针");
+            CHECK(db.Get("missing", nullptr).code() == lsm::Code::kInvalidArgument,
+                "Get 未命中键时同样拒绝空输出指针");
+
+            std::string value = "stale";
+            lsm::DB::FailNextPointReadForTesting();
+            const lsm::Status failed_get = db.Get("a", &value);
+            CHECK(failed_get.code() == lsm::Code::kIOError && value.empty(),
+                "Get 将点查 bad_alloc 转换为 IOError 并清空输出");
+
+            const std::vector<std::string> keys = { "b", "a" };
+            lsm::DB::FailNextPointReadForTesting();
+            const auto multi = db.MultiGet(keys);
+            CHECK(multi.size() == 2 &&
+                  multi[1].first.code() == lsm::Code::kIOError &&
+                  multi[1].second.empty(),
+                "MultiGet 将单键 bad_alloc 映射到对应结果");
+            CHECK(multi.size() == 2 && multi[0].first.ok() &&
+                  multi[0].second == "two",
+                "MultiGet 单键失败不影响批内其他键");
+            CHECK(db.Get("a", &value).ok() && value == "one",
+                "Get/MultiGet 异常后 SuperVersion 引用仍正确释放");
+        }
+
         fs::remove_all(root, ec);
         if (g_failures) {
             std::printf("\n[FAIL] %d check(s) failed\n", g_failures);
