@@ -1067,8 +1067,7 @@ namespace lsm {
                 catch (...) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
-                    return Status::IOError(
-                        "MemTable batch apply failed; active WAL preserved for recovery");
+                    return Status(Code::kIOError);
                 }
                 if (impl_->opt_.collect_write_path_stats)
                     impl_->stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
@@ -1114,8 +1113,7 @@ namespace lsm {
                 catch (...) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
-                    return Status::IOError(
-                        "MemTable batch apply failed; active WAL preserved for recovery");
+                    return Status(Code::kIOError);
                 }
                 if (impl_->opt_.collect_write_path_stats)
                     impl_->stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
@@ -2045,7 +2043,7 @@ namespace lsm {
                 if (!cleanup.ok() && !cleanup.IsNotFound())
                     std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\n",
                         cleanup.ToString().c_str());
-                return Status::IOError("stage memtable rotation view: unknown exception");
+                return Status(Code::kIOError);
             }
 
             // No allocation is permitted below this point: queue capacity and the
@@ -2428,7 +2426,7 @@ namespace lsm {
                     j.build_status = Status(Code::kIOError);
                 }
                 catch (...) {
-                    j.build_status = Status::IOError("flush build failed: unknown exception");
+                    j.build_status = Status(Code::kIOError);
                 }
             }
         };
@@ -2546,7 +2544,7 @@ namespace lsm {
                         j.build_status = Status(Code::kIOError);
                     }
                     catch (...) {
-                        j.build_status = Status::IOError("flush build failed: unknown exception");
+                        j.build_status = Status(Code::kIOError);
                     }
                     if (!j.build_status.ok()) {
                         drop_built_files(i);
@@ -2708,7 +2706,7 @@ namespace lsm {
                 std::fprintf(stderr, "[lsm] flush worker exception: %s\n", e.what());
                 NotifyBackgroundError(Status(Code::kIOError));
             } catch (...) {
-                NotifyBackgroundError(Status::IOError("flush worker unknown exception"));
+                NotifyBackgroundError(Status(Code::kIOError));
             }
             // 工单收尾: 先释放在途标志（让新投单可行），失败或关闭则停链；
             // 否则检查队列/阈值，还有活就自我续投——循环由"没活"终止。
@@ -2854,7 +2852,7 @@ namespace lsm {
                 std::fprintf(stderr, "[lsm] compaction worker exception: %s\n", e.what());
                 NotifyBackgroundError(Status(Code::kIOError));
             } catch (...) {
-                NotifyBackgroundError(Status::IOError("compaction worker unknown exception"));
+                NotifyBackgroundError(Status(Code::kIOError));
             }
             // 收尾: 释放在途标志；期间若又有新 pending（flush 完成等）则续投。
             impl_->compaction_inflight_.store(false, std::memory_order_release);
