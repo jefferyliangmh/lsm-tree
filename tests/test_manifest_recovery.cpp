@@ -73,6 +73,13 @@ namespace {
         std::fflush(stdout);
     }
 
+    // Dynamic scenario labels are assembled from test-case names. Keep the
+    // string alive for the complete diagnostic call instead of forcing callers
+    // to take c_str() on temporary concatenation expressions.
+    void Check(bool ok, const std::string& what) {
+        Check(ok, what.c_str());
+    }
+
     // 功能: 打印阶段进度标记。
     void Step(const char* what) {
         std::printf("[ .... ] %s\n", what);
@@ -1067,7 +1074,7 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..17 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..21 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
