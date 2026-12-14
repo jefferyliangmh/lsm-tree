@@ -27,7 +27,7 @@
 //           immutable 保留可重试，后续写入与重开数据完整。
 //   case13: CURRENT Rename 后 SyncDir 抛异常——状态冻结、旧视图可读，重开后数据完整。
 //   case14: MANIFEST Append 完整写入后抛异常——提交状态不确定，保留 WAL/SST 并重开恢复。
-// 注意事项: 可传 argv[1]=1..14 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..15 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -756,6 +756,35 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case15: PurgeObsolete 在准备回收/保留列表时分配失败。待回收队列必须
+    // 完整保留，仍被读者引用的旧 SuperVersion 不能释放；下次 Purge 应成功回收。
+    // ------------------------------------------------------------------------
+    void TestRcuPurgePreparationFailureRetainsViews() {
+        lsm::VersionManager manager;
+        lsm::SuperVersion* pinned = manager.GetReadView();
+        manager.Install(new lsm::SuperVersion());
+        Check(manager.PendingFreeCountForTesting() == 1,
+            "case15 替换视图后旧视图进入待回收队列");
+
+        lsm::VersionManager::FailNextPurgePreparationForTesting();
+        manager.PurgeObsolete();
+        Check(manager.PendingFreeCountForTesting() == 1,
+            "case15 Purge 准备分配失败时旧指针仍留在队列");
+        Check(pinned->RefCount() == 1,
+            "case15 分配失败没有破坏仍被读者引用的旧视图");
+
+        pinned->Unref();
+        manager.PurgeObsolete();
+        Check(manager.PendingFreeCountForTesting() == 0,
+            "case15 故障消耗后再次 Purge 成功回收旧视图");
+
+        lsm::SuperVersion* current = manager.GetReadView();
+        Check(current != nullptr,
+            "case15 回收失败与重试期间当前读视图始终可获取");
+        current->Unref();
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -777,6 +806,7 @@ int main(int argc, char** argv) {
         { 12, "case12 候选 Version 预提交分配失败可重试", TestVersionCandidatePreparationFailureIsRetryable },
         { 13, "case13 CURRENT SyncDir 抛异常后 fail-closed", TestSnapshotDirectorySyncExceptionRequiresReopen },
         { 14, "case14 MANIFEST Append 写入后异常 fail-closed", TestManifestAppendAfterWriteExceptionRequiresReopen },
+        { 15, "case15 RCU Purge 准备失败保留旧视图", TestRcuPurgePreparationFailureRetainsViews },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
