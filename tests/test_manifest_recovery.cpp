@@ -516,8 +516,11 @@ namespace {
             // rotation; second install follows the durable SST/MANIFEST commit.
             lsm::VersionManager::FailInstallAfterForTesting(1);
             const lsm::Status flush = db.Flush();
+            const bool failpoint_consumed =
+                !lsm::VersionManager::InstallFailurePendingForTesting();
             lsm::VersionManager::DisableInstallFailureForTesting();
             Check(!flush.ok(), "case10 durable flush 后 SuperVersion 安装失败被报告");
+            Check(failpoint_consumed, "case10 精确命中预期的第二次 SuperVersion Install");
             std::string got;
             Check(db.Get(Key(0), &got).ok() && got == Val(0),
                 "case10 发布失败后旧 SuperVersion 仍完整可读");
@@ -539,7 +542,7 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..9 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..10 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
