@@ -400,6 +400,63 @@ static void TestMergeGetPressure() {
         "#2 Merge+Get/Flush/Compaction 压力下全量一致");
 }
 
+// ---------------- 专项 2a: Put/Delete 与隐式读者的 Merge operand 生命周期 ----------------
+static void TestMergeOperandRetentionDuringImplicitReads() {
+    std::printf("=== Put/Delete 与隐式读者的 Merge operand 生命周期 ===\\n");
+    TmpDir dir("lsm_integrity_merge_operand_lifetime");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 8;
+    lsm::DB db(opt);
+    db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+
+    constexpr int kOperands = 4096;
+    CHECK(db.Put("race", "base").ok(), "Merge operand 生命周期测试建立 base");
+    bool merges_ok = true;
+    for (int i = 0; i < kOperands; ++i)
+        if (!db.Merge("race", "x").ok()) merges_ok = false;
+    CHECK(merges_ok, "建立完整旧 Merge operand 链");
+    const std::string old_value = "base" + std::string(kOperands, 'x');
+
+    std::atomic<bool> start{ false };
+    std::atomic<bool> stop{ false };
+    std::atomic<int> bad{ 0 };
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            while (!stop.load(std::memory_order_acquire)) {
+                std::string value;
+                const lsm::Status status = db.Get("race", &value);
+                if (!status.ok() || (value != old_value && value != "replacement"))
+                    bad.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+
+    start.store(true, std::memory_order_release);
+    const lsm::Status put_status = db.Put("race", "replacement");
+    stop.store(true, std::memory_order_release);
+    for (auto& reader : readers) reader.join();
+    CHECK(put_status.ok(), "覆盖旧 Merge 链的 Put 成功");
+    CHECK(bad.load(std::memory_order_relaxed) == 0,
+        "并发隐式 Get 只观察完整旧 Merge 值或完整新 Put 值");
+
+    CHECK(db.Delete("race").ok(), "删除 Merge key");
+    CHECK(db.Merge("race", "after-delete").ok(), "删除后重新建立 Merge 链");
+    std::string value;
+    lsm::Status status = db.Get("race", &value);
+    CHECK(status.ok() && value == "after-delete",
+        "Delete 后新 Merge 不受旧 operand 污染");
+
+    CHECK(db.Flush().ok(), "Merge operand 生命周期测试 Flush");
+    CHECK(db.Compact().ok(), "Merge operand 生命周期测试 Compact");
+    status = db.Get("race", &value);
+    CHECK(status.ok() && value == "after-delete",
+        "Flush/Compaction 后 Merge operand 结果保持正确");
+}
+
 // ---------------- 专项 2b: meta-only SST + 跨文件 Merge 顺序 ----------------
 static void TestMergeOnlySstAndGlobalOperandOrder() {
     std::printf("=== Merge-only SST + 跨文件 operand 全局顺序 ===\n");
@@ -1381,6 +1438,7 @@ int main() {
     TestWalSyncFailureThreeFacts();
     TestConcurrentBatchAtomicVisibility();
     TestMergeGetPressure();
+    TestMergeOperandRetentionDuringImplicitReads();
     TestMergeOnlySstAndGlobalOperandOrder();
     TestSubcompactionMergeMetadataUnique();
     TestCompactionFilterDropLatest();
