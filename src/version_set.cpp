@@ -863,13 +863,7 @@ namespace lsm {
         // CURRENT 持久化成功后才把追加句柄换到新文件。若先换再切换失败，
         // 后续提交会写进恢复时打不开的 MANIFEST，已确认的编辑全部丢失。
         st = SetCurrentFileLocked(new_manifest_number);
-        if (!st.ok()) {
-            // Rename may already have replaced CURRENT before SyncDir failed.
-            // Continuing to append through the old MANIFEST handle is unsafe.
-            commit_state_uncertain_ = true;
-            commit_state_uncertain_atomic_.store(true, std::memory_order_release);
-            return st;
-        }
+        if (!st.ok()) return st;  // A failed Rename leaves the old CURRENT authoritative.
 
         // 内存状态切到新 MANIFEST；计数复位为 1 条快照记录。
         manifest_file_ = std::move(mf);
@@ -914,12 +908,22 @@ namespace lsm {
         if (!st.ok()) return st;
         st = f->Sync();
         if (!st.ok()) return st;
-        f.reset();  // 关闭句柄后再 Rename（Windows 上打开中的文件无法改名）
+        f.reset();  // Windows 上打开中的文件无法改名，必须先关闭句柄。
 
+        // A failed Rename leaves CURRENT unchanged; the old MANIFEST remains
+        // authoritative and later edits can safely continue appending there.
         st = fs->RenameFile(tmp, dst);
         if (!st.ok()) return st;
 
-        return fs->SyncDir(db_path_);  // 持久化目录项，保证 Rename 崩溃后仍生效
+        // Once Rename succeeds, CURRENT may name the new MANIFEST. If directory
+        // sync then fails, either name may survive a crash, so the caller must
+        // stop further commits and reopen to resolve the durable state.
+        st = fs->SyncDir(db_path_);
+        if (!st.ok()) {
+            commit_state_uncertain_ = true;
+            commit_state_uncertain_atomic_.store(true, std::memory_order_release);
+        }
+        return st;
     }
 
     // 功能: 把一条 edit 编码为 v2 记录追加进 MANIFEST 并 Sync，成功后
