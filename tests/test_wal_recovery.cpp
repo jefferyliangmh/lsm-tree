@@ -44,6 +44,9 @@
 #include <limits>
 #include <memory>
 #include <new>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,15 +56,19 @@
 namespace wal_test_alloc {
     thread_local int fail_after = -1;
     thread_local bool failure_fired = false;
+
+    inline void BeforeAllocation() {
+        if (fail_after == 0) {
+            fail_after = -1;
+            failure_fired = true;
+            throw std::bad_alloc();
+        }
+        if (fail_after > 0) --fail_after;
+    }
 }
 
 void* operator new(std::size_t size) {
-    if (wal_test_alloc::fail_after == 0) {
-        wal_test_alloc::fail_after = -1;
-        wal_test_alloc::failure_fired = true;
-        throw std::bad_alloc();
-    }
-    if (wal_test_alloc::fail_after > 0) --wal_test_alloc::fail_after;
+    wal_test_alloc::BeforeAllocation();
     if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
     throw std::bad_alloc();
 }
@@ -70,10 +77,58 @@ void* operator new[](std::size_t size) {
     return ::operator new(size);
 }
 
+// MpscQueue::Node is over-aligned. Its aligned allocation must participate in
+// the same deterministic counter or a "fail after one node" test silently
+// succeeds without ever exercising the partial-node cleanup path.
+void* operator new(std::size_t size, std::align_val_t alignment) {
+    wal_test_alloc::BeforeAllocation();
+    const std::size_t bytes = size == 0 ? 1 : size;
+    const std::size_t align = static_cast<std::size_t>(alignment);
+#ifdef _WIN32
+    if (void* p = _aligned_malloc(bytes, align)) return p;
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, align, bytes) == 0) return p;
+#endif
+    throw std::bad_alloc();
+}
+
+void* operator new[](std::size_t size, std::align_val_t alignment) {
+    return ::operator new(size, alignment);
+}
+
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+void operator delete[](void* p, std::align_val_t) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+void operator delete(void* p, std::size_t, std::align_val_t) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+void operator delete[](void* p, std::size_t, std::align_val_t) noexcept {
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
 
 namespace fs = std::filesystem;
 
