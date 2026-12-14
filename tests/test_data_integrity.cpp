@@ -357,7 +357,7 @@ static void TestMergeGetPressure() {
     std::atomic<uint64_t> steady_merges{ 0 };
     std::thread reader([&] {
         while (!stop_reader.load(std::memory_order_acquire)) {
-            const uint64_t before = steady_epoch.load(std::memory_order_acquire);
+            const uint64_t before = steady_epoch.load(std::memory_order_seq_cst);
             if (before & 1u) continue;
             std::string got;
             const lsm::Status s = db.Get("steady", &got);
@@ -380,13 +380,13 @@ static void TestMergeGetPressure() {
     int runtime_bad = 0;
     for (int i = 0; i < 4000; ++i) {
         if (i % 50 == 0) {
-            steady_epoch.fetch_add(1, std::memory_order_acq_rel);  // odd: writer active
+            steady_epoch.fetch_add(1, std::memory_order_seq_cst);  // odd: writer active
             const lsm::Status merge_status = db.Merge("steady", "-race");
             if (merge_status.ok()) {
                 m.Merge("steady", "-race");
                 steady_merges.fetch_add(1, std::memory_order_release);
             }
-            steady_epoch.fetch_add(1, std::memory_order_release);  // even: stable
+            steady_epoch.fetch_add(1, std::memory_order_seq_cst);  // even: stable
             if (!merge_status.ok()) ++runtime_bad;
         }
         const std::string k = "k" + std::to_string(rng() % 60);
