@@ -494,6 +494,10 @@ namespace lsm {
         std::unique_ptr<Impl> impl_;
 
     public:
+        // 测试钩子：在完成区间消耗 completion slot 后、发布水位前注入 bad_alloc。
+        // 用于验证异常时 DB 会 fail-closed 且重开能从 WAL 恢复完整批次。
+        static void FailNextCompletionRangeAfterSlotReleaseForTesting() noexcept;
+
         // 功能: immutable 已达 slowdown 阈值时，是否还要短睡。
         // 原理: 只看队列会在 flush 正常（队列常停在 2）时给每个 Put 加 1ms。
         // 与 intra-L0 同一门槛：L0 文件数 >= max(level0_trigger*2, 4) 才睡。
