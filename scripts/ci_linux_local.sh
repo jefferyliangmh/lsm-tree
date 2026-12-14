@@ -1,4 +1,13 @@
-#!/usr/bin/env bash
+#!/bin/sh
+# This script requires Bash. Re-enter through Bash even when a caller uses
+# `sh scripts/ci_linux_local.sh` (which would otherwise reject pipefail).
+if [ -z "${BASH_VERSION:-}" ]; then
+    if command -v bash >/dev/null 2>&1; then
+        exec bash "$0" "$@"
+    fi
+    printf '%s\n' 'ci_linux_local.sh: Bash is required but was not found in PATH.' >&2
+    exit 127
+fi
 # Run the Linux correctness gates locally without depending on GitHub Actions.
 # Usage:
 #   bash scripts/ci_linux_local.sh
