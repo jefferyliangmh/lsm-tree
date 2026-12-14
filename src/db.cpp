@@ -956,7 +956,7 @@ namespace lsm {
             // Reserve one completion-interval slot before WAL can allocate a
             // sequence range. Concurrent writers account for both already queued
             // intervals and all reservations that may later complete out of order.
-            {
+            try {
                 std::lock_guard watermark_lk(impl_->watermark_mu_);
                 const size_t max_size = impl_->completed_ranges_.max_size();
                 if (impl_->completion_slots_inflight_ >= max_size ||
@@ -968,6 +968,12 @@ namespace lsm {
                 if (impl_->completed_ranges_.capacity() < required)
                     impl_->completed_ranges_.reserve(required);
                 ++impl_->completion_slots_inflight_;
+            }
+            catch (...) {
+                // No WAL call has happened and no completion reservation was
+                // published. Capacity exhaustion or bad_alloc is a retryable
+                // pre-sequence failure, not a reason to poison the DB.
+                return Status(Code::kIOError);
             }
             struct CompletionSlotGuard {
                 std::mutex* mutex;
