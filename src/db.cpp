@@ -3471,6 +3471,8 @@ namespace lsm {
     // 失败语义: 任一步失败 best-effort 删除已建文件（NotFound 容忍），
     //   目录保留，错误如实上抛；主库状态全程不受影响。
     Status DB::CreateCheckpoint(const std::string& dir) {
+        bool owns_output_directory = false;
+        try {
         // 分支: 只读实例无刷盘语义，不能产生一致性固化点。
         if (impl_->read_only_) return Status::IOError("database is read-only");
         // 分支: MANIFEST 提交状态不确定——元数据可能半写，禁止复制。
