@@ -478,6 +478,10 @@ namespace lsm {
         // version_mgr_（旧视图延迟到无读者时释放）。
         // 线程安全: 名字中 Locked 指调用方须持 memtable_mu_（构造后/轮转/flush 路径）。
         void   PublishSuperVersionLocked();
+        // Install a precomputed read view for a staged memtable layout. The caller
+        // holds memtable_mu_; this lets rotation publish before its noexcept commit.
+        void   InstallSuperVersionLocked(const std::shared_ptr<MemTable>& mutable_mem,
+            const std::vector<std::shared_ptr<MemTable>>& immutable_mems);
         // C0.1 功能: 登记一个批的序列号区间 [first, last] 完成（memtable 插入
         // 全部结束，或 WAL 失败记为已消耗），推进 seq_（只前进不后退）并把
         // 连续完成前缀吸收进完成水位 completed_seq_；乱序批由挂起集合补发。
