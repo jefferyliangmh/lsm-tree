@@ -161,6 +161,19 @@ namespace util {
         // 原理: 先给新视图加 owner 引用，再 seq_cst 换指针，最后才 Unref 旧视图。
         //       不在这里 delete——读者可能刚 load 到旧指针、还没 Ref。
         void Install(T* new_view) {
+            // Prepare every potentially-throwing resource before consuming the
+            // successful-install failpoint budget. In particular, reserve may
+            // throw std::bad_alloc; that must not count as a successful install.
+            // Holding mu_ also serializes publication within this manager.
+            std::unique_lock<std::mutex> lk(mu_);
+            if (pending_free_.size() == pending_free_.max_size())
+                throw std::length_error("RCU retirement queue is full");
+            pending_free_.reserve(pending_free_.size() + 1);
+
+            // From this point onward publication is a no-throw sequence:
+            // Ref/exchange/version increment/Unref/push_back cannot throw.
+            // Keep the CAS loop so concurrent managers sharing this type-specific
+            // test hook still consume the global budget exactly once per install.
             uint64_t remaining = fail_after_successful_installs_.load(std::memory_order_acquire);
             while (remaining != (std::numeric_limits<uint64_t>::max)()) {
                 if (remaining == 0) {
@@ -175,15 +188,6 @@ namespace util {
                     break;
                 }
             }
-            // Reserve retirement storage before publishing. Once current_ is
-            // exchanged, every remaining operation must be non-throwing: losing
-            // the old view from pending_free_ would leak it, while throwing after
-            // exchange would leave callers unable to tell whether publication
-            // committed.
-            std::unique_lock<std::mutex> lk(mu_);
-            if (pending_free_.size() == pending_free_.max_size())
-                throw std::length_error("RCU retirement queue is full");
-            pending_free_.reserve(pending_free_.size() + 1);
 
             new_view->Ref();
             T* old = current_.exchange(new_view, std::memory_order_seq_cst);
