@@ -49,7 +49,8 @@ enum class FaultAction {
 	kKillAfter,   // 崩溃语义：先执行真实 I/O，成功后立即 std::_Exit(3)
 	kKillPartial, // 崩溃语义：Append 只写前一半字节（撕裂写，不 Sync），随后
 	              // std::_Exit(3)——模拟"写一半掉电"。仅对 kAppend 有意义。
-	kThrowException // 测试语义：WritableFile::Append 抛出异常，而不是返回 Status。
+	kThrowException, // 测试语义：WritableFile::Append 在真实 I/O 前抛出异常。
+	kThrowExceptionAfter // 测试语义：Append 完整写入成功后再抛异常，模拟结果不确定。
 };
 
 // FaultPlan: 一次性故障计划（装填 → 命中消耗 → 失效）。
@@ -262,6 +263,9 @@ private:
 			}
 			lsm::Status status = FailOr(FaultPoint::kAppend,
 				[&] { return file_->Append(data); });
+			if (crash == FaultAction::kThrowExceptionAfter && status.ok())
+				throw std::runtime_error(
+					"injected WritableFile::Append exception after successful write");
 			if (crash == FaultAction::kKillAfter && status.ok())
 				CrashNow("Append(after)", path_);
 			return status;
