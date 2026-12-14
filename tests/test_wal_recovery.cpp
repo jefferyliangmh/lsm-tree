@@ -24,7 +24,8 @@
 //   case13: DB 在 WAL 之前预留 completion vector 时 bad_alloc，返回 Status，不领取序列号，
 //           后续写入可重试且恢复数据完整。
 //   case14: completion slot 已释放而水位发布抛 bad_alloc——写入不可见、DB 冻结，重开从 WAL 恢复。
-// 注意事项: 可传 argv[1]=1..14 单跑某个 case；默认全跑。磁盘格式常量与
+//   case15: CAS AppendBatch 在序号预留前分配失败（包括部分节点已创建）——不消耗序号，重试成功。
+// 注意事项: 可传 argv[1]=1..15 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1018,6 +1019,76 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case15: CAS AppendBatch 在 sequence reserve 之前分配节点数组失败。
+    // 覆盖 vector::reserve 直接失败和已有部分 QNode 后再失败两条路径；
+    // 两者均不消耗序列号，writer admission 必须释放，后续整批从 seq=1 成功。
+    // ------------------------------------------------------------------------
+    void TestCasAppendBatchPreSequenceAllocationFailureIsRetryable() {
+        for (int fail_after : { 0, 2 }) {
+            const fs::path dir = Root() /
+                (std::string("cas_batch_pre_sequence_alloc_") +
+                    std::to_string(fail_after));
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            const std::string path = (dir / "wal.log").generic_string();
+
+            lsm::WAL::Tuning tuning;
+            tuning.cas_leader = true;
+            tuning.cas_batch_us = 0;
+
+            const std::vector<lsm::WriteBatch::Entry> entries = {
+                { lsm::RecordType::kValue, "batch-a", "value-a" },
+                { lsm::RecordType::kValue, "batch-b", "value-b" },
+                { lsm::RecordType::kValue, "batch-c", "value-c" }
+            };
+
+            {
+                lsm::WAL wal(path, true, 1, false, tuning);
+                uint64_t failed_first = 99;
+                lsm::Status failed_status;
+                wal_test_alloc::failure_fired = false;
+                wal_test_alloc::fail_after = fail_after;
+                bool escaped = false;
+                try {
+                    failed_status = wal.AppendBatch(entries, &failed_first, true);
+                }
+                catch (...) {
+                    escaped = true;
+                }
+                const bool fired = wal_test_alloc::failure_fired;
+                wal_test_alloc::fail_after = -1;
+
+                Check(fired,
+                    "case15 CAS batch allocation failpoint reached before sequence reservation");
+                Check(!escaped,
+                    "case15 CAS AppendBatch allocation exception is converted to Status");
+                Check(!failed_status.ok() && failed_first == 0,
+                    "case15 failed CAS batch does not acknowledge or consume a sequence range");
+
+                uint64_t retry_first = 0;
+                const lsm::Status retry = wal.AppendBatch(entries, &retry_first, true);
+                Check(retry.ok() && retry_first == 1,
+                    "case15 retry batch starts at the first unconsumed sequence");
+            }
+
+            {
+                lsm::WAL reopened(path, true, 1, false, tuning);
+                std::vector<lsm::WAL::Record> records;
+                const lsm::Status recovered = reopened.Recover(0, &records);
+                bool exact = recovered.ok() && records.size() == entries.size();
+                for (size_t i = 0; exact && i < entries.size(); ++i) {
+                    exact = records[i].sequence == i + 1 &&
+                        records[i].key == entries[i].key &&
+                        records[i].value == entries[i].value;
+                }
+                Check(exact,
+                    "case15 retry batch recovers as exactly three ordered records");
+            }
+            fs::remove_all(dir);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1036,6 +1107,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 12) { Step("case12 DB pre-sequence allocation failure"); TestDbPreSequenceWalAllocationFailureDoesNotFreeze(); }
     if (only == 0 || only == 13) { Step("case13 DB completion reservation failure"); TestDbCompletionReservationFailureDoesNotEscapeOrFreeze(); }
     if (only == 0 || only == 14) { Step("case14 DB completion watermark publication failure"); TestCompletionWatermarkFailureAfterSlotReleaseFreezesAndRecovers(); }
+    if (only == 0 || only == 15) { Step("case15 CAS batch pre-sequence allocation failure"); TestCasAppendBatchPreSequenceAllocationFailureIsRetryable(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
