@@ -32,7 +32,9 @@
 //   case17: CRC 正确但长度前缀大于载荷剩余字节——安全拒绝，不做越界指针运算。
 //   case18: MANIFEST LastSequence 超过 SST internal key 的 56 位可表达范围——拒绝恢复。
 //   case19: MANIFEST 记录的 SST file number/size 必须与磁盘实际文件一致。
-// 注意事项: 可传 argv[1]=1..19 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case20: LastSequence 在合法 CRC 记录中回退——恢复必须拒绝，不得重新分配旧序列号。
+//   case21: LogNumber 在合法 CRC 记录中回退——恢复必须拒绝，不得重新扫描过期 WAL。
+// 注意事项: 可传 argv[1]=1..21 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1016,6 +1018,52 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // cases20/21: MANIFEST is an ordered commit log. The durable sequence and
+    // minimum WAL generation are monotone high-water marks; a later CRC-valid
+    // record must not move either one backwards.
+    // ------------------------------------------------------------------------
+    void TestManifestHighWaterMarksCannotRegress() {
+        struct Regression {
+            const char* name;
+            bool sequence;
+        };
+        const Regression cases[] = {
+            { "last-sequence", true },
+            { "log-number", false }
+        };
+        for (const auto& regression : cases) {
+            const fs::path dir = Root() /
+                (std::string("manifest_regression_") + regression.name);
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 1);
+
+            lsm::VersionEdit invalid;
+            if (regression.sequence)
+                invalid.SetLastSequence(0);
+            else
+                invalid.SetLogNumber(0);
+
+            const fs::path manifest = ManifestPath(dir);
+            const std::string before = ReadBytes(manifest);
+            const std::string record = EncodeRecord(invalid);
+            AppendBytes(manifest, record);
+            const std::string after = ReadBytes(manifest);
+
+            Check(after.size() == before.size() + record.size() &&
+                  after.compare(before.size(), record.size(), record) == 0,
+                std::string("case20/21 ") + regression.name +
+                " CRC-valid regressing edit appended");
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                std::string("case20/21 ") + regression.name +
+                " regression is rejected during recovery");
+            Check(ReadBytes(manifest) == after,
+                std::string("case20/21 ") + regression.name +
+                " rejected recovery preserves original MANIFEST bytes");
+            fs::remove_all(dir);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1042,6 +1090,8 @@ int main(int argc, char** argv) {
         { 17, "case17 MANIFEST 超长字符串长度拒绝恢复", TestOversizedManifestStringLengthRejected },
         { 18, "case18 MANIFEST 序列号超过 56 位拒绝恢复", TestManifestLastSequenceOutsideInternalKeyDomainRejected },
         { 19, "case19 MANIFEST SST 身份/大小不匹配拒绝恢复", TestManifestSstIdentityAndSizeMustMatch },
+        { 20, "case20 MANIFEST LastSequence 回退拒绝恢复", TestManifestHighWaterMarksCannotRegress },
+        { 21, "case21 MANIFEST LogNumber 回退拒绝恢复", TestManifestHighWaterMarksCannotRegress },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
