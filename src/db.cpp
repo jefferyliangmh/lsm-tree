@@ -201,6 +201,10 @@ namespace lsm {
         std::mutex watermark_mu_;
         uint64_t next_expected_ = 1;
         std::vector<std::pair<uint64_t, uint64_t>> completed_ranges_;
+        // Number of WAL-reserved writes that may still need one out-of-order
+        // completion interval. Capacity is reserved before WAL sequence allocation,
+        // so CompleteSequenceRange never allocates after data has been published.
+        size_t completion_slots_inflight_ = 0;
         std::shared_ptr<SnapshotRegistry> snapshots_ = std::make_shared<SnapshotRegistry>();
         mutable std::mutex memtable_mu_;
         std::shared_ptr<MemTable> mutable_mem_;
@@ -881,16 +885,59 @@ namespace lsm {
             // 在 sync=false 场景收益为负——WAL I/O 已足够快（连续 leader 优化已
             // 消除主要等待），两阶段调用增加的锁开销 > memtable insert 与 I/O
             // 重叠收益。因此该接口已完全删除，写路径统一走同步组提交。
-            Status st = single
-                ? impl_->wal_->Append(first->key, first->value, first->type, &s, sync)
-                : impl_->wal_->AppendBatch(entries, &s, sync);
+            // Reserve one completion-interval slot before WAL can allocate a
+            // sequence range. Concurrent writers account for both already queued
+            // intervals and all reservations that may later complete out of order.
+            {
+                std::lock_guard watermark_lk(impl_->watermark_mu_);
+                const size_t max_size = impl_->completed_ranges_.max_size();
+                if (impl_->completion_slots_inflight_ >= max_size ||
+                    impl_->completed_ranges_.size() >
+                        max_size - impl_->completion_slots_inflight_ - 1)
+                    throw std::length_error("too many in-flight sequence completions");
+                const size_t required = impl_->completed_ranges_.size() +
+                    impl_->completion_slots_inflight_ + 1;
+                if (impl_->completed_ranges_.capacity() < required)
+                    impl_->completed_ranges_.reserve(required);
+                ++impl_->completion_slots_inflight_;
+            }
+            struct CompletionSlotGuard {
+                std::mutex* mutex;
+                size_t* slots;
+                bool active = true;
+                void Cancel() noexcept {
+                    if (!active) return;
+                    std::lock_guard lk(*mutex);
+                    --*slots;
+                    active = false;
+                }
+                void Release() noexcept { active = false; }
+                ~CompletionSlotGuard() { Cancel(); }
+            } completion_slot{ &impl_->watermark_mu_,
+                &impl_->completion_slots_inflight_ };
+
+            Status st;
+            try {
+                st = single
+                    ? impl_->wal_->Append(first->key, first->value, first->type, &s, sync)
+                    : impl_->wal_->AppendBatch(entries, &s, sync);
+            }
+            catch (...) {
+                throw; // RAII releases the pre-reserved completion slot.
+            }
             if (impl_->opt_.collect_write_path_stats)
                 impl_->stats_.wal_append_ns.fetch_add(ElapsedNanos(wal_started),
                     std::memory_order_relaxed);
             if (!st.ok()) {
                 // 错误分支: WAL 已分配号段但写盘失败——数据不会进 memtable，
                 // 但号段必须记为已消耗，防止后续写入复用造成序列号冲突。
-                if (s != 0) CompleteSequenceRange(s, s + entries.size() - 1);
+                if (s != 0) {
+                    CompleteSequenceRange(s, s + entries.size() - 1);
+                    completion_slot.Release();
+                }
+                else {
+                    completion_slot.Cancel();
+                }
                 return st;
             }
 
@@ -925,6 +972,7 @@ namespace lsm {
                 //（只前进不后退，release 与读侧 acquire 配对 5.5）并把连续
                 // 完成前缀吸收进快照水位（乱序批由挂起集合补发）。
                 CompleteSequenceRange(s, s + entries.size() - 1);
+                completion_slot.Release();
                 // 轮转阈值: 条数 >= memtable_entries 或字节 >= memtable_bytes
                 //（默认 400000 条 / 64MiB）。任一命中即触发轮转。
                 // C5: WAL 代际字节达 max_wal_bytes 也触发——限制崩溃重放体量。
@@ -954,6 +1002,7 @@ namespace lsm {
                         std::memory_order_relaxed);
                 // C0.1: 与快路径一致——整段插入在锁内完成后登记区间。
                 CompleteSequenceRange(s, s + entries.size() - 1);
+                completion_slot.Release();
                 // C5: 与快路径同一口径（含 WAL 字节上限）。
                 need_flush = impl_->mutable_mem_->Size() >= impl_->opt_.memtable_entries ||
                     impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes ||
@@ -999,6 +1048,10 @@ namespace lsm {
     //       不用 map，避免并发完成时每条写入都做一次节点分配。
     void DB::CompleteSequenceRange(uint64_t first, uint64_t last) {
         std::lock_guard lk(impl_->watermark_mu_);
+        // Every caller owns a pre-reserved slot. Decrement while holding the
+        // same mutex used by new reservations, preserving the capacity invariant.
+        if (impl_->completion_slots_inflight_ > 0)
+            --impl_->completion_slots_inflight_;
         if (last > impl_->seq_.load(std::memory_order_relaxed))
             impl_->seq_.store(last, std::memory_order_release);
         // 与水位相接（含正好接上、以及已经落在水位左侧的区间）直接前进。
@@ -1007,7 +1060,8 @@ namespace lsm {
             if (last + 1 > impl_->next_expected_) impl_->next_expected_ = last + 1;
         }
         else {
-            if (impl_->completed_ranges_.capacity() < 16) impl_->completed_ranges_.reserve(16);
+            // Capacity was reserved before the corresponding WAL sequence range
+            // was issued. This insert shifts trivial pairs but cannot allocate.
             auto it = impl_->completed_ranges_.begin();
             while (it != impl_->completed_ranges_.end() && it->first < first) ++it;
             impl_->completed_ranges_.insert(it, std::make_pair(first, last));
