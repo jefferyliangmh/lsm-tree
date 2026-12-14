@@ -36,6 +36,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <mutex>
 #include <vector>
 
@@ -101,12 +102,22 @@ namespace util {
         // 原理: 先给新视图加 owner 引用，再 seq_cst 换指针，最后才 Unref 旧视图。
         //       不在这里 delete——读者可能刚 load 到旧指针、还没 Ref。
         void Install(T* new_view) {
+            // Reserve retirement storage before publishing. Once current_ is
+            // exchanged, every remaining operation must be non-throwing: losing
+            // the old view from pending_free_ would leak it, while throwing after
+            // exchange would leave callers unable to tell whether publication
+            // committed.
+            std::unique_lock<std::mutex> lk(mu_);
+            if (pending_free_.size() == pending_free_.max_size())
+                throw std::length_error("RCU retirement queue is full");
+            pending_free_.reserve(pending_free_.size() + 1);
+
             new_view->Ref();
             T* old = current_.exchange(new_view, std::memory_order_seq_cst);
             version_.fetch_add(1, std::memory_order_seq_cst);
             if (old) {
                 old->Unref();
-                std::lock_guard<std::mutex> lk(mu_);
+                // Capacity is already reserved and T* insertion is noexcept.
                 pending_free_.push_back(old);
             }
         }
