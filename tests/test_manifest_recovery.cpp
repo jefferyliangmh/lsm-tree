@@ -611,6 +611,7 @@ namespace {
             const lsm::Status failed_flush = db.Flush();
             const bool failpoint_consumed =
                 !lsm::VersionSet::CandidatePreparationFailurePendingForTesting();
+            lsm::VersionSet::DisableCandidatePreparationFailureForTesting();
             Check(failpoint_consumed, "case12 候选 Version bad_alloc 故障已命中");
             Check(!failed_flush.ok(),
                 "case12 预提交候选 Version 分配失败返回 IOError");
