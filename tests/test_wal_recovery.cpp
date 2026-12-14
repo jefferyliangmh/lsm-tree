@@ -20,7 +20,7 @@
 //   case9: CAS leader 的 Append 抛异常时所有写者均终结，后续写入拒绝且 WAL 可恢复。
 //   case10: CV/ticket 单条与批量 leader 的 Append 抛异常时释放 leader，Reset 可排空。
 //   case11: CV/ticket 单条与批量生产者在编码/入队分配失败时推进 ticket，不留下空洞。
-// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..12 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -804,6 +804,80 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case12: DB 层 WAL 写入在序列号分配前发生 bad_alloc。该批没有领取
+    // 序列号，也没有触碰 WAL；DB 应返回 IOError、释放 completion slot，
+    // 但不能错误冻结整库。后续写入应复用未消耗的序列号并正常持久化。
+    // ------------------------------------------------------------------------
+    void TestDbPreSequenceWalAllocationFailureDoesNotFreeze() {
+        const fs::path dir = Root() / "db_pre_sequence_alloc_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = false;
+        opt.wal_cas = true;
+        opt.wal_cas_batch_us = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+
+        {
+            lsm::DB db(opt);
+            lsm::WriteBatch seed;
+            seed.Put("seed", "seed-value");
+            Check(db.Write(seed).ok(),
+                "case12 seed write succeeds and pre-reserves completion storage");
+
+            lsm::WriteBatch failed_batch;
+            failed_batch.Put("must-not-exist", "value");
+            lsm::Status failed_status;
+            bool escaped = false;
+            bool fired = false;
+            wal_test_alloc::fail_after = 0;
+            wal_test_alloc::failure_fired = false;
+            try {
+                failed_status = db.Write(failed_batch);
+            }
+            catch (...) {
+                escaped = true;
+            }
+            fired = wal_test_alloc::failure_fired;
+            wal_test_alloc::fail_after = -1;
+
+            Check(fired, "case12 allocation failure hits CAS node before sequence reservation");
+            Check(!escaped, "case12 DB Write converts pre-sequence allocation exception to Status");
+            Check(!failed_status.ok(), "case12 failed pre-sequence write is not acknowledged");
+
+            lsm::WriteBatch retry_batch;
+            retry_batch.Put("retry", "retry-value");
+            Check(db.Write(retry_batch).ok(),
+                "case12 pre-sequence allocation failure does not freeze later writes");
+
+            std::string value;
+            Check(db.Get("seed", &value).ok() && value == "seed-value",
+                "case12 prior committed key remains intact");
+            Check(db.Get("must-not-exist", &value).IsNotFound(),
+                "case12 failed pre-sequence key is absent");
+            Check(db.Get("retry", &value).ok() && value == "retry-value",
+                "case12 retry key is visible");
+            Check(db.Flush().ok(), "case12 retry data flushes successfully");
+        }
+
+        {
+            lsm::DB reopened(opt);
+            std::string value;
+            Check(reopened.Get("seed", &value).ok() && value == "seed-value",
+                "case12 seed survives reopen");
+            Check(reopened.Get("must-not-exist", &value).IsNotFound(),
+                "case12 failed pre-sequence key stays absent after reopen");
+            Check(reopened.Get("retry", &value).ok() && value == "retry-value",
+                "case12 retry survives reopen");
+        }
+        fs::remove_all(dir);
+    }
+
 
 } // namespace
 
@@ -820,6 +894,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 9) { Step("case9 CAS append exception"); TestCasAppendException(); }
     if (only == 0 || only == 10) { Step("case10 legacy leader append exception"); TestLegacyLeaderAppendException(); }
     if (only == 0 || only == 11) { Step("case11 legacy producer allocation failure"); TestLegacyProducerAllocationFailure(); }
+    if (only == 0 || only == 12) { Step("case12 DB pre-sequence allocation failure"); TestDbPreSequenceWalAllocationFailureDoesNotFreeze(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
