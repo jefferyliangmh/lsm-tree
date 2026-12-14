@@ -21,7 +21,9 @@
 //   case10: CV/ticket 单条与批量 leader 的 Append 抛异常时释放 leader，Reset 可排空。
 //   case11: CV/ticket 单条与批量生产者在编码/入队分配失败时推进 ticket，不留下空洞。
 //   case12: DB 层 CAS 写者在领取序列号前分配失败，释放 completion slot 且不冻结后续写入。
-// 注意事项: 可传 argv[1]=1..12 单跑某个 case；默认全跑。磁盘格式常量与
+//   case13: DB 在 WAL 之前预留 completion vector 时 bad_alloc，返回 Status，不领取序列号，
+//           后续写入可重试且恢复数据完整。
+// 注意事项: 可传 argv[1]=1..13 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -880,6 +882,72 @@ namespace {
     }
 
 
+    // ------------------------------------------------------------------------
+    // case13: DB 在触碰 WAL 之前为 completion watermark 预留 vector 容量时
+    // bad_alloc。异常必须转换为 Status；不领取序列号、不冻结 DB，也不留下
+    // completion slot reservation。后续写应成功，Flush/重开后数据完整。
+    // ------------------------------------------------------------------------
+    void TestDbCompletionReservationFailureDoesNotEscapeOrFreeze() {
+        const fs::path dir = Root() / "db_completion_reservation_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = false;
+        opt.wal_cas = true;
+        opt.wal_cas_batch_us = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+
+        {
+            lsm::DB db(opt);
+            lsm::WriteBatch failed_batch;
+            failed_batch.Put("reserve-fail", "value");
+            lsm::Status failed_status;
+            bool escaped = false;
+
+            // No writes have reserved completion capacity yet. The first
+            // allocation in WriteInternal is completed_ranges_.reserve().
+            wal_test_alloc::failure_fired = false;
+            wal_test_alloc::fail_after = 0;
+            try {
+                failed_status = db.Write(failed_batch);
+            }
+            catch (...) {
+                escaped = true;
+            }
+            const bool failure_fired = wal_test_alloc::failure_fired;
+            wal_test_alloc::fail_after = -1;
+
+            Check(failure_fired, "case13 bad_alloc hits completion vector reserve");
+            Check(!escaped, "case13 completion reserve exception is converted to Status");
+            Check(!failed_status.ok(), "case13 failed reservation is not acknowledged");
+
+            lsm::WriteBatch retry_batch;
+            retry_batch.Put("reserve-retry", "retry-value");
+            Check(db.Write(retry_batch).ok(),
+                "case13 pre-WAL reserve failure does not freeze later writes");
+            std::string value;
+            Check(db.Get("reserve-fail", &value).IsNotFound(),
+                "case13 failed write is absent");
+            Check(db.Get("reserve-retry", &value).ok() && value == "retry-value",
+                "case13 retry write is visible");
+            Check(db.Flush().ok(), "case13 retry write Flush succeeds");
+        }
+        {
+            lsm::DB reopened(opt);
+            std::string value;
+            Check(reopened.Get("reserve-fail", &value).IsNotFound(),
+                "case13 failed write remains absent after reopen");
+            Check(reopened.Get("reserve-retry", &value).ok() &&
+                  value == "retry-value",
+                "case13 retry write survives reopen");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -896,6 +964,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 10) { Step("case10 legacy leader append exception"); TestLegacyLeaderAppendException(); }
     if (only == 0 || only == 11) { Step("case11 legacy producer allocation failure"); TestLegacyProducerAllocationFailure(); }
     if (only == 0 || only == 12) { Step("case12 DB pre-sequence allocation failure"); TestDbPreSequenceWalAllocationFailureDoesNotFreeze(); }
+    if (only == 0 || only == 13) { Step("case13 DB completion reservation failure"); TestDbCompletionReservationFailureDoesNotEscapeOrFreeze(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
