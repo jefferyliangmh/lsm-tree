@@ -56,6 +56,7 @@
 namespace wal_test_alloc {
     thread_local int fail_after = -1;
     thread_local bool failure_fired = false;
+    thread_local size_t aligned_allocation_attempts = 0;
 
     inline void BeforeAllocation() {
         if (fail_after == 0) {
@@ -82,6 +83,7 @@ void* operator new[](std::size_t size) {
 // succeeds without ever exercising the partial-node cleanup path.
 void* operator new(std::size_t size, std::align_val_t alignment) {
     wal_test_alloc::BeforeAllocation();
+    ++wal_test_alloc::aligned_allocation_attempts;
     const std::size_t bytes = size == 0 ? 1 : size;
     const std::size_t align = static_cast<std::size_t>(alignment);
 #ifdef _WIN32
@@ -1103,6 +1105,7 @@ namespace {
                 uint64_t failed_first = 99;
                 lsm::Status failed_status;
                 wal_test_alloc::failure_fired = false;
+                wal_test_alloc::aligned_allocation_attempts = 0;
                 wal_test_alloc::fail_after = fail_after;
                 bool escaped = false;
                 try {
@@ -1112,10 +1115,13 @@ namespace {
                     escaped = true;
                 }
                 const bool fired = wal_test_alloc::failure_fired;
+                const size_t aligned_attempts = wal_test_alloc::aligned_allocation_attempts;
                 wal_test_alloc::fail_after = -1;
 
                 Check(fired,
                     "case15 CAS batch allocation failpoint reached before sequence reservation");
+                Check(fail_after == 0 ? aligned_attempts == 0 : aligned_attempts == 1,
+                    "case15 partial-node case fails only after one over-aligned QNode was allocated");
                 Check(!escaped,
                     "case15 CAS AppendBatch allocation exception is converted to Status");
                 Check(!failed_status.ok() && failed_first == 0,
