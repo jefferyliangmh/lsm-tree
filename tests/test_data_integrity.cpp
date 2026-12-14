@@ -832,7 +832,7 @@ static void TestSubcompactionRangeTombstoneBoundary() {
                     db.Put(key(n), "base-" + std::to_string(file));
                 if (!put.ok()) {
                     writes_ok = false;
-                    std::printf("  [range-subcompaction] Put failed: %s\\n",
+                    std::printf("  [range-subcompaction] Put failed: %s\n",
                         put.ToString().c_str());
                 }
             }
