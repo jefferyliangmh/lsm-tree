@@ -917,7 +917,7 @@ namespace lsm {
                 impl_->stats_.write_lock_wait_ns.fetch_add(ElapsedNanos(write_lock_started),
                     std::memory_order_relaxed);
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-                return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+                return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 return Status::IOError("reopen required");
             // 拿到锁后复核 stop 阈值（默认 4）：WaitForWriteCapacity 到这里
@@ -1744,7 +1744,7 @@ namespace lsm {
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-            return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+            return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
         if (impl_->opt_.lock_free_backpressure) {
             // 快路径：只读原子镜像。无背压时一把互斥锁都不抢，
             // 这是写路径上原来每次 Put 都要付的三把锁（版本集 / 内存表 / 线程池）。
@@ -1803,7 +1803,7 @@ namespace lsm {
         if (impl_->shutdown_.load(std::memory_order_acquire))
             return Status::IOError("database is shutting down");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-            return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+            return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (impl_->versions_.CommitStateUncertain())
@@ -1828,7 +1828,7 @@ namespace lsm {
             if (impl_->shutdown_.load(std::memory_order_acquire))
                 return Status::IOError("database is shutting down");
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-                return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+                return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
             if (impl_->versions_.CommitStateUncertain())
                 return Status::IOError("database commit state is uncertain; reopen database");
         }
@@ -1854,13 +1854,13 @@ namespace lsm {
                 if (impl_->shutdown_.load(std::memory_order_acquire))
                     return Status::IOError("database is shutting down");
                 if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-                    return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+                    return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
                 if (impl_->versions_.CommitStateUncertain())
                     return Status::IOError("database commit state is uncertain; reopen database");
             }
         }
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-            return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+            return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         return Status::OK();
@@ -3287,7 +3287,7 @@ namespace lsm {
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-            return Status::IOError("refusing Flush after partial WAL batch apply; reopen for recovery");
+            return Status::IOError("refusing Flush after WAL/MemTable write-path failure; reopen for recovery");
         Status st = RotateMemtable();
         if (!st.ok()) return st;
         // C2: impl_->flush_mu_ 获取等待计时（与后台工单同一计数器）。
