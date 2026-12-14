@@ -961,7 +961,8 @@ namespace {
             lsm::MemTableType::kSkipList,
             lsm::MemTableType::kAppendOnlySimd
         };
-        for (size_t index = 0; index < std::size(types); ++index) {
+        constexpr size_t kMemtableTypeCount = sizeof(types) / sizeof(types[0]);
+        for (size_t index = 0; index < kMemtableTypeCount; ++index) {
             const fs::path dir = Root() /
                 (std::string("completion_watermark_after_slot_failure_") +
                     std::to_string(index));
