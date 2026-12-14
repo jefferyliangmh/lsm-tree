@@ -129,6 +129,11 @@ namespace util {
             std::vector<T*> drop;
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                // Prepare all retirement output storage before erasing anything.
+                // Otherwise bad_alloc after one or more erase operations would
+                // strand removed pointers in a local vector whose destructor does
+                // not delete the retired views.
+                drop.reserve(pending_free_.size());
                 auto it = pending_free_.begin();
                 while (it != pending_free_.end()) {
                     T* sv = *it;
