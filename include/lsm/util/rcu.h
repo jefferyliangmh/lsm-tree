@@ -28,9 +28,11 @@
 // 等读者，但 pending 会无限堆积。引用计数才是长生命周期的正确工具。
 //
 // 模板约束 T：需提供
-//   - void Ref() const          增加引用（至少 release，见 SuperVersion::Ref）
-//   - bool Unref() const        释放引用，返回 true 表示归零
-//   - int  RefCount() const     读当前引用计数（acquire）
+//   - void Ref() const noexcept          增加引用（acq_rel）
+//   - bool Unref() const noexcept        释放引用，返回 true 表示归零
+//   - int  RefCount() const noexcept     读当前引用计数（acquire）
+//   引用计数方法必须 noexcept：Install 的指针 exchange 后不能留下任何抛异常点，
+//   Purge 的分类阶段也必须能在不破坏待回收队列的前提下完成。
 // ============================================================================
 #pragma once
 #include <atomic>
@@ -40,6 +42,7 @@
 #include <new>
 #include <mutex>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace lsm {
@@ -47,6 +50,13 @@ namespace util {
 
     template <typename T>
     class RcuManager {
+        static_assert(noexcept(std::declval<const T&>().Ref()),
+            "RcuManager::Ref must be noexcept");
+        static_assert(noexcept(std::declval<const T&>().Unref()),
+            "RcuManager::Unref must be noexcept");
+        static_assert(noexcept(std::declval<const T&>().RefCount()),
+            "RcuManager::RefCount must be noexcept");
+
     public:
         RcuManager() {
             domain_ = std::make_shared<Domain>();
