@@ -31,7 +31,8 @@
 //   case16: MANIFEST 新增/删除条目层号负数或超出 max_levels——恢复必须拒绝，不能越界访问。
 //   case17: CRC 正确但长度前缀大于载荷剩余字节——安全拒绝，不做越界指针运算。
 //   case18: MANIFEST LastSequence 超过 SST internal key 的 56 位可表达范围——拒绝恢复。
-// 注意事项: 可传 argv[1]=1..18 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case19: MANIFEST 记录的 SST file number/size 必须与磁盘实际文件一致。
+// 注意事项: 可传 argv[1]=1..19 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -968,6 +969,52 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case19: file_size and file_number in MANIFEST are recovery/compaction
+    // metadata. A CRC-valid edit must not be allowed to lie about the physical
+    // SST identity or size; opening must fail before publishing the Version.
+    // ------------------------------------------------------------------------
+    void TestManifestSstIdentityAndSizeMustMatch() {
+        const fs::path dir = Root() / "manifest_sst_identity_size_mismatch";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 1);
+
+        uint64_t file_number = 0;
+        uint64_t actual_size = 0;
+        fs::path sst_path;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().extension() != ".sst") continue;
+            try {
+                file_number = std::stoull(entry.path().stem().string());
+                sst_path = entry.path();
+                actual_size = fs::file_size(sst_path);
+                break;
+            }
+            catch (...) {}
+        }
+        Check(file_number != 0 && !sst_path.empty() && actual_size > 0,
+            "case19 找到有效 SST 与实际长度");
+        if (file_number == 0 || sst_path.empty() || actual_size == 0) {
+            fs::remove_all(dir);
+            return;
+        }
+
+        const std::string boundary = lsm::MakeInternalKey(
+            Key(0), 1, lsm::ValueType::kValue);
+        lsm::VersionEdit invalid;
+        invalid.AddFile(0, file_number, boundary, boundary, actual_size + 1);
+        const fs::path manifest = ManifestPath(dir);
+        const std::string before = ReadBytes(manifest);
+        AppendBytes(manifest, EncodeRecord(invalid));
+        const std::string corrupted = ReadBytes(manifest);
+
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case19 MANIFEST SST file_size mismatch is rejected");
+        Check(ReadBytes(manifest) == corrupted && corrupted.size() > before.size(),
+            "case19 rejecting mismatched SST metadata preserves MANIFEST bytes");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -993,6 +1040,7 @@ int main(int argc, char** argv) {
         { 16, "case16 MANIFEST 非法层号拒绝恢复", TestInvalidManifestLevelsRejected },
         { 17, "case17 MANIFEST 超长字符串长度拒绝恢复", TestOversizedManifestStringLengthRejected },
         { 18, "case18 MANIFEST 序列号超过 56 位拒绝恢复", TestManifestLastSequenceOutsideInternalKeyDomainRejected },
+        { 19, "case19 MANIFEST SST 身份/大小不匹配拒绝恢复", TestManifestSstIdentityAndSizeMustMatch },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
