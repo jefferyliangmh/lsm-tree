@@ -271,6 +271,27 @@ static void TestVersionManagerIsolation() {
 // 并 PurgeObsolete——旧视图必须延迟到最后一个 Unref 后才释放，
 // 读线程全程无崩溃、无读空。两个 VersionManager 并行，用来抓住
 // 「hazard slot 做成进程级 static、两个库互相覆盖」的回归。
+// Allocation failure while classifying obsolete views must preserve the
+// complete pending queue. A later purge after the last reader releases the view
+// must reclaim it exactly once.
+static void TestRcuPurgeFailurePreservesPendingViews() {
+    lsm::VersionManager vm;
+    auto* old_view = vm.GetReadView();  // hold a reader reference to the initial view
+    auto* next_view = new lsm::SuperVersion();
+    vm.Install(next_view);              // old view moves to pending_free_
+    CHECK(vm.PendingFreeCountForTesting() == 1);
+    CHECK(old_view->RefCount() == 1);    // only this test reader remains
+
+    lsm::VersionManager::FailNextPurgePreparationForTesting();
+    vm.PurgeObsolete();
+    CHECK(vm.PendingFreeCountForTesting() == 1);
+    CHECK(old_view->RefCount() == 1);    // failed purge neither erased nor deleted it
+
+    old_view->Unref();
+    vm.PurgeObsolete();
+    CHECK(vm.PendingFreeCountForTesting() == 0);
+}
+
 static void TestSuperVersionDeferredRelease() {
     constexpr int kReaders = 8;
     lsm::VersionManager managers[2];
@@ -1805,6 +1826,8 @@ int main() {
     RunTest("Compaction clean cut", TestCleanCutExpansion);
     RunTest("VersionManager isolation", TestVersionManagerIsolation);
     RunTest("SuperVersion deferred release", TestSuperVersionDeferredRelease);
+    RunTest("RCU purge allocation failure preserves pending views",
+        TestRcuPurgeFailurePreservesPendingViews);
     RunTest("WAL group commit", TestWalGroupCommit);
     RunTest("Write-path diagnostics", TestWritePathDiagnostics);
     RunTest("WAL reset during writes", TestWalResetDuringWrites);
