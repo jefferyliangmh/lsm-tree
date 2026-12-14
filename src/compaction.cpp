@@ -1154,28 +1154,62 @@ namespace lsm {
                 merge_op, outputs);
         }
 
-        // 2. 每段并行归并。
+        // 2. 每段并行归并。线程创建只是性能优化：资源不足时由调用线程
+        //    执行剩余分段。所有 worker 均 noexcept，避免异常逃逸到线程入口。
         struct Seg { Status st; std::vector<VersionEdit::FileMeta> metas; };
         std::vector<Seg> segs(pivots.size() + 1);
         std::vector<std::thread> ts;
-        for (size_t i = 0; i < segs.size(); ++i) {
-            const std::string seg_start = (i == 0) ? std::string() : pivots[i - 1];
-            const std::string seg_end =
-                (i + 1 == segs.size()) ? std::string() : pivots[i];
-            ts.emplace_back([&, i, seg_start, seg_end] {
+        auto run_segment = [&](size_t i) noexcept {
+            try {
+                const std::string seg_start = (i == 0) ? std::string() : pivots[i - 1];
+                const std::string seg_end =
+                    (i + 1 == segs.size()) ? std::string() : pivots[i];
+                segs[i].st = MergeOneSegment(input, readers, output_dir,
+                    allocate_file_number, opt, merge_op, seg_start, seg_end,
+                    &segs[i].metas);
+            }
+            catch (const std::exception& e) {
+                std::fprintf(stderr, "[Compaction] subcompaction segment %zu failed: %s\n",
+                    i, e.what());
+                segs[i].st = Status(Code::kIOError);
+            }
+            catch (...) {
+                std::fprintf(stderr, "[Compaction] subcompaction segment %zu failed\n", i);
+                segs[i].st = Status(Code::kIOError);
+            }
+        };
+
+        size_t next_segment = 0;
+        try {
+            ts.reserve(segs.size());
+            for (; next_segment < segs.size(); ++next_segment) {
+                const size_t index = next_segment;
                 try {
-                    segs[i].st = MergeOneSegment(input, readers, output_dir,
-                        allocate_file_number, opt, merge_op, seg_start, seg_end,
-                        &segs[i].metas);
-                } catch (const std::exception& e) {
-                    segs[i].st = Status::IOError(
-                        std::string("subcompaction exception: ") + e.what());
-                } catch (...) {
-                    segs[i].st = Status::IOError("subcompaction unknown exception");
+                    ts.emplace_back([&run_segment, index] { run_segment(index); });
                 }
-            });
+                catch (const std::exception& e) {
+                    std::fprintf(stderr,
+                        "[Compaction] subcompaction worker creation failed at segment %zu; "
+                        "remaining segments will run inline: %s\n", index, e.what());
+                    break;
+                }
+                catch (...) {
+                    std::fprintf(stderr,
+                        "[Compaction] subcompaction worker creation failed at segment %zu; "
+                        "remaining segments will run inline\n", index);
+                    break;
+                }
+            }
         }
-        for (auto& t : ts) t.join();
+        catch (...) {
+            // reserve failed before starting any worker; fall through to inline.
+        }
+
+        for (; next_segment < segs.size(); ++next_segment)
+            run_segment(next_segment);
+        for (auto& t : ts) {
+            if (t.joinable()) t.join();
+        }
         // 3. 按段顺序汇总输出（段间 key 有序，输出可直接按序提交 L1）。
         for (auto& s : segs) {
             if (!s.st.ok()) return s.st;
