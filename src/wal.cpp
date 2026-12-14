@@ -168,31 +168,36 @@ namespace lsm {
                 tuning_.write_buffer_bytes);
         if (file_ && tuning_.preallocate_bytes > 0)
             file_->SetPreallocation(tuning_.preallocate_bytes);
+        // Perform every potentially throwing buffer allocation before starting
+        // sync_thread_. If construction unwound after the thread started, the
+        // jthread destructor would request its stop_token, but SyncLoop waits on
+        // stop_sync_ + sync_cv_ and would not observe that token.
+        pending_.reserve(64);
+        batch_scratch_.reserve(64);
         budget_mode_ = tuning_.sync_interval_us > 0 || tuning_.bytes_per_sync > 0;
         if (budget_mode_)
             // 异常兜底：线程函数逃逸异常会直接 std::terminate。记粘性错误
             //（后续 FlushBatch/Sync 会上报）并停线程，写路径退化为报错而非崩溃。
             // last_error_ 与其他线程（DrainCas 加锁写、AppendCasLeader 加锁读）
-            // 共享，必须持 mu_ 写，避免 Status（含 std::string）数据竞争。
+            // 共享，必须持 mu_ 写，避免 Status 数据竞争。
             sync_thread_ = std::jthread([this] {
                 try { SyncLoop(); }
-                catch (const std::exception& e) {
+                catch (const std::exception&) {
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         last_error_ = Status(Code::kIOError);
                     }
                     stop_sync_.store(true, std::memory_order_release);
+                    sync_cv_.notify_all();
                 } catch (...) {
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         last_error_ = Status(Code::kIOError);
                     }
                     stop_sync_.store(true, std::memory_order_release);
+                    sync_cv_.notify_all();
                 }
             });
-        // 预留批容量，避免前几批反复扩容。
-        pending_.reserve(64);
-        batch_scratch_.reserve(64);
     }
 
     WAL::~WAL() {
