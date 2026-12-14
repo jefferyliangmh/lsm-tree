@@ -641,7 +641,7 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
     for (auto& reader : readers) reader.join();
     CHECK(put_status.ok(), "覆盖旧 Merge 链的 Put 成功");
     if (bad.load(std::memory_order_relaxed) != 0) {
-        std::printf("  [merge-race] reads=%llu bad=%d first=%s\\n",
+        std::printf("  [merge-race] reads=%llu bad=%d first=%s\n",
             static_cast<unsigned long long>(read_count.load(std::memory_order_relaxed)),
             bad.load(std::memory_order_relaxed), first_bad_diagnostic.c_str());
     }
