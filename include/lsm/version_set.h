@@ -183,6 +183,10 @@ namespace lsm {
             return fail_next_candidate_preparation_for_testing_.load(
                 std::memory_order_acquire);
         }
+        static void DisableCandidatePreparationFailureForTesting() noexcept {
+            fail_next_candidate_preparation_for_testing_.store(false,
+                std::memory_order_release);
+        }
 
         // 功能: 取当前版本快照（shared_ptr 共享所有权）。
         // 原理: 仅在取指针瞬间持 mu_；返回后 Version 不可变，读者全程无锁。
