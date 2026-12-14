@@ -704,71 +704,83 @@ namespace lsm {
     Status VersionSet::LogAndApplyLocked(
         VersionEdit* edit,
         const std::vector<std::shared_ptr<TableReader>>& readers) {
-        // 分支: reader 与新增文件必须一一对应，防错位装载。
         if (readers.size() != edit->AddedFiles().size())
             return Status::InvalidArgument("reader count mismatch");
-
-        // 分支: 此前日志半写 → 状态不可信，拒绝一切后续提交（须重开库）。
         if (commit_state_uncertain_)
             return Status::IOError("MANIFEST commit state is uncertain; reopen database");
-        // 关键: 先持久化日志；失败即返回，current_ 与其他内存状态不动。
-        Status st = AppendEditLocked(*edit);
-        if (!st.ok()) return st;
 
-        // copy-on-write：在私有副本上应用变更，完成后才发布。
+        // Build the complete successor before the durable commit. No allocation,
+        // sorting or layout refresh may remain after Append+Sync succeeds.
         auto new_version = std::make_shared<Version>(*current_);
-
-        // 批量登记: 先删旧文件（compaction 输入），再加新文件（产物），
-        // 与 Recover 回放的折叠顺序一致。deferred 只改容器；批末对每个
-        // 受影响层做一次排序+布局刷新，避免逐文件 O(n log n) 叠加成
-        // O(k·n log n)（大轮次提交停摆根因之一）。最终布局与逐文件路径
-        // 完全一致（排序键全库唯一，与登记顺序无关）。
-        std::vector<bool> touched;  // 受影响层标记（随 AddFileDeferred 扩容）
+        std::vector<bool> touched;
         const auto touch = [&touched](int level) {
             if (level < 0) return;
             if (static_cast<size_t>(level) >= touched.size())
-                touched.resize(level + 1, false);
-            touched[level] = true;
+                touched.resize(static_cast<size_t>(level) + 1, false);
+            touched[static_cast<size_t>(level)] = true;
         };
-        // 循环: 逐个移除被删文件（只改容器，不刷新）。
-        for (auto& df : edit->DeletedFiles()) {
+        for (const auto& df : edit->DeletedFiles()) {
             new_version->RemoveFileDeferred(df.first, df.second);
             touch(df.first);
         }
-        // 循环: 逐个登记新增文件（只改容器，不刷新）。
         for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
-            auto& af = edit->AddedFiles()[i];
-            if (readers[i]) readers[i]->SetFilterTelemetry(filter_telemetry_);
+            const auto& af = edit->AddedFiles()[i];
             new_version->AddFileDeferred(af.level, af, readers[i]);
             touch(af.level);
         }
-        // 循环: 批末逐受影响层一次排序+刷新（越界层 SortAndRefreshLayout 无操作）。
-        for (size_t lv = 0; lv < touched.size(); ++lv)
+        for (size_t lv = 0; lv < touched.size(); ++lv) {
             if (touched[lv])
                 new_version->SortAndRefreshLayout(static_cast<int>(lv));
+        }
 
-        // 元数据字段仅在 edit 携带时覆盖；预留上界只增不减。
-        if (edit->HasLastSequence()) last_sequence_ = edit->LastSequence();
-        if (edit->HasLogNumber())    log_number_ = edit->LogNumber();
-        if (edit->HasNextFileNumber())
-            reserved_file_number_end_ = std::max(reserved_file_number_end_,
-                edit->NextFileNumber());
-        // 关键: 指针替换即发布；旧 Version 靠仍在读的 shared_ptr 存活。
+        const uint64_t new_last_sequence = edit->HasLastSequence()
+            ? edit->LastSequence() : last_sequence_;
+        const uint64_t new_log_number = edit->HasLogNumber()
+            ? edit->LogNumber() : log_number_;
+        const uint64_t new_reserved_end = edit->HasNextFileNumber()
+            ? std::max(reserved_file_number_end_, edit->NextFileNumber())
+            : reserved_file_number_end_;
+
+        // Telemetry attachment is non-durable; do it only after candidate
+        // construction succeeds and before the MANIFEST commit.
+        for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
+            if (readers[i]) readers[i]->SetFilterTelemetry(filter_telemetry_);
+        }
+
+        Status st = AppendEditLocked(*edit);
+        if (!st.ok()) return st;
+
+        // Append+Sync committed. Publish only prebuilt state from here onward.
         current_ = std::move(new_version);
+        last_sequence_ = new_last_sequence;
+        log_number_ = new_log_number;
+        reserved_file_number_end_ = new_reserved_end;
 
-        // ★ 必须在 current_ 更新之后截断：WriteSnapshotLocked 写的是 current_
-        // 的全量状态，提前调用会把刚提交的 edit 丢掉。
-        // 编辑本身已经 Sync 进当前 MANIFEST。快照重写失败不得再伪装成
-        // 「这次提交失败」——调用方（flush）会据此删掉已经登记的 SST，
-        // 重启时 MANIFEST 指向缺失文件，整库拒开。
-        st = MaybeCompactManifestLocked();
-        if (!st.ok()) {
+        // Snapshot compaction is best-effort post-commit maintenance. It must
+        // never report a durable edit as failed, since callers may then delete
+        // SSTs that the MANIFEST already references.
+        try {
+            st = MaybeCompactManifestLocked();
+            if (!st.ok()) {
+                std::fprintf(stderr,
+                    "[VersionSet] MANIFEST snapshot failed after durable edit "
+                    "(edit kept): %s\n", st.ToString().c_str());
+                if (commit_state_uncertain_) return st;
+            }
+        }
+        catch (const std::exception& e) {
+            commit_state_uncertain_ = true;
+            commit_state_uncertain_atomic_.store(true, std::memory_order_release);
             std::fprintf(stderr,
-                "[VersionSet] MANIFEST snapshot failed after durable edit "
-                "(edit kept): %s\n",
-                st.ToString().c_str());
-            if (commit_state_uncertain_) return st;
-            return Status::OK();
+                "[VersionSet] exception during post-commit MANIFEST snapshot; "
+                "reopen required: %s\n", e.what());
+        }
+        catch (...) {
+            commit_state_uncertain_ = true;
+            commit_state_uncertain_atomic_.store(true, std::memory_order_release);
+            std::fprintf(stderr,
+                "[VersionSet] unknown exception during post-commit MANIFEST "
+                "snapshot; reopen required\n");
         }
         return Status::OK();
     }
@@ -851,7 +863,13 @@ namespace lsm {
         // CURRENT 持久化成功后才把追加句柄换到新文件。若先换再切换失败，
         // 后续提交会写进恢复时打不开的 MANIFEST，已确认的编辑全部丢失。
         st = SetCurrentFileLocked(new_manifest_number);
-        if (!st.ok()) return st;
+        if (!st.ok()) {
+            // Rename may already have replaced CURRENT before SyncDir failed.
+            // Continuing to append through the old MANIFEST handle is unsafe.
+            commit_state_uncertain_ = true;
+            commit_state_uncertain_atomic_.store(true, std::memory_order_release);
+            return st;
+        }
 
         // 内存状态切到新 MANIFEST；计数复位为 1 条快照记录。
         manifest_file_ = std::move(mf);
