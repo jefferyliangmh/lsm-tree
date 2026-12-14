@@ -750,8 +750,8 @@ namespace {
             Check(reopened.Get(Key(0), &got).ok() && got == Val(0),
                 "case14 seed 数据重开后完整");
             const lsm::Status target = reopened.Get(Key(1), &got);
-            Check((target.ok() && got == Val(1)) || target.IsNotFound(),
-                "case14 Append 异常后的目标记录从 SST/WAL 恢复为完整状态");
+            Check(target.ok() && got == Val(1),
+                "case14 Append 异常后的目标记录从 SST 或保留的 WAL 完整恢复");
             Check(reopened.Get(Key(2), &got).IsNotFound(),
                 "case14 被拒绝的新写未进入恢复结果");
         }
