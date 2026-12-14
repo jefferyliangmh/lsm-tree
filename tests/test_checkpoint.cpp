@@ -518,6 +518,8 @@ namespace {
                 "case9 重试生成的检查点可独立打开且全键一致");
             CheckKeyVal(checkpoint, Key(0), Val(0),
                 "case9 重试检查点保留一致性点旧值");
+            CheckKeyVal(checkpoint, "after-checkpoint-failure", "still-writable",
+                "case9 重试检查点包含失败后主库继续写入的数据");
         } else {
             Check(false, "case9 重试检查点目录包含有效库文件");
         }
