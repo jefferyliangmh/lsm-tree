@@ -368,6 +368,13 @@ namespace lsm {
     }
 
     void DBIterator::Seek(const Slice& target) {
+        // status() is the first-error channel and remains sticky. Once a source
+        // or allocation failed, a later Seek must not revive an iterator whose
+        // source cursor state may already have been partially advanced.
+        if (!status_.ok()) {
+            valid_ = false;
+            return;
+        }
         try {
             SeekInternal(target);
         }
