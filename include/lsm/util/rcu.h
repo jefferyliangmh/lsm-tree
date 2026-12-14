@@ -180,24 +180,25 @@ namespace util {
         // 判定全程持 mu_（与 slot 增长、慢路径 Ref 互斥）。
         void PurgeObsolete() noexcept {
             std::vector<T*> drop;
+            std::vector<T*> keep;
             try {
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    // Prepare all retirement output storage before erasing anything.
-                    // On allocation/locking failure, leave pending_free_ untouched;
-                    // a later purge can retry without leaking or losing any view.
-                    drop.reserve(pending_free_.size());
-                    auto it = pending_free_.begin();
-                    while (it != pending_free_.end()) {
-                        T* sv = *it;
-                        if (sv == current_.load(std::memory_order_seq_cst) ||
-                            !CanReclaimLocked(sv)) {
-                            ++it;
-                            continue;
-                        }
-                        drop.push_back(sv);
-                        it = pending_free_.erase(it);
+                    // Build both lists completely before mutating pending_free_.
+                    // reserve failures or an unexpected exception from T's
+                    // reclamation predicates leave the original queue untouched.
+                    const size_t count = pending_free_.size();
+                    drop.reserve(count);
+                    keep.reserve(count);
+                    T* current = current_.load(std::memory_order_seq_cst);
+                    for (T* sv : pending_free_) {
+                        if (sv == current || !CanReclaimLocked(sv))
+                            keep.push_back(sv);
+                        else
+                            drop.push_back(sv);
                     }
+                    // All operations after the classification loop are noexcept.
+                    pending_free_.swap(keep);
                 }
             }
             catch (...) {
