@@ -211,6 +211,118 @@ static void TestWalSyncFailureThreeFacts() {
     }
 }
 
+// ---------------- WAL completion-watermark allocation failure ----------------
+// A completed MemTable apply is not acknowledged until its contiguous sequence
+// watermark is published. Inject failure after the pre-reserved slot is consumed;
+// the active WAL must remain authoritative and reopen must replay the whole batch.
+static void TestCompletionWatermarkFailureRecovery() {
+    std::printf("=== Completion watermark allocation failure recovery ===\\n");
+    TmpDir dir("lsm_integrity_completion_failure");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.sync_wal = true;
+    opt.wal_sync_interval_us = 0;
+    opt.memtable_entries = 100000;
+    opt.memtable_bytes = 64ull * 1024 * 1024;
+    opt.immutable_stop_threshold = 8;
+    {
+        lsm::DB db(opt);
+        lsm::WriteBatch batch;
+        batch.Put("watermark-pending", "durable-value");
+        lsm::DB::FailNextCompletionRangeAfterSlotReleaseForTesting();
+        const lsm::Status write = db.Write(batch);
+        CHECK(!write.ok(), "completion watermark failure is not acknowledged");
+        std::string value;
+        CHECK(db.Get("watermark-pending", &value).IsNotFound(),
+            "value above the unpublished contiguous watermark stays invisible");
+        CHECK(!db.Put("must-not-append", "value").ok(),
+            "write generation freezes after completion publication failure");
+        CHECK(!db.Flush().ok(),
+            "Flush refuses to persist a batch whose completion watermark failed");
+    }
+    {
+        lsm::DB reopened(opt);
+        std::string value;
+        CHECK(reopened.Get("watermark-pending", &value).ok() &&
+              value == "durable-value",
+            "reopen replays the complete WAL batch after watermark failure");
+        CHECK(reopened.Get("must-not-append", &value).IsNotFound(),
+            "rejected write is absent after watermark recovery");
+    }
+}
+
+// ---------------- SuperVersion publication failure recovery ----------------
+// Let rotation publish its staged future view, then fail the publication after
+// the flush VersionEdit is durable. The previous view must stay readable, WAL
+// cleanup must be skipped, and reopening must recover the committed SST.
+static void TestSuperVersionPublicationFailureRecovery() {
+    std::printf("=== SuperVersion publication failure recovery ===\\n");
+    TmpDir dir("lsm_integrity_superversion_failure");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.sync_wal = true;
+    opt.wal_sync_interval_us = 0;
+    opt.memtable_entries = 100000;
+    opt.memtable_bytes = 64ull * 1024 * 1024;
+    opt.immutable_stop_threshold = 8;
+    opt.level0_trigger = 16;
+    opt.parallel_flush_builders = 1;
+    opt.bg_interval_ms = 10000;
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put("published-after-reopen", "complete-value").ok(),
+            "SuperVersion failure fixture WAL write succeeds");
+
+        struct ResetInstallFailure {
+            ~ResetInstallFailure() {
+                lsm::VersionManager::DisableInstallFailureForTesting();
+            }
+        } reset;
+        // RotateMemtable performs one staged Install. Fail the following install,
+        // which is the read-view publication after the SST VersionEdit commits.
+        lsm::VersionManager::FailInstallAfterForTesting(1);
+        const lsm::Status flush = db.Flush();
+        lsm::VersionManager::DisableInstallFailureForTesting();
+        CHECK(!flush.ok(),
+            "flush reports SuperVersion publication failure after durable commit");
+        CHECK(!lsm::VersionManager::InstallFailurePendingForTesting(),
+            "SuperVersion Install failure injection was consumed");
+
+        std::string value;
+        CHECK(db.Get("published-after-reopen", &value).ok() &&
+              value == "complete-value",
+            "the previous pinned SuperVersion remains readable after publication failure");
+        CHECK(!db.Put("rejected-after-publication-failure", "value").ok(),
+            "new writes are rejected until reopening after publication failure");
+    }
+    {
+        lsm::DB reopened(opt);
+        std::string value;
+        CHECK(reopened.Get("published-after-reopen", &value).ok() &&
+              value == "complete-value",
+            "reopen reads the SST committed before SuperVersion publication failed");
+        CHECK(reopened.Get("rejected-after-publication-failure", &value).IsNotFound(),
+            "write rejected after publication failure is absent after reopen");
+
+        std::atomic<bool> fallback_read_ok{ false };
+        std::thread first_reader([&] {
+            // This thread has no hazard slot for the new VersionManager yet.
+            // Force slot registration to fail; GetReadView must use the
+            // mutex-protected Ref fallback and still return the complete value.
+            lsm::VersionManager::FailNextSlotRegistrationForTesting();
+            std::string thread_value;
+            const lsm::Status status = reopened.Get("published-after-reopen", &thread_value);
+            fallback_read_ok.store(status.ok() && thread_value == "complete-value",
+                std::memory_order_release);
+        });
+        first_reader.join();
+        CHECK(fallback_read_ok.load(std::memory_order_acquire),
+            "hazard-slot registration failure safely falls back to locked Ref");
+        CHECK(!lsm::VersionManager::SlotRegistrationFailurePendingForTesting(),
+            "hazard-slot failure injection was consumed");
+    }
+}
+
 // ---------------- 并发 WriteBatch 的原子可见性 ----------------
 // A batch reserves a contiguous WAL sequence range before applying its entries.
 // A later writer may finish first; point reads must not use the maximum completed
@@ -1469,6 +1581,8 @@ static void TestMergeOperatorFailurePropagation() {
 // ---------------- main ----------------
 int main() {
     TestWalSyncFailureThreeFacts();
+    TestCompletionWatermarkFailureRecovery();
+    TestSuperVersionPublicationFailureRecovery();
     TestConcurrentBatchAtomicVisibility();
     TestMergeGetPressure();
     TestMergeOperandRetentionDuringImplicitReads();
