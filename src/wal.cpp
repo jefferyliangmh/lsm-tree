@@ -325,7 +325,14 @@ namespace lsm {
         // seq 分配顺序 = 入队顺序，天然连续无空洞。先分配节点再预留，
         // 预留与编码之间若抛异常（编码分配失败），节点以 abandon 占位入队，
         // 推进水位不落字节，leader 不会在空洞上等死。
-        auto* node = new MpscQueue<CasNode>::Node();
+        MpscQueue<CasNode>::Node* node = nullptr;
+        try {
+            node = new MpscQueue<CasNode>::Node();
+        }
+        catch (...) {
+            // No sequence has been reserved, so this is a retryable admission failure.
+            return Status(Code::kIOError);
+        }
         node->value.sync = sync;
         node->value.done.store(false, std::memory_order_relaxed);
         node->value.ok = false;
@@ -636,14 +643,14 @@ namespace lsm {
             using QNode = MpscQueue<CasNode>::Node;
             // 节点在入队预留之前分配完。中途 new 失败不能留下已经预留的序号空洞。
             std::vector<QNode*> nodes;
-            nodes.reserve(entries.size());
             try {
+                nodes.reserve(entries.size());
                 for (size_t i = 0; i < entries.size(); ++i)
                     nodes.push_back(new QNode());
             }
             catch (...) {
                 for (auto* n : nodes) delete n;
-                throw;
+                return Status(Code::kIOError);
             }
             // 带序号 tail：整批一次入队预留（CAS 原子占用 [first, first+n)），
             // 批内 seq 连续、不被其他写者穿插，天然无空洞。
