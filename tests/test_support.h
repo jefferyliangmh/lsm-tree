@@ -85,6 +85,10 @@ public:
 		if (!armed_ || action_ == FaultAction::kError ||
 			point_ != point || path.find(path_fragment_) == std::string::npos)
 			return FaultAction::kError;
+		if (skip_matches_ != 0) {
+			--skip_matches_;
+			return FaultAction::kError;
+		}
 		armed_ = false;
 		return action_;
 	}
