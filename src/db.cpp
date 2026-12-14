@@ -701,7 +701,11 @@ namespace lsm {
     //       旧视图上看不到新数据布局。同时发布 impl_->l0_file_count_，写路径背压
     //       只读这个原子，不在每个 Put 上调用 VersionSet::Current()。
     void DB::PublishSuperVersionLocked() {
-        auto* sv = new SuperVersion();
+        // Keep ownership until Install has completed. Building the view or
+        // reserving the RCU retirement slot may throw; neither failure may leak
+        // the candidate SuperVersion.
+        auto sv_owner = std::make_unique<SuperVersion>();
+        auto* sv = sv_owner.get();
         sv->mutable_mem = impl_->mutable_mem_;
         sv->immutable_mems.reserve(impl_->immutable_mems_.size());
         for (const auto& immutable : impl_->immutable_mems_)
@@ -736,8 +740,9 @@ namespace lsm {
             std::memory_order_release);
         sv->meta_merge_operand_count.store(mo_count,
             std::memory_order_release);
-        impl_->l0_file_count_.store(l0_files, std::memory_order_release);
         impl_->version_mgr_.Install(sv);
+        sv_owner.release();
+        impl_->l0_file_count_.store(l0_files, std::memory_order_release);
     }
 
     // ============================================================================
