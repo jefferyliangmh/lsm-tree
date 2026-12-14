@@ -745,7 +745,7 @@ namespace lsm {
         const uint64_t first = next_sequence_.load(std::memory_order_relaxed);
         constexpr uint64_t kMaxSequence = kMaxAssignableSequenceNumber;
         if (first == 0 || first > kMaxSequence ||
-            entries.size() > static_cast<size_t>(kMaxSequence - first + 1))
+            static_cast<uint64_t>(entries.size()) > kMaxSequence - first + 1)
             return Status::IOError("WAL sequence space exhausted");
         next_sequence_.store(first + static_cast<uint64_t>(entries.size()),
             std::memory_order_relaxed);
