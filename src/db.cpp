@@ -2751,7 +2751,13 @@ namespace lsm {
         if (!impl_->flush_inflight_.compare_exchange_strong(expected, true,
             std::memory_order_acq_rel))
             return;
-        const bool queued = impl_->scheduler_->ScheduleFlush([this] {
+        bool queued = false;
+        try {
+            queued = impl_->scheduler_->ScheduleFlush([this] {
+            struct InflightReset {
+                std::atomic<bool>& flag;
+                ~InflightReset() { flag.store(false, std::memory_order_release); }
+            } reset{ impl_->flush_inflight_ };
             bool ok = false;
             try {
                 ok = FlushWorkerBody();
@@ -2774,8 +2780,14 @@ namespace lsm {
                         impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes));
             }
             if (more) ScheduleFlushWork();
-        });
-        // 错误分支: 池已关闭投单失败，回滚在途标志，避免永久卡死后续调度。
+            });
+        }
+        catch (...) {
+            impl_->flush_inflight_.store(false, std::memory_order_release);
+            std::fprintf(stderr, "[lsm] flush task submission failed; retry on next background tick\n");
+            return;
+        }
+        // 池已关闭或入队失败，回滚在途标志，避免永久卡死后续调度。
         if (!queued) impl_->flush_inflight_.store(false, std::memory_order_release);
     }
 
@@ -2898,7 +2910,13 @@ namespace lsm {
 #endif
             return;
         }
-        const bool queued = impl_->scheduler_->ScheduleCompaction([this] {
+        bool queued = false;
+        try {
+            queued = impl_->scheduler_->ScheduleCompaction([this] {
+            struct InflightReset {
+                std::atomic<bool>& flag;
+                ~InflightReset() { flag.store(false, std::memory_order_release); }
+            } reset{ impl_->compaction_inflight_ };
             try {
                 CompactionWorkerBody();
             } catch (const std::exception& e) {
@@ -2912,7 +2930,13 @@ namespace lsm {
             if (!impl_->shutdown_.load(std::memory_order_acquire) &&
                 impl_->compaction_pending_.load(std::memory_order_acquire))
                 ScheduleCompactionWork();
-        });
+            });
+        }
+        catch (...) {
+            impl_->compaction_inflight_.store(false, std::memory_order_release);
+            std::fprintf(stderr, "[lsm] compaction task submission failed; retry on next background tick\n");
+            return;
+        }
         if (!queued) impl_->compaction_inflight_.store(false, std::memory_order_release);
     }
 
@@ -3897,9 +3921,21 @@ namespace lsm {
 
     // D.3: 后台错误通知。记 ERROR 日志 + 调回调（若设）。不改变拒写保护态
     //（commit_state_uncertain 由 VersionSet 独立维护）。回调契约见 options.h。
-    void DB::NotifyBackgroundError(const Status& st) const {
-        LogEvent(LogLevel::kError, st.ToString());
-        if (impl_->opt_.background_error_handler) impl_->opt_.background_error_handler(st);
+    void DB::NotifyBackgroundError(const Status& st) const noexcept {
+        try {
+            LogEvent(LogLevel::kError, st.ToString());
+        }
+        catch (...) {
+            std::fprintf(stderr, "[lsm] background error logging failed\n");
+        }
+        try {
+            if (impl_->opt_.background_error_handler)
+                impl_->opt_.background_error_handler(st);
+        }
+        catch (...) {
+            // User-supplied observers must never unwind through a pool worker.
+            std::fprintf(stderr, "[lsm] background error handler threw\n");
+        }
     }
 
     Stats DB::GetStats() const {
