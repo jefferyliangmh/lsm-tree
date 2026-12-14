@@ -1126,6 +1126,13 @@ static void TestMetaRangeTombstoneIndex() {
     CHECK(!invalid_range_reader.Valid(),
         "meta index: reject empty or reversed half-open intervals");
 
+    lsm::MetaBlockBuilder zero_sequence;
+    zero_sequence.AddRangeTombstone({ "a", "b", 0 });
+    const std::string zero_sequence_payload = zero_sequence.Finish();
+    lsm::MetaBlockReader zero_sequence_reader{lsm::Slice(zero_sequence_payload)};
+    CHECK(!zero_sequence_reader.Valid(),
+        "meta index: reject reserved zero sequence numbers");
+
     lsm::MetaBlockBuilder unsorted_operands;
     unsorted_operands.AddMergeOperand({ "k", "new", 2 });
     unsorted_operands.AddMergeOperand({ "k", "old", 3 });
@@ -1133,6 +1140,13 @@ static void TestMetaRangeTombstoneIndex() {
     lsm::MetaBlockReader unsorted_operands_reader{lsm::Slice(unsorted_operands_payload)};
     CHECK(!unsorted_operands_reader.Valid(),
         "meta index: reject operands not ordered newest-first per key");
+
+    lsm::MetaBlockBuilder invalid_operand_sequence;
+    invalid_operand_sequence.AddMergeOperand({ "k", "bad", 0 });
+    const std::string invalid_operand_payload = invalid_operand_sequence.Finish();
+    lsm::MetaBlockReader invalid_operand_reader{lsm::Slice(invalid_operand_payload)};
+    CHECK(!invalid_operand_reader.Valid(),
+        "meta index: reject reserved zero sequence on merge operands");
 }
 
 // ---------------- 专项 4: DeleteRange 多轮 compaction 不复活（#4） ----------------
