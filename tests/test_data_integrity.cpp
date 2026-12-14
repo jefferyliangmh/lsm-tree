@@ -461,6 +461,7 @@ static void TestMergeGetPressure() {
 
     std::atomic<bool> stop_reader{ false };
     std::atomic<int> concurrent_bad{ 0 };
+    std::atomic<int> iterator_bad{ 0 };
     // Seqlock the one key that is repeatedly merged while flush/compaction run.
     // When the epoch is unchanged around Get, its expected operand count is exact;
     // a transient view containing both an immutable and its committed SST applies
@@ -487,6 +488,38 @@ static void TestMergeGetPressure() {
             }
             if (!s.ok() || got.rfind("base-operand", 0) != 0 || actual != expected)
                 concurrent_bad.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    // Stress iterator source lifetime under the same publication/reclamation
+    // load. Each iterator pins a SuperVersion and holds MemTable/TableReader
+    // child iterators whose raw host pointers must outlive their destruction.
+    std::thread iterator_reader([&] {
+        while (!stop_reader.load(std::memory_order_acquire)) {
+            try {
+                auto it = db.NewIterator();
+                if (!it) {
+                    iterator_bad.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                it->SeekToFirst();
+                size_t visited = 0;
+                while (it->Valid() && visited < 8) {
+                    // Touch both slices while the iterator owns its view.
+                    const auto key = it->Key();
+                    const auto value = it->Value();
+                    if (key.empty() || value.empty())
+                        iterator_bad.fetch_add(1, std::memory_order_relaxed);
+                    ++visited;
+                    it->Next();
+                }
+                if (!it->status().ok())
+                    iterator_bad.fetch_add(1, std::memory_order_relaxed);
+                // Frequent scope exit exercises child-before-SuperVersion teardown.
+            }
+            catch (...) {
+                iterator_bad.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     });
 
@@ -534,10 +567,13 @@ static void TestMergeGetPressure() {
 
     stop_reader.store(true, std::memory_order_release);
     reader.join();
+    iterator_reader.join();
 
     const int bad = VerifyAll(db, m, "#2 终态");
     CHECK(concurrent_bad.load(std::memory_order_relaxed) == 0,
         "#2 SuperVersion 替换期间 Merge 点查始终返回完整值");
+    CHECK(iterator_bad.load(std::memory_order_relaxed) == 0,
+        "#2 Flush/Compaction/RCU Purge 并发时迭代器无错误并安全销毁");
     CHECK(bad == 0 && runtime_bad == 0,
         "#2 Merge+Get/Flush/Compaction 压力下全量一致");
 }
