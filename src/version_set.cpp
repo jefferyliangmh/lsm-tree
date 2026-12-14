@@ -931,25 +931,53 @@ namespace lsm {
     // 返回: OK / IOError。线程安全: 调用者已持 mu_。
     Status VersionSet::AppendEditLocked(const VersionEdit& edit) {
         if (!manifest_file_) return Status::IOError("MANIFEST not open");
+
+        // Encoding is memory-only: if it fails, no MANIFEST bytes have been
+        // attempted and the current commit state remains trustworthy.
         std::string record;
-        Status st = EncodeManifestRecord(edit, &record);
+        Status st;
+        try {
+            st = EncodeManifestRecord(edit, &record);
+        }
+        catch (...) {
+            return Status::IOError("exception while encoding MANIFEST record");
+        }
         if (!st.ok()) return st;
-        st = manifest_file_->Append(Slice(record));
-        // 分支: 追加失败 → 半写风险，置不确定标志并拒绝本次提交。
-        if (!st.ok()) {
+
+        const auto mark_uncertain = [this] {
             commit_state_uncertain_ = true;
             commit_state_uncertain_atomic_.store(true, std::memory_order_release);
-            return st;
+        };
+
+        // Once Append is entered, an exception may represent a partial write.
+        // Treat both thrown exceptions and returned I/O errors as uncertain;
+        // never append another edit until recovery has inspected the log.
+        try {
+            st = manifest_file_->Append(Slice(record));
         }
-        st = manifest_file_->Sync();
-        // 分支: Sync 失败 → 数据可能未落盘，同样置不确定标志。
+        catch (...) {
+            mark_uncertain();
+            return Status::IOError("exception while appending MANIFEST; reopen database");
+        }
         if (!st.ok()) {
-            commit_state_uncertain_ = true;
-            commit_state_uncertain_atomic_.store(true, std::memory_order_release);
+            mark_uncertain();
             return st;
         }
+
+        try {
+            st = manifest_file_->Sync();
+        }
+        catch (...) {
+            mark_uncertain();
+            return Status::IOError("exception while syncing MANIFEST; reopen database");
+        }
+        if (!st.ok()) {
+            mark_uncertain();
+            return st;
+        }
+
         ++manifest_records_;
-        manifest_bytes_ += record.size() + 2 * sizeof(uint32_t);  // +长度头+CRC 头各 4B
+        manifest_bytes_ += record.size() + 2 * sizeof(uint32_t);
         return Status::OK();
     }
 
