@@ -122,9 +122,6 @@ namespace lsm {
         }
 
         std::vector<RangeTombstone> range_tombstones_;
-        // Prefix maximum end key enables early termination of backwards interval
-        // scans for the common case of disjoint or short-lived range tombstones.
-        std::vector<std::string> prefix_max_end_keys_;
         std::vector<MergeOperand>   merge_operands_;
     };
 
@@ -281,6 +278,9 @@ namespace lsm {
         Slice data_;
         bool valid_ = false;
         std::vector<RangeTombstone> range_tombstones_;
+        // Prefix maximum end key enables early termination of backwards interval
+        // scans for the common case of disjoint or short-lived range tombstones.
+        std::vector<std::string> prefix_max_end_keys_;
         std::vector<MergeOperand>   merge_operands_;
     };
 
