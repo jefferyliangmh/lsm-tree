@@ -3632,7 +3632,8 @@ namespace lsm {
         uint64_t bg_iter = 0;
 #endif
         while (!impl_->shutdown_.load(std::memory_order_acquire)) {
-            // [BG-DIAG] 临时：巡检迭代计数与归并标志状态。
+            try {
+            // [BG-DIAG] 临时：巡检迭代计数与归并标志状态.
 #ifdef LSM_BG_DIAG
             if ((bg_iter++ % 100) == 0)
                 std::fprintf(stderr, "[BG-DIAG] iter=%llu pending=%d inflight=%d\n",
@@ -3720,6 +3721,14 @@ namespace lsm {
             // 回收引用计数归零的旧读视图（读者路径只 Unref 不 delete）。
             impl_->version_mgr_.PurgeObsolete();
             RetuneFilter();
+            }
+            catch (...) {
+                // The maintenance loop allocates while probing compaction policies
+                // and scheduling work. Memory pressure must not escape the jthread;
+                // the next timed iteration retries from the currently committed state.
+                std::fprintf(stderr,
+                    "[lsm] background maintenance iteration failed; retrying later\n");
+            }
         }
     }
 
