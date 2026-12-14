@@ -205,6 +205,10 @@ namespace lsm {
         // completion interval. Capacity is reserved before WAL sequence allocation,
         // so CompleteSequenceRange never allocates after data has been published.
         size_t completion_slots_inflight_ = 0;
+        // A WAL-backed batch failed while being applied to the mutable memtable.
+        // Keep the active WAL as the recovery source and forbid rotation/flush of
+        // that partially applied table until the DB is reopened and replayed.
+        std::atomic<bool> memtable_apply_failed_{ false };
         std::shared_ptr<SnapshotRegistry> snapshots_ = std::make_shared<SnapshotRegistry>();
         mutable std::mutex memtable_mu_;
         std::shared_ptr<MemTable> mutable_mem_;
@@ -650,6 +654,14 @@ namespace lsm {
                 return;
             }
 
+            // A partially applied WAL batch must remain in the active WAL; final
+            // Flush/Compaction would otherwise persist only its memtable prefix
+            // and may delete the complete recovery record.
+            if (impl_->memtable_apply_failed_.load(std::memory_order_acquire)) {
+                std::fprintf(stderr,
+                    "[DB::~DB] memtable apply failed; preserving active WAL for recovery\n");
+                return;
+            }
             // 错误分支: MANIFEST 提交状态不确定（此前 LogAndApply 半途失败）
             // 时不能再写元数据，直接跳过收尾，留给重开时恢复流程裁决。
             if (impl_->versions_.CommitStateUncertain()) return;
@@ -828,6 +840,8 @@ namespace lsm {
         // B.6: 只读实例拒绝一切写入（Put/Delete/Write 全重载在此统一拦截），
         // 放在空批短路之前——只读语义优先于"空批 OK"的常规捷径。
         if (impl_->read_only_) return Status::IOError("database is read-only");
+        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+            return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
         if (entries.empty()) return Status::OK();
         // single: 单条快路径开关——走 WAL::Append 免批编码开销。
         const bool single = entries.size() == 1;
@@ -852,6 +866,8 @@ namespace lsm {
             if (impl_->opt_.collect_write_path_stats)
                 impl_->stats_.write_lock_wait_ns.fetch_add(ElapsedNanos(write_lock_started),
                     std::memory_order_relaxed);
+            if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+                return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
             // 拿到锁后复核 stop 阈值（默认 4）：WaitForWriteCapacity 到这里
             // 之间队列可能又被别的写者填满。
             bool capacity_available;
@@ -958,12 +974,26 @@ namespace lsm {
                 // 快路径（SkipList 分片表）: 不抢 impl_->memtable_mu_，分片内部锁
                 // 已保证并发安全，实测 memtable_lock 等待恒 0。
                 uint64_t seq = s;
-                // 循环意图: 批内按 WAL 分配的连续序列号逐条插入。
-                // 委托写原语应用每条记录（唯一实现数据区 + meta 区联动）。
-                for (const auto& e : entries) {
-                    detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                        e.key, e.value, seq);
-                    ++seq;
+                // 任一异常意味着 WAL 已包含完整批次、MemTable 可能只有前缀；
+                // 冻结当前代际，禁止 Flush/轮转清理 WAL，交由重开重放。
+                try {
+                    for (const auto& e : entries) {
+                        detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
+                            e.key, e.value, seq);
+                        ++seq;
+                    }
+                }
+                catch (const std::exception& e) {
+                    impl_->memtable_apply_failed_.store(true, std::memory_order_release);
+                    impl_->memtable_cv_.notify_all();
+                    return Status::IOError(std::string(
+                        "MemTable batch apply failed; active WAL preserved for recovery: ") + e.what());
+                }
+                catch (...) {
+                    impl_->memtable_apply_failed_.store(true, std::memory_order_release);
+                    impl_->memtable_cv_.notify_all();
+                    return Status::IOError(
+                        "MemTable batch apply failed; active WAL preserved for recovery");
                 }
                 if (impl_->opt_.collect_write_path_stats)
                     impl_->stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
@@ -991,11 +1021,26 @@ namespace lsm {
                     impl_->stats_.memtable_lock_wait_ns.fetch_add(ElapsedNanos(lock_started),
                         std::memory_order_relaxed);
                 uint64_t seq = s;
-                // 委托写原语应用每条记录（唯一实现数据区 + meta 区联动）。
-                for (const auto& e : entries) {
-                    detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                        e.key, e.value, seq);
-                    ++seq;
+                // WAL contains the complete batch but MemTable may contain only
+                // its prefix. Freeze this generation and preserve WAL for replay.
+                try {
+                    for (const auto& e : entries) {
+                        detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
+                            e.key, e.value, seq);
+                        ++seq;
+                    }
+                }
+                catch (const std::exception& e) {
+                    impl_->memtable_apply_failed_.store(true, std::memory_order_release);
+                    impl_->memtable_cv_.notify_all();
+                    return Status::IOError(std::string(
+                        "MemTable batch apply failed; active WAL preserved for recovery: ") + e.what());
+                }
+                catch (...) {
+                    impl_->memtable_apply_failed_.store(true, std::memory_order_release);
+                    impl_->memtable_cv_.notify_all();
+                    return Status::IOError(
+                        "MemTable batch apply failed; active WAL preserved for recovery");
                 }
                 if (impl_->opt_.collect_write_path_stats)
                     impl_->stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
@@ -1629,6 +1674,8 @@ namespace lsm {
     // 注意: 快慢路径阈值判断必须一致；等待谓词都带 shutdown/uncertain 逃生口，
     //       防止关闭时写者永久滞留。
     Status DB::WaitForWriteCapacity() {
+        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+            return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
         if (impl_->opt_.lock_free_backpressure) {
             // 快路径：只读原子镜像。无背压时一把互斥锁都不抢，
             // 这是写路径上原来每次 Put 都要付的三把锁（版本集 / 内存表 / 线程池）。
@@ -1668,6 +1715,7 @@ namespace lsm {
             return (impl_->immutable_mems_.size() < impl_->opt_.immutable_stop_threshold &&
                     bytes_below) ||
                 impl_->shutdown_.load(std::memory_order_acquire) ||
+                impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
                 impl_->versions_.CommitStateUncertain();
         };
         // stop 停等循环: 队列满则反复 wait_for；50ms 超时是防丢通知的兜底
@@ -1682,6 +1730,8 @@ namespace lsm {
         }
         if (impl_->shutdown_.load(std::memory_order_acquire))
             return Status::IOError("database is shutting down");
+        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+            return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
         // slowdown 分支: 队列过了 slowdown，但 L0 还健康就直接放行。
@@ -1697,10 +1747,13 @@ namespace lsm {
                 return !ShouldApplyWriteSlowdown(impl_->immutable_mems_.size(), l0_now,
                         impl_->opt_.immutable_slowdown_threshold, impl_->opt_.level0_trigger) ||
                     impl_->shutdown_.load(std::memory_order_acquire) ||
+                    impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
                     impl_->versions_.CommitStateUncertain();
             });
             if (impl_->shutdown_.load(std::memory_order_acquire))
                 return Status::IOError("database is shutting down");
+            if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+                return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
             if (impl_->versions_.CommitStateUncertain())
                 return Status::IOError("database commit state is uncertain; reopen database");
         }
@@ -1715,6 +1768,7 @@ namespace lsm {
                     impl_->scheduler_->CompactionQueuedFast();
                 return backlog < impl_->opt_.max_compaction_backlog ||
                     impl_->shutdown_.load(std::memory_order_acquire) ||
+                    impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
                     impl_->versions_.CommitStateUncertain();
             };
             if (!backlog_below()) {
@@ -1723,10 +1777,14 @@ namespace lsm {
                     std::chrono::milliseconds(impl_->opt_.write_slowdown_delay_ms), backlog_below);
                 if (impl_->shutdown_.load(std::memory_order_acquire))
                     return Status::IOError("database is shutting down");
+                if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+                    return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
                 if (impl_->versions_.CommitStateUncertain())
                     return Status::IOError("database commit state is uncertain; reopen database");
             }
         }
+        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+            return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
         return Status::OK();
     }
 
@@ -1737,6 +1795,8 @@ namespace lsm {
     // 线程安全: 见下方 P1-6 锁协议；可由写者或后台 flush 线程并发调用，
     //       impl_->rotate_mu_（异步模式）或 impl_->write_mu_ 独占（同步模式）保证串行。
     Status DB::RotateMemtable() {
+        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+            return Status::IOError("refusing memtable rotation after partial WAL batch apply; reopen for recovery");
         // P1-6：async_rotation_io 开启时，把「创建新 WAL + SyncDir」这段纯 I/O
         // 移出 impl_->write_mu_ 独占区，其它写者不必陪着等目录同步。
         //
@@ -1819,6 +1879,15 @@ namespace lsm {
         {
             // 异步路径在此刻才取独占锁：I/O 已经做完，临界区只剩指针替换。
             if (impl_->opt_.async_rotation_io) { write_lk.lock(); }
+            if (impl_->memtable_apply_failed_.load(std::memory_order_acquire)) {
+                new_wal.reset();
+                Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
+                if (!cleanup.ok() && !cleanup.IsNotFound())
+                    std::fprintf(stderr, "[lsm] failed to remove WAL after aborted rotation: %s\n",
+                        cleanup.ToString().c_str());
+                return Status::IOError(
+                    "refusing memtable rotation after partial WAL batch apply; reopen for recovery");
+            }
             std::lock_guard lk(impl_->memtable_mu_);
             // 防御性复核: 快照到替换之间旧表指针若已变化则放弃本次返回
             // kBusy（正常协议下 impl_->rotate_mu_/独占锁已排除并发轮转，此分支
@@ -2443,7 +2512,8 @@ namespace lsm {
             {
                 std::lock_guard lk(impl_->memtable_mu_);
                 more = !impl_->immutable_mems_.empty() ||
-                    (impl_->mutable_mem_ && (impl_->mutable_mem_->Size() >= impl_->opt_.memtable_entries ||
+                    (!impl_->memtable_apply_failed_.load(std::memory_order_acquire) &&
+                     impl_->mutable_mem_ && (impl_->mutable_mem_->Size() >= impl_->opt_.memtable_entries ||
                         impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes));
             }
             if (more) ScheduleFlushWork();
@@ -2473,7 +2543,8 @@ namespace lsm {
         {
             std::lock_guard lk(impl_->memtable_mu_);
             // C5: 与写路径/巡检同一口径（含 WAL 字节上限）。
-            need_rotate = impl_->immutable_mems_.empty() && impl_->mutable_mem_ &&
+            need_rotate = !impl_->memtable_apply_failed_.load(std::memory_order_acquire) &&
+                impl_->immutable_mems_.empty() && impl_->mutable_mem_ &&
                 (impl_->mutable_mem_->Size() >= impl_->opt_.memtable_entries ||
                     impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes ||
                     (impl_->opt_.max_wal_bytes > 0 && impl_->wal_ &&
@@ -3033,6 +3104,8 @@ namespace lsm {
     Status DB::Flush() {
         // B.6: 只读实例无刷盘语义（不建 SST、不动 MANIFEST/WAL）。
         if (impl_->read_only_) return Status::IOError("database is read-only");
+        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
+            return Status::IOError("refusing Flush after partial WAL batch apply; reopen for recovery");
         Status st = RotateMemtable();
         if (!st.ok()) return st;
         // C2: impl_->flush_mu_ 获取等待计时（与后台工单同一计数器）。
@@ -3228,7 +3301,9 @@ namespace lsm {
                 has_immutable = !impl_->immutable_mems_.empty();
                 // C5: WAL 字节上限与写路径同口径（impl_->wal_ 指针替换受 impl_->write_mu_
                 // 独占保护，此处短暂持 impl_->memtable_mu_ 读 BytesWritten 原子值安全）。
-                mutable_over_threshold = impl_->mutable_mem_ &&
+                mutable_over_threshold =
+                    !impl_->memtable_apply_failed_.load(std::memory_order_acquire) &&
+                    impl_->mutable_mem_ &&
                     (impl_->mutable_mem_->Size() >= impl_->opt_.memtable_entries ||
                         impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes ||
                         (impl_->opt_.max_wal_bytes > 0 && impl_->wal_ &&
