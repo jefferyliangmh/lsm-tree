@@ -1993,6 +1993,9 @@ namespace lsm {
                     impl_->stats_.wal_batch_hist[i].fetch_add(
                         old_wal_stats.batch_size_hist[i], std::memory_order_relaxed);
             }
+            impl_->mutable_mem_ = std::move(next_mutable);
+            impl_->mutable_log_number_ = new_log_number;
+            impl_->current_wal_number_ = new_log_number;
             impl_->wal_ = std::move(new_wal);
             // The staged SuperVersion is already current; the live DB pointers
             // now match it before either lock is released.
