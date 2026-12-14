@@ -681,6 +681,65 @@ static void TestMergeOnlySstAndGlobalOperandOrder() {
     }
 }
 
+// ---------------- 专项 2c-1: 空 user key 作为 Subcompaction pivot ----------------
+static void TestSubcompactionEmptyKeyBoundary() {
+    std::printf("=== Subcompaction empty-key pivot boundary ===\\n");
+    TmpDir dir("lsm_integrity_subcompaction_empty_pivot");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 6;
+    opt.bg_interval_ms = 5000;
+    opt.subcompaction_threads = 2;
+    opt.max_file_size = 1u << 20;
+
+    {
+        lsm::DB db(opt);
+        // Every L0 input starts with the same legal empty user key. The sampled
+        // pivot is therefore "", which must be treated as a real boundary,
+        // not as the sentinel for an unbounded segment.
+        for (int file = 0; file < 6; ++file) {
+            CHECK(db.Put("", "empty-" + std::to_string(file)).ok(),
+                "empty pivot: write empty user key to every L0 input");
+            const std::string anchor = "anchor-" + std::to_string(file);
+            CHECK(db.Put(anchor, "value-" + std::to_string(file)).ok(),
+                "empty pivot: write per-file anchor");
+            CHECK(db.Flush().ok(), "empty pivot: create L0 input");
+        }
+
+        CHECK(db.Compact().ok(), "empty pivot: run subcompaction");
+        size_t sst_count = 0;
+        for (const auto& entry : fs::directory_iterator(dir.p))
+            if (entry.path().extension() == ".sst") ++sst_count;
+        CHECK(sst_count == 1,
+            "empty pivot: adjacent segments must not duplicate the full keyspace");
+
+        std::string value;
+        lsm::Status s = db.Get("", &value);
+        CHECK(s.ok() && value == "empty-5",
+            "empty pivot: latest empty-key value survives compaction");
+        for (int file = 0; file < 6; ++file) {
+            const std::string anchor = "anchor-" + std::to_string(file);
+            s = db.Get(anchor, &value);
+            CHECK(s.ok() && value == "value-" + std::to_string(file),
+                "empty pivot: each partition key survives compaction");
+        }
+    }
+    {
+        lsm::DB reopened(opt);
+        std::string value;
+        lsm::Status s = reopened.Get("", &value);
+        CHECK(s.ok() && value == "empty-5",
+            "empty pivot: latest empty-key value survives reopen");
+        for (int file = 0; file < 6; ++file) {
+            const std::string anchor = "anchor-" + std::to_string(file);
+            s = reopened.Get(anchor, &value);
+            CHECK(s.ok() && value == "value-" + std::to_string(file),
+                "empty pivot: anchor survives reopen");
+        }
+    }
+}
+
 // ---------------- 专项 2c: Subcompaction 输出分片的 Merge metadata 唯一性 ----------------
 static void TestSubcompactionMergeMetadataUnique() {
     std::printf("=== Subcompaction 分片输出的 Merge metadata 唯一性 ===\n");
@@ -1627,6 +1686,7 @@ int main() {
     TestMergeGetPressure();
     TestMergeOperandRetentionDuringImplicitReads();
     TestMergeOnlySstAndGlobalOperandOrder();
+    TestSubcompactionEmptyKeyBoundary();
     TestSubcompactionMergeMetadataUnique();
     TestCompactionFilterDropLatest();
     TestCompactionFilterSnapshotPreservation();
