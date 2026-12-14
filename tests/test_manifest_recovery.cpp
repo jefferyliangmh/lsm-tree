@@ -34,7 +34,7 @@
 //   case19: MANIFEST 记录的 SST file number/size 必须与磁盘实际文件一致。
 //   case20: LastSequence 在合法 CRC 记录中回退——恢复必须拒绝，不得重新分配旧序列号。
 //   case21: LogNumber 在合法 CRC 记录中回退——恢复必须拒绝，不得重新扫描过期 WAL。
-// 注意事项: 可传 argv[1]=1..21 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..22 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1071,6 +1071,59 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case22: Compaction has durably replaced its input SSTs before the coalesced
+    // SuperVersion publication. If RCU Install fails, the old pinned read view
+    // must still read its open input readers, new mutations must fail closed,
+    // and reopening must use the committed output SSTs.
+    // ------------------------------------------------------------------------
+    void TestCompactionSuperVersionInstallFailureKeepsOldReadersUsable() {
+        const fs::path dir = Root() / "compaction_superversion_install_failure";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.write_buffer_bytes = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+        opt.level0_trigger = 2;
+        opt.bg_interval_ms = 60000;
+        opt.file_number_reservation_size = 64;
+
+        {
+            lsm::DB db(opt);
+            Check(db.Put(Key(0), Val(0)).ok(), "case22 第一个 L0 写入成功");
+            Check(db.Flush().ok(), "case22 第一个 L0 SST 已提交");
+            Check(db.Put(Key(0), Val(1)).ok(), "case22 第二个 L0 写入成功");
+            Check(db.Flush().ok(), "case22 第二个 L0 SST 已提交");
+
+            lsm::VersionManager::FailNextInstallForTesting();
+            const lsm::Status compact = db.Compact();
+            const bool consumed =
+                !lsm::VersionManager::InstallFailurePendingForTesting();
+            lsm::VersionManager::DisableInstallFailureForTesting();
+            Check(!compact.ok(), "case22 compaction 后 SuperVersion 发布失败应返回错误");
+            Check(consumed, "case22 确实完成了 compaction 并命中读视图安装故障");
+
+            std::string got;
+            Check(db.Get(Key(0), &got).ok() && got == Val(1),
+                "case22 发布失败后旧 SuperVersion 仍能读取最新旧 SST");
+            Check(!db.Put(Key(1), Val(2)).ok(),
+                "case22 发布失败后拒绝新写");
+        }
+        {
+            lsm::DB reopened(opt);
+            std::string got;
+            Check(reopened.Get(Key(0), &got).ok() && got == Val(1),
+                "case22 重开后从 compaction 输出 SST 恢复最新值");
+            Check(reopened.Get(Key(1), &got).IsNotFound(),
+                "case22 被拒绝的新写未进入恢复结果");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1099,6 +1152,7 @@ int main(int argc, char** argv) {
         { 19, "case19 MANIFEST SST 身份/大小不匹配拒绝恢复", TestManifestSstIdentityAndSizeMustMatch },
         { 20, "case20 MANIFEST LastSequence 回退拒绝恢复", TestManifestHighWaterMarksCannotRegress },
         { 21, "case21 MANIFEST LogNumber 回退拒绝恢复", TestManifestHighWaterMarksCannotRegress },
+        { 22, "case22 compaction 发布失败后旧读视图仍可用", TestCompactionSuperVersionInstallFailureKeepsOldReadersUsable },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
