@@ -589,14 +589,30 @@ namespace lsm {
         if (!impl_->read_only_) {
             impl_->scheduler_ = std::make_unique<BackgroundScheduler>(
                 impl_->opt_.flush_threads, impl_->opt_.compaction_threads);
-            impl_->bg_ = std::jthread([this] { BackgroundLoop(); });
 
-            // 构造完全成功才登记；中途抛异常时不登记，由栈上 CtorLockGuard 释放文件锁。
+            // Complete the only allocating registry operation before starting bg_.
+            // If map insertion throws, no thread exists and constructor unwinding is
+            // straightforward. Once bg_ starts, no potentially throwing constructor
+            // work is allowed to remain.
             {
                 std::lock_guard lk(g_open_dirs_mu);
                 ++g_open_dirs[impl_->lock_key_];
             }
             impl_->lock_registered_ = true;
+            try {
+                impl_->bg_ = std::jthread([this] { BackgroundLoop(); });
+            }
+            catch (...) {
+                // jthread construction failed, so no background thread was started.
+                // Undo the process-local registration because DB::~DB will not run
+                // for an incompletely constructed object.
+                impl_->lock_registered_ = false;
+                std::lock_guard lk(g_open_dirs_mu);
+                auto it = g_open_dirs.find(impl_->lock_key_);
+                if (it != g_open_dirs.end() && --it->second <= 0)
+                    g_open_dirs.erase(it);
+                throw;
+            }
         }
         // 构造成功：解除栈上守卫，锁所有权交还 impl_->lock_handle_ 成员，由 ~DB 释放。
         // 此后不再有任何抛异常路径，守卫即便保留也无副作用，dismiss 仅为语义清晰。
