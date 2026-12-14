@@ -25,7 +25,7 @@
 //   case11: hazard slot / TLS-node 注册分配失败——GetReadView 回退慢路径且数据可读。
 //   case12: 候选 Version 在 MANIFEST Append 前分配失败——旧视图/MANIFEST 不变，
 //           immutable 保留可重试，后续写入与重开数据完整。
-// 注意事项: 可传 argv[1]=1..12 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..13 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -643,6 +643,58 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case13: 快照 CURRENT Rename 已执行，随后 SyncDir 抛出异常。LogAndApply
+    // 必须返回 IOError 并将提交状态标为不确定；flush 不得弹出 immutable、
+    // 删除 WAL 或继续接收写入。重开从新 CURRENT 指向的完整快照恢复数据。
+    // ------------------------------------------------------------------------
+    void TestSnapshotDirectorySyncExceptionRequiresReopen() {
+        const fs::path dir = Root() / "snapshot_syncdir_exception";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.manifest_compaction_records = 3;
+        opt.manifest_compaction_bytes = 0;
+        opt.file_number_reservation_size = 64;
+        opt.write_buffer_bytes = 0;
+        opt.memtable_entries = 100000;
+        opt.bg_interval_ms = 60000;
+        {
+            auto plan = std::make_shared<test::FaultPlan>();
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+            {
+                lsm::DB db(opt);
+                // Flush path SyncDir calls: new WAL, SST, new MANIFEST, then
+                // CURRENT after its Rename. Throw only at that final boundary.
+                plan->ArmAfter(test::FaultPoint::kSyncDir, dir.generic_string(), 3,
+                    test::FaultAction::kThrowException);
+                Check(db.Put(Key(0), Val(0)).ok(), "case13 写入成功");
+                const lsm::Status flush = db.Flush();
+                const bool failpoint_consumed = !plan->IsArmed();
+                Check(failpoint_consumed, "case13 CURRENT Rename 后 SyncDir 异常已命中");
+                Check(!flush.ok(), "case13 不确定的快照切换异常返回 IOError");
+                std::string got;
+                Check(db.Get(Key(0), &got).ok() && got == Val(0),
+                    "case13 发布失败前的旧读视图仍可读");
+                Check(!db.Put(Key(1), Val(1)).ok(),
+                    "case13 MANIFEST 状态不确定后拒绝新写");
+            }
+        }
+        {
+            lsm::DB reopened(opt);
+            std::string got;
+            Check(reopened.Get(Key(0), &got).ok() && got == Val(0),
+                "case13 从 Rename 后的新 CURRENT 快照恢复完整数据");
+            Check(reopened.Get(Key(1), &got).IsNotFound(),
+                "case13 被拒绝的新写未进入恢复结果");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -662,6 +714,7 @@ int main(int argc, char** argv) {
         { 10, "case10 SuperVersion 安装失败后 fail-closed", TestSuperVersionInstallFailureAfterDurableFlushCommit },
         { 11, "case11 hazard slot 分配失败回退慢路径", TestSuperVersionHazardSlotAllocationFailureFallsBack },
         { 12, "case12 候选 Version 预提交分配失败可重试", TestVersionCandidatePreparationFailureIsRetryable },
+        { 13, "case13 CURRENT SyncDir 抛异常后 fail-closed", TestSnapshotDirectorySyncExceptionRequiresReopen },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
