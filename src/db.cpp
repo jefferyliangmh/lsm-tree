@@ -205,9 +205,9 @@ namespace lsm {
         // completion interval. Capacity is reserved before WAL sequence allocation,
         // so CompleteSequenceRange never allocates after data has been published.
         size_t completion_slots_inflight_ = 0;
-        // A WAL-backed batch failed while being applied to the mutable memtable.
-        // Keep the active WAL as the recovery source and forbid rotation/flush of
-        // that partially applied table until the DB is reopened and replayed.
+        // A WAL-backed write failed in a way that may leave the active generation
+        // uncertain (partial MemTable apply or an escaped Append exception). Keep
+        // the active WAL as the recovery source and forbid rotation/flush until reopen.
         std::atomic<bool> memtable_apply_failed_{ false };
         // A durable metadata change may outlive a failed read-view publication.
         // Preserve the prior SuperVersion and reject mutations until reopen.
