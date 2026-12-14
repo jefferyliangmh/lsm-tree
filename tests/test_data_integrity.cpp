@@ -806,6 +806,85 @@ static void TestSubcompactionMergeMetadataUnique() {
     }
 }
 
+// ---------------- 专项 2c-2: 跨 Subcompaction 分区的 Range Tombstone ----------------
+static void TestSubcompactionRangeTombstoneBoundary() {
+    std::printf("=== Subcompaction cross-partition range tombstone ===\\n");
+    TmpDir dir("lsm_integrity_subcompaction_range");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    opt.level0_trigger = 6;
+    opt.bg_interval_ms = 5000;
+    opt.subcompaction_threads = 2;
+    opt.max_file_size = 1u << 20;
+
+    const auto key = [](int n) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "subrange%05d", n);
+        return std::string(buf);
+    };
+    {
+        lsm::DB db(opt);
+        for (int file = 0; file < 5; ++file) {
+            for (int n = 0; n < 100; ++n)
+                CHECK(db.Put(key(n), "base-" + std::to_string(file)).ok(),
+                    "range subcompaction: write overlapping base versions");
+            CHECK(db.Flush().ok(), "range subcompaction: flush base L0 input");
+        }
+        auto before_delete = db.GetSnapshot();
+        CHECK(db.DeleteRange(key(20), key(80)).ok(),
+            "range subcompaction: create tombstone spanning partition pivot");
+        CHECK(db.Put(key(50), "after-range").ok(),
+            "range subcompaction: later Put inside deleted range");
+        CHECK(db.Flush().ok(), "range subcompaction: flush tombstone L0 input");
+
+        CHECK(db.Compact().ok(),
+            "range subcompaction: compact overlapping L0 inputs");
+        std::string level_files;
+        CHECK(db.GetProperty("lsm.level-files", &level_files).ok(),
+            "range subcompaction: inspect committed output layout");
+        size_t l0 = 999, l1 = 0;
+        const int parsed = std::sscanf(level_files.c_str(), "L0=%zu\\nL1=%zu",
+            &l0, &l1);
+        CHECK(parsed == 2 && l0 == 0 && l1 >= 2,
+            "range subcompaction: compaction emitted multiple L1 partitions");
+
+        std::string value;
+        for (int n : {20, 80}) {
+            const lsm::Status s = db.Get(key(n), &value);
+            CHECK(s.ok() && value == "base-4",
+                "range subcompaction: half-open boundary keys survive");
+        }
+        for (int n : {25, 40, 79}) {
+            const lsm::Status s = db.Get(key(n), &value);
+            CHECK(s.IsNotFound(),
+                "range subcompaction: tombstone covers keys in both partitions");
+        }
+        lsm::Status s = db.Get(key(50), &value);
+        CHECK(s.ok() && value == "after-range",
+            "range subcompaction: newer Put survives older range tombstone");
+
+        for (int n : {25, 40, 50, 79}) {
+            s = db.Get(key(n), &value, before_delete.get());
+            CHECK(s.ok() && value == "base-4",
+                "range subcompaction: pre-delete snapshot retains old values");
+        }
+        before_delete.reset();
+    }
+    {
+        lsm::DB reopened(opt);
+        std::string value;
+        CHECK(reopened.Get(key(20), &value).ok() && value == "base-4",
+            "range subcompaction: lower boundary survives reopen");
+        CHECK(reopened.Get(key(80), &value).ok() && value == "base-4",
+            "range subcompaction: upper boundary survives reopen");
+        CHECK(reopened.Get(key(25), &value).IsNotFound(),
+            "range subcompaction: tombstone persists after reopen");
+        CHECK(reopened.Get(key(50), &value).ok() && value == "after-range",
+            "range subcompaction: later Put persists after reopen");
+    }
+}
+
 // ---------------- 专项 3: CompactionFilter 丢弃最新值 + 下层旧值（#3） ----------------
 // Filter 丢弃最新值后不写墓碑 → 下层更旧 Put 复活。用户视角：被过滤的 key
 // 应整体消失（或按文档语义），不应悄悄取回更旧的值。
@@ -1754,6 +1833,7 @@ int main() {
     TestMergeOnlySstAndGlobalOperandOrder();
     TestSubcompactionEmptyKeyBoundary();
     TestSubcompactionMergeMetadataUnique();
+    TestSubcompactionRangeTombstoneBoundary();
     TestCompactionFilterDropLatest();
     TestCompactionFilterSnapshotPreservation();
     TestSnapshotCreationDuringCompactionFilter();
