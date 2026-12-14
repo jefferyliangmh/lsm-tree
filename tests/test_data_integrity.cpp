@@ -990,7 +990,7 @@ static void TestCompactionFilterSnapshotPreservation() {
 
 // ---------------- 补充: Meta range tombstone prefix index 与格式校验 ----------------
 static void TestMetaRangeTombstoneIndex() {
-    std::printf("=== Meta range tombstone prefix index ===\\n");
+    std::printf("=== Meta range tombstone prefix index ===\n");
     lsm::MetaBlockBuilder builder;
     builder.AddRangeTombstone({ "", "a", 200000 });
     builder.AddRangeTombstone({ "a", "zzzz", 100000 });
@@ -1002,7 +1002,7 @@ static void TestMetaRangeTombstoneIndex() {
     }
 
     const std::string payload = builder.Finish();
-    lsm::MetaBlockReader reader(lsm::Slice(payload));
+    lsm::MetaBlockReader reader{lsm::Slice(payload)};
     CHECK(reader.Valid(), "meta index: valid sorted tombstones parse");
     if (reader.Valid()) {
         CHECK(reader.IsCoveredByRangeTombstone(lsm::Slice(""), 300000) == 200000,
@@ -1019,14 +1019,14 @@ static void TestMetaRangeTombstoneIndex() {
     unsorted.AddRangeTombstone({ "z", "zz", 2 });
     unsorted.AddRangeTombstone({ "a", "b", 1 });
     const std::string unsorted_payload = unsorted.Finish();
-    lsm::MetaBlockReader unsorted_reader(lsm::Slice(unsorted_payload));
+    lsm::MetaBlockReader unsorted_reader{lsm::Slice(unsorted_payload)};
     CHECK(!unsorted_reader.Valid(),
         "meta index: reject unsorted tombstones required by binary search");
 
     lsm::MetaBlockBuilder invalid_range;
     invalid_range.AddRangeTombstone({ "b", "a", 1 });
     const std::string invalid_range_payload = invalid_range.Finish();
-    lsm::MetaBlockReader invalid_range_reader(lsm::Slice(invalid_range_payload));
+    lsm::MetaBlockReader invalid_range_reader{lsm::Slice(invalid_range_payload)};
     CHECK(!invalid_range_reader.Valid(),
         "meta index: reject empty or reversed half-open intervals");
 
@@ -1034,7 +1034,7 @@ static void TestMetaRangeTombstoneIndex() {
     unsorted_operands.AddMergeOperand({ "k", "new", 2 });
     unsorted_operands.AddMergeOperand({ "k", "old", 3 });
     const std::string unsorted_operands_payload = unsorted_operands.Finish();
-    lsm::MetaBlockReader unsorted_operands_reader(lsm::Slice(unsorted_operands_payload));
+    lsm::MetaBlockReader unsorted_operands_reader{lsm::Slice(unsorted_operands_payload)};
     CHECK(!unsorted_operands_reader.Valid(),
         "meta index: reject operands not ordered newest-first per key");
 }
