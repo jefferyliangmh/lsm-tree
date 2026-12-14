@@ -211,6 +211,8 @@ public:
 		lsm::Status status;
 		const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kSyncDir, dir);
 		if (crash == FaultAction::kKillBefore) CrashNow("SyncDir(before)", dir);
+		if (crash == FaultAction::kThrowException)
+			throw std::runtime_error("injected SyncDir exception");
 		if (plan_->Consume(FaultPoint::kSyncDir, dir, &status)) return status;
 		status = base_->SyncDir(dir);
 		if (crash == FaultAction::kKillAfter && status.ok())
