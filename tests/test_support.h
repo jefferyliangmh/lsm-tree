@@ -85,10 +85,10 @@ public:
 		if (!armed_ || action_ == FaultAction::kError ||
 			point_ != point || path.find(path_fragment_) == std::string::npos)
 			return FaultAction::kError;
-		if (skip_matches_ != 0) {
-			--skip_matches_;
-			return FaultAction::kError;
-		}
+		// The wrapper calls Consume() after this method returns kError;
+		// leave the single skip decrement to Consume() to avoid counting the
+		// same matching operation twice for non-error actions.
+		if (skip_matches_ != 0) return FaultAction::kError;
 		armed_ = false;
 		return action_;
 	}
