@@ -1329,7 +1329,13 @@ namespace lsm {
         // batch. Concurrent WriteBatch calls may finish out of order; seq_ can
         // cross an unfinished lower range and expose only part of that batch.
         // GetAtSequence pins the SuperVersion first, then samples this watermark.
-        return GetAtSequence(key, value, 0, true);
+        try {
+            return GetAtSequence(key, value, 0, true);
+        }
+        catch (...) {
+            if (value) value->clear();
+            return Status(Code::kIOError);
+        }
     }
 
     // B.3 快照读重载：snap 非空时用快照固定的序列号（创建后不变，无需
@@ -1338,7 +1344,13 @@ namespace lsm {
     // 与 SST/memtable 的 seq <= snap 过滤共同保证。
     Status DB::Get(const std::string& key, std::string* value, const Snapshot* snap) {
         if (!snap) return Get(key, value);
-        return GetAtSequence(key, value, snap->Sequence());
+        try {
+            return GetAtSequence(key, value, snap->Sequence());
+        }
+        catch (...) {
+            if (value) value->clear();
+            return Status(Code::kIOError);
+        }
     }
 
     // MultiGet: 批量点查优化实现。
