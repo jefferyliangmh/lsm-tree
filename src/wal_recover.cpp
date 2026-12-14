@@ -106,8 +106,15 @@ namespace lsm {
                         const uint32_t value_length = GetU32LE(payload + 15);
                         if (static_cast<uint64_t>(kV2HeaderSize) + key_length + value_length != length) {
                             parse_error = Status::Corruption("invalid WAL key/value lengths");
-                        } else if (last_record_sequence != 0 && record.sequence <= last_record_sequence) {
-                            parse_error = Status::Corruption("WAL sequence is not increasing");
+                        } else if (record.sequence == 0 ||
+                            (last_record_sequence != 0 &&
+                                record.sequence <= last_record_sequence)) {
+                            // Sequence zero is reserved as the "no assigned sequence"
+                            // sentinel by the writer/recovery state. Reject it explicitly:
+                            // using last_record_sequence==0 alone as the "first record"
+                            // marker would otherwise accept one or more zero-sequence
+                            // records before the monotonicity check becomes active.
+                            parse_error = Status::Corruption("WAL sequence is zero or not increasing");
                         } else {
                             last_record_sequence = record.sequence;
                             sequence_cursor = std::max(sequence_cursor, record.sequence);
