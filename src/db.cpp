@@ -2277,7 +2277,10 @@ namespace lsm {
                 impl_->immutable_mems_.front().memtable != pending.memtable)
                 return Status::Corruption("immutable flush queue changed unexpectedly");
 
-            st = impl_->versions_.LogAndApply(&edit, { reader });
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                st = Status::IOError("reopen required");
+            else
+                st = impl_->versions_.LogAndApply(&edit, { reader });
             if (st.ok()) {
                 version_committed = true;
                 if (impl_->opt_.collect_write_path_stats && pending.enqueued_ms > 0) {
@@ -2373,6 +2376,8 @@ namespace lsm {
         {
             std::lock_guard number_lock(impl_->file_number_mu_);
             for (auto& j : jobs) {
+                if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                    return Status::IOError("reopen required");
                 Status st = impl_->versions_.NewFileNumber(&j.file_number);
                 if (!st.ok()) return st;
                 j.path = impl_->opt_.db_path + "/" + std::to_string(j.file_number) + ".sst";
@@ -2459,7 +2464,8 @@ namespace lsm {
             // → 提交 → 弹队首交替，首表不等待后续表；flush_threads>1 时并行
             // 构建，worker 构建完立即 SyncAndClose（就绪即落盘），join 后主线程
             // 按队列顺序逐张提交。不完整的表留到下次 flush 轮次再处理。
-            auto commit_one = [&](Job& j) -> Status {
+            auto commit_one = [&](Job& j, bool* version_committed) -> Status {
+                *version_committed = false;
                 VersionEdit edit;
                 edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
                     j.pending.last_sequence);
@@ -2473,8 +2479,11 @@ namespace lsm {
                     if (impl_->immutable_mems_.empty() ||
                         impl_->immutable_mems_.front().memtable != j.pending.memtable)
                         return Status::Corruption("immutable flush queue changed unexpectedly");
+                    if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                        return Status::IOError("reopen required");
                     st = impl_->versions_.LogAndApply(&edit, { j.reader });
                     if (!st.ok()) return st;
+                    *version_committed = true;
                     if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
                         const int64_t delta_ms = SteadyNowMs() - j.pending.enqueued_ms;
                         if (delta_ms > 0)
@@ -2521,9 +2530,12 @@ namespace lsm {
                             return st;
                         }
                     }
-                    Status st = commit_one(j);
+                    bool version_committed = false;
+                    Status st = commit_one(j, &version_committed);
                     if (!st.ok()) {
-                        if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i + 1);
+                        if (!impl_->versions_.CommitStateUncertain()) {
+                            drop_built_files(version_committed ? i + 1 : i);
+                        }
                         return st;
                     }
                 }
@@ -2536,9 +2548,12 @@ namespace lsm {
                         drop_built_files(i);
                         return j.build_status;
                     }
-                    Status st = commit_one(j);
+                    bool version_committed = false;
+                    Status st = commit_one(j, &version_committed);
                     if (!st.ok()) {
-                        if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i + 1);
+                        if (!impl_->versions_.CommitStateUncertain()) {
+                            drop_built_files(version_committed ? i + 1 : i);
+                        }
                         return st;
                     }
                 }
@@ -2585,7 +2600,10 @@ namespace lsm {
                 if (impl_->immutable_mems_.empty() ||
                     impl_->immutable_mems_.front().memtable != j.pending.memtable)
                     return Status::Corruption("immutable flush queue changed unexpectedly");
-                st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                    st = Status::IOError("reopen required");
+                else
+                    st = impl_->versions_.LogAndApply(&edit, { j.reader });
                 if (st.ok()) version_committed = true;
                 if (!st.ok()) {
                     // Keep the queue unchanged; the caller applies the existing
@@ -3183,7 +3201,11 @@ namespace lsm {
     // 取号回调内部短持 impl_->file_number_mu_，block cache 自身线程安全。
     void DB::RunCompactionJob(CompactionJob* job) {
         auto allocate = [this](uint64_t* number) -> Status {
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                return Status::IOError("reopen required");
             std::lock_guard number_lock(impl_->file_number_mu_);
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                return Status::IOError("reopen required");
             return impl_->versions_.NewFileNumber(number);
         };
         job->status = impl_->compaction_io_->Run(job->input, job->readers, impl_->opt_.db_path,
