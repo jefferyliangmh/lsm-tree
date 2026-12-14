@@ -22,7 +22,7 @@
 //   case9: MANIFEST Append 抛异常——转换为 IOError、冻结后续提交，重开从 WAL 恢复。
 //   case10: durable SST/MANIFEST 提交后 RCU 安装抛 bad_alloc——旧读视图仍有效，DB 冻结，
 //           重开后从已提交 SST 恢复完整数据。
-// 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -539,6 +539,43 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case11: hazard slot / TLS-node 注册分配失败。GetReadView 必须回退到
+    // mutex-protected Ref 慢路径，不得把 bad_alloc 传播给 DB::Get，也不能
+    // 留下悬空 hazard 或泄漏半注册 slot；下一次读取应能正常注册快路径 slot。
+    // ------------------------------------------------------------------------
+    void TestSuperVersionHazardSlotAllocationFailureFallsBack() {
+        const fs::path dir = Root() / "superversion_slot_allocation_failure";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_entries = 100000;
+        opt.bg_interval_ms = 60000;
+        {
+            lsm::DB db(opt);
+            Check(db.Put(Key(0), Val(0)).ok(), "case11 建立可读数据");
+            lsm::VersionManager::FailNextSlotRegistrationForTesting();
+            std::string got;
+            const lsm::Status first = db.Get(Key(0), &got);
+            const bool failpoint_consumed =
+                !lsm::VersionManager::SlotRegistrationFailurePendingForTesting();
+            Check(failpoint_consumed, "case11 hazard slot 分配故障已命中");
+            Check(first.ok() && got == Val(0),
+                "case11 slot 注册失败后 Get 回退慢路径仍可读");
+            got.clear();
+            const lsm::Status second = db.Get(Key(0), &got);
+            Check(second.ok() && got == Val(0),
+                "case11 后续 Get 可正常注册 hazard slot 快路径");
+        }
+        {
+            lsm::DB reopened(opt);
+            std::string got;
+            Check(reopened.Get(Key(0), &got).ok() && got == Val(0),
+                "case11 slot 注册失败不影响重开数据完整性");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -556,6 +593,7 @@ int main(int argc, char** argv) {
         { 8, "case8 CURRENT 目录同步失败后 fail-closed", TestSnapshotDirectorySyncFailureRequiresReopen },
         { 9, "case9 MANIFEST Append 异常后 fail-closed", TestManifestAppendExceptionRequiresReopen },
         { 10, "case10 SuperVersion 安装失败后 fail-closed", TestSuperVersionInstallFailureAfterDurableFlushCommit },
+        { 11, "case11 hazard slot 分配失败回退慢路径", TestSuperVersionHazardSlotAllocationFailureFallsBack },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
