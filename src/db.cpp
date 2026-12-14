@@ -152,6 +152,8 @@ namespace lsm {
         // One-shot fault hook for the narrow interval after a sequence-completion
         // reservation is consumed but before the contiguous watermark is published.
         std::atomic<bool> g_fail_next_completion_after_slot_release{ false };
+        // One-shot deterministic fault for read-path exception handling tests.
+        std::atomic<bool> g_fail_next_point_read_for_testing{ false };
 
         // 功能: 把 db_path 规范化为同进程登记表的键。
         // 原理: weakly_canonical 允许路径尚不存在；失败时退回 lexically_normal
@@ -1308,6 +1310,10 @@ namespace lsm {
         g_fail_next_completion_after_slot_release.store(true, std::memory_order_release);
     }
 
+    void DB::FailNextPointReadForTesting() noexcept {
+        g_fail_next_point_read_for_testing.store(true, std::memory_order_release);
+    }
+
     // ============================================================================
     // 读路径：完全无锁
     // ============================================================================
@@ -1384,7 +1390,16 @@ namespace lsm {
         for (size_t idx : order) {
             std::string val;
             Status st;
-            MultiGetAtSequence(sv, keys[idx], &val, &st, snap_seq);
+            try {
+                MultiGetAtSequence(sv, keys[idx], &val, &st, snap_seq);
+            }
+            catch (...) {
+                // MultiGet has a per-key Status channel. Preserve the rest of the
+                // batch and translate a key-local allocation/read exception into
+                // an error for this key; view_guard still owns the shared pin.
+                val.clear();
+                st = Status(Code::kIOError);
+            }
             results[idx] = { st, st.ok() ? std::move(val) : std::string{} };
             impl_->stats_.gets.fetch_add(1, std::memory_order_relaxed);
         }
@@ -1401,6 +1416,7 @@ namespace lsm {
     // （无快照时为 kMaxSequenceNumber，探测键与原版完全一致）。
     Status DB::GetAtSequence(const std::string& key, std::string* value,
         uint64_t snap_seq, bool use_completed_watermark) {
+        if (!value) return Status::InvalidArgument("null value output");
         // Pin the view first. A later compaction may discard history in its newly
         // published Version, but this reference retains the exact older Version
         // and memtables needed by the read.
@@ -1410,6 +1426,9 @@ namespace lsm {
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
         SuperVersion* sv = view_guard.get();
+        if (g_fail_next_point_read_for_testing.exchange(
+                false, std::memory_order_acq_rel))
+            throw std::bad_alloc();
         // For an implicit read, sample the contiguous completed prefix only after
         // pinning the view. Explicit Snapshot reads keep their immutable sequence.
         const uint64_t snap = use_completed_watermark
@@ -1650,6 +1669,9 @@ namespace lsm {
     // 这让 MultiGet 能共享一次 sv ref/unref，减少 N-1 次锁开销。
     void DB::MultiGetAtSequence(SuperVersion* sv, const std::string& key,
         std::string* value, Status* status, uint64_t snap_seq) {
+        if (g_fail_next_point_read_for_testing.exchange(
+                false, std::memory_order_acq_rel))
+            throw std::bad_alloc();
         const uint64_t snap = snap_seq;
         bool found = false;
         ValueType type = ValueType::kValue;
