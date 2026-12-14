@@ -96,6 +96,18 @@ namespace util {
                 (std::numeric_limits<uint64_t>::max)();
         }
 
+        // Inject a one-shot failure while registering this thread's hazard slot.
+        // GetReadView must fall back to the mutex-protected Ref path.
+        static void FailNextSlotRegistrationForTesting() noexcept {
+            fail_next_slot_registration_for_testing_.store(true,
+                std::memory_order_release);
+        }
+
+        static bool SlotRegistrationFailurePendingForTesting() noexcept {
+            return fail_next_slot_registration_for_testing_.load(
+                std::memory_order_acquire);
+        }
+
         // 功能: 获取当前读视图并增加读者引用（用完必须 Unref）。
         // 线程安全: 可与 Install / PurgeObsolete / 其它 GetReadView 并发。
         T* GetReadView() {
@@ -245,13 +257,28 @@ namespace util {
             std::lock_guard<std::mutex> lk(mu_);
             if (!domain_->alive.load(std::memory_order_relaxed)) return nullptr;
             if (static_cast<int>(domain_->slots.size()) >= kMaxSlots) return nullptr;
-            domain_->slots.push_back(std::make_unique<std::atomic<T*>>(nullptr));
-            auto* node = new TlsNode();
-            node->domain = domain_;
-            node->slot = domain_->slots.back().get();
-            node->next = tls_.head;
-            tls_.head = node;
-            return node->slot;
+
+            // Allocate both objects before publishing either one. If any allocation
+            // fails, return nullptr so GetReadView uses its existing mutex/Ref
+            // fallback. This avoids leaking an unused slot when TLS-node allocation
+            // fails after the slot was already inserted into Domain::slots.
+            try {
+                if (fail_next_slot_registration_for_testing_.exchange(
+                        false, std::memory_order_acq_rel))
+                    throw std::bad_alloc();
+                auto slot = std::make_unique<std::atomic<T*>>(nullptr);
+                auto node = std::make_unique<TlsNode>();
+                node->domain = domain_;
+                node->slot = slot.get();
+                node->next = tls_.head;
+                auto* result = node->slot;
+                domain_->slots.push_back(std::move(slot));
+                tls_.head = node.release();
+                return result;
+            }
+            catch (...) {
+                return nullptr;
+            }
         }
 
         // 调用方持 mu_。先 hazard、再计数、再 hazard。见文件头的证明。
@@ -276,6 +303,7 @@ namespace util {
         std::vector<T*> pending_free_;
         inline static std::atomic<uint64_t> fail_after_successful_installs_{
             (std::numeric_limits<uint64_t>::max)() };
+        inline static std::atomic<bool> fail_next_slot_registration_for_testing_{ false };
 
         static thread_local TlsList tls_;
     };
