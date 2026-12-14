@@ -711,28 +711,7 @@ namespace lsm {
 
         // Build the complete successor before the durable commit. No allocation,
         // sorting or layout refresh may remain after Append+Sync succeeds.
-        auto new_version = std::make_shared<Version>(*current_);
-        std::vector<bool> touched;
-        const auto touch = [&touched](int level) {
-            if (level < 0) return;
-            if (static_cast<size_t>(level) >= touched.size())
-                touched.resize(static_cast<size_t>(level) + 1, false);
-            touched[static_cast<size_t>(level)] = true;
-        };
-        for (const auto& df : edit->DeletedFiles()) {
-            new_version->RemoveFileDeferred(df.first, df.second);
-            touch(df.first);
-        }
-        for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
-            const auto& af = edit->AddedFiles()[i];
-            new_version->AddFileDeferred(af.level, af, readers[i]);
-            touch(af.level);
-        }
-        for (size_t lv = 0; lv < touched.size(); ++lv) {
-            if (touched[lv])
-                new_version->SortAndRefreshLayout(static_cast<int>(lv));
-        }
-
+        std::shared_ptr<Version> new_version;
         const uint64_t new_last_sequence = edit->HasLastSequence()
             ? edit->LastSequence() : last_sequence_;
         const uint64_t new_log_number = edit->HasLogNumber()
@@ -740,11 +719,45 @@ namespace lsm {
         const uint64_t new_reserved_end = edit->HasNextFileNumber()
             ? std::max(reserved_file_number_end_, edit->NextFileNumber())
             : reserved_file_number_end_;
+        try {
+            new_version = std::make_shared<Version>(*current_);
+            std::vector<bool> touched;
+            const auto touch = [&touched](int level) {
+                if (level < 0) return;
+                if (static_cast<size_t>(level) >= touched.size())
+                    touched.resize(static_cast<size_t>(level) + 1, false);
+                touched[static_cast<size_t>(level)] = true;
+            };
+            for (const auto& df : edit->DeletedFiles()) {
+                new_version->RemoveFileDeferred(df.first, df.second);
+                touch(df.first);
+            }
+            for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
+                const auto& af = edit->AddedFiles()[i];
+                new_version->AddFileDeferred(af.level, af, readers[i]);
+                touch(af.level);
+            }
+            for (size_t lv = 0; lv < touched.size(); ++lv) {
+                if (touched[lv])
+                    new_version->SortAndRefreshLayout(static_cast<int>(lv));
+            }
 
-        // Telemetry attachment is non-durable; do it only after candidate
-        // construction succeeds and before the MANIFEST commit.
-        for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
-            if (readers[i]) readers[i]->SetFilterTelemetry(filter_telemetry_);
+            // Telemetry attachment is non-durable; do it only after candidate
+            // construction succeeds and before the MANIFEST commit.
+            for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
+                if (readers[i]) readers[i]->SetFilterTelemetry(filter_telemetry_);
+            }
+        }
+        catch (const std::exception& e) {
+            // Nothing has been appended to MANIFEST yet. Keep the old Version
+            // authoritative and return an allocation-free error for retry.
+            std::fprintf(stderr, "[VersionSet] candidate Version preparation failed: %s\n",
+                e.what());
+            return Status(Code::kIOError);
+        }
+        catch (...) {
+            std::fprintf(stderr, "[VersionSet] candidate Version preparation failed\n");
+            return Status(Code::kIOError);
         }
 
         Status st = AppendEditLocked(*edit);
