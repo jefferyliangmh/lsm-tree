@@ -27,13 +27,16 @@
 //   case15: CAS AppendBatch 在序号预留前分配失败（包括部分节点已创建）——不消耗序号，重试成功。
 //   case16: WAL v2 序列号 0（即使 CRC 正确）在三种恢复模式下均视为损坏。
 //   case17: 不同 WAL 代际之间序列号回退——DB 必须拒绝打开，不得静默跳过记录。
-// 注意事项: 可传 argv[1]=1..18 单跑某个 case；默认全跑。磁盘格式常量与
+//   case18: WAL v2 的保留 56 位查询哨兵序列号即使 CRC 正确也必须拒绝。
+//   case19: 最后一个可分配序列号经过 WAL→SST→重开保持原值；哨兵之后的写入被拒绝。
+// 注意事项: 可传 argv[1]=1..19 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/wal.h"
 #include "lsm/crc32c.h"
 #include "lsm/internal_key.h"
+#include "lsm/version_edit.h"
 #include "lsm/options.h"
 #include "test_support.h"
 
@@ -207,6 +210,18 @@ namespace {
         PutU32LE(out, len | kFlag);
         PutU32LE(out, lsm::CRC32C::Compute(payload.data(), payload.size()));
         out->append(payload);
+    }
+
+    constexpr uint32_t kManifestV2Flag = 0x80000000u;
+
+    std::string EncodeManifestV2(const lsm::VersionEdit& edit) {
+        std::string payload(1, static_cast<char>(2));
+        payload.append(edit.Encode());
+        std::string record;
+        PutU32LE(&record, static_cast<uint32_t>(payload.size()) | kManifestV2Flag);
+        PutU32LE(&record, lsm::CRC32C::Compute(payload.data(), payload.size()));
+        record.append(payload);
+        return record;
     }
 
     // 编码一条 legacy 记录（无 v2 标志、无序列号字段）。
@@ -1304,6 +1319,75 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case19: A DB must accept the last assignable 56-bit sequence, persist it
+    // through SST/internal-key encoding, and reject the reserved probe sentinel.
+    // The exact boundary value must remain readable after reopening.
+    // ------------------------------------------------------------------------
+    void TestLastAssignableSequenceSurvivesFlushAndReopen() {
+        const fs::path dir = Root() / "last_assignable_sequence";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+        opt.level0_trigger = 16;
+        opt.bg_interval_ms = 60000;
+
+        // Seed the database and flush once so CURRENT, MANIFEST, the active WAL
+        // generation and an SST are all real. Then move the durable watermark
+        // one sequence before the last assignable value.
+        {
+            lsm::DB db(opt);
+            Check(db.Put("seed", "seed-value").ok(), "case19 seed Put");
+            Check(db.Flush().ok(), "case19 seed Flush");
+        }
+
+        lsm::VersionEdit watermark;
+        watermark.SetLastSequence(lsm::kMaxAssignableSequenceNumber - 1);
+        std::string manifest_name = ReadBytes(dir / "CURRENT");
+        while (!manifest_name.empty() &&
+            (manifest_name.back() == '\n' || manifest_name.back() == '\r'))
+            manifest_name.pop_back();
+        const fs::path manifest_path = dir / manifest_name;
+        const std::string record = EncodeManifestV2(watermark);
+        {
+            std::ofstream append(manifest_path, std::ios::binary | std::ios::app);
+            append.write(record.data(), static_cast<std::streamsize>(record.size()));
+        }
+        Check(ReadBytes(manifest_path).size() >= record.size(),
+            "case19 valid MANIFEST watermark record appended");
+
+        {
+            lsm::DB db(opt);
+            std::string value;
+            Check(db.Put("last-valid", "maximum-persistable").ok(),
+                "case19 DB accepts the last assignable sequence");
+            const lsm::Status exhausted = db.Put("past-end", "must-not-append");
+            Check(!exhausted.ok(),
+                "case19 DB rejects the reserved 56-bit read-probe sentinel");
+            Check(db.Flush().ok(),
+                "case19 Flush persists the final assignable sequence without overflow");
+            Check(db.Get("last-valid", &value).ok() && value == "maximum-persistable",
+                "case19 final internal-key sequence is visible before reopen");
+        }
+        {
+            lsm::DB reopened(opt);
+            std::string value;
+            Check(reopened.Get("last-valid", &value).ok() &&
+                  value == "maximum-persistable",
+                "case19 final 56-bit sequence survives SST recovery");
+            Check(reopened.Get("past-end", &value).IsNotFound(),
+                "case19 rejected sentinel write is absent after reopen");
+            Check(reopened.Get("seed", &value).ok() && value == "seed-value",
+                "case19 earlier SST data remains intact at sequence exhaustion");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1326,6 +1410,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 16) { Step("case16 zero sequence rejected"); TestZeroSequenceRejected(); }
     if (only == 0 || only == 17) { Step("case17 cross-generation sequence regression rejected"); TestDbRejectsCrossGenerationSequenceRegression(); }
     if (only == 0 || only == 18) { Step("case18 56-bit sequence sentinel rejected"); TestInternalKeySequenceSentinelRejected(); }
+    if (only == 0 || only == 19) { Step("case19 last assignable sequence persists through SST"); TestLastAssignableSequenceSurvivesFlushAndReopen(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
