@@ -26,6 +26,7 @@
 // ============================================================================
 #include "lsm/version_edit.h"
 #include <cstring>
+#include <limits>
 
 namespace lsm {
 
@@ -150,6 +151,8 @@ bool VersionEdit::Decode(const char* data, size_t size) {
             for (uint32_t i = 0; i < n; ++i) {
                 uint32_t lvl; uint64_t num;
                 if (!GetU32(p, lim, lvl) || !GetU64(p, lim, num)) return false;
+                if (lvl > static_cast<uint32_t>((std::numeric_limits<int>::max)()))
+                    return false;
                 deleted_files_.push_back({static_cast<int>(lvl), num});
             }
         } else if (tag == 4) {
@@ -161,6 +164,8 @@ bool VersionEdit::Decode(const char* data, size_t size) {
                 FileMeta f;
                 uint32_t lvl;
                 if (!GetU32(p, lim, lvl)) return false;
+                if (lvl > static_cast<uint32_t>((std::numeric_limits<int>::max)()))
+                    return false;
                 f.level = static_cast<int>(lvl);
                 if (!GetU64(p, lim, f.file_number)) return false;
                 if (!GetU64(p, lim, f.file_size)) return false;
