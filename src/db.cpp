@@ -2530,7 +2530,10 @@ namespace lsm {
                         Status st = j.builder->SyncAndClose();
                         j.builder.reset();
                         if (!st.ok()) {
-                            if (!impl_->versions_.CommitStateUncertain()) drop_built_files(0);
+                            // Prior jobs in this adaptive serial loop may already
+                            // be committed and referenced by MANIFEST. Preserve them;
+                            // only this job and all later jobs are still uncommitted.
+                            if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i);
                             return st;
                         }
                     }
