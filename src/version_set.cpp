@@ -538,8 +538,16 @@ namespace lsm {
             ++decoded;
 
             // 元数据字段按「后写覆盖」回放；文件号取历史最大（防回退重发）。
-            if (edit.HasLastSequence()) last_sequence_ = edit.LastSequence();
-            if (edit.HasLogNumber())    log_number_ = edit.LogNumber();
+            if (edit.HasLastSequence()) {
+                if (edit.LastSequence() < last_sequence_)
+                    return Status::Corruption("MANIFEST last sequence regressed");
+                last_sequence_ = edit.LastSequence();
+            }
+            if (edit.HasLogNumber()) {
+                if (edit.LogNumber() < log_number_)
+                    return Status::Corruption("MANIFEST log number regressed");
+                log_number_ = edit.LogNumber();
+            }
             if (edit.HasNextFileNumber())
                 next_file_number_ = std::max(next_file_number_, edit.NextFileNumber());
 
@@ -763,8 +771,12 @@ namespace lsm {
         if (new_last_sequence > kMaxAssignableSequenceNumber)
             return Status::InvalidArgument(
                 "MANIFEST last sequence exceeds the 56-bit internal-key domain");
+        if (new_last_sequence < last_sequence_)
+            return Status::InvalidArgument("MANIFEST last sequence cannot regress");
         const uint64_t new_log_number = edit->HasLogNumber()
             ? edit->LogNumber() : log_number_;
+        if (new_log_number < log_number_)
+            return Status::InvalidArgument("MANIFEST log number cannot regress");
         const uint64_t new_reserved_end = edit->HasNextFileNumber()
             ? std::max(reserved_file_number_end_, edit->NextFileNumber())
             : reserved_file_number_end_;
