@@ -179,13 +179,13 @@ namespace lsm {
                 catch (const std::exception& e) {
                     {
                         std::lock_guard<std::mutex> lk(mu_);
-                        last_error_ = Status::IOError(std::string("WAL sync loop exception: ") + e.what());
+                        last_error_ = Status(Code::kIOError);
                     }
                     stop_sync_.store(true, std::memory_order_release);
                 } catch (...) {
                     {
                         std::lock_guard<std::mutex> lk(mu_);
-                        last_error_ = Status::IOError("WAL sync loop unknown exception");
+                        last_error_ = Status(Code::kIOError);
                     }
                     stop_sync_.store(true, std::memory_order_release);
                 }
