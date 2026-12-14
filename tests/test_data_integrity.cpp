@@ -602,6 +602,7 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
     std::atomic<bool> start{ false };
     std::atomic<bool> stop{ false };
     std::atomic<int> ready{ 0 };
+    std::atomic<int> initial_reads{ 0 };
     std::atomic<int> bad{ 0 };
     std::atomic<uint64_t> read_count{ 0 };
     std::atomic<bool> diagnostic_claimed{ false };
@@ -611,10 +612,15 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
         readers.emplace_back([&] {
             ready.fetch_add(1, std::memory_order_release);
             while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            bool first_read = true;
             while (!stop.load(std::memory_order_acquire)) {
                 std::string value;
                 const lsm::Status status = db.Get("race", &value);
                 read_count.fetch_add(1, std::memory_order_relaxed);
+                if (first_read) {
+                    initial_reads.fetch_add(1, std::memory_order_release);
+                    first_read = false;
+                }
                 if (!status.ok() || (value != old_value && value != "replacement")) {
                     bad.fetch_add(1, std::memory_order_relaxed);
                     bool expected = false;
@@ -636,6 +642,10 @@ static void TestMergeOperandRetentionDuringImplicitReads() {
 
     while (ready.load(std::memory_order_acquire) != 4) std::this_thread::yield();
     start.store(true, std::memory_order_release);
+    // Ensure every reader has completed one old-state read before the writer
+    // begins, then keep all readers active across the Put publication window.
+    while (initial_reads.load(std::memory_order_acquire) != 4)
+        std::this_thread::yield();
     const lsm::Status put_status = db.Put("race", "replacement");
     stop.store(true, std::memory_order_release);
     for (auto& reader : readers) reader.join();
