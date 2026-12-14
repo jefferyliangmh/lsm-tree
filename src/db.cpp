@@ -892,8 +892,6 @@ namespace lsm {
             return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
-        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
-            return Status::IOError("reopen required");
         if (entries.empty()) return Status::OK();
         // single: 单条快路径开关——走 WAL::Append 免批编码开销。
         const bool single = entries.size() == 1;
@@ -1732,8 +1730,6 @@ namespace lsm {
             return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
-        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
-            return Status::IOError("reopen required");
         if (impl_->opt_.lock_free_backpressure) {
             // 快路径：只读原子镜像。无背压时一把互斥锁都不抢，
             // 这是写路径上原来每次 Put 都要付的三把锁（版本集 / 内存表 / 线程池）。
@@ -1886,6 +1882,8 @@ namespace lsm {
         if (!impl_->opt_.async_rotation_io) { write_lk.lock(); }
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
 
         // 快照段: 短暂持 impl_->memtable_mu_ 记下旧表指针、采样序号与旧 WAL 代际。
         // old 用于稍后复核（指针没变才提交本次轮转）。这里的序号只给新 WAL
@@ -1958,6 +1956,12 @@ namespace lsm {
                     "refusing memtable rotation after partial WAL batch apply; reopen for recovery");
             }
             std::lock_guard lk(impl_->memtable_mu_);
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) {
+                new_wal.reset();
+                Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
+                (void)cleanup;
+                return Status::IOError("reopen required");
+            }
             // 防御性复核: 快照到替换之间旧表指针若已变化则放弃本次返回
             // kBusy（正常协议下 impl_->rotate_mu_/独占锁已排除并发轮转，此分支
             // 是不变量守护）。新建的空 WAL 文件留在目录中，下次打开会被
@@ -3064,6 +3068,8 @@ namespace lsm {
     //       写入，否则未刷盘 WAL 会在恢复时被跳过）。背压联动：在途
     //       compaction 计入 backlog（见 WaitForWriteCapacity）。
     Status DB::DoCompaction(const CompactionPolicy::Input& input) {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         auto current = impl_->versions_.Current();
 
         // C3 trivial move：单文件 Ln→Ln+1 无重叠——只改元数据层归属，
@@ -3086,7 +3092,13 @@ namespace lsm {
             // 不推进 last_sequence。它是「已刷进 SST 的水位」，只由 flush 按
             // 该表自己的末序号写入。compaction 期间 memtable 里还有更大的
             // 序号；写进去会让恢复把尚未进 SST 的 WAL 记录当成已固化而跳过。
-            Status st = impl_->versions_.LogAndApply(&edit, { meta->reader });
+            Status st;
+            {
+                std::lock_guard lk(impl_->memtable_mu_);
+                if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                    return Status::IOError("reopen required");
+                st = impl_->versions_.LogAndApply(&edit, { meta->reader });
+            }
             if (!st.ok()) {
                 std::fprintf(stderr,
                     "[DoCompaction] trivial move LogAndApply FAILED (L%d→L%d): %s\n",
@@ -3179,6 +3191,8 @@ namespace lsm {
     // C.1: 提交段——SyncDir → 打开输出 reader → LogAndApply → 清理旧 SST。
     // 调用方持 impl_->compaction_mu_（MANIFEST 提交串行）。失败保留输入输出由恢复裁决。
     Status DB::CommitCompactionJob(CompactionJob* job) {
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("reopen required");
         const auto& input = job->input;
         auto& outputs = job->outputs;
         // 关键: 提交前先 SyncDir 固化输出文件目录项；失败则删全部输出回滚
@@ -3219,8 +3233,16 @@ namespace lsm {
             edit.AddFile(input.to_level, m.file_number,
                 m.smallest_ikey, m.largest_ikey, m.file_size, m.last_sequence);
         }
-        // 同 trivial move：归并不抬高已刷盘水位（见上）。
-        st = impl_->versions_.LogAndApply(&edit, out_readers);
+        // Serialize the MANIFEST commit with flush's immutable-queue transition.
+        // A flush may publish this committed Version even before this compaction
+        // round reaches its final coalesced SuperVersion installation.
+        {
+            std::lock_guard lk(impl_->memtable_mu_);
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                return Status::IOError("reopen required");
+            // 同 trivial move：归并不抬高已刷盘水位（见上）。
+            st = impl_->versions_.LogAndApply(&edit, out_readers);
+        }
         if (!st.ok()) {
             std::fprintf(stderr,
                 "[DoCompaction] LogAndApply FAILED (L%d→L%d); preserving inputs and outputs: %s\n",
