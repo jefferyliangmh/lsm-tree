@@ -29,7 +29,8 @@
 //   case14: MANIFEST Append 完整写入后抛异常——提交不确定，保留 WAL/SST 并重开恢复。
 //   case15: RCU Purge 准备分配失败——旧视图仍留在回收队列，后续重试成功。
 //   case16: MANIFEST 新增/删除条目层号负数或超出 max_levels——恢复必须拒绝，不能越界访问。
-// 注意事项: 可传 argv[1]=1..16 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case17: CRC 正确但长度前缀大于载荷剩余字节——安全拒绝，不做越界指针运算。
+// 注意事项: 可传 argv[1]=1..17 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -876,6 +877,71 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case17: A CRC-valid MANIFEST record may still contain a hostile length
+    // prefix. The decoder must compare remaining byte counts before any pointer
+    // arithmetic or string assignment, then reject the record as corruption.
+    // ------------------------------------------------------------------------
+    void TestOversizedManifestStringLengthRejected() {
+        const fs::path dir = Root() / "oversized_manifest_string_length";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 1);
+
+        uint64_t file_number = 0;
+        fs::path sst_path;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().extension() != ".sst") continue;
+            try {
+                file_number = std::stoull(entry.path().stem().string());
+                sst_path = entry.path();
+                break;
+            }
+            catch (...) {}
+        }
+        Check(file_number != 0 && !sst_path.empty(),
+            "case17 找到有效 SST");
+        if (file_number == 0 || sst_path.empty()) {
+            fs::remove_all(dir);
+            return;
+        }
+
+        // MANIFEST v2 payload: version=2, tag4 AddFile(count=1), level=0,
+        // file_number, file_size, then a smallest_ikey length of UINT32_MAX
+        // but no corresponding bytes. CRC is computed over the complete payload,
+        // ensuring this specifically exercises the structural length validator.
+        std::string payload(1, static_cast<char>(2));
+        PutU32LE(&payload, 4);  // AddedFiles
+        PutU32LE(&payload, 1);  // one file
+        PutU32LE(&payload, 0);  // level zero
+        const uint64_t file_size = fs::file_size(sst_path);
+        auto put_u64 = [&payload](uint64_t value) {
+            for (unsigned shift = 0; shift < 64; shift += 8)
+                payload.push_back(static_cast<char>((value >> shift) & 0xff));
+        };
+        put_u64(file_number);
+        put_u64(file_size);
+        PutU32LE(&payload, (std::numeric_limits<uint32_t>::max)());
+
+        std::string record;
+        PutU32LE(&record,
+            static_cast<uint32_t>(payload.size()) | kManifestFlag);
+        PutU32LE(&record, lsm::CRC32C::Compute(payload.data(), payload.size()));
+        record.append(payload);
+
+        const fs::path manifest = ManifestPath(dir);
+        const std::string before = ReadBytes(manifest);
+        AppendBytes(manifest, record);
+        const std::string corrupted = ReadBytes(manifest);
+        Check(corrupted.size() == before.size() + record.size(),
+            "case17 malformed record is fully appended with a valid CRC");
+
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case17 oversized string length is rejected as MANIFEST corruption");
+        Check(ReadBytes(manifest) == corrupted,
+            "case17 strict recovery preserves original MANIFEST bytes");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -899,6 +965,7 @@ int main(int argc, char** argv) {
         { 14, "case14 MANIFEST Append 写入后异常 fail-closed", TestManifestAppendAfterWriteExceptionRequiresReopen },
         { 15, "case15 RCU Purge 准备失败保留旧视图", TestRcuPurgePreparationFailureRetainsViews },
         { 16, "case16 MANIFEST 非法层号拒绝恢复", TestInvalidManifestLevelsRejected },
+        { 17, "case17 MANIFEST 超长字符串长度拒绝恢复", TestOversizedManifestStringLengthRejected },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
