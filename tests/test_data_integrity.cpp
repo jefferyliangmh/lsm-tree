@@ -708,10 +708,11 @@ static void TestSubcompactionEmptyKeyBoundary() {
         }
 
         CHECK(db.Compact().ok(), "empty pivot: run subcompaction");
-        size_t sst_count = 0;
-        for (const auto& entry : fs::directory_iterator(dir.p))
-            if (entry.path().extension() == ".sst") ++sst_count;
-        CHECK(sst_count == 1,
+        std::string level_files;
+        CHECK(db.GetProperty("lsm.level-files", &level_files).ok(),
+            "empty pivot: inspect committed Version file counts");
+        CHECK(level_files.find("L0=0\\n") != std::string::npos &&
+              level_files.find("L1=1\\n") != std::string::npos,
             "empty pivot: adjacent segments must not duplicate the full keyspace");
 
         std::string value;
