@@ -664,7 +664,7 @@ namespace lsm {
             // and may delete the complete recovery record.
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire)) {
                 std::fprintf(stderr,
-                    "[DB::~DB] memtable apply failed; preserving active WAL for recovery\n");
+                    "[DB::~DB] write path recovery required; preserving active WAL for recovery\n");
                 return;
             }
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) {
@@ -889,7 +889,7 @@ namespace lsm {
         // 放在空批短路之前——只读语义优先于"空批 OK"的常规捷径。
         if (impl_->read_only_) return Status::IOError("database is read-only");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-            return Status::IOError("a WAL batch failed during memtable apply; reopen for recovery");
+            return Status::IOError("write path requires reopen for recovery");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (entries.empty()) return Status::OK();
@@ -991,7 +991,22 @@ namespace lsm {
                     : impl_->wal_->AppendBatch(entries, &s, sync);
             }
             catch (...) {
-                throw; // RAII releases the pre-reserved completion slot.
+                // An unexpected exception escaped WAL::Append. The sequence may
+                // already have been reserved and bytes may have reached the active
+                // WAL, so preserve that generation and require recovery on reopen.
+                // Complete the range as consumed (never apply it to MemTable) so
+                // later in-flight writers cannot leave the read watermark wedged.
+                impl_->memtable_apply_failed_.store(true, std::memory_order_release);
+                if (s != 0) {
+                    CompleteSequenceRange(s, s + entries.size() - 1);
+                    completion_slot.Release();
+                }
+                else {
+                    completion_slot.Cancel();
+                }
+                impl_->memtable_cv_.notify_all();
+                impl_->background_cv_.notify_all();
+                return Status(Code::kIOError);
             }
             if (impl_->opt_.collect_write_path_stats)
                 impl_->stats_.wal_append_ns.fetch_add(ElapsedNanos(wal_started),
@@ -1861,7 +1876,7 @@ namespace lsm {
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-            return Status::IOError("refusing memtable rotation after partial WAL batch apply; reopen for recovery");
+            return Status::IOError("refusing memtable rotation after WAL/write-path failure; reopen for recovery");
         // P1-6：async_rotation_io 开启时，把「创建新 WAL + SyncDir」这段纯 I/O
         // 移出 impl_->write_mu_ 独占区，其它写者不必陪着等目录同步。
         //
