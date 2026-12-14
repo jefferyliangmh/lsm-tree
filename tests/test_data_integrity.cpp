@@ -272,24 +272,44 @@ static void TestConcurrentBatchAtomicVisibility() {
     bool overlap_observed = !batch_done.load(std::memory_order_acquire);
     bool partial_visible = false;
     bool unexpected_status = false;
+    const std::vector<std::string> sample_keys = {
+        "batch-00000000",
+        "batch-00012500",
+        "batch-00025000",
+        "batch-00037500",
+        "batch-00049999"
+    };
     while (overlap_observed && !batch_done.load(std::memory_order_acquire)) {
-        for (int i : { 0, kEntries / 4, kEntries / 2, 3 * kEntries / 4, kEntries - 1 }) {
-            char key[32];
-            std::snprintf(key, sizeof(key), "batch-%08d", i);
-            std::string value;
-            const lsm::Status st = db.Get(key, &value);
-            if (st.ok()) partial_visible = true;
-            else if (!st.IsNotFound()) unexpected_status = true;
+        // MultiGet captures one SuperVersion and one sequence boundary for the
+        // entire key set. Separate Get calls are not an atomic observation:
+        // the batch may legitimately complete between two calls, making an
+        // all-visible result look like a partial prefix to the old test.
+        const auto results = db.MultiGet(sample_keys);
+        size_t visible = 0;
+        size_t not_found = 0;
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& result = results[i];
+            if (result.first.ok()) {
+                ++visible;
+                if (result.second != "value") unexpected_status = true;
+            }
+            else if (result.first.IsNotFound()) {
+                ++not_found;
+            }
+            else {
+                unexpected_status = true;
+            }
         }
-        if (partial_visible || unexpected_status) break;
+        if (visible != 0 && not_found != 0) partial_visible = true;
+        if (partial_visible || unexpected_status || visible == results.size()) break;
         std::this_thread::yield();
     }
     batch_writer.join();
 
     CHECK(overlap_observed, "later write overlapped unfinished batch application");
     CHECK(!partial_visible,
-        "point reads never expose a partial prefix of an unfinished WriteBatch");
-    CHECK(!unexpected_status, "point reads remain error-free during batch overlap");
+        "one MultiGet snapshot never exposes a partial WriteBatch");
+    CHECK(!unexpected_status, "MultiGet remains error-free during batch overlap");
     CHECK(batch_status.ok(), "large WriteBatch completes successfully");
     if (batch_status.ok()) {
         bool all_visible = true;
