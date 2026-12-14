@@ -163,9 +163,10 @@ namespace lsm {
         Status Recover(bool read_only = false);
 
         // 加锁包装：外部调用者使用
-        // 功能: 原子提交一次版本变更——先把 edit 追加进 MANIFEST 并 Sync，
-        //   成功后拷贝 current_ 应用删/增文件与元数据，整体替换发布新 Version，
-        //   最后视阈值截断 MANIFEST。日志失败则内存状态不动（提交顺序不可乱）。
+        // 功能: 原子提交一次版本变更——先在私有副本上完整构建候选 Version
+        //   （删/增文件、排序与布局刷新均在持久化前完成），再把 edit 追加进
+        //   MANIFEST 并 Sync；成功后以无分配的指针/标量更新发布候选版本，最后
+        //   视阈值截断 MANIFEST。日志失败则 current_ 与元数据状态不变。
         // 参数: readers 与 edit->AddedFiles() 一一对应（数量不符报错）。
         // 返回: OK / IOError（含 commit 状态不确定）/ 其它 I/O 错误。
         // 线程安全: 内部持 mu_；flush 与 compaction 的提交在此串行化。
