@@ -507,43 +507,69 @@ namespace {
     // 重开后必须从已提交 SST 恢复完整数据。
     // ------------------------------------------------------------------------
     void TestSuperVersionInstallFailureAfterDurableFlushCommit() {
-        const fs::path dir = Root() / "superversion_install_failure";
-        fs::remove_all(dir);
-        lsm::Options opt;
-        opt.db_path = dir.generic_string();
-        opt.memtable_entries = 100000;
-        opt.memtable_bytes = 64ull * 1024 * 1024;
-        opt.immutable_stop_threshold = 8;
-        opt.bg_interval_ms = 60000;  // 防止后台线程抢先消费测试中的安装故障点
-        opt.file_number_reservation_size = 64;
-        {
-            lsm::DB db(opt);
-            Check(db.Put(Key(0), Val(0)).ok(), "case10 建立 active MemTable 数据");
-            // Flush: first install stages the new mutable+immutable view during
-            // rotation; second install follows the durable SST/MANIFEST commit.
-            lsm::VersionManager::FailInstallAfterForTesting(1);
-            const lsm::Status flush = db.Flush();
-            const bool failpoint_consumed =
-                !lsm::VersionManager::InstallFailurePendingForTesting();
-            lsm::VersionManager::DisableInstallFailureForTesting();
-            Check(!flush.ok(), "case10 durable flush 后 SuperVersion 安装失败被报告");
-            Check(failpoint_consumed, "case10 精确命中预期的第二次 SuperVersion Install");
-            std::string got;
-            Check(db.Get(Key(0), &got).ok() && got == Val(0),
-                "case10 发布失败后旧 SuperVersion 仍完整可读");
-            Check(!db.Put(Key(1), Val(1)).ok(),
-                "case10 发布失败后拒绝后续写入");
+        struct FlushMode {
+            const char* name;
+            int builders;  // 1=serial, >1=parallel submit, <0=adaptive submit
+        };
+        const FlushMode modes[] = {
+            { "serial", 1 },
+            { "parallel", 2 },
+            { "adaptive", -1 }
+        };
+
+        for (const auto& mode : modes) {
+            const fs::path dir = Root() /
+                (std::string("superversion_install_failure_") + mode.name);
+            fs::remove_all(dir);
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_entries = 100000;
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            opt.immutable_stop_threshold = 8;
+            opt.bg_interval_ms = 60000;  // 防止后台线程抢先消费测试中的安装故障点
+            opt.file_number_reservation_size = 64;
+            opt.parallel_flush_builders = mode.builders;
+            {
+                lsm::DB db(opt);
+                Check(db.Put(Key(0), Val(0)).ok(),
+                    std::string("case10/") + mode.name + " 建立 active MemTable 数据");
+
+                // Flush: first Install stages the future mutable+immutable view
+                // during rotation; second Install is after the durable SST/MANIFEST
+                // commit in each of the serial, parallel and adaptive paths.
+                lsm::VersionManager::FailInstallAfterForTesting(1);
+                const lsm::Status flush = db.Flush();
+                const bool failpoint_consumed =
+                    !lsm::VersionManager::InstallFailurePendingForTesting();
+                lsm::VersionManager::DisableInstallFailureForTesting();
+                Check(!flush.ok(),
+                    std::string("case10/") + mode.name +
+                    " durable flush 后 SuperVersion 安装失败被报告");
+                Check(failpoint_consumed,
+                    std::string("case10/") + mode.name +
+                    " 精确命中第二次 SuperVersion Install");
+
+                std::string got;
+                Check(db.Get(Key(0), &got).ok() && got == Val(0),
+                    std::string("case10/") + mode.name +
+                    " 发布失败后旧 SuperVersion 仍完整可读");
+                Check(!db.Put(Key(1), Val(1)).ok(),
+                    std::string("case10/") + mode.name +
+                    " 发布失败后拒绝后续写入");
+            }
+            {
+                lsm::DB db(opt);
+                std::string got;
+                const lsm::Status st = db.Get(Key(0), &got);
+                Check(st.ok() && got == Val(0),
+                    std::string("case10/") + mode.name +
+                    " 重开后从已提交 SST 恢复完整数据");
+                Check(db.Get(Key(1), &got).IsNotFound(),
+                    std::string("case10/") + mode.name +
+                    " 被拒绝的新写没有进入恢复结果");
+            }
+            fs::remove_all(dir);
         }
-        {
-            lsm::DB db(opt);
-            std::string got;
-            const lsm::Status st = db.Get(Key(0), &got);
-            Check(st.ok() && got == Val(0),
-                "case10 重开后从已提交 SST 恢复完整数据");
-            Check(db.Get(Key(1), &got).IsNotFound(),
-                "case10 被拒绝的新写没有进入恢复结果");
-        }
-        fs::remove_all(dir);
     }
 
     // ------------------------------------------------------------------------
