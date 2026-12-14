@@ -2185,10 +2185,34 @@ namespace lsm {
         edit.AddFile(0, file_number, smallest, largest, sst_size, pending.last_sequence);
         edit.SetLastSequence(pending.last_sequence);
         edit.SetLogNumber(next_log_number);
-        st = impl_->versions_.LogAndApply(&edit, { reader });
+        {
+            // Serialize the durable VersionEdit with the matching immutable-queue
+            // transition and SuperVersion publication. If compaction published
+            // between LogAndApply and queue removal, the same batch could appear
+            // both in the new SST Version and in the still-queued immutable view
+            // (Merge operands would then be applied twice).
+            std::lock_guard lk(impl_->memtable_mu_);
+            if (impl_->immutable_mems_.empty() ||
+                impl_->immutable_mems_.front().memtable != pending.memtable)
+                return Status::Corruption("immutable flush queue changed unexpectedly");
+
+            st = impl_->versions_.LogAndApply(&edit, { reader });
+            if (st.ok()) {
+                if (impl_->opt_.collect_write_path_stats && pending.enqueued_ms > 0) {
+                    const int64_t delta_ms = SteadyNowMs() - pending.enqueued_ms;
+                    if (delta_ms > 0)
+                        impl_->stats_.immutable_publish_ns.fetch_add(
+                            static_cast<uint64_t>(delta_ms) * 1000000ull,
+                            std::memory_order_relaxed);
+                }
+                impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
+                impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+                impl_->immutable_bytes_.fetch_sub(pending.memtable->Bytes(), std::memory_order_release);
+                PublishSuperVersionLocked();
+            }
+        }
         if (!st.ok()) {
-            // 错误分支: 提交失败删掉未入版本的 SST；但提交状态不确定时
-            // MANIFEST 可能已部分写入，文件保留交给恢复流程裁决。
+            // 提交失败删掉未入版本的 SST；状态不确定时保留文件待恢复裁决。
             if (!impl_->versions_.CommitStateUncertain()) {
                 Status cleanup = FileSystem::Default()->DeleteFile(path);
                 if (!cleanup.ok() && !cleanup.IsNotFound())
@@ -2196,28 +2220,6 @@ namespace lsm {
                         cleanup.ToString().c_str());
             }
             return st;
-        }
-
-        {
-            std::lock_guard lk(impl_->memtable_mu_);
-            // 不变量守护: impl_->flush_mu_ 下队首不可能被别人换掉；若变了说明
-            // 内部状态被破坏，报 Corruption 而不是误弹别的表。
-            if (impl_->immutable_mems_.empty() ||
-                impl_->immutable_mems_.front().memtable != pending.memtable)
-                return Status::Corruption("immutable flush queue changed unexpectedly");
-            // C2: 入队→发布延迟（本表数据从冻结到进入读视图的时长）。
-            if (impl_->opt_.collect_write_path_stats && pending.enqueued_ms > 0) {
-                const int64_t delta_ms = SteadyNowMs() - pending.enqueued_ms;
-                if (delta_ms > 0)
-                    impl_->stats_.immutable_publish_ns.fetch_add(
-                        static_cast<uint64_t>(delta_ms) * 1000000ull,
-                        std::memory_order_relaxed);
-            }
-            impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
-            // release 同步原子镜像（P1-5 背压快路径据此放行写者）。
-            impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
-            impl_->immutable_bytes_.fetch_sub(pending.memtable->Bytes(), std::memory_order_release);
-            PublishSuperVersionLocked();
         }
         // 队列变短，唤醒 stop/slowdown 中的写者。
         impl_->memtable_cv_.notify_all();
@@ -2376,15 +2378,16 @@ namespace lsm {
                     j.pending.last_sequence);
                 edit.SetLastSequence(j.pending.last_sequence);
                 edit.SetLogNumber(j.next_log_number);
-                Status st = impl_->versions_.LogAndApply(&edit, { j.reader });
-                if (!st.ok()) {
-                    return st;
-                }
+                Status st;
                 {
+                    // Keep compaction from publishing a view that contains both
+                    // this committed SST and the immutable table being retired.
                     std::lock_guard lk(impl_->memtable_mu_);
                     if (impl_->immutable_mems_.empty() ||
                         impl_->immutable_mems_.front().memtable != j.pending.memtable)
                         return Status::Corruption("immutable flush queue changed unexpectedly");
+                    st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                    if (!st.ok()) return st;
                     if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
                         const int64_t delta_ms = SteadyNowMs() - j.pending.enqueued_ms;
                         if (delta_ms > 0)
@@ -2485,30 +2488,38 @@ namespace lsm {
                 j.pending.last_sequence);
             edit.SetLastSequence(j.pending.last_sequence);
             edit.SetLogNumber(j.next_log_number);
-            Status st = impl_->versions_.LogAndApply(&edit, { j.reader });
-            if (!st.ok()) {
-                // 错误分支: 第 i 单提交失败——前 i-1 单已提交生效（不回滚），
-                // 第 i 单起全部删产物退回重试；状态不确定时保留文件待恢复裁决。
-                if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i);
-                return st;
-            }
+            Status st;
             {
+                // The VersionSet commit and immutable retirement are one view
+                // transition with respect to compaction publication.
                 std::lock_guard lk(impl_->memtable_mu_);
                 if (impl_->immutable_mems_.empty() ||
                     impl_->immutable_mems_.front().memtable != j.pending.memtable)
                     return Status::Corruption("immutable flush queue changed unexpectedly");
-                // C2: 入队→发布延迟（与串行路径同一口径）。
-                if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
-                    const int64_t delta_ms = SteadyNowMs() - j.pending.enqueued_ms;
-                    if (delta_ms > 0)
-                        impl_->stats_.immutable_publish_ns.fetch_add(
-                            static_cast<uint64_t>(delta_ms) * 1000000ull,
-                            std::memory_order_relaxed);
+                st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                if (!st.ok()) {
+                    // Keep the queue unchanged; the caller applies the existing
+                    // output cleanup policy after releasing memtable_mu_.
                 }
-                impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
-                impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
-                impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
-                PublishSuperVersionLocked();
+                else {
+                    if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
+                        const int64_t delta_ms = SteadyNowMs() - j.pending.enqueued_ms;
+                        if (delta_ms > 0)
+                            impl_->stats_.immutable_publish_ns.fetch_add(
+                                static_cast<uint64_t>(delta_ms) * 1000000ull,
+                                std::memory_order_relaxed);
+                    }
+                    impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
+                    impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+                    impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
+                    PublishSuperVersionLocked();
+                }
+            }
+            if (!st.ok()) {
+                // 第 i 单提交失败——前 i-1 单已提交生效（不回滚）。
+                // 状态不确定时保留文件待恢复裁决。
+                if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i);
+                return st;
             }
             impl_->memtable_cv_.notify_all();
             impl_->stats_.flushes.fetch_add(1, std::memory_order_relaxed);
