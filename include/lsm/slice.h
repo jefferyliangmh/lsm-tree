@@ -29,6 +29,10 @@ public:
     Slice() noexcept = default;
     // 从裸指针 + 长度构造；调用方保证 [d, d+n) 在使用期内有效。
     Slice(const char* d, size_t n) noexcept : data_(d), size_(n) {}
+    // 从 C 字符串构造，按首个 '\0' 确定长度；不复制，调用方保证存储生命周期。
+    // 此精确匹配重载也避免字符串字面量在 string/string_view 间转换时产生歧义。
+    Slice(const char* s) noexcept
+        : data_(s), size_(s ? std::strlen(s) : 0) {}
     // 从 string 构造（隐式转换）；s 发生扩容/析构后本切片即悬垂。
     Slice(const std::string& s) noexcept : data_(s.data()), size_(s.size()) {}
     // 从 string_view 构造（隐式转换），同样不拷贝字节。
