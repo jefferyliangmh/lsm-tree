@@ -1926,15 +1926,20 @@ namespace lsm {
             // Stage every potentially allocating object before changing the live
             // memtable/WAL state. If view construction or RCU retirement reservation
             // fails, the old mutable table and active WAL remain untouched.
-            auto next_mutable = std::make_shared<MemTable>(impl_->opt_.memtable_type,
-                MemTable::ComputeOptimalShards(impl_->opt_));
-            impl_->immutable_mems_.reserve(impl_->immutable_mems_.size() + 1);
+            std::shared_ptr<MemTable> next_mutable;
             std::vector<std::shared_ptr<MemTable>> next_immutables;
-            next_immutables.reserve(impl_->immutable_mems_.size() + 1);
-            for (const auto& immutable : impl_->immutable_mems_)
-                next_immutables.push_back(immutable.memtable);
-            next_immutables.push_back(old);
+            decltype(impl_->wal_->GetWriteStats()) old_wal_stats{};
             try {
+                next_mutable = std::make_shared<MemTable>(impl_->opt_.memtable_type,
+                    MemTable::ComputeOptimalShards(impl_->opt_));
+                impl_->immutable_mems_.reserve(impl_->immutable_mems_.size() + 1);
+                next_immutables.reserve(impl_->immutable_mems_.size() + 1);
+                for (const auto& immutable : impl_->immutable_mems_)
+                    next_immutables.push_back(immutable.memtable);
+                next_immutables.push_back(old);
+                if (impl_->opt_.collect_write_path_stats && impl_->wal_)
+                    old_wal_stats = impl_->wal_->GetWriteStats();
+
                 // Publish the complete future read view first. Readers may observe
                 // it immediately; writers and maintenance are excluded by the
                 // write_mu_/memtable_mu_ locks until the no-throw state commit below.
@@ -1944,7 +1949,7 @@ namespace lsm {
                 new_wal.reset();
                 Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
                 if (!cleanup.ok() && !cleanup.IsNotFound())
-                    std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\\n",
+                    std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\n",
                         cleanup.ToString().c_str());
                 return Status::IOError(std::string("stage memtable rotation view: ") + e.what());
             }
@@ -1952,7 +1957,7 @@ namespace lsm {
                 new_wal.reset();
                 Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
                 if (!cleanup.ok() && !cleanup.IsNotFound())
-                    std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\\n",
+                    std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\n",
                         cleanup.ToString().c_str());
                 return Status::IOError("stage memtable rotation view: unknown exception");
             }
@@ -1969,24 +1974,24 @@ namespace lsm {
             while (peak < queue_size && !impl_->stats_.immutable_memtables_peak.compare_exchange_weak(
                 peak, queue_size, std::memory_order_relaxed)) {
             }
-            // Transfer old WAL statistics before replacing its owner.
+            // Transfer the pre-sampled old WAL statistics without invoking
+            // any potentially throwing operation after the view was published.
             if (impl_->opt_.collect_write_path_stats && impl_->wal_) {
-                const auto wal_stats = impl_->wal_->GetWriteStats();
-                impl_->stats_.wal_mutex_wait_ns.fetch_add(wal_stats.mutex_wait_ns,
+                impl_->stats_.wal_mutex_wait_ns.fetch_add(old_wal_stats.mutex_wait_ns,
                     std::memory_order_relaxed);
-                impl_->stats_.wal_queue_wait_ns.fetch_add(wal_stats.queue_wait_ns,
+                impl_->stats_.wal_queue_wait_ns.fetch_add(old_wal_stats.queue_wait_ns,
                     std::memory_order_relaxed);
-                impl_->stats_.wal_append_io_ns.fetch_add(wal_stats.append_io_ns,
+                impl_->stats_.wal_append_io_ns.fetch_add(old_wal_stats.append_io_ns,
                     std::memory_order_relaxed);
-                impl_->stats_.wal_sync_ns.fetch_add(wal_stats.sync_ns,
+                impl_->stats_.wal_sync_ns.fetch_add(old_wal_stats.sync_ns,
                     std::memory_order_relaxed);
-                impl_->stats_.wal_batches.fetch_add(wal_stats.batches,
+                impl_->stats_.wal_batches.fetch_add(old_wal_stats.batches,
                     std::memory_order_relaxed);
-                impl_->stats_.wal_records.fetch_add(wal_stats.records,
+                impl_->stats_.wal_records.fetch_add(old_wal_stats.records,
                     std::memory_order_relaxed);
                 for (int i = 0; i < 9; ++i)
                     impl_->stats_.wal_batch_hist[i].fetch_add(
-                        wal_stats.batch_size_hist[i], std::memory_order_relaxed);
+                        old_wal_stats.batch_size_hist[i], std::memory_order_relaxed);
             }
             impl_->wal_ = std::move(new_wal);
             // The staged SuperVersion is already current; the live DB pointers
