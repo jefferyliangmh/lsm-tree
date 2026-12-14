@@ -349,11 +349,29 @@ static void TestMergeGetPressure() {
 
     std::atomic<bool> stop_reader{ false };
     std::atomic<int> concurrent_bad{ 0 };
+    // Seqlock the one key that is repeatedly merged while flush/compaction run.
+    // When the epoch is unchanged around Get, its expected operand count is exact;
+    // a transient view containing both an immutable and its committed SST applies
+    // one or more operands twice and is detected deterministically.
+    std::atomic<uint64_t> steady_epoch{ 0 };
+    std::atomic<uint64_t> steady_merges{ 0 };
     std::thread reader([&] {
         while (!stop_reader.load(std::memory_order_acquire)) {
+            const uint64_t before = steady_epoch.load(std::memory_order_acquire);
+            if (before & 1u) continue;
             std::string got;
             const lsm::Status s = db.Get("steady", &got);
-            if (!s.ok() || got != "base-operand")
+            const uint64_t after = steady_epoch.load(std::memory_order_acquire);
+            if (before != after || (after & 1u)) continue;
+
+            const uint64_t expected = steady_merges.load(std::memory_order_acquire);
+            size_t actual = 0;
+            size_t pos = 0;
+            while ((pos = got.find("-race", pos)) != std::string::npos) {
+                ++actual;
+                pos += 5;
+            }
+            if (!s.ok() || got.rfind("base-operand", 0) != 0 || actual != expected)
                 concurrent_bad.fetch_add(1, std::memory_order_relaxed);
         }
     });
@@ -361,6 +379,16 @@ static void TestMergeGetPressure() {
     std::mt19937 rng(7);
     int runtime_bad = 0;
     for (int i = 0; i < 4000; ++i) {
+        if (i % 50 == 0) {
+            steady_epoch.fetch_add(1, std::memory_order_acq_rel);  // odd: writer active
+            const lsm::Status merge_status = db.Merge("steady", "-race");
+            if (merge_status.ok()) {
+                m.Merge("steady", "-race");
+                steady_merges.fetch_add(1, std::memory_order_release);
+            }
+            steady_epoch.fetch_add(1, std::memory_order_release);  // even: stable
+            if (!merge_status.ok()) ++runtime_bad;
+        }
         const std::string k = "k" + std::to_string(rng() % 60);
         const std::string v(1 + rng() % 8, static_cast<char>('a' + rng() % 26));
         const int op = static_cast<int>(rng() % 100);
