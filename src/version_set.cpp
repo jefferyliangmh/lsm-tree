@@ -625,6 +625,10 @@ namespace lsm {
                     missing_metas.push_back(pending_metas[i]);
                     continue;
                 }
+                if (readers[i]->FileNumber() != pending_metas[i].file_number ||
+                    readers[i]->FileSize() != pending_metas[i].file_size)
+                    return Status::Corruption(
+                        "MANIFEST SST number/size metadata does not match the actual file");
                 readers[i]->SetFilterTelemetry(filter_telemetry_);
                 const int lv = pending_metas[i].level;
                 current_->AddFileDeferred(lv, pending_metas[i],
@@ -739,9 +743,14 @@ namespace lsm {
             if (!valid_level(deleted.first))
                 return Status::InvalidArgument("delete references an invalid SST level");
         }
-        for (const auto& added : edit->AddedFiles()) {
+        for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
+            const auto& added = edit->AddedFiles()[i];
             if (!valid_level(added.level))
                 return Status::InvalidArgument("add references an invalid SST level");
+            if (!readers[i] || readers[i]->FileNumber() != added.file_number ||
+                readers[i]->FileSize() != added.file_size)
+                return Status::InvalidArgument(
+                    "added SST reader number/size does not match VersionEdit metadata");
         }
         if (commit_state_uncertain_)
             return Status::IOError("MANIFEST commit state is uncertain; reopen database");
