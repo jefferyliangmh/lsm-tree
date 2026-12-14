@@ -160,7 +160,12 @@ namespace lsm {
     // 线程安全: 仅构建期由持 VersionSet::mu_ 的提交线程调用。
     void Version::AddFileDeferred(int level, const VersionEdit::FileMeta& f,
         std::shared_ptr<TableReader> reader) {
-        if (level >= static_cast<int>(levels.size())) levels.resize(level + 1);
+        if (level < 0)
+            throw std::invalid_argument("SST level must be non-negative");
+        const size_t target_level = static_cast<size_t>(level);
+        if (target_level >= levels.max_size())
+            throw std::length_error("SST level exceeds Version capacity");
+        if (target_level >= levels.size()) levels.resize(target_level + 1);
 
         FileMeta m{ f.file_number, f.smallest_ikey, f.largest_ikey, f.file_size,
                    std::move(reader), f.last_sequence };
@@ -208,7 +213,9 @@ namespace lsm {
     //   （删除不破坏既有序，批末排序只是幂等重排）。
     // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
     void Version::RemoveFileDeferred(int level, uint64_t number) {
-        if (level >= static_cast<int>(levels.size())) return;
+        if (level < 0)
+            throw std::invalid_argument("SST level must be non-negative");
+        if (static_cast<size_t>(level) >= levels.size()) return;
         auto& v = levels[level];
         v.erase(std::remove_if(v.begin(), v.end(),
             [number](const FileMeta& f) {
@@ -509,6 +516,17 @@ namespace lsm {
             VersionEdit edit;
             if (!DecodeManifestRecord(data.data() + p, len, versioned, &edit))
                 return Status::Corruption("invalid MANIFEST record");
+            const auto valid_manifest_level = [this](int level) noexcept {
+                return level >= 0 && level < opt_.max_levels;
+            };
+            for (const auto& deleted : edit.DeletedFiles()) {
+                if (!valid_manifest_level(deleted.first))
+                    return Status::Corruption("MANIFEST delete references an invalid SST level");
+            }
+            for (const auto& added : edit.AddedFiles()) {
+                if (!valid_manifest_level(added.level))
+                    return Status::Corruption("MANIFEST add references an invalid SST level");
+            }
             p += len;
             ++decoded;
 
@@ -707,6 +725,17 @@ namespace lsm {
         const std::vector<std::shared_ptr<TableReader>>& readers) {
         if (readers.size() != edit->AddedFiles().size())
             return Status::InvalidArgument("reader count mismatch");
+        const auto valid_level = [this](int level) noexcept {
+            return level >= 0 && level < opt_.max_levels;
+        };
+        for (const auto& deleted : edit->DeletedFiles()) {
+            if (!valid_level(deleted.first))
+                return Status::InvalidArgument("delete references an invalid SST level");
+        }
+        for (const auto& added : edit->AddedFiles()) {
+            if (!valid_level(added.level))
+                return Status::InvalidArgument("add references an invalid SST level");
+        }
         if (commit_state_uncertain_)
             return Status::IOError("MANIFEST commit state is uncertain; reopen database");
 
