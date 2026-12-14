@@ -699,7 +699,7 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..10 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..13 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
