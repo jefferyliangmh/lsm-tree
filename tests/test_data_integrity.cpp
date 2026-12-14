@@ -683,7 +683,7 @@ static void TestMergeOnlySstAndGlobalOperandOrder() {
 
 // ---------------- 专项 2c-1: 空 user key 作为 Subcompaction pivot ----------------
 static void TestSubcompactionEmptyKeyBoundary() {
-    std::printf("=== Subcompaction empty-key pivot boundary ===\\n");
+    std::printf("=== Subcompaction empty-key pivot boundary ===\n");
     TmpDir dir("lsm_integrity_subcompaction_empty_pivot");
     lsm::Options opt;
     opt.db_path = dir.Str();
