@@ -33,6 +33,7 @@
 // 等宏），而本头经 wal.h → db.h 传递包含，会把宏带到 env.h 声明之前，导致
 // FileSystem::DeleteFile 声明与调用处宏展开不一致（MSVC C2039）。
 #include "port/atomic128.h"
+#include "lsm/sequence_number.h"
 
 namespace lsm {
 
@@ -90,8 +91,7 @@ namespace lsm {
             last->next.store(nullptr, std::memory_order_relaxed);
             port::Uint128 old = tail_.Load(std::memory_order_relaxed);
             int spins = 0;
-            constexpr uint64_t kMaxSequence =
-                (std::numeric_limits<uint64_t>::max)() - 1; // max is reserved as exhausted sentinel
+            constexpr uint64_t kMaxSequence = kMaxAssignableSequenceNumber;
             for (;;) {
                 if (old.hi >= kMaxSequence ||
                     n > static_cast<size_t>(kMaxSequence - old.hi))
