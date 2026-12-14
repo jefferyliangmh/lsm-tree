@@ -885,6 +885,11 @@ namespace lsm {
     // 注意: 外层 while(true) 是背压重试循环——拿到共享锁后发现容量又满
     //       （其它写者抢先填满），放锁回到 ① 重新等待；正常路径一次即返回。
     Status DB::WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync) {
+        // Track the only interval for which WAL may have committed while the
+        // matching MemTable application/completion publication has not finished.
+        // An unexpected exception in that window must freeze the DB and leave the
+        // contiguous read watermark before the batch.
+        uint64_t wal_range_pending_apply = 0;
         // B.6: 只读实例拒绝一切写入（Put/Delete/Write 全重载在此统一拦截），
         // 放在空批短路之前——只读语义优先于"空批 OK"的常规捷径。
         if (impl_->read_only_) return Status::IOError("database is read-only");
@@ -898,6 +903,7 @@ namespace lsm {
         const WriteBatch::Entry* first = &entries[0];
 
         // 背压重试循环: 每轮先等容量再抢共享锁复核；终止于写入成功或出错。
+        try {
         while (true) {
             const auto capacity_started = impl_->opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1012,6 +1018,8 @@ namespace lsm {
                 impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 completion_slot.Release();
+                wal_range_pending_apply = 0;
+                wal_range_pending_apply = 0;
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
                 return Status(Code::kIOError);
@@ -1031,6 +1039,10 @@ namespace lsm {
                 }
                 return st;
             }
+            // From this point WAL acknowledged a complete batch. Until MemTable
+            // apply and completed watermark publication both finish, an exception
+            // must make this generation recovery-only.
+            wal_range_pending_apply = s;
 
             bool need_flush = false;
             size_t user_bytes = 0;
@@ -1163,6 +1175,19 @@ namespace lsm {
                 }
             }
             return Status::OK();
+        }
+        }
+        catch (...) {
+            if (wal_range_pending_apply != 0) {
+                // WAL has acknowledged this sequence range but the matching
+                // MemTable completion was not published. Freeze the generation:
+                // even if a prefix was inserted, its sequence remains above the
+                // contiguous read watermark; reopen replays the complete WAL batch.
+                impl_->memtable_apply_failed_.store(true, std::memory_order_release);
+                impl_->memtable_cv_.notify_all();
+                impl_->background_cv_.notify_all();
+            }
+            return Status(Code::kIOError);
         }
     }
 
