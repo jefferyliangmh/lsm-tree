@@ -2030,19 +2030,16 @@ namespace lsm {
             }
             catch (const std::exception& e) {
                 new_wal.reset();
-                Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
-                if (!cleanup.ok() && !cleanup.IsNotFound())
-                    std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\n",
-                        cleanup.ToString().c_str());
+                // Best-effort cleanup must not allocate or throw from an OOM path.
+                try { (void)FileSystem::Default()->DeleteFile(new_wal_path); }
+                catch (...) {}
                 std::fprintf(stderr, "[lsm] stage memtable rotation view failed: %s\n", e.what());
                 return Status(Code::kIOError);
             }
             catch (...) {
                 new_wal.reset();
-                Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
-                if (!cleanup.ok() && !cleanup.IsNotFound())
-                    std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\n",
-                        cleanup.ToString().c_str());
+                try { (void)FileSystem::Default()->DeleteFile(new_wal_path); }
+                catch (...) {}
                 return Status(Code::kIOError);
             }
 
