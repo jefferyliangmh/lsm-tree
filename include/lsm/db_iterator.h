@@ -43,6 +43,8 @@ namespace lsm {
         DBIterator(SuperVersion* sv, uint64_t snapshot_seq, std::string prefix = {},
             const MergeOperator* merge_op = nullptr);
         ~DBIterator();
+        // Deterministic fault hook: the next Advance throws bad_alloc.
+        static void FailNextAdvanceForTesting() noexcept;
         DBIterator(const DBIterator&) = delete;
         DBIterator& operator=(const DBIterator&) = delete;
 
