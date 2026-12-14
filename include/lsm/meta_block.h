@@ -122,6 +122,9 @@ namespace lsm {
         }
 
         std::vector<RangeTombstone> range_tombstones_;
+        // Prefix maximum end key enables early termination of backwards interval
+        // scans for the common case of disjoint or short-lived range tombstones.
+        std::vector<std::string> prefix_max_end_keys_;
         std::vector<MergeOperand>   merge_operands_;
     };
 
@@ -158,7 +161,13 @@ namespace lsm {
             // 从 lo-1 向前检查（可能有多个 begin_key <= key 的 tombstone），取最大 seq。
             uint64_t max_seq = 0;
             for (size_t i = lo; i > 0; --i) {
-                const auto& rt = range_tombstones_[i - 1];
+                const size_t index = i - 1;
+                // Every earlier tombstone has begin_key <= key. If the maximum
+                // end key in this prefix is <= key, no earlier interval can
+                // cover key, so the backward scan can stop safely.
+                if (Slice(prefix_max_end_keys_[index]).compare(key) <= 0)
+                    break;
+                const auto& rt = range_tombstones_[index];
                 if (rt.seq > snap_seq) continue;
                 if (rt.Covers(key) && rt.seq > max_seq) max_seq = rt.seq;
             }
@@ -199,12 +208,26 @@ namespace lsm {
             // Range tombstone 区
             if (end - p < 4) return false;
             uint32_t rt_count = DecodeU32(p);
+            std::string prefix_max_end;
             for (uint32_t i = 0; i < rt_count; ++i) {
                 RangeTombstone rt;
                 if (!DecodeString(p, end, rt.begin_key)) return false;
                 if (!DecodeString(p, end, rt.end_key)) return false;
                 if (!DecodeU64(p, end, rt.seq)) return false;
+                // Lookup uses binary search by begin_key and relies on valid
+                // half-open intervals. Reject malformed ordering instead of
+                // silently returning incomplete coverage results.
+                if (Slice(rt.begin_key).compare(Slice(rt.end_key)) >= 0)
+                    return false;
+                if (!range_tombstones_.empty() &&
+                    Slice(range_tombstones_.back().begin_key).compare(
+                        Slice(rt.begin_key)) > 0)
+                    return false;
+                if (range_tombstones_.empty() ||
+                    Slice(prefix_max_end).compare(Slice(rt.end_key)) < 0)
+                    prefix_max_end = rt.end_key;
                 range_tombstones_.push_back(std::move(rt));
+                prefix_max_end_keys_.push_back(prefix_max_end);
             }
             // Merge operand 区
             if (end - p < 4) return false;
@@ -214,6 +237,16 @@ namespace lsm {
                 if (!DecodeString(p, end, mo.user_key)) return false;
                 if (!DecodeString(p, end, mo.operand)) return false;
                 if (!DecodeU64(p, end, mo.seq)) return false;
+                // CollectMergeOperands binary-searches user_key and expects
+                // newest-to-oldest sequence order within each key.
+                if (!merge_operands_.empty()) {
+                    const auto& previous = merge_operands_.back();
+                    const int key_order = Slice(previous.user_key).compare(
+                        Slice(mo.user_key));
+                    if (key_order > 0 ||
+                        (key_order == 0 && previous.seq < mo.seq))
+                        return false;
+                }
                 merge_operands_.push_back(std::move(mo));
             }
             return p == end;
