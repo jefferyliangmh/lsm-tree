@@ -26,6 +26,7 @@
 //   case14: completion slot 已释放而水位发布抛 bad_alloc——写入不可见、DB 冻结，重开从 WAL 恢复。
 //   case15: CAS AppendBatch 在序号预留前分配失败（包括部分节点已创建）——不消耗序号，重试成功。
 //   case16: WAL v2 序列号 0（即使 CRC 正确）在三种恢复模式下均视为损坏。
+//   case17: 不同 WAL 代际之间序列号回退——DB 必须拒绝打开，不得静默跳过记录。
 // 注意事项: 可传 argv[1]=1..15 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -1194,6 +1195,79 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case17: Individual WAL files can each be internally well-formed while their
+    // generation order is inconsistent. DB recovery must reject the later
+    // generation's regressing sequence instead of treating it as an old duplicate.
+    // ------------------------------------------------------------------------
+    void TestDbRejectsCrossGenerationSequenceRegression() {
+        const fs::path dir = Root() / "db_cross_generation_sequence_regression";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.bg_interval_ms = 60000;
+
+        // Create a real manifest so its minimum_log_number and CURRENT format are
+        // valid, then replace the WAL set with two validly encoded generations.
+        {
+            lsm::DB db(opt);
+        }
+
+        uint64_t base_generation = 0;
+        bool found_generation = false;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const std::string name = entry.path().filename().generic_string();
+            constexpr const char* prefix = "WAL-";
+            constexpr const char* suffix = ".log";
+            if (name.rfind(prefix, 0) != 0 ||
+                name.size() <= std::strlen(prefix) + std::strlen(suffix) ||
+                name.compare(name.size() - std::strlen(suffix), std::strlen(suffix), suffix) != 0)
+                continue;
+            const std::string number = name.substr(
+                std::strlen(prefix), name.size() - std::strlen(prefix) - std::strlen(suffix));
+            if (number.find('_') != std::string::npos) continue;
+            try {
+                const uint64_t generation = std::stoull(number);
+                if (!found_generation || generation > base_generation) {
+                    base_generation = generation;
+                    found_generation = true;
+                }
+            }
+            catch (...) {}
+        }
+        if (!found_generation) base_generation = 1;
+        Check(base_generation < (std::numeric_limits<uint64_t>::max)(),
+            "case17 has room for two consecutive WAL generation numbers");
+        if (base_generation == (std::numeric_limits<uint64_t>::max)()) return;
+
+        // Remove existing WAL names only; keep LOCK, CURRENT and MANIFEST intact.
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const std::string name = entry.path().filename().generic_string();
+            if (name == "wal.log" || (name.rfind("WAL-", 0) == 0 &&
+                entry.path().extension() == ".log"))
+                fs::remove(entry.path());
+        }
+
+        std::string older, newer;
+        EncodeV2(&older, 5, lsm::ValueType::kValue, Key(0), Val(0));
+        EncodeV2(&newer, 3, lsm::ValueType::kValue, Key(1), Val(1));
+        WriteBytes(dir / ("WAL-" + std::to_string(base_generation) + ".log"), older);
+        WriteBytes(dir / ("WAL-" + std::to_string(base_generation + 1) + ".log"), newer);
+
+        bool rejected = false;
+        try {
+            lsm::DB db(opt);
+        }
+        catch (const std::exception& e) {
+            rejected = std::string(e.what()).find(
+                "WAL generations contain duplicate or unordered sequences") != std::string::npos;
+        }
+        Check(rejected,
+            "case17 DB rejects cross-generation sequence regression with a recovery error");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1214,6 +1288,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 14) { Step("case14 DB completion watermark publication failure"); TestCompletionWatermarkFailureAfterSlotReleaseFreezesAndRecovers(); }
     if (only == 0 || only == 15) { Step("case15 CAS batch pre-sequence allocation failure"); TestCasAppendBatchPreSequenceAllocationFailureIsRetryable(); }
     if (only == 0 || only == 16) { Step("case16 zero sequence rejected"); TestZeroSequenceRejected(); }
+    if (only == 0 || only == 17) { Step("case17 cross-generation sequence regression rejected"); TestDbRejectsCrossGenerationSequenceRegression(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
