@@ -19,7 +19,7 @@
 //   case7: CURRENT Rename 失败——编辑已落旧 MANIFEST，Flush 仍成功并可继续写。
 //   case8: CURRENT Rename 后 SyncDir 失败——提交状态不确定，拒绝新写，但已
 //          提交数据在进程内及重开后均可读。
-// 注意事项: 可传 argv[1]=1..8 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..9 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -439,6 +439,51 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case9: MANIFEST Append 抛出 C++ 异常。Append 可能已触碰文件后才抛出，
+    // 因此必须转换为 IOError 并冻结提交；不能让异常逃逸后继续复用该日志。
+    // 本注入器在真实 Append 前抛出，重开应从仍保留的 WAL 恢复完整写入。
+    // ------------------------------------------------------------------------
+    void TestManifestAppendExceptionRequiresReopen() {
+        const fs::path dir = Root() / "manifest_append_exception";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.write_buffer_bytes = 0;
+        opt.memtable_entries = 100000;
+        opt.file_number_reservation_size = 64;
+        {
+            lsm::DB db(opt);
+            auto plan = std::make_shared<test::FaultPlan>();
+            plan->Arm(test::FaultPoint::kAppend, "MANIFEST-",
+                test::FaultAction::kThrowException);
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+
+            Check(db.Put(Key(0), Val(0)).ok(), "case9 WAL 写入成功");
+            const lsm::Status flush = db.Flush();
+            Check(!flush.ok(), "case9 MANIFEST Append 异常转换为 IOError");
+            Check(!plan->IsArmed(), "case9 MANIFEST 异常注入已命中");
+            std::string got;
+            Check(db.Get(Key(0), &got).ok() && got == Val(0),
+                "case9 提交失败后活动 MemTable 数据仍可读");
+            Check(!db.Put(Key(1), Val(1)).ok(),
+                "case9 MANIFEST 状态不确定后拒绝后续写入");
+        }
+        {
+            lsm::DB db(opt);
+            std::string got;
+            const lsm::Status st = db.Get(Key(0), &got);
+            Check(st.ok() && got == Val(0), "case9 重开后从 WAL 恢复完整数据");
+            Check(db.Get(Key(1), &got).IsNotFound(),
+                "case9 被拒绝的新写未进入恢复结果");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -454,6 +499,7 @@ int main(int argc, char** argv) {
         { 6, "case6 零完整记录拒开", TestNoValidRecords },
         { 7, "case7 快照切换失败不丢已提交数据", TestSnapshotRenameFailureKeepsData },
         { 8, "case8 CURRENT 目录同步失败后 fail-closed", TestSnapshotDirectorySyncFailureRequiresReopen },
+        { 9, "case9 MANIFEST Append 异常后 fail-closed", TestManifestAppendExceptionRequiresReopen },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
