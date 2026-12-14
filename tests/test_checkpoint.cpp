@@ -19,8 +19,10 @@
 //   case6: 检查点放主库子目录→主库重开触发孤儿清理→检查点完好可读。
 //   case7: 空库检查点可创建可打开；只读实例创建返回 IOError。
 //   case8: 复制回退（替身 LinkFile 恒失败）+ 检查点上取快照读旧值。
-// 注意事项: 可传 argv[1]=1..8 单跑某个 case；默认全跑。case8 用
-//           FileSystem::SetDefaultForTesting 注入替身，结束必须恢复。
+//   case9: SnapshotForCheckpoint 写 MANIFEST 时 Append 抛异常——CreateCheckpoint
+//          返回 IOError，清理本次创建的半成品文件；注入解除后同目录可重试成功。
+// 注意事项: 可传 argv[1]=1..9 单跑某个 case；默认全跑。注入文件系统用 RAII
+//           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/options.h"
@@ -468,6 +470,61 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case9: CreateCheckpoint 中 SnapshotForCheckpoint 对新 MANIFEST 执行
+    // Append 时抛异常。DB API 应返回 IOError，清理本次目录内半成品文件，
+    // 主库保持可读；故障消耗后，同一目标目录必须可以重新创建成功。
+    // ------------------------------------------------------------------------
+    void Case9() {
+        Step("case9: checkpoint exception cleanup and retry");
+        const fs::path dir = Root() / "case9";
+        const fs::path ckpt = Root() / "case9_ckpt";
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+        MakeFlushedDb(dir, 12);
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        // 安装在 DB 构造前：源库长生命周期句柄也由装饰器创建；
+        // 故障路径过滤为 ckpt，不会影响源库的 Flush/WAL/MANIFEST。
+        test::ScopedFileSystemOverride override_fs(&injected);
+        {
+            lsm::DB db(OptFor(dir));
+            plan->Arm(test::FaultPoint::kAppend, ckpt.generic_string(),
+                test::FaultAction::kThrowException);
+            const lsm::Status failed = db.CreateCheckpoint(ckpt.generic_string());
+            Check(!failed.ok(),
+                "case9 检查点 MANIFEST Append 抛异常转换为 IOError");
+            Check(!plan->IsArmed(), "case9 检查点 Append 异常注入已命中");
+            std::error_code ec;
+            const bool empty_after_failure =
+                fs::exists(ckpt, ec) && !ec && fs::is_empty(ckpt, ec) && !ec;
+            Check(empty_after_failure,
+                "case9 异常后检查点目录保留但半成品文件已清理");
+
+            CheckKeyVal(db, Key(0), Val(0),
+                "case9 检查点失败不影响主库数据");
+            Check(db.Put("after-checkpoint-failure", "still-writable").ok(),
+                "case9 检查点失败不冻结主库写入");
+
+            const lsm::Status retried = db.CreateCheckpoint(ckpt.generic_string());
+            Check(retried.ok(),
+                "case9 故障解除后同一目标目录可重试创建");
+        }
+        if (fs::exists(ckpt) && !fs::is_empty(ckpt)) {
+            lsm::DB checkpoint(OptFor(ckpt));
+            CheckKeys(checkpoint, 12,
+                "case9 重试生成的检查点可独立打开且全键一致");
+            CheckKeyVal(checkpoint, Key(0), Val(0),
+                "case9 重试检查点保留一致性点旧值");
+        } else {
+            Check(false, "case9 重试检查点目录包含有效库文件");
+        }
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -475,7 +532,7 @@ int main(int argc, char** argv) {
     struct CaseEntry { int id; void (*fn)(); };
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
-        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8},
+        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();
