@@ -3472,6 +3472,10 @@ namespace lsm {
             if (!children.empty())
                 return Status::InvalidArgument("checkpoint directory is not empty: " + dir);
         }
+        // From here on, every file in dir belongs to this checkpoint attempt.
+        // Do not clean up before this point: the caller may have supplied a
+        // pre-existing non-empty directory that must remain untouched.
+        owns_output_directory = true;
 
         // 一致性点 = Flush 完成瞬间：全部已确认写入固化进 SST，活跃 WAL 为空。
         // Flush 不持 compaction/flush 锁（内部自取），期间写入照常。
@@ -3546,6 +3550,25 @@ namespace lsm {
         st = fs->SyncDir(dir);
         if (!st.ok()) return fail(st);
         return Status::OK();
+        }
+        catch (...) {
+            if (owns_output_directory) {
+                // Best-effort, allocation-contained cleanup of files created by
+                // this attempt. The directory itself is intentionally retained.
+                try {
+                    auto cleanup_fs = FileSystem::Default();
+                    std::vector<std::string> children;
+                    if (cleanup_fs->GetChildren(dir, &children).ok()) {
+                        for (const auto& name : children) {
+                            try { (void)cleanup_fs->DeleteFile(dir + "/" + name); }
+                            catch (...) {}
+                        }
+                    }
+                }
+                catch (...) {}
+            }
+            return Status(Code::kIOError);
+        }
     }
 
     // ============================================================================
