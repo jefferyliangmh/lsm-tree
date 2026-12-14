@@ -2434,10 +2434,27 @@ namespace lsm {
             }
             else {
                 std::vector<std::thread> pool;
-                pool.reserve(workers - 1);
-                for (size_t i = 1; i < workers; ++i) pool.emplace_back(build_worker);
+                try {
+                    pool.reserve(workers - 1);
+                    for (size_t i = 1; i < workers; ++i)
+                        pool.emplace_back(build_worker);
+                }
+                catch (const std::exception& e) {
+                    // Thread creation is an optimization, not a correctness
+                    // requirement. Already-started workers keep running; the
+                    // calling thread helps drain the remaining jobs below.
+                    std::fprintf(stderr,
+                        "[lsm] parallel flush worker creation failed; continuing with %zu workers: %s\n",
+                        pool.size(), e.what());
+                }
+                catch (...) {
+                    std::fprintf(stderr,
+                        "[lsm] parallel flush worker creation failed; continuing inline\n");
+                }
                 build_worker();
-                for (auto& t : pool) t.join();
+                for (auto& t : pool) {
+                    if (t.joinable()) t.join();
+                }
             }
         }
 
