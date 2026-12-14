@@ -19,6 +19,7 @@
 //   case7: CURRENT Rename 失败——编辑已落旧 MANIFEST，Flush 仍成功并可继续写。
 //   case8: CURRENT Rename 后 SyncDir 失败——提交状态不确定，拒绝新写，但已
 //          提交数据在进程内及重开后均可读。
+//   case9: MANIFEST Append 抛异常——转换为 IOError、冻结后续提交，重开从 WAL 恢复。
 // 注意事项: 可传 argv[1]=1..9 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
