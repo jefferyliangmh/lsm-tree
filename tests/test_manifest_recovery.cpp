@@ -36,6 +36,7 @@
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
+#include "lsm/internal_key.h"
 #include "lsm/options.h"
 #include "lsm/options_json.h"
 #include "lsm/version_edit.h"
