@@ -26,7 +26,7 @@
 //   case12: 候选 Version 在 MANIFEST Append 前分配失败——旧视图/MANIFEST 不变，
 //           immutable 保留可重试，后续写入与重开数据完整。
 //   case13: CURRENT Rename 后 SyncDir 抛异常——状态冻结、旧视图可读，重开后数据完整。
-// 注意事项: 可传 argv[1]=1..13 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..14 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -696,6 +696,65 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case14: MANIFEST Append 已真实完成完整记录后再抛异常（尚未 Sync）。
+    // 数据库必须把提交视为不确定：保留 SST/WAL，不弹 immutable，不再接收写。
+    // 重开走 truncate-tail，完整记录存在时从 SST 恢复；记录未持久化时从 WAL 恢复。
+    // ------------------------------------------------------------------------
+    void TestManifestAppendAfterWriteExceptionRequiresReopen() {
+        const fs::path dir = Root() / "manifest_append_after_exception";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.write_buffer_bytes = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+        opt.bg_interval_ms = 60000;
+        opt.file_number_reservation_size = 64;
+        {
+            auto plan = std::make_shared<test::FaultPlan>();
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+            {
+                // Install the wrapper before DB construction because VersionSet
+                // keeps its MANIFEST WritableFile handle for the DB lifetime.
+                lsm::DB db(opt);
+                Check(db.Put(Key(0), Val(0)).ok(), "case14 seed 写入成功");
+                Check(db.Flush().ok(), "case14 seed Flush 预留后续文件号");
+
+                Check(db.Put(Key(1), Val(1)).ok(), "case14 目标写入成功");
+                plan->Arm(test::FaultPoint::kAppend, "MANIFEST-",
+                    test::FaultAction::kThrowExceptionAfter);
+                const lsm::Status flush = db.Flush();
+                Check(!flush.ok(), "case14 MANIFEST Append 写入后抛异常返回 IOError");
+                Check(!plan->IsArmed(), "case14 Append 后异常注入已命中");
+
+                std::string got;
+                Check(db.Get(Key(1), &got).ok() && got == Val(1),
+                    "case14 不确定提交后旧 SuperVersion 仍保留目标数据");
+                Check(!db.Put(Key(2), Val(2)).ok(),
+                    "case14 MANIFEST Append 结果不确定后拒绝新写");
+            }
+        }
+        {
+            opt.manifest_recovery_mode = lsm::ManifestRecoveryMode::kTruncateTail;
+            lsm::DB reopened(opt);
+            std::string got;
+            Check(reopened.Get(Key(0), &got).ok() && got == Val(0),
+                "case14 seed 数据重开后完整");
+            const lsm::Status target = reopened.Get(Key(1), &got);
+            Check((target.ok() && got == Val(1)) || target.IsNotFound(),
+                "case14 Append 异常后的目标记录从 SST/WAL 恢复为完整状态");
+            Check(reopened.Get(Key(2), &got).IsNotFound(),
+                "case14 被拒绝的新写未进入恢复结果");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -716,6 +775,7 @@ int main(int argc, char** argv) {
         { 11, "case11 hazard slot 分配失败回退慢路径", TestSuperVersionHazardSlotAllocationFailureFallsBack },
         { 12, "case12 候选 Version 预提交分配失败可重试", TestVersionCandidatePreparationFailureIsRetryable },
         { 13, "case13 CURRENT SyncDir 抛异常后 fail-closed", TestSnapshotDirectorySyncExceptionRequiresReopen },
+        { 14, "case14 MANIFEST Append 写入后异常 fail-closed", TestManifestAppendAfterWriteExceptionRequiresReopen },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
