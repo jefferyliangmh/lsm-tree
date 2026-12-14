@@ -814,7 +814,7 @@ static void TestSubcompactionRangeTombstoneBoundary() {
     opt.db_path = dir.Str();
     opt.memtable_entries = 100000;
     opt.level0_trigger = 6;
-    opt.bg_interval_ms = 5000;
+    opt.bg_interval_ms = 60000; // Keep the six L0 inputs stable until explicit Compact.
     opt.subcompaction_threads = 2;
     opt.max_file_size = 1u << 20;
 
@@ -826,9 +826,17 @@ static void TestSubcompactionRangeTombstoneBoundary() {
     {
         lsm::DB db(opt);
         for (int file = 0; file < 5; ++file) {
-            for (int n = file * 20; n < 100; ++n)
-                CHECK(db.Put(key(n), "base-" + std::to_string(file)).ok(),
-                    "range subcompaction: write overlapping base versions");
+            bool writes_ok = true;
+            for (int n = file * 20; n < 100; ++n) {
+                const lsm::Status put =
+                    db.Put(key(n), "base-" + std::to_string(file));
+                if (!put.ok()) {
+                    writes_ok = false;
+                    std::printf("  [range-subcompaction] Put failed: %s\\n",
+                        put.ToString().c_str());
+                }
+            }
+            CHECK(writes_ok, "range subcompaction: write overlapping base versions");
             CHECK(db.Flush().ok(), "range subcompaction: flush base L0 input");
         }
         auto before_delete = db.GetSnapshot();
