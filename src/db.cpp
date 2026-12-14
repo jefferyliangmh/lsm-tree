@@ -394,16 +394,17 @@ namespace lsm {
         auto st = impl_->versions_.Recover(impl_->read_only_);
         if (!st.ok()) throw std::runtime_error("VersionSet recover: " + st.ToString());
 
-        // 构造期单线程，relaxed 足够；发布 SuperVersion 前会再更新。
-        impl_->seq_.store(impl_->versions_.LastSequence(), std::memory_order_relaxed);
-        // C0.1: 完成水位与恢复起点同步（WAL 重放完成后在下方按最终值刷新）。
-        impl_->completed_seq_.store(impl_->versions_.LastSequence(), std::memory_order_relaxed);
-        impl_->next_expected_ = impl_->versions_.LastSequence() + 1;
-
-        // manifest_sequence: 已固化进 SST 的最大序列号，WAL 重放的幂等分界线。
+        // MANIFEST 中的最大序列号必须落在 internal key 可表达的 56 位写入域内；
+        // kMaxSequenceNumber 本身保留为隐式读快照的探测哨兵。
         const uint64_t manifest_sequence = impl_->versions_.LastSequence();
         if (manifest_sequence > kMaxAssignableSequenceNumber)
             throw std::runtime_error("sequence number space exhausted");
+
+        // 构造期单线程，relaxed 足够；发布 SuperVersion 前会再更新。
+        impl_->seq_.store(manifest_sequence, std::memory_order_relaxed);
+        // C0.1: 完成水位与恢复起点同步（WAL 重放完成后在下方按最终值刷新）。
+        impl_->completed_seq_.store(manifest_sequence, std::memory_order_relaxed);
+        impl_->next_expected_ = manifest_sequence + 1;
 
         // 收集目录中的 WAL：兼容旧版单文件 "wal.log"（代际 0）、
         // "WAL-<代际>.log"，以及预算换段的 "WAL-<代际>_<段号>.log"。
