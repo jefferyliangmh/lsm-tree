@@ -1925,6 +1925,8 @@ namespace lsm {
         Status st;
         {
             std::lock_guard number_lock(impl_->file_number_mu_);
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                return Status::IOError("reopen required");
             st = impl_->versions_.NewFileNumber(&new_log_number);
         }
         if (!st.ok()) return st;
@@ -2246,6 +2248,8 @@ namespace lsm {
         Status st;
         {
             std::lock_guard number_lock(impl_->file_number_mu_);
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+                return Status::IOError("reopen required");
             st = impl_->versions_.NewFileNumber(&file_number);
         }
         if (!st.ok()) return st;
