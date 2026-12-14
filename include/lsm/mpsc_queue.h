@@ -94,7 +94,7 @@ namespace lsm {
             constexpr uint64_t kMaxSequence = kMaxAssignableSequenceNumber;
             for (;;) {
                 if (old.hi >= kMaxSequence ||
-                    n > static_cast<size_t>(kMaxSequence - old.hi))
+                    static_cast<uint64_t>(n) > kMaxSequence - old.hi)
                     return false;
                 port::Uint128 neu = PackTail(last, old.hi + static_cast<uint64_t>(n));
                 if (tail_.CompareExchangeWeak(old, neu, std::memory_order_acq_rel)) {
