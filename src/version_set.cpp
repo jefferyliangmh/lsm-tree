@@ -963,7 +963,7 @@ namespace lsm {
             st = EncodeManifestRecord(edit, &record);
         }
         catch (...) {
-            return Status::IOError("exception while encoding MANIFEST record");
+            return Status(Code::kIOError);
         }
         if (!st.ok()) return st;
 
@@ -980,7 +980,7 @@ namespace lsm {
         }
         catch (...) {
             mark_uncertain();
-            return Status::IOError("exception while appending MANIFEST; reopen database");
+            return Status(Code::kIOError);
         }
         if (!st.ok()) {
             mark_uncertain();
@@ -992,7 +992,7 @@ namespace lsm {
         }
         catch (...) {
             mark_uncertain();
-            return Status::IOError("exception while syncing MANIFEST; reopen database");
+            return Status(Code::kIOError);
         }
         if (!st.ok()) {
             mark_uncertain();
