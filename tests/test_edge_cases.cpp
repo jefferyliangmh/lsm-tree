@@ -47,6 +47,14 @@ public:
 
 int main() {
     try {
+        // String literals must select the C-string overload without ambiguity.
+        const lsm::Slice literal_slice("b");
+        CHECK(literal_slice.size() == 1 && literal_slice[0] == 'b',
+            "Slice constructs from string literal");
+        const lsm::Slice null_c_string(static_cast<const char*>(nullptr));
+        CHECK(null_c_string.empty() && null_c_string.data() == nullptr,
+            "Slice treats null C string as empty");
+
         const fs::path root = fs::temp_directory_path() / "lsm_edge_cases_test";
         std::error_code ec;
         fs::remove_all(root, ec);
