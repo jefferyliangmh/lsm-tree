@@ -23,6 +23,8 @@
 //   case10: durable SST/MANIFEST 提交后 RCU 安装抛 bad_alloc——旧读视图仍有效，DB 冻结，
 //           重开后从已提交 SST 恢复完整数据。
 //   case11: hazard slot / TLS-node 注册分配失败——GetReadView 回退慢路径且数据可读。
+//   case12: 候选 Version 在 MANIFEST Append 前分配失败——旧视图/MANIFEST 不变，
+//           immutable 保留可重试，后续写入与重开数据完整。
 // 注意事项: 可传 argv[1]=1..12 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
