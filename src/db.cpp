@@ -1137,16 +1137,30 @@ namespace lsm {
                 write_lk.unlock();
                 const auto rotation_started = impl_->opt_.collect_write_path_stats
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                Status rotate_status = RotateMemtable();
+                Status rotate_status;
+                try {
+                    rotate_status = RotateMemtable();
+                }
+                catch (...) {
+                    // This write is already durable in WAL and applied to MemTable.
+                    // Rotation is maintenance; resource exhaustion must not turn
+                    // an acknowledged write into an escaping exception.
+                    rotate_status = Status(Code::kIOError);
+                }
                 if (impl_->opt_.collect_write_path_stats)
                     impl_->stats_.rotation_ns.fetch_add(ElapsedNanos(rotation_started),
                         std::memory_order_relaxed);
                 if (!rotate_status.ok())
-                    // 错误分支: 轮转失败不算写入失败（数据已在 WAL+memtable），
-                    // 只打日志推迟轮转；后台巡检线程会重试。
-                    std::fprintf(stderr, "[lsm] automatic memtable rotation deferred: %s\n",
-                        rotate_status.ToString().c_str());
-                ScheduleFlush();
+                    std::fprintf(stderr,
+                        "[lsm] automatic memtable rotation deferred; background retry required\n");
+                try {
+                    ScheduleFlush();
+                }
+                catch (...) {
+                    // BackgroundLoop also polls the immutable queue. A scheduling
+                    // allocation failure must not change the result of the write.
+                    std::fprintf(stderr, "[lsm] flush scheduling deferred after write\n");
+                }
             }
             return Status::OK();
         }
@@ -2932,29 +2946,31 @@ namespace lsm {
     Status DB::Compact() {
         // B.6: 只读实例无 compaction 语义（不写新 SST、不提交版本变更）。
         if (impl_->read_only_) return Status::IOError("database is read-only");
-        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
-            return Status::IOError("reopen required");
-        if (impl_->versions_.CommitStateUncertain())
-            return Status::IOError("database commit state is uncertain; reopen database");
-        // C.1: 后台工单在并行 Run 段会临时放掉 impl_->compaction_mu_，前台若此时
-        // 拿锁排空会与后台提交交错。先等后台在途工单整体结束（inflight 归零）
-        // 再持锁；拿锁后复查，防等待期间又有新工单投出。
-        while (impl_->compaction_inflight_.load(std::memory_order_acquire))
-            std::this_thread::yield();
-        // C2: impl_->compaction_mu_ 持有时长计时（前台排空全程）。
-        TimedCompactionLock lk(impl_->compaction_mu_, impl_->stats_.compaction_lock_hold_ns,
-            impl_->opt_.collect_write_path_stats);
-        while (impl_->compaction_inflight_.load(std::memory_order_acquire)) {
-            // ★ 经外层守卫的 lk 放/回锁（单一所有权）。旧写法用第二个
-            // defer_lock 守卫接管同一 mutex，unlock 不改外层 owns_，
-            // 回锁后双守卫各自析构解锁 → 双重解锁 UB（间歇崩溃根因）。
-            lk.UnlockForParallelRun();
-            std::this_thread::yield();
-            lk.RelockAfterParallelRun();
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+            impl_->versions_.CommitStateUncertain())
+            return Status(Code::kIOError);
+        try {
+            // 后台工单在并行 Run 段会临时释放 compaction_mu_。先等待在途工单
+            // 结束，再持锁并复查，避免前台 drain 与后台提交交错。
+            while (impl_->compaction_inflight_.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            TimedCompactionLock lk(impl_->compaction_mu_,
+                impl_->stats_.compaction_lock_hold_ns,
+                impl_->opt_.collect_write_path_stats);
+            while (impl_->compaction_inflight_.load(std::memory_order_acquire)) {
+                lk.UnlockForParallelRun();
+                std::this_thread::yield();
+                lk.RelockAfterParallelRun();
+            }
+            Status st = CompactLocked(&lk);
+            impl_->compaction_pending_.store(false, std::memory_order_release);
+            return st;
         }
-        Status st = CompactLocked(&lk);
-        impl_->compaction_pending_.store(false, std::memory_order_release);
-        return st;
+        catch (...) {
+            // Temporary readers, compaction jobs and table metadata allocate.
+            // RAII releases the lock and job-owned outputs remain recoverable.
+            return Status(Code::kIOError);
+        }
     }
 
     // C5: 采样 hybrid 读写比（短窗口）。窗口关闭（默认）时直接返回累计比，
@@ -3368,28 +3384,35 @@ namespace lsm {
         // B.6: 只读实例无刷盘语义（不建 SST、不动 MANIFEST/WAL）。
         if (impl_->read_only_) return Status::IOError("database is read-only");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
-            return Status::IOError("reopen required");
+            return Status(Code::kIOError);
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-            return Status::IOError("refusing Flush after WAL/MemTable write-path failure; reopen for recovery");
-        Status st = RotateMemtable();
-        if (!st.ok()) return st;
-        // C2: impl_->flush_mu_ 获取等待计时（与后台工单同一计数器）。
-        TimedFlushLock flush_lock(impl_->flush_mu_, impl_->stats_.flush_mutex_wait_ns,
-            impl_->opt_.collect_write_path_stats);
-        while (true) {
-            {
-                std::lock_guard memtable_lock(impl_->memtable_mu_);
-                if (impl_->immutable_mems_.empty()) return Status::OK();
-            }
-            // 开关分派: 与后台工作体同一条件（P1-4），默认走串行。
-            // !=1 即批收尾；<0 自适应就绪即落盘；flush_threads=1 串行构建不抢 CPU。
-            st = (impl_->opt_.parallel_flush_builders != 1)
-                ? FlushImmutablesParallel(impl_->opt_.parallel_flush_builders < 0
-                    ? (std::numeric_limits<size_t>::max)()
-                    : static_cast<size_t>(impl_->opt_.parallel_flush_builders),
-                    impl_->opt_.parallel_flush_builders < 0)
-                : FlushOldestImmutable();
+            return Status(Code::kIOError);
+        try {
+            Status st = RotateMemtable();
             if (!st.ok()) return st;
+            // C2: impl_->flush_mu_ 获取等待计时（与后台工单同一计数器）。
+            TimedFlushLock flush_lock(impl_->flush_mu_, impl_->stats_.flush_mutex_wait_ns,
+                impl_->opt_.collect_write_path_stats);
+            while (true) {
+                {
+                    std::lock_guard memtable_lock(impl_->memtable_mu_);
+                    if (impl_->immutable_mems_.empty()) return Status::OK();
+                }
+                // !=1 批量构建；<0 自适应就绪即落盘。
+                st = (impl_->opt_.parallel_flush_builders != 1)
+                    ? FlushImmutablesParallel(impl_->opt_.parallel_flush_builders < 0
+                        ? (std::numeric_limits<size_t>::max)()
+                        : static_cast<size_t>(impl_->opt_.parallel_flush_builders),
+                        impl_->opt_.parallel_flush_builders < 0)
+                    : FlushOldestImmutable();
+                if (!st.ok()) return st;
+            }
+        }
+        catch (...) {
+            // Flush can allocate while staging builders, versions or vectors.
+            // The commit paths preserve WAL/SSTs according to commit uncertainty;
+            // surface a Status rather than leaking bad_alloc through the API.
+            return Status(Code::kIOError);
         }
     }
 
