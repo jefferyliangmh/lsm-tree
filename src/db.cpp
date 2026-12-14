@@ -648,13 +648,21 @@ namespace lsm {
         // 直接写在末尾会被跳过，导致同进程内无法重新打开同一个库。
         struct LockRelease {
             void** handle;
-            ~LockRelease() {
+            ~LockRelease() noexcept {
                 if (!*handle) return;
-                Status st = FileSystem::Default()->UnlockFile(*handle);
-                *handle = nullptr;
-                if (!st.ok())
-                    std::fprintf(stderr, "[DB::~DB] unlock failed: %s\n",
-                        st.ToString().c_str());
+                void* owned = *handle;
+                *handle = nullptr;  // relinquish exactly once, even if cleanup throws
+                try {
+                    Status st = FileSystem::Default()->UnlockFile(owned);
+                    if (!st.ok()) {
+                        const std::string message = st.ToString();
+                        std::fprintf(stderr, "[DB::~DB] unlock failed: %s\n",
+                            message.c_str());
+                    }
+                }
+                catch (...) {
+                    std::fprintf(stderr, "[DB::~DB] unlock raised an exception\n");
+                }
             }
         } lock_release{ &impl_->lock_handle_ };
 
