@@ -1061,8 +1061,8 @@ namespace lsm {
                 catch (const std::exception& e) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
-                    return Status::IOError(std::string(
-                        "MemTable batch apply failed; active WAL preserved for recovery: ") + e.what());
+                    std::fprintf(stderr, "[lsm] MemTable apply exception; active WAL preserved: %s\n", e.what());
+                    return Status(Code::kIOError);
                 }
                 catch (...) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
@@ -1108,8 +1108,8 @@ namespace lsm {
                 catch (const std::exception& e) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
-                    return Status::IOError(std::string(
-                        "MemTable batch apply failed; active WAL preserved for recovery: ") + e.what());
+                    std::fprintf(stderr, "[lsm] MemTable apply exception; active WAL preserved: %s\n", e.what());
+                    return Status(Code::kIOError);
                 }
                 catch (...) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
@@ -2036,7 +2036,8 @@ namespace lsm {
                 if (!cleanup.ok() && !cleanup.IsNotFound())
                     std::fprintf(stderr, "[lsm] failed to remove WAL after failed view staging: %s\n",
                         cleanup.ToString().c_str());
-                return Status::IOError(std::string("stage memtable rotation view: ") + e.what());
+                std::fprintf(stderr, "[lsm] stage memtable rotation view failed: %s\n", e.what());
+                return Status(Code::kIOError);
             }
             catch (...) {
                 new_wal.reset();
@@ -2423,7 +2424,8 @@ namespace lsm {
                     }
                 }
                 catch (const std::exception& e) {
-                    j.build_status = Status::IOError(std::string("flush build failed: ") + e.what());
+                    std::fprintf(stderr, "[lsm] parallel flush build exception: %s\n", e.what());
+                    j.build_status = Status(Code::kIOError);
                 }
                 catch (...) {
                     j.build_status = Status::IOError("flush build failed: unknown exception");
@@ -2540,7 +2542,8 @@ namespace lsm {
                             /*defer_sync=*/true, &j.builder);
                     }
                     catch (const std::exception& e) {
-                        j.build_status = Status::IOError(std::string("flush build failed: ") + e.what());
+                        std::fprintf(stderr, "[lsm] adaptive flush build exception: %s\n", e.what());
+                        j.build_status = Status(Code::kIOError);
                     }
                     catch (...) {
                         j.build_status = Status::IOError("flush build failed: unknown exception");
@@ -2702,7 +2705,8 @@ namespace lsm {
             try {
                 ok = FlushWorkerBody();
             } catch (const std::exception& e) {
-                NotifyBackgroundError(Status::IOError(std::string("flush worker exception: ") + e.what()));
+                std::fprintf(stderr, "[lsm] flush worker exception: %s\n", e.what());
+                NotifyBackgroundError(Status(Code::kIOError));
             } catch (...) {
                 NotifyBackgroundError(Status::IOError("flush worker unknown exception"));
             }
@@ -2847,7 +2851,8 @@ namespace lsm {
             try {
                 CompactionWorkerBody();
             } catch (const std::exception& e) {
-                NotifyBackgroundError(Status::IOError(std::string("compaction worker exception: ") + e.what()));
+                std::fprintf(stderr, "[lsm] compaction worker exception: %s\n", e.what());
+                NotifyBackgroundError(Status(Code::kIOError));
             } catch (...) {
                 NotifyBackgroundError(Status::IOError("compaction worker unknown exception"));
             }
