@@ -955,55 +955,66 @@ namespace {
     // 析构不能 Flush 掉未完成批，重开必须从 WAL 恢复完整值。
     // ------------------------------------------------------------------------
     void TestCompletionWatermarkFailureAfterSlotReleaseFreezesAndRecovers() {
-        const fs::path dir = Root() / "completion_watermark_after_slot_failure";
-        fs::remove_all(dir);
-        fs::create_directories(dir);
+        // Exercise both implementation branches: SkipList uses concurrent Add,
+        // while AppendOnlySimd serializes Add under memtable_mu_.
+        const lsm::MemTableType types[] = {
+            lsm::MemTableType::kSkipList,
+            lsm::MemTableType::kAppendOnlySimd
+        };
+        for (size_t index = 0; index < std::size(types); ++index) {
+            const fs::path dir = Root() /
+                (std::string("completion_watermark_after_slot_failure_") +
+                    std::to_string(index));
+            fs::remove_all(dir);
+            fs::create_directories(dir);
 
-        lsm::Options opt;
-        opt.db_path = dir.generic_string();
-        opt.sync_wal = true;
-        opt.wal_sync_interval_us = 0;
-        opt.memtable_entries = 100000;
-        opt.memtable_bytes = 64ull * 1024 * 1024;
-        opt.immutable_stop_threshold = 8;
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_type = types[index];
+            opt.sync_wal = true;
+            opt.wal_sync_interval_us = 0;
+            opt.memtable_entries = 100000;
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            opt.immutable_stop_threshold = 8;
 
-        {
-            lsm::DB db(opt);
-            lsm::WriteBatch batch;
-            batch.Put("watermark-pending", "durable-value");
-            lsm::DB::FailNextCompletionRangeAfterSlotReleaseForTesting();
+            {
+                lsm::DB db(opt);
+                lsm::WriteBatch batch;
+                batch.Put("watermark-pending", "durable-value");
+                lsm::DB::FailNextCompletionRangeAfterSlotReleaseForTesting();
 
-            lsm::Status write_status;
-            bool escaped = false;
-            try {
-                write_status = db.Write(batch);
+                lsm::Status write_status;
+                bool escaped = false;
+                try {
+                    write_status = db.Write(batch);
+                }
+                catch (...) {
+                    escaped = true;
+                }
+                Check(!escaped,
+                    "case14 completion watermark bad_alloc is converted to Status");
+                Check(!write_status.ok(),
+                    "case14 write is not acknowledged before contiguous watermark publication");
+
+                std::string value;
+                Check(db.Get("watermark-pending", &value).IsNotFound(),
+                    "case14 value above unpublished watermark stays invisible");
+                lsm::WriteBatch later;
+                later.Put("must-not-append", "value");
+                Check(!db.Write(later).ok(),
+                    "case14 DB freezes later writes after watermark publication failure");
             }
-            catch (...) {
-                escaped = true;
+            {
+                lsm::DB reopened(opt);
+                std::string value;
+                Check(reopened.Get("watermark-pending", &value).ok() &&
+                      value == "durable-value",
+                    "case14 reopen replays the complete WAL batch");
+                Check(reopened.Get("must-not-append", &value).IsNotFound(),
+                    "case14 rejected later write is absent after reopen");
             }
-            Check(!escaped,
-                "case14 completion watermark bad_alloc is converted to Status");
-            Check(!write_status.ok(),
-                "case14 write is not acknowledged before contiguous watermark publication");
-
-            std::string value;
-            Check(db.Get("watermark-pending", &value).IsNotFound(),
-                "case14 value above unpublished watermark stays invisible");
-            lsm::WriteBatch later;
-            later.Put("must-not-append", "value");
-            Check(!db.Write(later).ok(),
-                "case14 DB freezes later writes after watermark publication failure");
+            fs::remove_all(dir);
         }
-        {
-            lsm::DB reopened(opt);
-            std::string value;
-            Check(reopened.Get("watermark-pending", &value).ok() &&
-                  value == "durable-value",
-                "case14 reopen replays the complete WAL batch");
-            Check(reopened.Get("must-not-append", &value).IsNotFound(),
-                "case14 rejected later write is absent after reopen");
-        }
-        fs::remove_all(dir);
     }
 
 } // namespace
