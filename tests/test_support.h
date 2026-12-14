@@ -61,10 +61,18 @@ public:
 	// action 默认 kError（既有语义）；A.5 崩溃动作见 FaultAction 注释。
 	void Arm(FaultPoint point, std::string path_fragment,
 		FaultAction action = FaultAction::kError) {
+		ArmAfter(point, std::move(path_fragment), 0, action);
+	}
+
+	// Arm after a fixed number of matching operations have passed. This makes
+	// it possible to target a later SyncDir in a multi-stage commit protocol.
+	void ArmAfter(FaultPoint point, std::string path_fragment, size_t skip_matches,
+		FaultAction action = FaultAction::kError) {
 		std::lock_guard lock(mu_);
 		point_ = point;
 		path_fragment_ = std::move(path_fragment);
 		action_ = action;
+		skip_matches_ = skip_matches;
 		armed_ = true;
 	}
 
@@ -90,6 +98,10 @@ public:
 		// 未装填 / 操作点不符 / 路径不含子串 → 不注入。
 		if (!armed_ || point_ != point || path.find(path_fragment_) == std::string::npos)
 			return false;
+		if (skip_matches_ != 0) {
+			--skip_matches_;
+			return false;
+		}
 		armed_ = false;
 		*status = lsm::Status::IOError("injected filesystem failure: " + path);
 		return true;
@@ -105,6 +117,7 @@ private:
 	mutable std::mutex mu_;                    // 保护下列全部字段；const 方法也加锁
 	FaultPoint point_ = FaultPoint::kAppend;   // 目标操作点
 	std::string path_fragment_;                // 路径子串过滤条件
+	size_t skip_matches_ = 0;                  // 延迟命中前要放过的匹配次数
 	FaultAction action_ = FaultAction::kError; // A.5 命中后的动作（默认返回错误）
 	bool armed_ = false;                       // 装填态（消耗后 false）
 };
