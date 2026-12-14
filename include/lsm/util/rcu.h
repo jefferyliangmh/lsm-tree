@@ -39,6 +39,7 @@
 #include <stdexcept>
 #include <new>
 #include <mutex>
+#include <limits>
 #include <vector>
 
 namespace lsm {
@@ -74,7 +75,15 @@ namespace util {
         // The next Install throws before taking ownership or exchanging current_.
         // It is deliberately one-shot and type-specific.
         static void FailNextInstallForTesting() noexcept {
-            fail_next_install_for_testing_.store(true, std::memory_order_release);
+            FailInstallAfterForTesting(0);
+        }
+
+        // Allow a fixed number of successful installs, then fail exactly one.
+        // This lets DB tests pass the staged rotation publication and target the
+        // later flush/compaction publication after its durable metadata commit.
+        static void FailInstallAfterForTesting(uint64_t successful_installs) noexcept {
+            fail_after_successful_installs_.store(successful_installs,
+                std::memory_order_release);
         }
 
         // 功能: 获取当前读视图并增加读者引用（用完必须 Unref）。
@@ -110,8 +119,20 @@ namespace util {
         // 原理: 先给新视图加 owner 引用，再 seq_cst 换指针，最后才 Unref 旧视图。
         //       不在这里 delete——读者可能刚 load 到旧指针、还没 Ref。
         void Install(T* new_view) {
-            if (fail_next_install_for_testing_.exchange(false, std::memory_order_acq_rel))
-                throw std::bad_alloc();
+            uint64_t remaining = fail_after_successful_installs_.load(std::memory_order_acquire);
+            while (remaining != (std::numeric_limits<uint64_t>::max)()) {
+                if (remaining == 0) {
+                    if (fail_after_successful_installs_.compare_exchange_weak(
+                            remaining, (std::numeric_limits<uint64_t>::max)(),
+                            std::memory_order_acq_rel, std::memory_order_acquire))
+                        throw std::bad_alloc();
+                }
+                else if (fail_after_successful_installs_.compare_exchange_weak(
+                            remaining, remaining - 1,
+                            std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    break;
+                }
+            }
             // Reserve retirement storage before publishing. Once current_ is
             // exchanged, every remaining operation must be non-throwing: losing
             // the old view from pending_free_ would leak it, while throwing after
@@ -237,7 +258,8 @@ namespace util {
         std::atomic<T*> current_{ nullptr };
         std::atomic<uint64_t> version_{ 0 };
         std::vector<T*> pending_free_;
-        inline static std::atomic<bool> fail_next_install_for_testing_{ false };
+        inline static std::atomic<uint64_t> fail_after_successful_installs_{
+            (std::numeric_limits<uint64_t>::max)() };
 
         static thread_local TlsList tls_;
     };
