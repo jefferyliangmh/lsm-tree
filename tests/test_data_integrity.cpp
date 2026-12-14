@@ -880,6 +880,8 @@ static void TestSubcompactionRangeTombstoneBoundary() {
             "range subcompaction: key before lower boundary survives reopen");
         CHECK(reopened.Get(key(80), &value).ok() && value == "base-4",
             "range subcompaction: upper boundary survives reopen");
+        CHECK(reopened.Get(key(20), &value).IsNotFound(),
+            "range subcompaction: inclusive lower tombstone boundary persists");
         CHECK(reopened.Get(key(25), &value).IsNotFound(),
             "range subcompaction: tombstone persists after reopen");
         CHECK(reopened.Get(key(50), &value).ok() && value == "after-range",
