@@ -18,16 +18,34 @@
 #include "read_primitive.h"
 
 #include <algorithm>
+#include <atomic>
+#include <new>
 #include <set>
 
 namespace lsm {
+    namespace {
+        std::atomic<bool> g_fail_next_iterator_advance_for_testing{ false };
+    }
+
+    void DBIterator::FailNextAdvanceForTesting() noexcept {
+        g_fail_next_iterator_advance_for_testing.store(true, std::memory_order_release);
+    }
 
     DBIterator::DBIterator(SuperVersion* sv, uint64_t snapshot_seq, std::string prefix,
         const MergeOperator* merge_op)
         : sv_(sv), snapshot_seq_(snapshot_seq), prefix_(std::move(prefix)),
           merge_op_(merge_op) {
-        BuildSources();
-        SeekInternal(Slice());
+        // Construction owns the caller's SuperVersion reference from entry.
+        // If building source vectors or the initial seek allocates unsuccessfully,
+        // return a valid error iterator so the caller can inspect status().
+        try {
+            BuildSources();
+            SeekInternal(Slice());
+        }
+        catch (...) {
+            valid_ = false;
+            status_ = Status(Code::kIOError);
+        }
     }
 
     DBIterator::~DBIterator() {
@@ -179,6 +197,9 @@ namespace lsm {
     // 的第一个 seq <= snapshot 的版本：值→输出；墓碑→跳过该 key；全部版本
     // 超快照→跳过该 key。然后把所有源推进过该 key，继续下一轮。
     void DBIterator::Advance() {
+        if (g_fail_next_iterator_advance_for_testing.exchange(
+                false, std::memory_order_acq_rel))
+            throw std::bad_alloc();
         valid_ = false;
         while (true) {
             // 找最小 user key（各源当前游标）。
@@ -328,11 +349,23 @@ namespace lsm {
     void DBIterator::Next() {
         if (!valid_) return;
         // Advance 已把全部源推进过当前 key，直接归并下一 key。
-        Advance();
+        try {
+            Advance();
+        }
+        catch (...) {
+            valid_ = false;
+            status_ = Status(Code::kIOError);
+        }
     }
 
     void DBIterator::Seek(const Slice& target) {
-        SeekInternal(target);
+        try {
+            SeekInternal(target);
+        }
+        catch (...) {
+            valid_ = false;
+            status_ = Status(Code::kIOError);
+        }
     }
 
 } // namespace lsm
