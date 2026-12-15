@@ -12,7 +12,7 @@
 //
 // 各 case 守护点:
 //   case1: 基础——检查点只读打开全键一致；主库续写后检查点不见新键。
-//   case2: 创建期间后台持续写入不报错，检查点内容自足可读。
+//   case2: 创建期间写者等待 checkpoint gate，解闸后写入不报错，检查点内容自足可读。
 //   case3: 主库改写+Flush+Compact 后检查点仍读旧值；硬链接计数 >= 2。
 //   case4: 非空目录/同主库目录/空路径拒绝（含「本目录/..」别名规范化比较）。
 //   case5: 检查点独立读写打开→续写→重开校验（完整功能库）。
@@ -178,7 +178,7 @@ namespace {
         std::atomic<bool> stop{ false };
         std::atomic<int> write_errors{ 0 };
         std::atomic<int> written{ 0 };
-        // 后台写者: 连续写新键直到主线程叫停；任何 IOError 计数。
+        // 后台写者: 连续写新键直到主线程叫停；checkpoint gate 期间允许等待，任何 IOError 计数。
         std::thread writer([&] {
             int i = 1000;
             while (!stop.load(std::memory_order_acquire)) {
@@ -189,15 +189,15 @@ namespace {
             }
         });
         // 等写线程确实开始写入再创建检查点：否则小库检查点极快完成，
-        // 写线程可能尚未被调度，written==0 是时序产物而非「写被阻塞」。
+        // 写线程可能尚未被调度，written==0 是时序产物而非 gate 行为。
         while (written.load(std::memory_order_acquire) == 0)
             std::this_thread::yield();
         auto st = db->CreateCheckpoint(ckpt.generic_string());
         stop.store(true, std::memory_order_release);
         writer.join();
-        Check(st.ok(), "case2 并发写入期间 CreateCheckpoint 成功");
+        Check(st.ok(), "case2 有写者在运行时 CreateCheckpoint 成功");
         Check(write_errors.load() == 0, "case2 创建期间写入零错误");
-        Check(written.load() > 0, "case2 创建期间确有写入发生");
+        Check(written.load() > 0, "case2 checkpoint gate 启动前确有写入发生");
 
         // 检查点自足: 基础 50 键必在（Flush 一致性点之前已固化）。
         auto ro = lsm::DB::OpenReadOnly(OptFor(ckpt));

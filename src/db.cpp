@@ -262,6 +262,11 @@ namespace lsm {
         // the active-snapshot list was captured but before a CompactionFilter drops data.
         mutable std::shared_mutex snapshot_compaction_mu_;
         mutable std::shared_mutex write_mu_;
+        // Checkpoint gate: writers take the atomic fast path after acquiring
+        // write_mu_; checkpoint activation first drains that shared-lock cohort.
+        std::atomic<bool> checkpoint_active_{ false };
+        std::mutex checkpoint_gate_mu_;
+        std::condition_variable checkpoint_gate_cv_;
         std::mutex rotate_mu_;
         std::mutex flush_mu_;
         std::mutex file_number_mu_;
@@ -1380,6 +1385,18 @@ namespace lsm {
             // 直到函数返回（或轮转前主动 unlock）。轮转指针替换取独占端时，
             // 所有在途写者都已完成，保证 Add 与 shared_ptr 赋值不竞争。
             std::shared_lock write_lk(impl_->write_mu_);
+            // The exclusive write_mu_ acquisition used by CreateCheckpoint
+            // drains all earlier writers before publishing checkpoint_active_.
+            // A writer that arrives afterwards drops its shared lock before
+            // waiting, so it cannot block checkpoint Flush/rotation.
+            if (impl_->checkpoint_active_.load(std::memory_order_acquire)) {
+                write_lk.unlock();
+                std::unique_lock gate_lock(impl_->checkpoint_gate_mu_);
+                impl_->checkpoint_gate_cv_.wait(gate_lock, [&] {
+                    return !impl_->checkpoint_active_.load(std::memory_order_acquire);
+                });
+                continue;
+            }
             if (impl_->opt_.collect_write_path_stats)
                 impl_->stats_.write_lock_wait_ns.fetch_add(ElapsedNanos(write_lock_started),
                     std::memory_order_relaxed);
@@ -4086,14 +4103,33 @@ namespace lsm {
         // pre-existing non-empty directory that must remain untouched.
         owns_output_directory = true;
 
-        // 一致性点 = Flush 完成瞬间：全部已确认写入固化进 SST，活跃 WAL 为空。
-        // Flush 不持 compaction/flush 锁（内部自取），期间写入照常。
+        // Close write admission at a shared-mutex boundary. Existing writers drain
+        // before checkpoint_active_ is published; later writers release their
+        // shared lock and wait until the checkpoint has a complete durable image.
+        {
+            std::unique_lock write_lock(impl_->write_mu_);
+            std::unique_lock gate_lock(impl_->checkpoint_gate_mu_);
+            impl_->checkpoint_gate_cv_.wait(gate_lock, [&] {
+                return !impl_->checkpoint_active_.load(std::memory_order_acquire);
+            });
+            impl_->checkpoint_active_.store(true, std::memory_order_release);
+        }
+        struct CheckpointGateRelease {
+            Impl* impl;
+            ~CheckpointGateRelease() {
+                impl->checkpoint_active_.store(false, std::memory_order_release);
+                impl->checkpoint_gate_cv_.notify_all();
+            }
+        } checkpoint_gate_release{ impl_.get() };
+
+        // Flush after closing admission: all writes completed before the gate
+        // are now in SSTs; no later write can mutate the WAL inventory copied below.
         Status st = Flush();
         if (!st.ok()) return st;
 
-        // 冻结布局：impl_->compaction_mu_ 挡后台/前台归并（防 SST 被删），
-        // impl_->flush_mu_ 挡后台刷盘（防元数据在复制窗口内变动）。写路径不持这两把锁，
-        // 创建期间 Put/Delete 不阻塞；Flush 之后的新写入不进检查点。
+        // 冻结布局：checkpoint gate 阻止新写入；compaction_mu_ 挡归并（防 SST 被删），
+        // flush_mu_ 挡后台刷盘（防元数据在复制窗口内变动）。检查点创建期间写者等待，
+        // 避免将 Flush 之后的 WAL 元数据与空 WAL 占位文件拼成不一致快照。
         // C2: 冻结段两把锁同样计时；声明顺序保持 compaction→flush 锁序。
         TimedCompactionLock comp_lk(impl_->compaction_mu_, impl_->stats_.compaction_lock_hold_ns,
             impl_->opt_.collect_write_path_stats);
@@ -4118,7 +4154,10 @@ namespace lsm {
 
         std::vector<uint64_t> live;
         uint64_t log_number = 0;
-        st = impl_->versions_.SnapshotForCheckpoint(dir, &live, &log_number);
+        bool wal_tracking_enabled = false;
+        std::vector<std::pair<uint64_t, uint32_t>> wal_segments;
+        st = impl_->versions_.SnapshotForCheckpoint(dir, &live, &log_number,
+            &wal_tracking_enabled, &wal_segments);
         if (!st.ok()) return fail(st);
 
         // SST 逐个硬链接；任何失败（跨卷/文件系统不支持/权限）回退全量复制。
@@ -4140,20 +4179,41 @@ namespace lsm {
             if (!link.ok()) return fail(link);
         }
 
-        // 空 WAL 占位：DB 构造校验要求 MANIFEST 引用的 WAL 代际必须存在
-        //（db.cpp "MANIFEST references a missing WAL generation"）。Flush 后
-        // 活跃 WAL 为空文件，检查点建同名空文件即可——重放零记录，数据恰为
-        // SST 集合，不多不少。LogNumber==0 且库有数据时旧版 wal.log 同理。
-        std::string wal_name;
-        if (log_number != 0)
-            wal_name = "WAL-" + std::to_string(log_number) + ".log";
-        else if (impl_->versions_.LastSequence() != 0)
-            wal_name = "wal.log";
-        if (!wal_name.empty()) {
-            std::unique_ptr<WritableFile> wf;
-            st = fs->NewWritableFile(dir + "/" + wal_name, &wf);
-            if (!st.ok()) return fail(st);
-            wf.reset();  // 空文件：创建即关，无需 Append/Sync（目录项由 SyncDir 持久化）
+        // WAL 占位文件必须与同一 MANIFEST snapshot 中的 tracked generation
+        // high-water 完全一致。Flush + write gate 保证所有被复制的活动 generation
+        // 都是空的；仅创建 segment 0 会使 MANIFEST 引用的预建高位段缺失。
+        if (wal_tracking_enabled) {
+            if (wal_segments.empty())
+                return fail(Status::Corruption(
+                    "checkpoint MANIFEST tracks WAL but has no active generation"));
+            for (const auto& [generation, highest_segment] : wal_segments) {
+                for (uint64_t segment = 0; segment <= highest_segment; ++segment) {
+                    const std::string name = segment == 0
+                        ? "WAL-" + std::to_string(generation) + ".log"
+                        : "WAL-" + std::to_string(generation) + "_" +
+                            std::to_string(segment) + ".log";
+                    std::unique_ptr<WritableFile> wf;
+                    st = fs->NewWritableFile(dir + "/" + name, &wf);
+                    if (!st.ok()) return fail(st);
+                    st = wf->Sync();
+                    if (!st.ok()) return fail(st);
+                }
+            }
+        }
+        else {
+            // Legacy checkpoint: keep the historical single-WAL placeholder.
+            std::string wal_name;
+            if (log_number != 0)
+                wal_name = "WAL-" + std::to_string(log_number) + ".log";
+            else if (impl_->versions_.LastSequence() != 0)
+                wal_name = "wal.log";
+            if (!wal_name.empty()) {
+                std::unique_ptr<WritableFile> wf;
+                st = fs->NewWritableFile(dir + "/" + wal_name, &wf);
+                if (!st.ok()) return fail(st);
+                st = wf->Sync();
+                if (!st.ok()) return fail(st);
+            }
         }
 
         st = fs->SyncDir(dir);

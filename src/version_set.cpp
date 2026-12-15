@@ -1417,8 +1417,10 @@ namespace lsm {
     // 注意: 只复制元数据；SST 硬链接/复制与空 WAL 占位由 DB::CreateCheckpoint
     //   完成（调用方持 compaction_mu_/flush_mu_ 保护 SST 生存期）。
     Status VersionSet::SnapshotForCheckpoint(const std::string& dir,
-        std::vector<uint64_t>* live_files, uint64_t* log_number) {
-        if (!live_files || !log_number)
+        std::vector<uint64_t>* live_files, uint64_t* log_number,
+        bool* wal_tracking_enabled,
+        std::vector<std::pair<uint64_t, uint32_t>>* wal_segments) {
+        if (!live_files || !log_number || !wal_tracking_enabled || !wal_segments)
             return Status::InvalidArgument("null checkpoint output");
         std::lock_guard lk(mu_);
         auto fs = FileSystem::Default();
@@ -1429,6 +1431,14 @@ namespace lsm {
             for (const auto& f : level)
                 live_files->push_back(f.number);
         *log_number = log_number_;
+        *wal_tracking_enabled = wal_tracking_enabled_;
+        wal_segments->clear();
+        if (wal_tracking_enabled_) {
+            for (const auto& [generation, state] : wal_generations_) {
+                if (!state.obsolete)
+                    wal_segments->emplace_back(generation, state.highest_segment);
+            }
+        }
 
         // 2) 整文件读 MANIFEST（长度上界防 32 位截断，与 Recover 同口径）。
         const std::string manifest_name = "MANIFEST-" + std::to_string(manifest_number_);

@@ -230,11 +230,14 @@ namespace lsm {
         // 原理: 全程持 mu_，与 LogAndApply 的追加/截断切换串行——绝不会拷到
         //   半写记录或正被回收的旧 MANIFEST。调用方（DB::CreateCheckpoint）
         //   须另持 compaction_mu_/flush_mu_ 保证存活 SST 在链接期间不被删除。
-        // 参数: dir 已创建且为空的检查点目录；live_files/log_number 出参。
+        // 参数: dir 已创建且为空的检查点目录；出参为 live SST、log number、
+        //       tracking 标志及同一 MANIFEST 快照中的非 obsolete generation/high-water。
         // 返回: OK / IOError / InvalidArgument（出参为空）。
         // 线程安全: 内部持 mu_，可并发。
         Status SnapshotForCheckpoint(const std::string& dir,
-            std::vector<uint64_t>* live_files, uint64_t* log_number);
+            std::vector<uint64_t>* live_files, uint64_t* log_number,
+            bool* wal_tracking_enabled,
+            std::vector<std::pair<uint64_t, uint32_t>>* wal_segments);
 
         // 功能: 设置过滤器遥测指针（此后新登记的 TableReader 都会挂上它）。
         // 注意: 裸指针，调用方保证 telemetry 生命周期覆盖本对象；应在启动期设置。
