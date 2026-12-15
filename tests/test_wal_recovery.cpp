@@ -2422,7 +2422,9 @@ namespace {
             lsm::WAL wal((dir / "WAL-901.log").generic_string(),
                 false, 1, false, tuning, false, callbacks);
             Check(wal.OpenStatus().ok(), "case36 callback WAL opens");
-            Check(wal.Reset().IsInvalidArgument(),
+            const lsm::Status tracked_reset = wal.Reset();
+            Check(!tracked_reset.ok() &&
+                tracked_reset.ToString().find("InvalidArgument") != std::string::npos,
                 "case36 MANIFEST-tracked WAL rejects non-transactional Reset");
             {
                 std::unique_lock<std::mutex> lock(callback_mu);
