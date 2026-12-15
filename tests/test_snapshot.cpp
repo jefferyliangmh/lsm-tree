@@ -762,11 +762,14 @@ namespace {
 
         std::atomic<bool> start{ false };
         std::atomic<bool> done{ false };
+        std::atomic<int> ready{ 0 };
+        std::atomic<uint64_t> lookups{ 0 };
         std::atomic<bool> lookup_failed{ false };
         std::atomic<bool> writer_failed{ false };
         constexpr uint32_t kInsertions = 100000;
 
         std::thread writer([&] {
+            ready.fetch_add(1, std::memory_order_release);
             while (!start.load(std::memory_order_acquire))
                 std::this_thread::yield();
             try {
@@ -786,10 +789,12 @@ namespace {
         std::vector<std::thread> readers;
         for (int n = 0; n < 4; ++n) {
             readers.emplace_back([&] {
+                ready.fetch_add(1, std::memory_order_release);
                 while (!start.load(std::memory_order_acquire))
                     std::this_thread::yield();
                 constexpr uint64_t kMaxSeq = (1ULL << 56) - 1;
                 while (!done.load(std::memory_order_acquire)) {
+                    lookups.fetch_add(1, std::memory_order_relaxed);
                     const auto result = table.Get("m-target", kMaxSeq);
                     if (!result.found || result.value != "stable-value") {
                         lookup_failed.store(true, std::memory_order_release);
@@ -798,6 +803,8 @@ namespace {
                 }
             });
         }
+        while (ready.load(std::memory_order_acquire) != 5)
+            std::this_thread::yield();
         start.store(true, std::memory_order_release);
         writer.join();
         for (auto& reader : readers) reader.join();
@@ -808,6 +815,8 @@ namespace {
             "case11 concurrent predecessor insertion completes");
         Check(!lookup_failed.load(std::memory_order_acquire),
             "case11 point lookup never returns a transient false NotFound");
+        Check(lookups.load(std::memory_order_relaxed) > 0,
+            "case11 concurrent reader actually exercised the lookup path");
         Check(final.found && final.value == "stable-value",
             "case11 target remains visible after all concurrent inserts");
     }
