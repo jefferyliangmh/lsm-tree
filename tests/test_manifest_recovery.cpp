@@ -36,7 +36,8 @@
 //   case21: LogNumber 在合法 CRC 记录中回退——恢复必须拒绝，不得重新扫描过期 WAL。
 //   case23: DeleteFile 的 level 必须与 live SST 元数据一致，错误层号不能静默删文件。
 //   case24: VersionEdit 单例 tag 不允许重复，v2 记录不能只有版本字节没有 edit。
-// 注意事项: 可传 argv[1]=1..24 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case25: MANIFEST 不允许重复删除或重复添加同一 live SST file number。
+// 注意事项: 可传 argv[1]=1..25 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1229,6 +1230,75 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case25: A duplicate delete or a duplicate live AddFile must not be folded
+    // by file number into a different state than the runtime Version operations.
+    // ------------------------------------------------------------------------
+    void TestManifestRejectsDuplicateSstIdentityOperations() {
+        auto run_case = [&](const std::string& name, const lsm::VersionEdit& edit) {
+            const fs::path dir = Root() / name;
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t file_number = 0;
+            uint64_t file_size = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() != ".sst") continue;
+                file_number = std::stoull(entry.path().stem().string());
+                file_size = fs::file_size(entry.path());
+                break;
+            }
+            Check(file_number != 0 && file_size != 0,
+                name + ": locate live SST identity");
+            if (file_number != 0) {
+                AppendBytes(ManifestPath(dir), EncodeRecord(edit));
+                Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                    name + ": malformed duplicate SST identity operation rejected");
+            }
+            fs::remove_all(dir);
+            return std::make_pair(file_number, file_size);
+        };
+
+        {
+            const fs::path dir = Root() / "duplicate_sst_delete";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t file_number = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() == ".sst") {
+                    file_number = std::stoull(entry.path().stem().string());
+                    break;
+                }
+            }
+            lsm::VersionEdit duplicate_delete;
+            duplicate_delete.DeleteFile(0, file_number);
+            duplicate_delete.DeleteFile(0, file_number);
+            AppendBytes(ManifestPath(dir), EncodeRecord(duplicate_delete));
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                "case25 duplicate DeleteFile for one SST is rejected");
+            fs::remove_all(dir);
+        }
+        {
+            const fs::path dir = Root() / "duplicate_sst_add";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t file_number = 0;
+            uint64_t file_size = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() == ".sst") {
+                    file_number = std::stoull(entry.path().stem().string());
+                    file_size = fs::file_size(entry.path());
+                    break;
+                }
+            }
+            lsm::VersionEdit duplicate_add;
+            duplicate_add.AddFile(0, file_number, "", "", file_size);
+            AppendBytes(ManifestPath(dir), EncodeRecord(duplicate_add));
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                "case25 AddFile cannot re-add an already-live SST number");
+            fs::remove_all(dir);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1260,6 +1330,7 @@ int main(int argc, char** argv) {
         { 22, "case22 compaction 发布失败后旧读视图仍可用", TestCompactionSuperVersionInstallFailureKeepsOldReadersUsable },
         { 23, "case23 DeleteFile level 与 live SST 不匹配时拒绝恢复", TestManifestDeleteLevelMustMatchLiveSst },
         { 24, "case24 拒绝重复 tag 与空 VersionEdit 记录", TestManifestRejectsDuplicateAndEmptyVersionedEdits },
+        { 25, "case25 拒绝重复 SST file identity 操作", TestManifestRejectsDuplicateSstIdentityOperations },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
