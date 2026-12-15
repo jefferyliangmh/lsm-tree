@@ -396,8 +396,11 @@ int main(int argc, char** argv) {
             plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 3,
                 mode == "manifest_partial" ? test::FaultAction::kKillPartial
                                            : test::FaultAction::kKillAfter);
-            (void)db.Flush();
-            std::fprintf(stderr, "[crash-worker] manifest injection missed\n");
+            const lsm::Status flush_status = db.Flush();
+            std::fprintf(stderr,
+                "[crash-worker] manifest injection missed: flush=%s armed=%d remaining_skips=%zu\n",
+                flush_status.ToString().c_str(), plan->IsArmed() ? 1 : 0,
+                plan->RemainingSkipsForTesting());
             return 0;
         }
 
@@ -441,8 +444,10 @@ int main(int argc, char** argv) {
                                          : test::FaultAction::kKillAfter);
             test::ScopedFileSystemOverride override_fs(
                 new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
-            (void)db.Flush();             // 预期在 CURRENT 切换前/后被杀
-            std::fprintf(stderr, "[crash-worker] current injection missed\n");
+            const lsm::Status flush_status = db.Flush(); // 预期在 CURRENT 切换前/后被杀
+            std::fprintf(stderr,
+                "[crash-worker] current injection missed: flush=%s armed=%d\n",
+                flush_status.ToString().c_str(), plan->IsArmed() ? 1 : 0);
             return 0;
         }
 

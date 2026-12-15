@@ -118,6 +118,13 @@ public:
 		return armed_;
 	}
 
+	// Diagnostic only: report how many matching operations were still being
+	// skipped when a crash scenario returned without reaching its target.
+	size_t RemainingSkipsForTesting() const {
+		std::lock_guard lock(mu_);
+		return skip_matches_;
+	}
+
 private:
 	mutable std::mutex mu_;                    // 保护下列全部字段；const 方法也加锁
 	FaultPoint point_ = FaultPoint::kAppend;   // 目标操作点
