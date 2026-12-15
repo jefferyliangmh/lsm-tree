@@ -18,8 +18,8 @@
 //   case7: 隔离对照——同 case6 写入与损坏但无失败构造在前，默认重开正常。
 //   case8: CAS/CV 序列号耗尽边界，拒绝溢出且不消耗最后一个有效序列号。
 //   case9: CAS leader 的 Append 抛异常时所有写者均终结，后续写入拒绝且 WAL 可恢复。
-//   case10: CV/ticket 单条与批量 leader 的 Append 抛异常时释放 leader，Reset 可排空。
-//   case11: CV/ticket 单条与批量生产者在编码/入队分配失败时推进 ticket，不留下空洞。
+//   case10: CV/ticket 单条与批量 leader 的 Append 抛异常时所有写者终结；无锚点 Reset fail-closed。
+//   case11: CV/ticket 单条与批量生产者在编码/入队分配失败时推进 ticket，不留下空洞；Reset 无锚点时拒绝。
 //   case12: DB 层 CAS 写者在领取序列号前分配失败，释放 completion slot 且不冻结后续写入。
 //   case13: DB 在 WAL 之前预留 completion vector 时 bad_alloc，返回 Status，不领取序列号，
 //           后续写入可重试且恢复数据完整。
@@ -914,9 +914,17 @@ namespace {
                 Check(!plan->IsArmed(),
                     "case10 legacy injected Append exception was consumed");
 
+                // All producers have joined: this already proves the leader/ticket
+                // path reached a terminal state. The old in-place Reset used to
+                // clear the sticky error, but is now deliberately disabled because
+                // it has no new-generation identity or durable commit anchor.
                 auto reset = wal.Reset();
-                Check(reset.ok(),
-                    "case10 legacy Reset drains leader/tickets after Append exception");
+                Check(reset.code() == lsm::Code::kInvalidArgument,
+                    "case10 no-argument Reset fails closed without a generation commit anchor");
+                auto retry = wal.Append("after-reset-rejection", "value",
+                    lsm::RecordType::kValue, nullptr, false);
+                Check(!retry.ok(),
+                    "case10 rejected Reset does not clear the sticky append failure");
 
                 std::vector<lsm::WAL::Record> records;
                 auto recovered = wal.Recover(0, &records);
@@ -981,8 +989,16 @@ namespace {
                     lsm::RecordType::kValue, nullptr, false);
                 Check(!retry.ok(), "case11 sticky producer failure rejects later writes");
 
+                // The producer thread has joined, so no ticket can remain in flight.
+                // Reset itself must not mutate this generation without an external
+                // generation identity and MANIFEST commit anchor.
                 auto reset = wal.Reset();
-                Check(reset.ok(), "case11 Reset drains the failed producer ticket");
+                Check(reset.code() == lsm::Code::kInvalidArgument,
+                    "case11 no-argument Reset fails closed without a generation commit anchor");
+                auto still_failed = wal.Append("after-reset-rejection", "value",
+                    lsm::RecordType::kValue, nullptr, false);
+                Check(!still_failed.ok(),
+                    "case11 rejected Reset preserves the sticky producer failure");
                 std::vector<lsm::WAL::Record> records;
                 auto recovered = wal.Recover(0, &records);
                 Check(recovered.ok() && records.empty(),
