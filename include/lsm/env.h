@@ -94,7 +94,10 @@ namespace lsm {
     // FileSystem：文件与目录操作。主框架的所有路径操作都走这里。
     //
     // RenameFile 必须是原子的（MANIFEST 切换依赖此语义）。
-    // SyncDir 在 Linux 上是 fsync(dirfd)，Windows 上是 FlushFileBuffers(dir_handle)。
+    // SyncDir 在 POSIX 上执行 fsync(dirfd)；Windows 尝试 FlushFileBuffers(dir_handle)，
+    // 若底层明确报告 ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED，则按平台能力
+    // best-effort 返回 OK。Windows 的成功返回不能一概解释为等价于 POSIX 目录 fsync；
+    // 权限拒绝、目录句柄打开失败及其它 I/O 错误必须传播，不能伪装成持久化成功。
     // ============================================================================
     // 实现均为无状态单例（或测试替身），各方法可多线程并发调用。
     class FileSystem {
@@ -127,8 +130,9 @@ namespace lsm {
         // 功能: 列出目录直接子项名（不含 . / ..）。出参 result 覆盖写入。
         virtual Status GetChildren(const std::string& dir,
             std::vector<std::string>* result) = 0;
-        // 功能: 持久化目录项本身（Linux fsync(dirfd) / Windows FlushFileBuffers）。
-        // 新建 WAL/SST、rename 之后必须调用，否则掉电可能丢文件名。
+        // 功能: 请求持久化目录项。POSIX 使用 fsync(dirfd)；Windows 受文件系统
+        //   对目录 FlushFileBuffers 的支持限制，见上方平台能力契约。
+        // 新建 WAL/SST、rename 之后必须调用；调用成功不代表两平台保证完全相同。
         virtual Status SyncDir(const std::string& dir) = 0;
 
         // ★ 追加打开：不截断已有内容（OPEN_ALWAYS / O_APPEND），不存在则创建，
