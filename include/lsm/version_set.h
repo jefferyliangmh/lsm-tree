@@ -207,6 +207,7 @@ namespace lsm {
         uint64_t LastSequence() const;   // 已提交的最大序列号（持 mu_ 读）
         uint64_t LogNumber() const;      // 当前 WAL 文件号（持 mu_ 读）
         bool WalTrackingEnabled() const;
+        uint64_t WalLegacyMaxGeneration() const;
         WalGenerationMap WalGenerations() const;
 
         // 功能: 分配下一个全局唯一文件号（写入 *number）。
@@ -274,6 +275,7 @@ namespace lsm {
         uint64_t last_sequence_ = 0;     // 已提交最大序列号（条数语义，单调递增）
         uint64_t log_number_ = 0;        // 当前 WAL 文件号
         bool wal_tracking_enabled_ = false;  // MANIFEST 已启用 WAL 生命周期/边界跟踪
+        uint64_t wal_legacy_max_generation_ = 0;  // 显式声明仍属 legacy/untracked 的最大 WAL 编号
         WalGenerationMap wal_generations_;   // 含 obsolete 标记；快照仅保留仍需 replay 的代际
         uint64_t next_file_number_ = 1;  // 下一个待分配文件号（单调递增）
         uint64_t reserved_file_number_end_ = 1;  // 已持久化预留的号池上界（不含）

@@ -95,18 +95,30 @@ namespace lsm {
         // runtime 提交与 Recover 共用同一状态机，避免内存提交和重放语义分叉。
         Status ApplyWalMetadataEdits(const VersionEdit& edit,
             VersionSet::WalGenerationMap* generations, bool* tracking_enabled,
-            uint64_t log_number, uint64_t next_file_number,
+            uint64_t* legacy_max_generation, uint64_t log_number,
+            uint64_t next_file_number,
             bool recovery, bool allow_snapshot) {
             const auto fail = [recovery](const char* message) {
                 return recovery ? Status::Corruption(message)
                                 : Status::InvalidArgument(message);
             };
-            bool has_wal_metadata = edit.HasWalTrackingMarker() ||
-                !edit.WalGenerationEdits().empty() ||
-                !edit.WalDurableBoundaries().empty();
+            if (edit.HasWalTrackingMarker()) {
+                if (*tracking_enabled &&
+                    edit.WalLegacyMaxGeneration() != *legacy_max_generation)
+                    return fail("MANIFEST WAL legacy cutoff changed after tracking was enabled");
+                if (!*tracking_enabled) {
+                    *legacy_max_generation = edit.WalLegacyMaxGeneration();
+                    *tracking_enabled = true;
+                }
+            }
+            if ((!edit.WalGenerationEdits().empty() ||
+                !edit.WalDurableBoundaries().empty()) && !*tracking_enabled)
+                return fail("MANIFEST WAL metadata appears without tracking schema marker");
 
             for (const auto& event : edit.WalGenerationEdits()) {
-                if (event.generation == 0 || event.generation >= next_file_number)
+                if (event.generation == 0 ||
+                    event.generation <= *legacy_max_generation ||
+                    event.generation >= next_file_number)
                     return fail("MANIFEST WAL generation is outside the reserved file-number range");
                 auto it = generations->find(event.generation);
                 switch (event.action) {
@@ -170,7 +182,6 @@ namespace lsm {
                 segment.last_sequence = boundary.last_sequence;
             }
 
-            if (has_wal_metadata) *tracking_enabled = true;
             return Status::OK();
         }
     }
@@ -640,8 +651,8 @@ namespace lsm {
                 next_file_number_ = std::max(next_file_number_, edit.NextFileNumber());
 
             Status wal_metadata_status = ApplyWalMetadataEdits(edit,
-                &wal_generations_, &wal_tracking_enabled_, log_number_,
-                next_file_number_, true, true);
+                &wal_generations_, &wal_tracking_enabled_,
+                &wal_legacy_max_generation_, log_number_, next_file_number_, true, true);
             if (!wal_metadata_status.ok()) return wal_metadata_status;
 
             // 关键: Delete 的 level 是磁盘语义的一部分，必须与当前文件
@@ -985,11 +996,12 @@ namespace lsm {
             : reserved_file_number_end_;
         WalGenerationMap new_wal_generations;
         bool new_wal_tracking_enabled = wal_tracking_enabled_;
+        uint64_t new_wal_legacy_max_generation = wal_legacy_max_generation_;
         try {
             new_wal_generations = wal_generations_;
             Status wal_metadata_status = ApplyWalMetadataEdits(*edit,
                 &new_wal_generations, &new_wal_tracking_enabled,
-                new_log_number, new_reserved_end, false, false);
+                &new_wal_legacy_max_generation, new_log_number, new_reserved_end, false, false);
             if (!wal_metadata_status.ok()) return wal_metadata_status;
             if (fail_next_candidate_preparation_for_testing_.exchange(
                     false, std::memory_order_acq_rel))
@@ -1044,6 +1056,7 @@ namespace lsm {
         reserved_file_number_end_ = new_reserved_end;
         wal_generations_ = std::move(new_wal_generations);
         wal_tracking_enabled_ = new_wal_tracking_enabled;
+        wal_legacy_max_generation_ = new_wal_legacy_max_generation;
 
         // Snapshot compaction is best-effort post-commit maintenance. It must
         // never report a durable edit as failed, since callers may then delete
@@ -1126,7 +1139,7 @@ namespace lsm {
         edit.SetLogNumber(log_number_);
         edit.SetNextFileNumber(next_file_number_);
         if (wal_tracking_enabled_) {
-            edit.EnableWalTracking();
+            edit.EnableWalTracking(wal_legacy_max_generation_);
             for (const auto& [generation, state] : wal_generations_) {
                 if (state.obsolete) continue;
                 edit.AddWalGeneration(
@@ -1352,6 +1365,10 @@ namespace lsm {
     bool VersionSet::WalTrackingEnabled() const {
         std::lock_guard lk(mu_);
         return wal_tracking_enabled_;
+    }
+    uint64_t VersionSet::WalLegacyMaxGeneration() const {
+        std::lock_guard lk(mu_);
+        return wal_legacy_max_generation_;
     }
     VersionSet::WalGenerationMap VersionSet::WalGenerations() const {
         std::lock_guard lk(mu_);

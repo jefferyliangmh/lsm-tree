@@ -1696,7 +1696,7 @@ namespace {
     void TestWalManifestEditTagsRoundTripAndRejectMalformed() {
         lsm::VersionEdit edit;
         edit.SetLastSequence(91);
-        edit.EnableWalTracking();
+        edit.EnableWalTracking(42);
         edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kCreate, 700, 0);
         edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kPublishSegment, 700, 1);
         edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kPublishSegment, 700, 2);
@@ -1725,8 +1725,9 @@ namespace {
             decoded.WalDurableBoundaries()[1].durable_size == 256 &&
             decoded.WalDurableBoundaries()[1].last_sequence == 91,
             "case33 durable boundary fields are preserved");
-        Check(decoded.HasWalTrackingMarker(),
-            "case33 WAL tracking schema marker survives round-trip");
+        Check(decoded.HasWalTrackingMarker() &&
+            decoded.WalLegacyMaxGeneration() == 42,
+            "case33 WAL tracking schema marker and legacy cutoff survive round-trip");
         Check(decoded.Encode() == encoded,
             "case33 WAL metadata encoding is canonical and stable");
 
@@ -1757,9 +1758,19 @@ namespace {
         std::string invalid_schema = std::string(4, '\0');
         invalid_schema[0] = 9;
         invalid_schema.append(std::string(4, '\0'));
-        invalid_schema[4] = 2;
+        invalid_schema[4] = 3;
         Check(!truncated.Decode(invalid_schema.data(), invalid_schema.size()),
             "case33 unsupported WAL tracking schema version is rejected");
+
+        std::string legacy_schema = std::string(4, '\\0');
+        legacy_schema[0] = 9;
+        legacy_schema.append(std::string(4, '\\0'));
+        legacy_schema[4] = 1;
+        lsm::VersionEdit legacy_decoded;
+        Check(legacy_decoded.Decode(legacy_schema.data(), legacy_schema.size()) &&
+            legacy_decoded.HasWalTrackingMarker() &&
+            legacy_decoded.WalLegacyMaxGeneration() == 0,
+            "case33 earlier schema v1 remains readable with explicit zero cutoff");
 
         lsm::VersionEdit invalid_segment;
         invalid_segment.AddWalGeneration(
@@ -1793,6 +1804,7 @@ namespace {
                 "case34 reserve first WAL generation identity");
 
             lsm::VersionEdit create;
+            create.EnableWalTracking(0);
             create.AddWalGeneration(
                 lsm::VersionEdit::WalGenerationAction::kCreate, first_generation);
             Check(versions.LogAndApply(&create, {}).ok(),
@@ -1825,6 +1837,11 @@ namespace {
                 "case34 regressed durable boundary is rejected before append");
             Check(ReadBytes(ManifestPath(dir)) == manifest_before,
                 "case34 rejected boundary does not mutate MANIFEST bytes");
+
+            lsm::VersionEdit changed_cutoff;
+            changed_cutoff.EnableWalTracking(1);
+            Check(!versions.LogAndApply(&changed_cutoff, {}).ok(),
+                "case34 legacy cutoff cannot change after tracking is enabled");
 
             lsm::VersionEdit gap;
             gap.AddWalGeneration(

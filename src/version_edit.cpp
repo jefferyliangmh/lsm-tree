@@ -130,7 +130,8 @@ std::string VersionEdit::Encode() const {
     }
     if (has_wal_tracking_marker_) {
         PutU32(out, 9);
-        PutU32(out, 1);  // WAL tracking metadata schema version
+        PutU32(out, 2);  // schema v2 adds explicit legacy-generation cutoff
+        PutU64(out, wal_legacy_max_generation_);
     }
     return out;
 }
@@ -251,8 +252,18 @@ bool VersionEdit::Decode(const char* data, size_t size) {
             wal_durable_boundaries_.push_back(boundary);
         } else if (tag == 9) {
             uint32_t version = 0;
-            if (has_wal_tracking_marker_ || !GetU32(p, lim, version) || version != 1)
+            if (has_wal_tracking_marker_ || !GetU32(p, lim, version))
                 return false;
+            if (version == 1) {
+                // Earlier in-branch schema: no legacy cutoff, therefore zero.
+                wal_legacy_max_generation_ = 0;
+            }
+            else if (version == 2) {
+                if (!GetU64(p, lim, wal_legacy_max_generation_)) return false;
+            }
+            else {
+                return false;
+            }
             has_wal_tracking_marker_ = true;
         } else {
             // 分支: 未知 tag → 判损坏（无前向兼容跳过机制）。

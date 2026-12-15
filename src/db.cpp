@@ -482,8 +482,8 @@ namespace lsm {
         const bool wal_tracking_enabled = impl_->versions_.WalTrackingEnabled();
         const auto tracked_wal_generations = impl_->versions_.WalGenerations();
         if (wal_tracking_enabled) {
-            uint64_t first_tracked_generation =
-                (std::numeric_limits<uint64_t>::max)();
+            const uint64_t legacy_max_generation =
+                impl_->versions_.WalLegacyMaxGeneration();
             bool has_active_tracked_generation = false;
             const auto find_wal = [&wal_generations](uint64_t generation,
                 uint32_t segment) {
@@ -513,8 +513,6 @@ namespace lsm {
                     continue;
                 }
                 has_active_tracked_generation = true;
-                first_tracked_generation =
-                    std::min(first_tracked_generation, generation);
                 if (generation < minimum_log)
                     throw std::runtime_error(
                         "MANIFEST retains an active WAL generation below replay floor");
@@ -555,7 +553,7 @@ namespace lsm {
                         uncommitted = entry.segment > tracked->second.highest_segment;
                     }
                     else {
-                        uncommitted = entry.generation >= first_tracked_generation;
+                        uncommitted = entry.generation > legacy_max_generation;
                     }
                     if (!uncommitted) return false;
                     if (probe_size(entry) != 0)

@@ -112,8 +112,12 @@ public:
     const std::vector<WalDurableBoundary>& WalDurableBoundaries() const {
         return wal_durable_boundaries_;
     }
-    void EnableWalTracking() noexcept { has_wal_tracking_marker_ = true; }
+    void EnableWalTracking(uint64_t legacy_max_generation = 0) noexcept {
+        has_wal_tracking_marker_ = true;
+        wal_legacy_max_generation_ = legacy_max_generation;
+    }
     bool HasWalTrackingMarker() const noexcept { return has_wal_tracking_marker_; }
+    uint64_t WalLegacyMaxGeneration() const noexcept { return wal_legacy_max_generation_; }
 
     // 功能: 序列化为 MANIFEST 记录载荷（tag+载荷平铺，仅写已设置字段）。
     // 返回: 编码字节串。磁盘格式，禁止改动（有逐字节回归守护）。const 可并发。
@@ -136,6 +140,7 @@ private:
     std::vector<WalGenerationEdit> wal_generation_edits_;
     std::vector<WalDurableBoundary> wal_durable_boundaries_;
     bool has_wal_tracking_marker_ = false;
+    uint64_t wal_legacy_max_generation_ = 0;
 };
 
 } // namespace lsm
