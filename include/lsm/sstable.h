@@ -321,6 +321,13 @@ namespace lsm {
             uint64_t* max_sequence = nullptr,
             uint64_t* blocks_checked = nullptr);
 
+        // Recovery-time lower-bound/upper-bound check. Reads only the first and
+        // last data blocks plus the MetaBlock; wider MANIFEST ranges remain valid
+        // for compatibility, but a range that excludes real data/meta keys is
+        // rejected because Version candidate selection could otherwise hide them.
+        Status ValidateKeyRange(const std::string& manifest_smallest_ikey,
+            const std::string& manifest_largest_ikey) const;
+
         // Meta block 快路径: true = SST 含 range tombstone 或 Merge operand。
         bool HasMeta() const noexcept { return meta_off_ != 0; }
         // 细分类型快路径。TableReader::Open/OpenBatch 已在发布前完成 meta 加载，
