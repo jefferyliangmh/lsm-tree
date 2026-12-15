@@ -11,6 +11,7 @@
 
 #include "lsm/mpsc_queue.h"
 #include "port/atomic128.h"
+#include "lsm/util/rcu.h"
 
 static int g_failures = 0;
 #define CHECK(c, what) do { \
@@ -18,6 +19,15 @@ static int g_failures = 0;
     else { std::printf("[ FAIL ] %s\n", what); ++g_failures; } \
     std::fflush(stdout); \
 } while (0)
+
+struct RcuLifecycleView {
+    mutable std::atomic<int> refs{ 0 };
+    void Ref() const noexcept { refs.fetch_add(1, std::memory_order_acq_rel); }
+    bool Unref() const noexcept {
+        return refs.fetch_sub(1, std::memory_order_acq_rel) == 1;
+    }
+    int RefCount() const noexcept { return refs.load(std::memory_order_acquire); }
+};
 
 int main() {
     // Intel SDM and AMD APM both document aligned 16-byte atomic loads/stores
@@ -35,6 +45,20 @@ int main() {
     CHECK(!lsm::port::SupportsKnownVendorAvxAtomic128LoadStore(
         0x756e6547u, 0x49656e69u, 0x6c65746eu, 1u << 13),
         "Intel without AVX uses the mutex fallback");
+
+    // A long-lived worker thread may open/close many DBs. Its TLS registration
+    // must not keep each destroyed RCU Domain and its hazard-slot vector alive.
+    {
+        using Manager = lsm::util::RcuManager<RcuLifecycleView>;
+        const size_t before = Manager::LiveDomainsForTesting();
+        for (int i = 0; i < 128; ++i) {
+            Manager manager;
+            RcuLifecycleView* view = manager.GetReadView();
+            view->Unref();
+        }
+        CHECK(Manager::LiveDomainsForTesting() == before,
+            "RCU TLS registrations do not retain destroyed hazard domains");
+    }
 
     // 测试 1：单生产者，drain 顺序正确.
     {
