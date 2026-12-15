@@ -190,6 +190,7 @@ namespace lsm {
                         std::lock_guard<std::mutex> lk(mu_);
                         last_error_ = Status(Code::kIOError);
                     }
+                    sync_thread_failed_.store(true, std::memory_order_release);
                     stop_sync_.store(true, std::memory_order_release);
                     sync_cv_.notify_all();
                 } catch (...) {
@@ -197,6 +198,7 @@ namespace lsm {
                         std::lock_guard<std::mutex> lk(mu_);
                         last_error_ = Status(Code::kIOError);
                     }
+                    sync_thread_failed_.store(true, std::memory_order_release);
                     stop_sync_.store(true, std::memory_order_release);
                     sync_cv_.notify_all();
                 }
