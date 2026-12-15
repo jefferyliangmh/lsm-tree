@@ -1596,6 +1596,8 @@ static void TestSstIndexLayoutCorruption() {
                 &shortened, sizeof(shortened));
             CHECK(WriteWholeFile(fixture.path, fixture.bytes),
                 "Index-gap corruption writes a whole-entry-short Index size");
+            CHECK(!lsm::TableReader::Open(fixture.path.string(), nullptr),
+                "single-file Open rejects an Index region that leaves unowned bytes before Footer");
 
             bool rejected = false;
             try {
@@ -1627,6 +1629,8 @@ static void TestSstIndexLayoutCorruption() {
                 fixture.bytes.data() + first_key, key_size);
             CHECK(WriteWholeFile(fixture.path, fixture.bytes),
                 "Index-separator corruption duplicates a later separator key");
+            CHECK(!lsm::TableReader::Open(fixture.path.string(), nullptr),
+                "single-file Open rejects duplicate/non-increasing internal-key separators");
 
             bool rejected = false;
             try {
@@ -1709,6 +1713,8 @@ static void TestSstIndexLayoutCorruption() {
                 &first_block_offset, sizeof(first_block_offset));
             CHECK(WriteWholeFile(fixture.path, fixture.bytes),
                 "Index-handle corruption aliases the second handle to the first block");
+            CHECK(!lsm::TableReader::Open(fixture.path.string(), nullptr),
+                "single-file Open rejects overlapping/non-contiguous data block handles");
 
             bool rejected = false;
             try {
