@@ -671,48 +671,50 @@ namespace lsm {
     //       各等待路径以 acquire 读取后退出。
     // 注意: 目录锁用栈上 RAII 释放，覆盖下面多条提前 return 路径。
     DB::~DB() {
-        if (impl_->lock_registered_) {
-            try {
-                std::lock_guard lk(g_open_dirs_mu);
-                auto it = g_open_dirs.find(impl_->lock_key_);
-                if (it != g_open_dirs.end()) {
-                    if (--it->second <= 0) g_open_dirs.erase(it);
-                }
-                impl_->lock_registered_ = false;
-            }
-            catch (...) {
-                // Destruction must still stop workers and release the OS lock.
-                // A stale in-process registry entry is safer than terminate.
-                std::fprintf(stderr, "[DB::~DB] open-directory registry cleanup failed\n");
-            }
-        }
-        // 关键: 先发布关闭信号再 join——后台巡检线程与背压等待者都靠
-        // impl_->shutdown_ + notify 退出，否则 join 会死等。
+        // Keep the process-local reservation until teardown and the OS unlock
+        // have both completed. Releasing it at destructor entry permits a second
+        // same-process DB to race the still-running flush/compaction shutdown.
         impl_->shutdown_.store(true, std::memory_order_release);
         impl_->background_cv_.notify_all();
         impl_->memtable_cv_.notify_all();
 
-        // ★ 用 RAII 释放目录锁：下面 try 块里有多条提前 return 路径，
-        // 直接写在末尾会被跳过，导致同进程内无法重新打开同一个库。
         struct LockRelease {
             void** handle;
+            bool* registered;
+            const std::string* key;
             ~LockRelease() noexcept {
-                if (!*handle) return;
-                void* owned = *handle;
-                *handle = nullptr;  // relinquish exactly once, even if cleanup throws
-                try {
-                    Status st = FileSystem::Default()->UnlockFile(owned);
-                    if (!st.ok()) {
-                        const std::string message = st.ToString();
-                        std::fprintf(stderr, "[DB::~DB] unlock failed: %s\n",
-                            message.c_str());
+                if (handle && *handle) {
+                    void* owned = *handle;
+                    *handle = nullptr;
+                    try {
+                        Status st = FileSystem::Default()->UnlockFile(owned);
+                        if (!st.ok()) {
+                            const std::string message = st.ToString();
+                            std::fprintf(stderr, "[DB::~DB] unlock failed: %s\n",
+                                message.c_str());
+                        }
+                    }
+                    catch (...) {
+                        std::fprintf(stderr, "[DB::~DB] unlock raised an exception\n");
                     }
                 }
-                catch (...) {
-                    std::fprintf(stderr, "[DB::~DB] unlock raised an exception\n");
+                // Unlock first; the process-local reservation prevents another
+                // same-process open from entering during the fcntl unlock window.
+                if (registered && *registered && key) {
+                    try {
+                        std::lock_guard lk(g_open_dirs_mu);
+                        auto it = g_open_dirs.find(*key);
+                        if (it != g_open_dirs.end()) g_open_dirs.erase(it);
+                        *registered = false;
+                    }
+                    catch (...) {
+                        std::fprintf(stderr,
+                            "[DB::~DB] open-directory registry cleanup failed\n");
+                    }
                 }
             }
-        } lock_release{ &impl_->lock_handle_ };
+        } lock_release{
+            &impl_->lock_handle_, &impl_->lock_registered_, &impl_->lock_key_ };
 
         // ★ 析构必须 noexcept：任何异常都吞掉，绝不让 std::terminate 触发
         try {
