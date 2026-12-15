@@ -123,7 +123,8 @@ public:
     // Slow structural verifier for diagnostics: validate restart offsets, every
     // entry boundary/prefix, internal-key domain, and strict in-block key order.
     bool ValidateStructure(std::string* first_key = nullptr,
-            std::string* last_key = nullptr) const;
+            std::string* last_key = nullptr,
+            uint64_t* max_sequence = nullptr) const;
     // C.5: 返回块体字节只读指针（供迭代器路径从 Block 提取块体复用解析逻辑）。
     //   data_ 存活期间有效（Block 生命周期内）。
     const char* data_ptr() const { return data_.data(); }
