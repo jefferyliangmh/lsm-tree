@@ -1881,6 +1881,11 @@ static void TestFullIntegrityBypassesMetaCache() {
     CHECK(damaged, "fixture damages on-disk MetaBlock after warming parsed metadata");
     if (damaged) {
         const lsm::Status status = reader->ValidateFullIntegrity();
+        if (!status.IsCorruption() ||
+            status.ToString().find("MetaBlock CRC32C mismatch") == std::string::npos) {
+            std::fprintf(stderr, "[DIAG] MetaBlock verification returned: %s (off=%u size=%u)\\n",
+                status.ToString().c_str(), meta_off, meta_size);
+        }
         CHECK(status.IsCorruption() &&
               status.ToString().find("MetaBlock CRC32C mismatch") != std::string::npos,
             "full integrity scan rereads and detects damaged MetaBlock despite warm parsed cache");
