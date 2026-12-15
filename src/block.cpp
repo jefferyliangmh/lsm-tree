@@ -172,7 +172,7 @@ namespace lsm {
     // read path keeps Block construction O(1); this scan proves the restart array
     // points to real entry boundaries and that all prefix-compressed keys are ordered.
     bool Block::ValidateStructure(std::string* first_key_out,
-        std::string* last_key_out) const {
+        std::string* last_key_out, uint64_t* max_sequence_out) const {
         if (num_restarts_ == 0 ||
             static_cast<uint64_t>(restarts_offset_) +
                 static_cast<uint64_t>(num_restarts_) * 4 + 4 != data_.size())
@@ -193,6 +193,7 @@ namespace lsm {
         uint32_t restart_index = 0;
         std::string previous_key;
         std::string first_key;
+        uint64_t max_sequence = 0;
         while (offset < restarts_offset_) {
             bool is_restart = false;
             if (restart_index < num_restarts_) {
@@ -218,6 +219,7 @@ namespace lsm {
             const uint64_t sequence = SeqOf(key);
             if (sequence == 0 || sequence > kMaxAssignableSequenceNumber)
                 return false;
+            if (sequence > max_sequence) max_sequence = sequence;
             const ValueType type = TypeOf(key);
             if (type != ValueType::kDeletion && type != ValueType::kValue)
                 return false;
@@ -234,6 +236,7 @@ namespace lsm {
             return false;
         if (first_key_out) *first_key_out = std::move(first_key);
         if (last_key_out) *last_key_out = std::move(previous_key);
+        if (max_sequence_out) *max_sequence_out = max_sequence;
         return true;
     }
 
