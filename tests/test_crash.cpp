@@ -89,13 +89,15 @@ namespace {
     }
     std::string Val(int i) { return "value-" + std::to_string(i) + "-payload"; }
 
-    // 功能: 建一个空库（构造+析构）。MANIFEST 只含初始快照 1 条记录，
-    //       worker 随后以 reservation=1 追加，记录数完全确定。
-    //       不写任何键——确认协议只属于 worker 进程。
+    // 功能: 建一个空库（构造+析构）。必须与 worker 一样使用 reservation=1：
+    // 初始 MANIFEST 包含快照、文件号预留和 tracked WAL generation 创建记录；
+    // worker 后续每次 WAL/SST 文件取号都产生确定的预留记录。
+    // 不写任何键——确认协议只属于 worker 进程。
     void BootstrapEmptyDb(const fs::path& dir) {
         lsm::Options opt;
         opt.db_path = dir.generic_string();
         opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.file_number_reservation_size = 1;
         lsm::DB db(opt);   // 构造即建 CURRENT/MANIFEST/LOCK；析构无数据可刷
     }
 
