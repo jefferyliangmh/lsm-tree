@@ -23,7 +23,7 @@ int main() {
     // Atomic 16-byte MOVDQA load/store is an Intel architectural guarantee,
     // not a generic AVX guarantee. AMD and unknown vendors must use the mutex.
     constexpr uint32_t kCx16Avx = (1u << 13) | (1u << 28);
-    CHECK(lsm::port::SupportsIntelAvxAtomic128LoadStore(
+    CHECK(lsm::port::SupportsKnownVendorAvxAtomic128LoadStore(
         0x756e6547u, 0x49656e69u, 0x6c65746eu, kCx16Avx),
         "Intel CX16+AVX enables atomic 128-bit load/store");
     CHECK(!lsm::port::SupportsIntelAvxAtomic128LoadStore(
