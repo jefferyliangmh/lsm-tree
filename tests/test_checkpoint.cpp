@@ -22,6 +22,7 @@
 //   case9: SnapshotForCheckpoint 写 MANIFEST 时 Append 抛异常——CreateCheckpoint
 //          返回 IOError，清理本次创建的半成品文件；注入解除后同目录可重试成功。
 //   case10: 预算模式预建段 1..8 后创建检查点，所有 MANIFEST-published 段均须存在并可重开。
+//   case11: 两个线程同时 CreateCheckpoint，验证 gate 串行化且两份快照均可独立打开。
 // 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
@@ -627,27 +628,31 @@ namespace {
         fs::remove_all(dir);
         fs::remove_all(ckpt_a);
         fs::remove_all(ckpt_b);
-        lsm::DB db(OptFor(dir));
-        for (int i = 0; i < 32; ++i)
-            Check(db.Put(Key(i), Val(i)).ok(), "case11 seed write");
+        {
+            lsm::DB db(OptFor(dir));
+            bool seed_ok = true;
+            for (int i = 0; i < 32; ++i)
+                seed_ok = db.Put(Key(i), Val(i)).ok() && seed_ok;
+            Check(seed_ok, "case11 all seed writes succeed");
 
-        lsm::Status status_a;
-        lsm::Status status_b;
-        std::thread first([&] { status_a = db.CreateCheckpoint(ckpt_a.generic_string()); });
-        std::thread second([&] { status_b = db.CreateCheckpoint(ckpt_b.generic_string()); });
-        first.join();
-        second.join();
-        Check(status_a.ok() && status_b.ok(),
-            "case11 two concurrent checkpoint calls both complete successfully");
+            lsm::Status status_a;
+            lsm::Status status_b;
+            std::thread first([&] { status_a = db.CreateCheckpoint(ckpt_a.generic_string()); });
+            std::thread second([&] { status_b = db.CreateCheckpoint(ckpt_b.generic_string()); });
+            first.join();
+            second.join();
+            Check(status_a.ok() && status_b.ok(),
+                "case11 two concurrent checkpoint calls both complete successfully");
 
-        auto a = lsm::DB::OpenReadOnly(OptFor(ckpt_a));
-        auto b = lsm::DB::OpenReadOnly(OptFor(ckpt_b));
-        Check(a != nullptr && b != nullptr,
-            "case11 both serialized checkpoints independently open read-only");
-        if (a) CheckKeys(*a, 32, "case11 first checkpoint contains all pre-gate writes");
-        if (b) CheckKeys(*b, 32, "case11 second checkpoint contains all pre-gate writes");
-        b.reset();
-        a.reset();
+            auto a = lsm::DB::OpenReadOnly(OptFor(ckpt_a));
+            auto b = lsm::DB::OpenReadOnly(OptFor(ckpt_b));
+            Check(a != nullptr && b != nullptr,
+                "case11 both serialized checkpoints independently open read-only");
+            if (a) CheckKeys(*a, 32, "case11 first checkpoint contains all pre-gate writes");
+            if (b) CheckKeys(*b, 32, "case11 second checkpoint contains all pre-gate writes");
+            b.reset();
+            a.reset();
+        }
         fs::remove_all(dir);
         fs::remove_all(ckpt_a);
         fs::remove_all(ckpt_b);
