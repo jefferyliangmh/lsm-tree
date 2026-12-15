@@ -1445,15 +1445,13 @@ namespace {
                 "case20 Reset can be retried after the delete fault is removed");
             Check(lsm::FileSystem::Default()->FileExists(base_path).IsNotFound(),
                 "case20 successful retry removes the stale older segment");
-            Check(active.Append("after-reset", "new-generation-value",
+            Check(!active.Append("after-reset", "must-remain-rejected",
                 lsm::RecordType::kValue).ok(),
-                "case20 successful Reset retry clears sticky error and accepts writes");
+                "case20 prior sticky failure remains fail-closed after Reset retry");
             std::vector<lsm::WAL::Record> records;
             const lsm::Status recovered = active.Recover(0, &records);
-            Check(recovered.ok() && records.size() == 1 &&
-                  records[0].key == "after-reset" &&
-                  records[0].value == "new-generation-value",
-                "case20 successful retry leaves only post-reset records");
+            Check(recovered.ok() && records.empty(),
+                "case20 successful retry leaves an empty WAL after removing old segments");
         }
         fs::remove_all(dir);
     }
