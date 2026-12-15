@@ -1810,8 +1810,6 @@ namespace {
         const fs::path dir = Root() / "reset_from_nonzero_segment";
         fs::remove_all(dir);
         fs::create_directories(dir);
-        const std::string base_path = (dir / "WAL-781.log").generic_string();
-        const std::string active_path = (dir / "WAL-781_1.log").generic_string();
 
         lsm::Options opt;
         opt.db_path = dir.generic_string();
@@ -1824,14 +1822,37 @@ namespace {
                 "case27 persist seed and establish manifest recovery state");
         }
 
+        // Reuse the actual active WAL generation that MANIFEST now references.
+        // This avoids inventing a generation outside the persisted replay floor.
+        uint64_t generation = 0;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("WAL-", 0) != 0 || name.size() <= 8 ||
+                name.compare(name.size() - 4, 4, ".log") != 0)
+                continue;
+            const std::string body = name.substr(4, name.size() - 8);
+            if (body.find('_') != std::string::npos) continue;
+            const uint64_t candidate = std::stoull(body);
+            generation = std::max(generation, candidate);
+        }
+        Check(generation != 0,
+            "case27 locate active WAL generation referenced by MANIFEST");
+        if (generation == 0) {
+            fs::remove_all(dir);
+            return;
+        }
+        const std::string stem = (dir / ("WAL-" + std::to_string(generation))).generic_string();
+        const std::string base_path = stem + ".log";
+        const std::string active_path = stem + "_1.log";
+
         {
-            lsm::WAL base(base_path, false, 1);
+            lsm::WAL base(base_path, false, 2);
             Check(base.Append("old-base", "must-be-cleared",
                 lsm::RecordType::kValue).ok(),
                 "case27 create segment-zero record");
         }
         {
-            lsm::WAL active(active_path, false, 2);
+            lsm::WAL active(active_path, false, 3);
             Check(active.OpenStatus().ok(),
                 "case27 reopen WAL directly from nonzero active segment");
             Check(active.Append("old-active", "must-be-cleared",
@@ -1866,7 +1887,6 @@ namespace {
         }
         fs::remove_all(dir);
     }
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1897,6 +1917,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
+    if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
     if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
