@@ -2430,6 +2430,9 @@ namespace {
                 "case36 explicit Sync waits for durable-boundary callback");
             Check(wal.StopAndSync().ok(),
                 "case36 successful metadata callbacks permit clean StopAndSync");
+            Check(lsm::FileSystem::Default()->FileExists(
+                (dir / "WAL-901_1.log").generic_string()).ok(),
+                "case36 MANIFEST-published prebuild segment survives WAL teardown");
             const auto published_snapshot = published;
             bool retained = !published_snapshot.empty();
             if (retained) {

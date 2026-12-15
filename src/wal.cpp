@@ -1284,10 +1284,20 @@ namespace lsm {
     }
 
     void WAL::DiscardReadySegments() {
-        // Close every prepared handle before deleting any path. Delete from the
-        // highest index down and stop at the first real error: if cleanup is
-        // interrupted, the remaining prepared suffix stays contiguous after the
-        // active segment instead of leaving holes in the WAL generation.
+        // Once the DB metadata callback has committed the generation high-water
+        // mark, every prepared segment is part of the authoritative replay set.
+        // Close its handle but retain the file: deleting it here would make a
+        // successful MANIFEST publication look like data loss on the next Open.
+        if (metadata_callbacks_.publish_segments) {
+            next_.reset();
+            for (auto& seg : segment_pool_) seg.file.reset();
+            segment_pool_.clear();
+            next_path_.clear();
+            next_index_ = 0;
+            return;
+        }
+        // Standalone/legacy WAL has no external publication anchor. Close every
+        // prepared handle before deleting any path, from highest index downward.
         const std::string first_prepared = next_path_;
         next_.reset();
         for (auto& seg : segment_pool_) seg.file.reset();
@@ -1782,6 +1792,9 @@ namespace lsm {
     // 并发访问消费者私有的 head_/CAS hold 链，也避免错过 leader 完成通知。
     // reset_waiters_ 仍用于通知 legacy 组提交路径上的等待者。
     Status WAL::Reset() {
+        if (metadata_callbacks_.publish_segments || metadata_callbacks_.durable_boundary)
+            return Status::InvalidArgument(
+                "MANIFEST-tracked WAL Reset requires a transactional DB generation switch");
         std::unique_lock lk(mu_);
         // Close CAS admission before inspecting drain state. In-flight accounting
         // covers producers before reservation through completion and ref release.
