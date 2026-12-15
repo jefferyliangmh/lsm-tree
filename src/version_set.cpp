@@ -551,12 +551,26 @@ namespace lsm {
             if (edit.HasNextFileNumber())
                 next_file_number_ = std::max(next_file_number_, edit.NextFileNumber());
 
-            // 关键: 先 Delete 后 Add 折叠——被 compaction 删除的文件从最终
-            // 集合剔除，同号重加则覆盖；顺序与提交时的日志顺序一致。
-            for (auto& df : edit.DeletedFiles())
-                final_files.erase(df.second);
-            for (auto& af : edit.AddedFiles())
-                final_files[af.file_number] = af;
+            // 关键: Delete 的 level 是磁盘语义的一部分，必须与当前文件
+            // 元数据一致。运行期 RemoveFileDeferred 按 (level, number) 删除；
+            // Recover 若只按 number 删除，会让内存提交与重开回放分叉。
+            for (const auto& df : edit.DeletedFiles()) {
+                auto it = final_files.find(df.second);
+                if (it != final_files.end()) {
+                    if (it->second.level != df.first)
+                        return Status::Corruption(
+                            "MANIFEST delete level does not match the live SST");
+                    final_files.erase(it);
+                }
+            }
+            // 一个文件号在同一时刻只能对应一张 live SST。合法 trivial move
+            // 已先 Delete 旧层，再 Add 同号新层；除此之外重复 Add 必须拒绝。
+            for (const auto& af : edit.AddedFiles()) {
+                if (final_files.find(af.file_number) != final_files.end())
+                    return Status::Corruption(
+                        "MANIFEST adds an SST file number that is already live");
+                final_files.emplace(af.file_number, af);
+            }
         }
         // B.5: 尾部半写修复（仅 kTruncateTail 且至少回放过一条完整记录）。
         //   顺序不可颠倒：先把原始字节全量备份并 Sync，成功后才动原文件——
