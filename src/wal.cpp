@@ -175,7 +175,9 @@ namespace lsm {
         pending_.reserve(64);
         batch_scratch_.reserve(64);
         budget_mode_ = tuning_.sync_interval_us > 0 || tuning_.bytes_per_sync > 0;
-        if (budget_mode_)
+        // A failed active-file open must not start segment preparation: it could
+        // create WAL-<generation>_1.log without segment zero and poison recovery.
+        if (budget_mode_ && file_)
             // 异常兜底：线程函数逃逸异常会直接 std::terminate。记粘性错误
             //（后续 FlushBatch/Sync 会上报）并停线程，写路径退化为报错而非崩溃。
             // last_error_ 与其他线程（DrainCas 加锁写、AppendCasLeader 加锁读）
