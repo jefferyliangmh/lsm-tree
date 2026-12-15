@@ -454,6 +454,29 @@ namespace lsm {
         // 数据（sequence != 0）却找不到任何 WAL，都说明目录被破坏/误删，
         // 必须拒绝打开而不是静默丢数据。同一代际的任意一段都算该代际还在。
         const uint64_t minimum_log = impl_->versions_.LogNumber();
+
+        // Segment indices are allocated consecutively within a WAL generation.
+        // A missing middle segment must not be silently skipped: later segments
+        // can still have increasing sequence numbers, so sequence validation
+        // alone cannot reveal the lost records. Older generations below the
+        // MANIFEST replay floor are already obsolete and need not be checked.
+        for (size_t first = 0; first < wal_generations.size();) {
+            size_t last = first + 1;
+            while (last < wal_generations.size() &&
+                wal_generations[last].generation == wal_generations[first].generation)
+                ++last;
+            if (wal_generations[first].generation >= minimum_log) {
+                uint64_t expected_segment = 0;
+                for (size_t i = first; i < last; ++i) {
+                    if (wal_generations[i].segment != expected_segment)
+                        throw std::runtime_error(
+                            "WAL generation has a missing segment; refusing incomplete recovery");
+                    expected_segment = static_cast<uint64_t>(wal_generations[i].segment) + 1;
+                }
+            }
+            first = last;
+        }
+
         if (minimum_log != 0 && std::none_of(wal_generations.begin(),
             wal_generations.end(), [minimum_log](const WalRef& entry) {
                 return entry.generation == minimum_log;
