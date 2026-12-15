@@ -36,6 +36,7 @@
 //   case24: Reset 替换 WAL 后必须同步文件与目录；目录同步失败不能报告成功。
 //   case25: 活动 WAL generation 中间 segment 缺失时必须拒绝不完整恢复。
 //   case26: POSIX NewAppendableFile 的 AppendAt 必须尊重显式偏移，不得被 O_APPEND 覆盖。
+//   case27: 从非零活动 segment 重置后必须回到 segment 0，且 DB 可重新打开。
 // 注意事项: 可传 argv[1]=1..26 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -1801,6 +1802,71 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case27: Reset may be called on a WAL reopened at a nonzero segment.
+    // It must recreate segment zero, not leave a generation starting at _N.
+    // ------------------------------------------------------------------------
+    void TestResetFromNonzeroSegmentRestartsAtZero() {
+        const fs::path dir = Root() / "reset_from_nonzero_segment";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string base_path = (dir / "WAL-781.log").generic_string();
+        const std::string active_path = (dir / "WAL-781_1.log").generic_string();
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        {
+            lsm::DB empty(opt);
+            Check(empty.Put("seed", "seed-value").ok(),
+                "case27 initialize DB metadata and legacy WAL");
+            Check(empty.Flush().ok(),
+                "case27 persist seed and establish manifest recovery state");
+        }
+
+        {
+            lsm::WAL base(base_path, false, 1);
+            Check(base.Append("old-base", "must-be-cleared",
+                lsm::RecordType::kValue).ok(),
+                "case27 create segment-zero record");
+        }
+        {
+            lsm::WAL active(active_path, false, 2);
+            Check(active.OpenStatus().ok(),
+                "case27 reopen WAL directly from nonzero active segment");
+            Check(active.Append("old-active", "must-be-cleared",
+                lsm::RecordType::kValue).ok(),
+                "case27 create nonzero-segment record");
+            Check(active.Reset().ok(),
+                "case27 Reset succeeds from nonzero active segment");
+            Check(lsm::FileSystem::Default()->FileExists(base_path).ok(),
+                "case27 Reset recreates canonical segment zero");
+            Check(lsm::FileSystem::Default()->FileExists(active_path).IsNotFound(),
+                "case27 Reset removes the old nonzero active segment");
+            Check(active.Append("after-reset", "fresh-value",
+                lsm::RecordType::kValue, nullptr, true).ok(),
+                "case27 post-reset append succeeds on canonical base path");
+            std::vector<lsm::WAL::Record> records;
+            const lsm::Status recovered = active.Recover(0, &records);
+            Check(recovered.ok() && records.size() == 1 &&
+                records[0].key == "after-reset" && records[0].value == "fresh-value",
+                "case27 post-reset WAL contains only the new record");
+        }
+
+        {
+            lsm::DB reopened(opt);
+            std::string value;
+            Check(reopened.Get("after-reset", &value).ok() && value == "fresh-value",
+                "case27 DB recovery accepts the reset generation and reads new data");
+            Check(reopened.Get("old-base", &value).IsNotFound() &&
+                reopened.Get("old-active", &value).IsNotFound(),
+                "case27 records cleared by Reset do not reappear after DB reopen");
+            Check(reopened.Get("seed", &value).ok() && value == "seed-value",
+                "case27 earlier flushed SST data remains readable");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1831,6 +1897,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
+    if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
