@@ -79,8 +79,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Configure (TSan, Debug)
         run: cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
-      - name: Build (concurrency, snapshots, WAL, and data-integrity targets)
-        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt lsm_data_integrity lsm_snapshot_test lsm_wal_recovery_test --parallel
+      - name: Build (concurrency, snapshots, WAL, compaction, and data-integrity targets)
+        run: cmake --build build-tsan --target lsm_mpsc_queue_test lsm_bench_mt lsm_data_integrity lsm_snapshot_test lsm_wal_recovery_test lsm_value_type_test --parallel
       - name: TSan smoke (MPSC + 并发写/读 + 快照 + DB 数据完整性)
         run: |
           ./build-tsan/lsm_mpsc_queue_test
@@ -101,3 +101,4 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 34
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 27
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_data_integrity
+          TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_value_type_test 7

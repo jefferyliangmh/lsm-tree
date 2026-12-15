@@ -1222,9 +1222,10 @@ namespace lsm {
 
     // 单段归并：与 SyncCompactionIO::Run 主循环同构；显式边界标志允许
     // 空字符串作为合法 user key，不再与无界分区哨兵冲突。
-    // meta 传递与 Run 一致：finalize 收集「所有输入」的 range tombstone 与
-    // operand（跨段 tombstone 正确遮蔽），本段 dropped_tombstone_keys /
-    // latest_data_seq 只覆盖本段 key（同 key 记录必同段，无跨段丢判定）。
+    // 元数据归属：只有首个 key-range segment 写入所有输入 SST 的 range
+    // tombstone 与 merge operand。dropped_tombstone_keys/latest_data_seq 是段内数据，
+    // 首段无法获知后续段中的 Put/Delete 屏障，因此首段必须原样保留全部 operand，
+    // 不做跨段丢弃或 PartialMerge；非 subcompaction 的 Run 仍可使用全局快路径。
     Status SyncCompactionIO::MergeOneSegment(
         const CompactionPolicy::Input& input,
         const std::vector<std::shared_ptr<TableReader>>& readers,
