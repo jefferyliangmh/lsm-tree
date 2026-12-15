@@ -28,7 +28,7 @@
 //   case16: WAL v2 序列号 0（即使 CRC 正确）在三种恢复模式下均视为损坏。
 //   case17: 不同 WAL 代际之间序列号回退——DB 必须拒绝打开，不得静默跳过记录。
 //   case18: WAL v2 的保留 56 位查询哨兵序列号即使 CRC 正确也必须拒绝。
-//   case19: 最后一个可分配序列号经过 WAL→SST→重开保持原值；哨兵之后的写入被拒绝。
+//   case19: 最后一个可分配序列号经过 WAL→SST→重开保持原值；哨兵之后的写入被拒绝。\n//   case20: Reset 删除旧 WAL segment 失败必须返回错误，不能静默遗留可恢复旧记录。
 // 注意事项: 可传 argv[1]=1..19 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -1320,6 +1320,59 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case20: Reset must not report success if an older WAL segment cannot be
+    // deleted. Otherwise recovery may replay records that Reset promised to erase.
+    // ------------------------------------------------------------------------
+    void TestResetPropagatesSegmentDeleteFailure() {
+        const fs::path dir = Root() / "reset_segment_delete_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string base_path = (dir / "WAL-777.log").generic_string();
+        const std::string active_path = (dir / "WAL-777_1.log").generic_string();
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride fs_override(&injected);
+
+        {
+            lsm::WAL base(base_path, false, 1);
+            Check(base.Append("old-segment", "must-not-be-resurrected",
+                lsm::RecordType::kValue).ok(),
+                "case20 create valid record in older WAL segment");
+        }
+        {
+            lsm::WAL active(active_path, false, 2);
+            Check(active.Append("active-segment", "active-value",
+                lsm::RecordType::kValue).ok(),
+                "case20 create active WAL segment");
+
+            plan->Arm(test::FaultPoint::kDeleteFile, base_path,
+                test::FaultAction::kError);
+            const lsm::Status reset = active.Reset();
+            Check(!reset.ok(),
+                "case20 Reset propagates failure deleting an older WAL segment");
+            Check(!plan->IsArmed(),
+                "case20 injected segment deletion failure was consumed");
+            Check(lsm::FileSystem::Default()->FileExists(base_path).ok(),
+                "case20 failed deletion leaves the old WAL segment present");
+            Check(!active.Append("after-reset", "must-not-append",
+                lsm::RecordType::kValue).ok(),
+                "case20 failed Reset does not reopen the active WAL for new writes");
+        }
+        {
+            lsm::WAL old_reader(base_path, false, 1);
+            std::vector<lsm::WAL::Record> records;
+            const lsm::Status recovered = old_reader.Recover(0, &records);
+            Check(recovered.ok() && records.size() == 1 &&
+                  records[0].key == "old-segment" &&
+                  records[0].value == "must-not-be-resurrected",
+                "case20 retained old segment remains readable after Reset failure");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case19: A DB must accept the last assignable 56-bit sequence, persist it
     // through SST/internal-key encoding, and reject the reserved probe sentinel.
     // The exact boundary value must remain readable after reopening.
@@ -1414,6 +1467,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 17) { Step("case17 cross-generation sequence regression rejected"); TestDbRejectsCrossGenerationSequenceRegression(); }
     if (only == 0 || only == 18) { Step("case18 56-bit sequence sentinel rejected"); TestInternalKeySequenceSentinelRejected(); }
     if (only == 0 || only == 19) { Step("case19 last assignable sequence persists through SST"); TestLastAssignableSequenceSurvivesFlushAndReopen(); }
+    if (only == 0 || only == 20) { Step("case20 Reset propagates old WAL segment deletion failure"); TestResetPropagatesSegmentDeleteFailure(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
