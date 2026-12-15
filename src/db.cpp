@@ -2130,27 +2130,22 @@ namespace lsm {
         auto new_wal = std::make_unique<WAL>(new_wal_path, impl_->opt_.sync_wal,
             last_sequence + 1, impl_->opt_.collect_write_path_stats,
             MakeWalTuning(impl_->opt_));
-        // 错误分支: WAL 打开失败——删掉半成品文件后返回，旧表/旧 WAL 原样
-        // 保留，写入不受影响（调用方推迟轮转）。
+        // 错误分支: WAL 打开失败时保留旧表/旧 WAL。不要只删除基础段：
+        // 对预算模式，构造期后台线程可能已预建后续空段；只删段 0 会留下
+        // 从段 1 开始的孤儿代际，恢复时会被正确地判定为缺段。
         if (!new_wal->OpenStatus().ok()) {
             st = new_wal->OpenStatus();
             new_wal.reset();
-            Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
-            if (!cleanup.ok() && !cleanup.IsNotFound())
-                std::fprintf(stderr, "[lsm] failed to remove unopened WAL: %s\n",
-                    cleanup.ToString().c_str());
             return st;
         }
         // 关键: SyncDir 把"新 WAL 目录项"固化，防止掉电后 MANIFEST 引用的
         // WAL 文件名丢失。这是轮转里最贵的 I/O，P1-6 正是把它移出独占区。
         st = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
         if (!st.ok()) {
-            // 错误分支: 目录同步失败同样整体回滚，不留未提交的 WAL。
+            // 构造期预算同步线程可能已经创建并同步了段 1..N。回滚时保留
+            // 整个未提交的空代际；析构先 join 后关闭所有句柄。它是连续的、
+            // 无用户记录的 WAL，恢复时可安全作为活动代际续写。绝不能只删段 0。
             new_wal.reset();
-            Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
-            if (!cleanup.ok() && !cleanup.IsNotFound())
-                std::fprintf(stderr, "[lsm] failed to remove uncommitted WAL: %s\n",
-                    cleanup.ToString().c_str());
             return st;
         }
 
@@ -2158,19 +2153,15 @@ namespace lsm {
             // 异步路径在此刻才取独占锁：I/O 已经做完，临界区只剩指针替换。
             if (impl_->opt_.async_rotation_io) { write_lk.lock(); }
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire)) {
+                // 保留整个未提交的空 WAL 代际，避免仅删除段 0 后留下段号空洞。
                 new_wal.reset();
-                Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
-                if (!cleanup.ok() && !cleanup.IsNotFound())
-                    std::fprintf(stderr, "[lsm] failed to remove WAL after aborted rotation: %s\n",
-                        cleanup.ToString().c_str());
                 return Status::IOError(
                     "refusing memtable rotation after partial WAL batch apply; reopen for recovery");
             }
             std::lock_guard lk(impl_->memtable_mu_);
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) {
+                // 该 WAL 尚未发布给写者；保留完整空代际，避免产生缺段目录。
                 new_wal.reset();
-                Status cleanup = FileSystem::Default()->DeleteFile(new_wal_path);
-                (void)cleanup;
                 return Status::IOError("reopen required");
             }
             // 防御性复核: 快照到替换之间旧表指针若已变化则放弃本次返回
@@ -2217,17 +2208,14 @@ namespace lsm {
                 InstallSuperVersionLocked(next_mutable, next_immutables);
             }
             catch (const std::exception& e) {
+                // Stage 失败时同样保留整个空 WAL 代际；仅删除基础文件会让
+                // 后台预建的段 1..N 变成缺段代际，导致下次 DB::Open 拒绝恢复。
                 new_wal.reset();
-                // Best-effort cleanup must not allocate or throw from an OOM path.
-                try { (void)FileSystem::Default()->DeleteFile(new_wal_path); }
-                catch (...) {}
                 std::fprintf(stderr, "[lsm] stage memtable rotation view failed: %s\n", e.what());
                 return Status(Code::kIOError);
             }
             catch (...) {
                 new_wal.reset();
-                try { (void)FileSystem::Default()->DeleteFile(new_wal_path); }
-                catch (...) {}
                 return Status(Code::kIOError);
             }
 
