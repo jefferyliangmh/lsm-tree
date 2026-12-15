@@ -37,7 +37,8 @@
 //   case25: 活动 WAL generation 中间 segment 缺失时必须拒绝不完整恢复。
 //   case26: POSIX NewAppendableFile 的 AppendAt 必须尊重显式偏移，不得被 O_APPEND 覆盖。
 //   case27: 从非零活动 segment 重置后必须回到 segment 0，且 DB 可重新打开。
-// 注意事项: 可传 argv[1]=1..27 单跑某个 case；默认全跑。磁盘格式常量与
+//   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
+// 注意事项: 可传 argv[1]=1..28 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1888,6 +1889,32 @@ namespace {
         }
         fs::remove_all(dir);
     }
+    // ------------------------------------------------------------------------
+    // case28: A failed active WAL open must not start background segment creation.
+    // ------------------------------------------------------------------------
+    void TestFailedActiveWalOpenDoesNotPrecreateSegments() {
+        const fs::path dir = Root() / "failed_active_wal_open";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const fs::path base_path = dir / "WAL-781.log";
+        // Make the active path a directory so NewAppendableFile deterministically
+        // fails on both POSIX and Windows, while sibling segment paths remain free.
+        fs::create_directories(base_path);
+        const fs::path segment1 = dir / "WAL-781_1.log";
+
+        lsm::WAL::Tuning tuning;
+        tuning.bytes_per_sync = 1;
+        {
+            lsm::WAL wal(base_path.generic_string(), false, 1, true, tuning);
+            Check(!wal.OpenStatus().ok(),
+                "case28 active WAL open fails on a directory path");
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        Check(!fs::exists(segment1),
+            "case28 failed active open does not create segment 1 in the background");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1919,6 +1946,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
     if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
+    if (only == 0 || only == 28) { Step("case28 failed active WAL open does not precreate segments"); TestFailedActiveWalOpenDoesNotPrecreateSegments(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
