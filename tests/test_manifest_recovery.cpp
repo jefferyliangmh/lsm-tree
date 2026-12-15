@@ -37,7 +37,10 @@
 //   case23: DeleteFile 的 level 必须与 live SST 元数据一致，错误层号不能静默删文件。
 //   case24: VersionEdit 单例 tag 不允许重复，v2 记录不能只有版本字节没有 edit。
 //   case25: MANIFEST 不允许重复删除或重复添加同一 live SST file number。
-// 注意事项: 可传 argv[1]=1..25 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case26: SST file number zero is rejected in both AddFile and DeleteFile.
+//   case27: backup directory entry must be synced before truncating the original MANIFEST.
+//   case28: MANIFEST tail truncation must be synced before recovery succeeds.
+// 注意事项: 可传 argv[1]=1..28 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -322,6 +325,63 @@ namespace {
             lsm::DB db(opt);
             CheckKeys(db, N, "case4 重试修复后数据全部可读");
         }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case27: Backup contents and its directory entry must be durable before
+    // truncating the only original MANIFEST copy.
+    // ------------------------------------------------------------------------
+    void TestBackupDirectorySyncFailure() {
+        const fs::path dir = Root() / "backup_dir_sync_failure";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 3);
+        const fs::path manifest = ManifestPath(dir);
+        AppendBytes(manifest, std::string("\\x01\\x02", 2));
+        const std::string original = ReadBytes(manifest);
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        {
+            test::ScopedFileSystemOverride override_fs(&injected);
+            plan->Arm(test::FaultPoint::kSyncDir, dir.generic_string());
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail),
+                "case27 backup directory sync failure rejects tail repair");
+            Check(!plan->IsArmed(), "case27 directory sync failure was consumed");
+        }
+        Check(ReadBytes(manifest) == original,
+            "case27 original MANIFEST remains byte-identical when backup dir sync fails");
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case28: A successful truncate is not a successful repair until its new
+    // file length has been synced on POSIX as well as Windows.
+    // ------------------------------------------------------------------------
+    void TestManifestTailTruncateSyncFailure() {
+        const fs::path dir = Root() / "manifest_truncate_sync_failure";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 3);
+        const fs::path manifest = ManifestPath(dir);
+        AppendBytes(manifest, std::string("\\x01\\x02", 2));
+        const std::string original = ReadBytes(manifest);
+        const std::string backup_path = manifest.generic_string() + ".corrupt-bak";
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        {
+            test::ScopedFileSystemOverride override_fs(&injected);
+            plan->Arm(test::FaultPoint::kSync, manifest.filename().generic_string());
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail),
+                "case28 manifest truncate Sync failure rejects recovery");
+            Check(!plan->IsArmed(), "case28 truncate Sync failure was consumed");
+        }
+        Check(ReadBytes(backup_path) == original,
+            "case28 durable backup preserves the complete pre-repair MANIFEST");
+        Check(ReadBytes(manifest).size() == original.size() - 2,
+            "case28 truncation occurred but recovery did not report success before Sync");
+        Check(TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case28 a later strict open accepts the now-truncated complete MANIFEST");
         fs::remove_all(dir);
     }
 
@@ -1356,6 +1416,8 @@ int main(int argc, char** argv) {
         { 24, "case24 拒绝重复 tag 与空 VersionEdit 记录", TestManifestRejectsDuplicateAndEmptyVersionedEdits },
         { 25, "case25 拒绝重复 SST file identity 操作", TestManifestRejectsDuplicateSstIdentityOperations },
         { 26, "case26 拒绝 SST file number zero", TestManifestRejectsSstFileNumberZero },
+        { 27, "case27 备份目录项未持久化时拒绝截断", TestBackupDirectorySyncFailure },
+        { 28, "case28 MANIFEST 截断未 Sync 时拒绝恢复", TestManifestTailTruncateSyncFailure },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
