@@ -830,12 +830,12 @@ namespace lsm {
             }
             catch (const std::exception& e) {
                 std::fprintf(stderr,
-                    "[VersionSet] file identity validation failed: %s\\n", e.what());
+                    "[VersionSet] file identity validation failed: %s\n", e.what());
                 return Status(Code::kIOError);
             }
             catch (...) {
                 std::fprintf(stderr,
-                    "[VersionSet] file identity validation failed\\n");
+                    "[VersionSet] file identity validation failed\n");
                 return Status(Code::kIOError);
             }
         }
