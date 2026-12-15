@@ -152,6 +152,11 @@ namespace lsm {
         // 轮转：等组提交与 CAS 快速路径全部排空后 Flush 残留缓冲，再截断重建
         // WAL 文件（test_lsm Reset 并发用例守护：写者交错 Reset 后旧内容清空）。
         Status Reset();
+        // Stop the background budget-sync worker, wait for its final Sync, and
+        // return the sticky I/O status. DB rotation must check this before it
+        // retires the old WAL generation; the destructor cannot report errors.
+        // Idempotent after the worker has joined.
+        Status StopAndSync();
 
         // 测试钩子：注入后台同步线程异常，验证异常退出仍执行最终 Sync。
         void FailSyncLoopForTesting() noexcept {
