@@ -1929,6 +1929,7 @@ namespace {
             { std::ofstream segment0(dir / ("WAL-" +
                 std::to_string(generation) + ".log"), std::ios::binary); }
             lsm::VersionEdit edit;
+            edit.EnableWalTracking(0);
             edit.AddWalGeneration(
                 lsm::VersionEdit::WalGenerationAction::kCreate, generation);
             edit.AddWalGeneration(
