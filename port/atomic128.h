@@ -55,25 +55,50 @@ inline bool HasCx16() noexcept {
     return has;
 }
 
-// MOVDQA aligned 16-byte load/store is only guaranteed atomic on processors
-// that advertise AVX, in addition to the CX16 support needed by CMPXCHG16B.
-// The fast path is x86-64 only; 32-bit and other targets always use the mutex.
+// Intel's SDM guarantees atomic aligned 16-byte MOVDQA accesses when AVX
+// is enumerated. AMD's APM only guarantees naturally aligned single loads/stores
+// up to a quadword, so AVX+CX16 alone is not sufficient on non-Intel vendors.
+inline bool SupportsIntelAvxAtomic128LoadStore(
+    uint32_t vendor_ebx, uint32_t vendor_edx, uint32_t vendor_ecx,
+    uint32_t feature_ecx) noexcept {
+    constexpr uint32_t kGenuineIntelEbx = 0x756e6547u; // "Genu"
+    constexpr uint32_t kGenuineIntelEdx = 0x49656e69u; // "ineI"
+    constexpr uint32_t kGenuineIntelEcx = 0x6c65746eu; // "ntel"
+    constexpr uint32_t kCx16 = 1u << 13;
+    constexpr uint32_t kAvx = 1u << 28;
+    const bool genuine_intel = vendor_ebx == kGenuineIntelEbx &&
+        vendor_edx == kGenuineIntelEdx && vendor_ecx == kGenuineIntelEcx;
+    return genuine_intel &&
+        (feature_ecx & (kCx16 | kAvx)) == (kCx16 | kAvx);
+}
+
+// The fast path is x86-64 Intel only; AMD, other vendors, 32-bit and non-x86
+// targets always use the mutex-backed implementation.
 inline bool HasAtomic128LoadStore() noexcept {
 #if defined(_M_X64) || defined(__x86_64__)
     static const bool has = []() noexcept {
-        uint32_t ecx = 0;
+        uint32_t vendor_ebx = 0, vendor_ecx = 0, vendor_edx = 0;
+        uint32_t feature_ecx = 0;
 #if defined(_MSC_VER)
         int regs[4] = { 0 };
+        __cpuidex(regs, 0, 0);
+        vendor_ebx = static_cast<uint32_t>(regs[1]);
+        vendor_edx = static_cast<uint32_t>(regs[3]);
+        vendor_ecx = static_cast<uint32_t>(regs[2]);
         __cpuidex(regs, 1, 0);
-        ecx = static_cast<uint32_t>(regs[2]);
+        feature_ecx = static_cast<uint32_t>(regs[2]);
 #elif defined(__GNUC__) || defined(__clang__)
-        __asm__ __volatile__("cpuid" : "=c"(ecx) : "a"(1) : "ebx", "edx");
+        uint32_t eax = 0;
+        __asm__ __volatile__("cpuid"
+            : "+a"(eax), "=b"(vendor_ebx), "=c"(vendor_ecx), "=d"(vendor_edx));
+        eax = 1;
+        __asm__ __volatile__("cpuid"
+            : "+a"(eax), "=b"(vendor_ebx), "=c"(feature_ecx), "=d"(vendor_edx));
 #else
         return false;
 #endif
-        constexpr uint32_t kCx16 = 1u << 13;
-        constexpr uint32_t kAvx = 1u << 28;
-        return (ecx & (kCx16 | kAvx)) == (kCx16 | kAvx);
+        return SupportsIntelAvxAtomic128LoadStore(
+            vendor_ebx, vendor_edx, vendor_ecx, feature_ecx);
     }();
     return has;
 #else
