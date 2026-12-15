@@ -46,7 +46,7 @@
 //   case31: MANIFEST boundary type tags and same-user internal-key ordering are validated;
 //           an empty SST cannot be registered as a live file.
 //   case32: Empty user key, single-entry SST and metadata-only SST ranges remain valid.
-// 注意事项: 可传 argv[1]=1..32 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..33 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1689,6 +1689,76 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case33: WAL lifecycle/high-water and durable-boundary tags are independently
+    // round-tripped; malformed/truncated new tags must be rejected by VersionEdit.
+    // ------------------------------------------------------------------------
+    void TestWalManifestEditTagsRoundTripAndRejectMalformed() {
+        lsm::VersionEdit edit;
+        edit.SetLastSequence(91);
+        edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kCreate, 700, 0);
+        edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kPublishSegment, 700, 1);
+        edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kPublishSegment, 700, 2);
+        edit.AddWalDurableBoundary(700, 0, 128, 80);
+        edit.AddWalDurableBoundary(700, 1, 256, 91);
+        edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kObsolete, 700, 0);
+
+        const std::string encoded = edit.Encode();
+        lsm::VersionEdit decoded;
+        Check(decoded.Decode(encoded.data(), encoded.size()),
+            "case33 WAL lifecycle and durable-boundary tags decode");
+        Check(decoded.WalGenerationEdits().size() == 4,
+            "case33 all generation lifecycle events survive round-trip");
+        Check(decoded.WalDurableBoundaries().size() == 2,
+            "case33 all per-segment durable boundaries survive round-trip");
+        Check(decoded.WalGenerationEdits().size() == 4 &&
+            decoded.WalGenerationEdits()[0].action ==
+                lsm::VersionEdit::WalGenerationAction::kCreate &&
+            decoded.WalGenerationEdits()[2].segment == 2 &&
+            decoded.WalGenerationEdits()[3].action ==
+                lsm::VersionEdit::WalGenerationAction::kObsolete,
+            "case33 generation event order and payloads are preserved");
+        Check(decoded.WalDurableBoundaries().size() == 2 &&
+            decoded.WalDurableBoundaries()[1].generation == 700 &&
+            decoded.WalDurableBoundaries()[1].segment == 1 &&
+            decoded.WalDurableBoundaries()[1].durable_size == 256 &&
+            decoded.WalDurableBoundaries()[1].last_sequence == 91,
+            "case33 durable boundary fields are preserved");
+        Check(decoded.Encode() == encoded,
+            "case33 WAL metadata encoding is canonical and stable");
+
+        lsm::VersionEdit create_only;
+        create_only.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kCreate, 701, 0);
+        const std::string create_bytes = create_only.Encode();
+        lsm::VersionEdit truncated;
+        Check(!truncated.Decode(create_bytes.data(), create_bytes.size() - 1),
+            "case33 truncated generation event is rejected");
+
+        lsm::VersionEdit boundary_only;
+        boundary_only.AddWalDurableBoundary(701, 0, 64, 1);
+        const std::string boundary_bytes = boundary_only.Encode();
+        Check(!truncated.Decode(boundary_bytes.data(), boundary_bytes.size() - 1),
+            "case33 truncated durable boundary is rejected");
+
+        std::string invalid_action = create_bytes;
+        invalid_action[12] = static_cast<char>(0xff);
+        Check(!truncated.Decode(invalid_action.data(), invalid_action.size()),
+            "case33 unknown generation event action is rejected");
+
+        std::string zero_generation = create_bytes;
+        std::fill(zero_generation.begin() + 4, zero_generation.begin() + 12, '\\0');
+        Check(!truncated.Decode(zero_generation.data(), zero_generation.size()),
+            "case33 zero WAL generation identity is rejected");
+
+        lsm::VersionEdit invalid_segment;
+        invalid_segment.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kPublishSegment, 702, 0);
+        const std::string invalid_segment_bytes = invalid_segment.Encode();
+        Check(!truncated.Decode(invalid_segment_bytes.data(), invalid_segment_bytes.size()),
+            "case33 segment publication cannot publish segment zero");
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1728,6 +1798,7 @@ int main(int argc, char** argv) {
         { 30, "case30 运行期 Version 提交必须验证 SST 范围", TestRuntimeVersionCommitRejectsNarrowSstRange },
         { 31, "case31 MANIFEST internal-key 边界必须合法有序", TestManifestInternalKeyBoundariesValidated },
         { 32, "case32 空 key 与 Meta-only SST 范围兼容", TestManifestRangeValidEdgeCases },
+        { 33, "case33 WAL MANIFEST 元数据标签编解码与损坏拒绝", TestWalManifestEditTagsRoundTripAndRejectMalformed },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

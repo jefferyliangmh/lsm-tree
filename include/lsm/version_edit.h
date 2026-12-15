@@ -77,6 +77,41 @@ public:
     const std::vector<FileMeta>& AddedFiles()   const { return added_files_; }    // 新增列表（只读）
     const std::vector<std::pair<int, uint64_t>>& DeletedFiles() const { return deleted_files_; }  // 删除列表 (层,号)
 
+    // WAL tracking 是 MANIFEST 的追加字段；既有 tag 1..6 的编码保持不变。
+    // tag7: generation 生命周期/segment 高水位事件；tag8: 每段强同步边界。
+    enum class WalGenerationAction : uint8_t {
+        kCreate = 1,          // generation 建立，segment 0 已持久化并可发布
+        kPublishSegment = 2,  // 追加发布下一个连续 segment
+        kObsolete = 3,        // replay floor 已推进，该 generation 不再参与恢复
+    };
+    struct WalGenerationEdit {
+        uint64_t generation = 0;
+        uint32_t segment = 0;  // create=0；publish=新高水位；obsolete=0
+        WalGenerationAction action = WalGenerationAction::kCreate;
+    };
+    struct WalDurableBoundary {
+        uint64_t generation = 0;
+        uint32_t segment = 0;
+        uint64_t durable_size = 0;  // 文件中已由 WAL Sync 确认的字节长度
+        uint64_t last_sequence = 0; // durable_size 范围内最后一条记录序号；0 表示 legacy/空
+    };
+
+    void AddWalGeneration(WalGenerationAction action, uint64_t generation,
+        uint32_t segment = 0) {
+        wal_generation_edits_.push_back({generation, segment, action});
+    }
+    void AddWalDurableBoundary(uint64_t generation, uint32_t segment,
+        uint64_t durable_size, uint64_t last_sequence) {
+        wal_durable_boundaries_.push_back(
+            {generation, segment, durable_size, last_sequence});
+    }
+    const std::vector<WalGenerationEdit>& WalGenerationEdits() const {
+        return wal_generation_edits_;
+    }
+    const std::vector<WalDurableBoundary>& WalDurableBoundaries() const {
+        return wal_durable_boundaries_;
+    }
+
     // 功能: 序列化为 MANIFEST 记录载荷（tag+载荷平铺，仅写已设置字段）。
     // 返回: 编码字节串。磁盘格式，禁止改动（有逐字节回归守护）。const 可并发。
     std::string Encode() const;
@@ -95,6 +130,8 @@ private:
     bool     has_next_file_number_ = false;
     std::vector<FileMeta> added_files_;    // 本次新增的 SST 元数据列表
     std::vector<std::pair<int, uint64_t>> deleted_files_;  // 本次删除的 (层号,文件号)
+    std::vector<WalGenerationEdit> wal_generation_edits_;
+    std::vector<WalDurableBoundary> wal_durable_boundaries_;
 };
 
 } // namespace lsm

@@ -111,6 +111,21 @@ std::string VersionEdit::Encode() const {
             }
         }
     }
+    // tag7: WAL generation 生命周期事件（可在一条 VersionEdit 中重复）。
+    for (const auto& event : wal_generation_edits_) {
+        PutU32(out, 7);
+        PutU64(out, event.generation);
+        out.push_back(static_cast<char>(event.action));
+        PutU32(out, event.segment);
+    }
+    // tag8: 每个 WAL segment 的单调 durable boundary（可重复）。
+    for (const auto& boundary : wal_durable_boundaries_) {
+        PutU32(out, 8);
+        PutU64(out, boundary.generation);
+        PutU32(out, boundary.segment);
+        PutU64(out, boundary.durable_size);
+        PutU64(out, boundary.last_sequence);
+    }
     return out;
 }
 
@@ -203,6 +218,31 @@ bool VersionEdit::Decode(const char* data, size_t size) {
             if (added_files_[idx].has_last_sequence) return false;
             added_files_[idx].last_sequence = seq;
             added_files_[idx].has_last_sequence = true;
+        } else if (tag == 7) {
+            uint64_t generation = 0;
+            uint32_t segment = 0;
+            if (static_cast<size_t>(lim - p) < 8 + 1 + 4) return false;
+            if (!GetU64(p, lim, generation) || generation == 0) return false;
+            const uint8_t action = static_cast<uint8_t>(*p++);
+            if (action < static_cast<uint8_t>(WalGenerationAction::kCreate) ||
+                action > static_cast<uint8_t>(WalGenerationAction::kObsolete))
+                return false;
+            if (!GetU32(p, lim, segment)) return false;
+            const auto typed_action = static_cast<WalGenerationAction>(action);
+            if ((typed_action == WalGenerationAction::kCreate && segment != 0) ||
+                (typed_action == WalGenerationAction::kObsolete && segment != 0) ||
+                (typed_action == WalGenerationAction::kPublishSegment && segment == 0))
+                return false;
+            wal_generation_edits_.push_back({generation, segment, typed_action});
+        } else if (tag == 8) {
+            WalDurableBoundary boundary;
+            if (!GetU64(p, lim, boundary.generation) ||
+                !GetU32(p, lim, boundary.segment) ||
+                !GetU64(p, lim, boundary.durable_size) ||
+                !GetU64(p, lim, boundary.last_sequence) ||
+                boundary.generation == 0)
+                return false;
+            wal_durable_boundaries_.push_back(boundary);
         } else {
             // 分支: 未知 tag → 判损坏（无前向兼容跳过机制）。
             return false;
