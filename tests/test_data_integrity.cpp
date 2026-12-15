@@ -1728,6 +1728,46 @@ static void TestSstIndexLayoutCorruption() {
     }
 }
 
+// A valid index can have increasing block-first separators while the final
+// key in one block sorts after the first key in the next. Binary search then
+// routes the earlier block's tail key into the later block and hides it.
+static void TestSstFullIntegrityAcrossBlockBoundaries() {
+    std::printf("=== SST cross-block key ordering integrity ===\n");
+    TmpDir dir("lsm_integrity_cross_block_order");
+    lsm::Options opt;
+    opt.block_size = 34;  // Two short entries per data block for 1-byte user keys.
+    opt.use_bloom = false;
+
+    const fs::path path = dir.p / "900.sst";
+    {
+        lsm::TableBuilder builder(path.string(), opt);
+        const std::string value = "v";
+        for (const char* user_key : {"a", "z", "c", "d"}) {
+            const std::string ikey = lsm::MakeInternalKey(
+                user_key, 1, lsm::ValueType::kValue);
+            builder.Add(lsm::Slice(ikey), lsm::Slice(value));
+        }
+        CHECK(builder.NumEntries() == 4,
+            "cross-block fixture adds four valid internal-key records");
+        CHECK(builder.Finish().ok(),
+            "cross-block fixture writes a structurally valid two-block SST");
+    }
+
+    SstIndexFixture fixture;
+    const bool loaded = LoadSstIndexFixture(dir.p, &fixture);
+    CHECK(loaded && fixture.entry_offsets.size() == 2,
+        "cross-block fixture has exactly two independently sorted blocks");
+    auto reader = lsm::TableReader::Open(path.string(), nullptr);
+    CHECK(static_cast<bool>(reader),
+        "normal SST open accepts ordered separators and valid block handles");
+    if (reader) {
+        const lsm::Status full = reader->ValidateFullIntegrity();
+        CHECK(full.IsCorruption() &&
+              full.ToString().find("blocks overlap or regress") != std::string::npos,
+            "full verifier rejects block 1 tail key z sorting after block 2 first key c");
+    }
+}
+
 // ---------------- 补充: 旧版无 trailer Meta SST 向后兼容 ----------------
 static void TestLegacyMetaWithoutTrailerCompatibility() {
     std::printf("=== Legacy SST Meta without CRC trailer compatibility ===\n");
@@ -2194,6 +2234,7 @@ int main() {
     TestIteratorFrozenView();
     TestSstMetadataCorruption();
     TestSstIndexLayoutCorruption();
+    TestSstFullIntegrityAcrossBlockBoundaries();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
     TestIteratorOwnsMergeOperator();
