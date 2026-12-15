@@ -33,7 +33,8 @@
 //   case21: WAL generation/segment 文件名数字别名必须拒绝，避免重复标识与不确定重放顺序。
 //   case22: uint32 segment index 耗尽时不得回绕为 base WAL 或 segment 0。
 //   case23: Reset 与后台 WAL segment 预建/轮转并发时不得遗留或删除活动段。
-// 注意事项: 可传 argv[1]=1..23 单跑某个 case；默认全跑。磁盘格式常量与
+//   case24: Reset 替换 WAL 后必须同步文件与目录；目录同步失败不能报告成功。
+// 注意事项: 可传 argv[1]=1..24 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1543,6 +1544,43 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case24: Reset must propagate directory-sync failure after replacing WAL files.
+    // ------------------------------------------------------------------------
+    void TestResetPropagatesDirectorySyncFailure() {
+        const fs::path dir = Root() / "reset_directory_sync_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string base_path = (dir / "WAL-780.log").generic_string();
+        const std::string active_path = (dir / "WAL-780_1.log").generic_string();
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride fs_override(&injected);
+        {
+            lsm::WAL base(base_path, false, 1);
+            Check(base.Append("old", "old-value", lsm::RecordType::kValue).ok(),
+                "case24 create older WAL segment");
+        }
+        {
+            lsm::WAL active(active_path, false, 2);
+            Check(active.Append("active", "active-value", lsm::RecordType::kValue).ok(),
+                "case24 create active WAL segment");
+            plan->Arm(test::FaultPoint::kSyncDir, dir.generic_string(),
+                test::FaultAction::kError);
+            const lsm::Status reset = active.Reset();
+            Check(!reset.ok(),
+                "case24 Reset propagates directory sync failure");
+            Check(!plan->IsArmed(),
+                "case24 injected directory sync failure was consumed");
+            Check(!active.Append("after", "must-not-write",
+                lsm::RecordType::kValue).ok(),
+                "case24 failed directory durability leaves WAL fail-closed");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case23: Reset must serialize with background segment precreation. Stress
     // repeated reset/append overlap, then prove a post-reset synced record is
     // the only record left in the base WAL and remains recoverable.
@@ -1646,6 +1684,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 21) { Step("case21 reject non-canonical WAL filenames"); TestNonCanonicalWalNamesRejected(); }
     if (only == 0 || only == 22) { Step("case22 WAL segment index exhaustion does not wrap"); TestWalSegmentIndexExhaustionDoesNotWrap(); }
     if (only == 0 || only == 23) { Step("case23 Reset serializes with segment preparation"); TestResetSerializesWithSegmentPreparation(); }
+    if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
