@@ -134,6 +134,13 @@ namespace lsm {
         std::vector<uint64_t> compaction_tasks_by_level;
     };
 
+    // 全库物理完整性扫描结果。计数只在 VerifyIntegrity 成功时有效。
+    struct IntegrityReport {
+        uint64_t sst_files_checked = 0;
+        uint64_t data_blocks_checked = 0;
+        uint64_t meta_sst_files = 0;
+    };
+
     // LSM-Tree KV 引擎。同一 db_path 进程间（LOCK 文件）+ 进程内（路径登记）
     // 双重互斥，只允许一个实例。公有读写接口均可多线程并发调用。
     class DB {
@@ -272,6 +279,13 @@ namespace lsm {
         //   检查点内容 = Flush 完成瞬间的一致性点，其后的写入不进检查点。
         // 注意: 失败时 best-effort 清理已建文件，目录本身保留；磁盘格式零变化。
         Status CreateCheckpoint(const std::string& dir);
+        // 全库只读完整性扫描：固定一个不可变 Version 快照，逐个读取所有 live
+        // SST 的全部数据块并验证 CRC、块结构、块内/跨块顺序、Index separator；
+        // 同时核对 MANIFEST 文件号/大小/键范围/最大序列号/Meta 标志及层布局。
+        // 调用前可用 OpenReadOnly 保证 MANIFEST 与需重放 WAL 已通过恢复检查。
+        // 不修改磁盘，不扫描 replay floor 以下的 obsolete WAL，也不验证业务期望值。
+        // report 可空；仅成功时填充统计。显式昂贵操作，适用于诊断/离线核查。
+        Status VerifyIntegrity(IntegrityReport* report = nullptr);
         // 用当前假阳性窗口调整后续 SSTable 的 bloom bits。后台循环也会调用。
         // 原理: FilterPolicy::Tune 按窗口 fpr ±1 bit（standard 策略为空操作），
         // 结果写 impl_->filter_telemetry_->tuned_bits（relaxed），建表时消费。
