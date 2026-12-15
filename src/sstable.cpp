@@ -1960,11 +1960,13 @@ private:
         payload->clear();
         reader->reset();
         if (meta_off_ == 0) return Status::OK();
+        if (!file_) return Status::IOError("SST file is not open: " + path_);
 
         const uint64_t read_size = static_cast<uint64_t>(meta_size_) +
             (meta_crc_present_ ? kBlockTrailerSize : 0);
-        if (read_size > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()))
-            return Status::Corruption("SST meta block size overflow");
+        if (read_size > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+            !InRange(meta_off_, read_size, file_size_))
+            return Status::Corruption("SST meta block is out of range: " + path_);
 
         std::string stored(static_cast<size_t>(read_size), '\0');
         Slice result;
