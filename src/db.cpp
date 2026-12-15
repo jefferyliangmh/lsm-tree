@@ -4037,9 +4037,10 @@ namespace lsm {
     // 线程安全: const 可并发；impl_->stats_ 与 EngineCounters 均为 atomic。
     // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
     //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
-    // Explicit offline scan of one immutable Version snapshot. Normal Open checks
-    // MANIFEST/WAL and SST footer/index metadata; this method reads every live data
-    // block and cross-checks the physical SST contents against the MANIFEST.
+    // Explicit live-SST scan of one immutable Version snapshot. Shared TableReader
+    // ownership keeps its OS file handle/mapping alive if concurrent compaction
+    // removes the pathname. This scan does not include mutable/immutable MemTables
+    // or WAL bytes; MANIFEST and replay-required WAL validation happens during Open.
     Status DB::VerifyIntegrity(IntegrityReport* report) {
         if (impl_->versions_.CommitStateUncertain() ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire))
