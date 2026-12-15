@@ -828,7 +828,7 @@ private:
     // 线程安全: const 可并发；底层 RandomAccessFile 需支持并发 pread，
     //   cache 自带分片锁。
     Status TableReader::ReadBlock(const BlockHandle& h,
-        std::shared_ptr<Block>* block) const {
+        std::shared_ptr<Block>* block, bool bypass_cache) const {
         block->reset();
         if (!file_) return Status::IOError("SST file is not open: " + path_);
         // 分支: 句柄防溢出 + 越界校验（损坏元数据在此拦截）。
@@ -838,7 +838,7 @@ private:
 
         // 快路径: 查 cache——键 = (文件号, 块偏移)，命中即返回，免磁盘 I/O。
         ShardedLRUCache::CacheKey ck{ file_number_, h.offset };
-        if (cache_) {
+        if (cache_ && !bypass_cache) {
             *block = cache_->Lookup(ck);
             if (*block) {
                 EngineCounters::block_cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -892,7 +892,7 @@ private:
         }
 
         data = std::move(block_body);  // 块体（解压后或原始），用于缓存/构造
-        if (cache_) {
+        if (cache_ && !bypass_cache) {
             // 5.4：ReadBlock 立即要读该块，eager=true 同锁构造并返回句柄，
             // 省去二次哈希 + 二次加锁的 Lookup。预取路径则用默认惰性模式。
             *block = cache_->Insert(ck, data, /*eager=*/true);
@@ -1875,7 +1875,9 @@ private:
         bool have_previous_block = false;
         for (const auto& entry : index_) {
             std::shared_ptr<Block> block;
-            Status st = ReadBlock(entry.handle, &block);
+            // Integrity scans must verify current on-disk bytes, not a possibly
+            // stale cached Block retained from before external file damage.
+            Status st = ReadBlock(entry.handle, &block, /*bypass_cache=*/true);
             if (!st.ok()) return st;
             if (!block) return Status::Corruption("SST data block is unavailable: " + path_);
 
