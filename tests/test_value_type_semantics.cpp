@@ -187,7 +187,6 @@ void TestRecovery() {
         opt.db_path = FreshPath("lsm_vtype_recovery");
         opt.sync_wal = false;
         lsm::DB db(opt);
-        const uint64_t initial_compactions = db.GetStats().compactions;
         db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
 
         db.Put("persist_key", "base_value");
@@ -315,6 +314,7 @@ void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
 
     {
         lsm::DB db(opt);
+        const uint64_t initial_compactions = db.GetStats().compactions;
         db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
 
         Check(db.Put("a", "marker-a").ok() &&
