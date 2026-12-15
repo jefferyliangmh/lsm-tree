@@ -30,6 +30,8 @@
 #include "lsm/write_batch.h"
 #include "test_support.h"
 
+#include <algorithm>
+
 #include <atomic>
 #include <chrono>
 #include <cstdio>
