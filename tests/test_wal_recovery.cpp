@@ -42,7 +42,7 @@
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
 //   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
 //   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
-// 注意事项: 可传 argv[1]=1..36 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..38 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -2314,6 +2314,16 @@ namespace {
             Check(status.ok() && records.size() == 2,
                 "case35 valid confirmed prefix and complete unconfirmed record replay");
         }
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true,
+                durable_size, 0);
+            Check(status.IsCorruption(),
+                "case35 nonempty durable byte boundary without last_sequence is rejected");
+        }
 
         std::string corrupted = complete;
         corrupted[8] = static_cast<char>(corrupted[8] ^ 0x80);
@@ -2394,7 +2404,7 @@ namespace {
             callback_cv.notify_all();
             return lsm::Status::OK();
         };
-        callbacks.durable_boundary = [&](uint32_t segment, uint64_t size) {
+        callbacks.durable_boundary = [&](uint32_t segment, uint64_t size, uint64_t) {
             std::lock_guard<std::mutex> lock(callback_mu);
             boundaries.emplace_back(segment, size);
             return lsm::Status::OK();
@@ -2471,6 +2481,157 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case37: every WAL write/sync path must persist the actual final sequence
+    // of the exact byte prefix being synced (not next_sequence-1).
+    // ------------------------------------------------------------------------
+    void TestWalDurableBoundaryTracksExactSequence() {
+        struct Boundary {
+            uint32_t segment;
+            uint64_t size;
+            uint64_t sequence;
+        };
+        const fs::path dir = Root() / "wal_durable_sequence";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        const auto run_explicit = [&](const std::string& name, bool cas, bool direct) {
+            std::mutex mu;
+            std::vector<Boundary> boundaries;
+            lsm::WAL::MetadataCallbacks callbacks;
+            callbacks.durable_boundary = [&](uint32_t segment, uint64_t size,
+                uint64_t sequence) {
+                std::lock_guard<std::mutex> lock(mu);
+                boundaries.push_back({ segment, size, sequence });
+                return lsm::Status::OK();
+            };
+            lsm::WAL::Tuning tuning;
+            tuning.cas_leader = cas;
+            tuning.direct_encode = direct;
+            lsm::WAL wal((dir / (name + ".log")).generic_string(),
+                false, 1, false, tuning, false, callbacks);
+            Check(wal.OpenStatus().ok(), name + " WAL opens");
+
+            uint64_t sequence = 0;
+            Check(wal.Append("single", "value-1", lsm::RecordType::kValue,
+                &sequence, true).ok() && sequence == 1,
+                name + " single explicit Sync returns sequence one");
+
+            std::vector<lsm::WriteBatch::Entry> entries(2);
+            entries[0].key = "batch-a";
+            entries[0].value = "value-2";
+            entries[0].type = lsm::RecordType::kValue;
+            entries[1].key = "batch-b";
+            entries[1].value = "value-3";
+            entries[1].type = lsm::RecordType::kValue;
+            uint64_t first_sequence = 0;
+            Check(wal.AppendBatch(entries, &first_sequence, true).ok() &&
+                first_sequence == 2,
+                name + " explicit AppendBatch reserves sequences two and three");
+            Check(wal.StopAndSync().ok(), name + " StopAndSync succeeds");
+
+            std::lock_guard<std::mutex> lock(mu);
+            Check(boundaries.size() >= 2 &&
+                boundaries[0].segment == 0 && boundaries[0].size > 0 &&
+                boundaries[0].sequence == 1,
+                name + " first durable boundary maps bytes to sequence one");
+            Check(boundaries.size() >= 2 &&
+                boundaries[1].segment == 0 &&
+                boundaries[1].size > boundaries[0].size &&
+                boundaries[1].sequence == 3,
+                name + " batch durable boundary maps exact byte prefix to sequence three");
+        };
+
+        run_explicit("cv-buffered", false, false);
+        run_explicit("cv-direct", false, true);
+        run_explicit("cas-leader", true, false);
+
+        const auto run_background = [&](const std::string& name, bool numbered) {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::vector<Boundary> boundaries;
+            lsm::WAL::MetadataCallbacks callbacks;
+            callbacks.publish_segments = [](uint32_t, uint32_t) {
+                return lsm::Status::OK();
+            };
+            callbacks.durable_boundary = [&](uint32_t segment, uint64_t size,
+                uint64_t sequence) {
+                std::lock_guard<std::mutex> lock(mu);
+                boundaries.push_back({ segment, size, sequence });
+                cv.notify_all();
+                return lsm::Status::OK();
+            };
+            lsm::WAL::Tuning tuning;
+            tuning.sync_interval_us = 10000;
+            const std::string path = numbered
+                ? (dir / "WAL-944.log").generic_string()
+                : (dir / "background-plain.log").generic_string();
+            lsm::WAL wal(path, false, 1, false, tuning, false, callbacks);
+            Check(wal.OpenStatus().ok(), name + " budget-mode WAL opens");
+            Check(wal.Append("background", "value", lsm::RecordType::kValue).ok(),
+                name + " asynchronous write is accepted");
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                Check(cv.wait_for(lock, std::chrono::seconds(5), [&] {
+                    return std::any_of(boundaries.begin(), boundaries.end(),
+                        [](const Boundary& boundary) { return boundary.sequence == 1; });
+                }), name + " background Sync commits a durable boundary");
+            }
+            Check(wal.StopAndSync().ok(), name + " background worker stops cleanly");
+            std::lock_guard<std::mutex> lock(mu);
+            Check(std::any_of(boundaries.begin(), boundaries.end(),
+                [](const Boundary& boundary) {
+                    return boundary.segment == 0 && boundary.size > 0 &&
+                        boundary.sequence == 1;
+                }), name + " background boundary identifies the exact last record");
+        };
+        run_background("background-in-place", false);
+        run_background("background-sealed", true);
+
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case38: DB's MANIFEST callback must persist the sequence paired with the
+    // exact synced bytes, and recovery must retain that sequence proof.
+    // ------------------------------------------------------------------------
+    void TestDbManifestDurableBoundaryStoresSequence() {
+        const fs::path dir = Root() / "db_manifest_durable_sequence";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.memtable_entries = 100000;
+        opt.bg_interval_ms = 60000;
+        {
+            lsm::DB db(opt);
+            Check(db.Put("manifest-sequence", "persisted").ok(),
+                "case38 DB acknowledges the first sync_wal write");
+        }
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case38 MANIFEST reopens after DB shutdown");
+            const auto generations = versions.WalGenerations();
+            bool found_exact_boundary = false;
+            for (const auto& [generation, state] : generations) {
+                (void)generation;
+                const auto segment = state.durable_segments.find(0);
+                if (segment != state.durable_segments.end() &&
+                    segment->second.has_durable_boundary &&
+                    segment->second.durable_size > 0 &&
+                    segment->second.last_sequence == 1) {
+                    found_exact_boundary = true;
+                    break;
+                }
+            }
+            Check(found_exact_boundary,
+                "case38 MANIFEST records sequence one for the confirmed WAL byte prefix");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2511,6 +2672,8 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 34) { Step("case34 fresh empty database skips synthetic WAL probe"); TestFreshEmptyDatabaseSkipsSyntheticWalProbe(); }
     if (only == 0 || only == 35) { Step("case35 MANIFEST durable boundary constrains WAL recovery"); TestManifestDurableBoundaryConstrainsWalRecovery(); }
     if (only == 0 || only == 36) { Step("case36 WAL metadata callbacks and sticky failure"); TestWalMetadataCallbacksAndStickyFailure(); }
+    if (only == 0 || only == 37) { Step("case37 WAL durable boundaries track exact sequences"); TestWalDurableBoundaryTracksExactSequence(); }
+    if (only == 0 || only == 38) { Step("case38 DB MANIFEST durable boundary stores sequence"); TestDbManifestDurableBoundaryStoresSequence(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

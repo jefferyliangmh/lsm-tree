@@ -1840,6 +1840,27 @@ namespace {
             Check(ReadBytes(ManifestPath(dir)) == manifest_before,
                 "case34 rejected boundary does not mutate MANIFEST bytes");
 
+            lsm::VersionEdit zero_sequence;
+            zero_sequence.AddWalDurableBoundary(first_generation, 1, 512, 0);
+            Check(!versions.LogAndApply(&zero_sequence, {}).ok(),
+                "case34 nonempty durable boundary with sequence zero is rejected");
+            Check(ReadBytes(ManifestPath(dir)) == manifest_before,
+                "case34 zero-sequence boundary does not mutate MANIFEST bytes");
+
+            lsm::VersionEdit same_size_new_sequence;
+            same_size_new_sequence.AddWalDurableBoundary(first_generation, 1, 256, 18);
+            Check(!versions.LogAndApply(&same_size_new_sequence, {}).ok(),
+                "case34 sequence cannot advance without a larger durable byte boundary");
+            Check(ReadBytes(ManifestPath(dir)) == manifest_before,
+                "case34 inconsistent same-size boundary does not mutate MANIFEST bytes");
+
+            lsm::VersionEdit larger_size_same_sequence;
+            larger_size_same_sequence.AddWalDurableBoundary(first_generation, 1, 512, 17);
+            Check(!versions.LogAndApply(&larger_size_same_sequence, {}).ok(),
+                "case34 durable byte boundary cannot advance without a larger last sequence");
+            Check(ReadBytes(ManifestPath(dir)) == manifest_before,
+                "case34 inconsistent same-sequence boundary does not mutate MANIFEST bytes");
+
             lsm::VersionEdit changed_cutoff;
             changed_cutoff.EnableWalTracking(1);
             Check(!versions.LogAndApply(&changed_cutoff, {}).ok(),
