@@ -455,10 +455,11 @@ int main(int argc, char** argv) {
         }
 
         if (mode == "current_before" || mode == "current_after") {
-            // 时点④: CURRENT 原子切换前/后。MANIFEST 阈值 27 按 tracked WAL
-            // 协议计数：空库 bootstrap 3 条、12 条 Put durable-boundary、
-            // 每次 Flush 4 条（新 WAL 取号/创建、SST 取号/flush edit）。
-            // 两次预热后第三次 Flush 的 SST edit 达阈值并触发 CURRENT 切换。
+            // 时点④: CURRENT 原子切换前/后。MANIFEST 阈值为 24（与
+            // test_crash.cpp 驱动及本文件 Options 一致）；tracked WAL 协议下
+            // bootstrap、每条确认写的 durable-boundary、每次 Flush 的文件号/
+            // generation/SST edit 都会影响记录数。两次预热后，第三次 Flush
+            // 必须实际触发 CURRENT 切换；驱动会检查子进程 exit=3，未命中即失败。
             for (int i = 0; i < 6; ++i)
                 if (!PutConfirmed(db, side, i).ok()) return 1;
             if (!db.Flush().ok()) return 1;   // 预热①
