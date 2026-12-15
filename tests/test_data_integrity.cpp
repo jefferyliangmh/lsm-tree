@@ -2250,7 +2250,45 @@ static void TestIteratorOwnsMergeOperator() {
 }
 
 // ---------------- main ----------------
-int main() {
+static int VerifyExistingDatabase(const std::string& path) {
+    try {
+        lsm::Options opt;
+        opt.db_path = path;
+        auto db = lsm::DB::OpenReadOnly(opt);
+        lsm::IntegrityReport report;
+        const lsm::Status status = db->VerifyIntegrity(&report);
+        if (!status.ok()) {
+            std::fprintf(stderr, "[VERIFY FAIL] %s\\n", status.ToString().c_str());
+            return 1;
+        }
+        std::printf("[VERIFY PASS] db=%s sst_files=%llu data_blocks=%llu meta_sst_files=%llu\\n",
+            path.c_str(),
+            static_cast<unsigned long long>(report.sst_files_checked),
+            static_cast<unsigned long long>(report.data_blocks_checked),
+            static_cast<unsigned long long>(report.meta_sst_files));
+        return 0;
+    }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "[VERIFY ERROR] %s\\n", e.what());
+        return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--db")
+        return VerifyExistingDatabase(argv[2]);
+    if (argc == 2 && (std::string(argv[1]) == "--help" ||
+        std::string(argv[1]) == "-h")) {
+        std::printf("usage: test_data_integrity [--db PATH]\\n"
+            "  no arguments: run temporary-database regression suite\\n"
+            "  --db PATH: read-only full integrity scan of an existing database\\n");
+        return 0;
+    }
+    if (argc != 1) {
+        std::fprintf(stderr, "usage: test_data_integrity [--db PATH]\\n");
+        return 2;
+    }
+
     TestWalSyncFailureThreeFacts();
     TestCompletionWatermarkFailureRecovery();
     TestSuperVersionPublicationFailureRecovery();
