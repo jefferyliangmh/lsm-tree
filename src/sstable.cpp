@@ -1867,8 +1867,42 @@ private:
         if (!ValidateIndexLayout())
             return Status::Corruption("invalid SST index layout: " + path_);
 
-        // Validate each block's first/last key in the same scan used for
-        // structural verification, then prove the complete SST is globally ordered.
+        // Re-read Bloom bytes instead of trusting the copy loaded by Open. A
+        // structurally plausible bit flip can clear a required bit and create a
+        // false negative, which would hide a real key before its data block is read.
+        BloomFilter verified_bloom;
+        if (bloom_size_ != 0) {
+            if (!file_ || !InRange(bloom_off_, bloom_size_, file_size_) ||
+                bloom_size_ > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()))
+                return Status::Corruption("SST Bloom block is out of range: " + path_);
+            std::string bloom_bytes(static_cast<size_t>(bloom_size_), '\0');
+            Slice bloom_result;
+            Status bloom_st = file_->Read(bloom_off_, static_cast<size_t>(bloom_size_),
+                &bloom_result, bloom_bytes.data());
+            if (!bloom_st.ok()) return bloom_st;
+            if (bloom_result.size() != bloom_size_)
+                return Status::Corruption("short SST Bloom block read: " + path_);
+            if (bloom_result.data() != bloom_bytes.data())
+                std::memcpy(bloom_bytes.data(), bloom_result.data(),
+                    static_cast<size_t>(bloom_size_));
+            verified_bloom = BloomFilter(std::move(bloom_bytes));
+        }
+        struct BloomValidationContext {
+            const BloomFilter* filter;
+            bool false_negative = false;
+        } bloom_context{ &verified_bloom };
+        const auto validate_bloom_key = [](const Slice& internal_key, void* opaque) -> bool {
+            auto* context = static_cast<BloomValidationContext*>(opaque);
+            if (!context->filter->Empty() &&
+                !context->filter->MightContain(UserKeyOf(internal_key))) {
+                context->false_negative = true;
+                return false;
+            }
+            return true;
+        };
+
+        // Validate each block's first/last key and Bloom membership in the same
+        // structural scan, then prove the complete SST is globally ordered.
         std::string actual_smallest, previous_block_last;
         uint64_t actual_max_sequence = 0;
         uint64_t actual_blocks = 0;
@@ -1883,8 +1917,12 @@ private:
 
             std::string first_key, last_key;
             uint64_t block_max_sequence = 0;
-            if (!block->ValidateStructure(&first_key, &last_key, &block_max_sequence))
+            if (!block->ValidateStructure(&first_key, &last_key, &block_max_sequence,
+                validate_bloom_key, &bloom_context)) {
+                if (bloom_context.false_negative)
+                    return Status::Corruption("SST Bloom filter has a false negative: " + path_);
                 return Status::Corruption("invalid SST data block entry/restart structure: " + path_);
+            }
             if (CompareInternal(Slice(first_key), Slice(entry.ikey)) != 0) {
                 return Status::Corruption(
                     "SST index separator does not match its data block: " + path_);
