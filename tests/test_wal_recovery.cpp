@@ -1824,6 +1824,131 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case33: a tail tear is tolerable only in the final nonempty WAL file.
+    // Earlier sealed segments must be complete before later records can exist.
+    // ------------------------------------------------------------------------
+    void TestDbRejectsTornNonFinalWalSegment() {
+        const fs::path dir = Root() / "torn_nonfinal_wal_segment";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.wal_bytes_per_sync = 1;
+        opt.write_buffer_bytes = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 1024ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+        opt.level0_trigger = 100000;
+        opt.bg_interval_ms = 60000;
+
+        // Create a valid MANIFEST/SST fixture first. Then use a standalone WAL
+        // writer so DB destruction cannot final-flush and remove the segment
+        // generation that this recovery test is about to damage.
+        {
+            lsm::DB db(opt);
+            Check(db.Put("seed", "seed-value").ok(),
+                "case33 seed initial WAL generation");
+            Check(db.Flush().ok(),
+                "case33 flush seed and establish MANIFEST replay floor");
+        }
+
+        uint64_t highest_generation = 0;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("WAL-", 0) != 0 ||
+                name.size() <= 8 || name.compare(name.size() - 4, 4, ".log") != 0)
+                continue;
+            const std::string body = name.substr(4, name.size() - 8);
+            const size_t separator = body.find('_');
+            try {
+                highest_generation = std::max(highest_generation,
+                    static_cast<uint64_t>(std::stoull(body.substr(0, separator))));
+            } catch (...) {}
+        }
+        const uint64_t generation = highest_generation + 1;
+        const fs::path base_path = dir / ("WAL-" + std::to_string(generation) + ".log");
+        const std::string value(64 * 1024, 'w');
+        lsm::WAL::Tuning tuning;
+        tuning.bytes_per_sync = 1;
+        {
+            lsm::WAL writer(base_path.generic_string(), true, 2, true, tuning);
+            Check(writer.OpenStatus().ok(),
+                "case33 standalone numbered WAL generation opens");
+            for (int i = 0; i < 3; ++i) {
+                Check(writer.Append("segment-key-" + std::to_string(i), value,
+                    lsm::RecordType::kValue).ok(),
+                    "case33 append record to next WAL segment");
+                const uint64_t target_sync = static_cast<uint64_t>(i + 1);
+                const auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(3);
+                while (writer.GetWriteStats().sync_calls < target_sync &&
+                    std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::yield();
+                Check(writer.GetWriteStats().sync_calls >= target_sync,
+                    "case33 background sync sealed each written WAL segment");
+            }
+        }
+
+        const fs::path segment0 = base_path;
+        const fs::path segment1 = dir /
+            ("WAL-" + std::to_string(generation) + "_1.log");
+        const fs::path segment2 = dir /
+            ("WAL-" + std::to_string(generation) + "_2.log");
+        std::error_code size_error;
+        const bool segments_nonempty = fs::exists(segment0) &&
+            fs::exists(segment1) && fs::exists(segment2) &&
+            fs::file_size(segment0, size_error) > 0 && !size_error &&
+            fs::file_size(segment1, size_error) > 0 && !size_error &&
+            fs::file_size(segment2, size_error) > 0 && !size_error;
+        Check(segments_nonempty,
+            "case33 fixture contains nonempty consecutive segments 0, 1, and 2");
+
+        if (segments_nonempty) {
+            lsm::WAL segment_reader(segment1.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> middle_records;
+            const lsm::Status read_status = segment_reader.Recover(0,
+                &middle_records, lsm::WalRecoveryMode::kAbsoluteConsistency,
+                nullptr, true);
+            Check(read_status.ok() && middle_records.size() == 1,
+                "case33 middle segment contains one complete acknowledged record");
+
+            lsm::WAL first_reader(segment0.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> first_records;
+            const lsm::Status first_read_status = first_reader.Recover(0,
+                &first_records, lsm::WalRecoveryMode::kAbsoluteConsistency,
+                nullptr, true);
+            Check(first_read_status.ok() && first_records.size() == 1,
+                "case33 first segment initially contains a complete acknowledged record");
+
+            const uint64_t original_size = fs::file_size(segment0);
+            const lsm::Status truncated = original_size > 0
+                ? lsm::FileSystem::Default()->TruncateFile(
+                    segment0.generic_string(), original_size - 1)
+                : lsm::Status::InvalidArgument("empty first segment");
+            Check(truncated.ok(), "case33 truncate the tail of the first sealed segment");
+            const uint64_t damaged_size = fs::file_size(segment0);
+
+            bool rejected = false;
+            std::string message;
+            try {
+                lsm::DB reopened(opt); // Default tolerate mode must fail closed here.
+            }
+            catch (const std::exception& e) {
+                rejected = true;
+                message = e.what();
+            }
+            Check(rejected && message.find("WAL tail is incomplete") != std::string::npos,
+                "case33 recovery rejects a torn earlier segment before later nonempty segments");
+            Check(fs::file_size(segment0) == damaged_size,
+                "case33 failed recovery leaves the damaged segment untouched for diagnosis");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case26: NewAppendableFile must preserve WritableFile::AppendAt's absolute
     // offset semantics. Linux pwrite on an O_APPEND fd otherwise writes at EOF.
     // ------------------------------------------------------------------------
@@ -2167,6 +2292,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 23) { Step("case23 Reset serializes with segment preparation"); TestResetSerializesWithSegmentPreparation(); }
     if (only == 0 || only == 31) { Step("case31 SyncLoop exception still final-syncs WAL"); TestSyncLoopExceptionStillFinalSyncs(); }
     if (only == 0 || only == 32) { Step("case32 DB rotation checks old WAL final Sync status"); TestDbRotationChecksOldWalFinalSync(); }
+    if (only == 0 || only == 33) { Step("case33 reject torn non-final WAL segment"); TestDbRejectsTornNonFinalWalSegment(); }
     if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
