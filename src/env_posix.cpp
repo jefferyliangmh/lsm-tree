@@ -362,8 +362,12 @@ public:
     //   的偏移语义在 Linux 上会被忽略追加定位），初始 offset_ 由 fstat 取得。
     Status NewAppendableFile(const std::string& path,
         std::unique_ptr<WritableFile>* result) override {
+        // Do not use O_APPEND here: Linux pwrite() on an O_APPEND fd
+        // appends at EOF even when an explicit offset is supplied. WritableFile
+        // promises AppendAt(offset) overwrite semantics; upper layers serialize
+        // Append on a shared appendable handle and maintain offset_ themselves.
         int fd = ::open(path.c_str(),
-            port::kOpenReadWriteCreate | port::kOpenAppend,
+            port::kOpenReadWriteCreate,
             port::kDefaultFileMode);
         if (fd < 0)
             return Status::IOError(ErrnoMsg("open for append: " + path));
