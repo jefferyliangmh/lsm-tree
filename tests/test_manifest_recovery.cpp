@@ -1833,6 +1833,9 @@ namespace {
                 "case34 non-contiguous segment publication is rejected");
         }
 
+        // Disable the threshold in this phase so the obsolete state can be
+        // observed before a later explicit snapshot-compaction check.
+        opt.manifest_compaction_records = 0;
         {
             lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
             Check(reopened.Recover().ok(),
@@ -1865,13 +1868,28 @@ namespace {
                 !rotated.at(next_generation).obsolete,
                 "case34 obsolete generation remains explicit until snapshot rewrite");
         }
+        {
+            lsm::Options compact_opt = opt;
+            compact_opt.manifest_compaction_records = 3;
+            lsm::VersionSet compacted(dir.generic_string(), compact_opt, nullptr);
+            Check(compacted.Recover().ok(),
+                "case34 reopen before obsolete-state snapshot compaction");
+            lsm::VersionEdit snapshot_trigger;
+            snapshot_trigger.SetLastSequence(compacted.LastSequence());
+            Check(compacted.LogAndApply(&snapshot_trigger, {}).ok(),
+                "case34 append edit triggers full MANIFEST snapshot");
+            const auto compacted_state = compacted.WalGenerations();
+            Check(compacted_state.find(first_generation) == compacted_state.end() &&
+                compacted_state.find(next_generation) != compacted_state.end(),
+                "case34 full snapshot omits obsolete generation but retains active generation");
+        }
         fs::remove_all(dir);
     }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..33 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..34 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
