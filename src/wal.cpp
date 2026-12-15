@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -198,6 +199,14 @@ namespace lsm {
                     }
                     stop_sync_.store(true, std::memory_order_release);
                     sync_cv_.notify_all();
+                }
+                // Finalization must run even when SyncLoop exits by exception.
+                // Otherwise budget-mode writes may not reach stable storage on
+                // an orderly close after the background thread has failed.
+                try { FinalSync(); }
+                catch (...) {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    last_error_ = Status(Code::kIOError);
                 }
             });
     }
@@ -1534,10 +1543,13 @@ namespace lsm {
                 : std::chrono::milliseconds(20);
             sync_cv_.wait_for(lk, slice, [this] {
                 return stop_sync_.load(std::memory_order_acquire) ||
+                    fail_sync_loop_for_testing_.load(std::memory_order_acquire) ||
                     (tuning_.bytes_per_sync > 0 &&
                         unsynced_bytes_.load(std::memory_order_relaxed) >=
                         tuning_.bytes_per_sync);
                 });
+            if (fail_sync_loop_for_testing_.exchange(false, std::memory_order_acq_rel))
+                throw std::runtime_error("injected WAL sync loop exception");
             if (stop_sync_.load(std::memory_order_acquire)) break;
             // 被字节阈值唤醒（而非超时）时立即处理，不受定时片约束；
             // 提交侧每次 Flush 后 notify，阈值触发不再等下一个时间片。
@@ -1548,7 +1560,6 @@ namespace lsm {
             lk.unlock();
             if (due) SealActiveSegment();
         }
-        FinalSync();
     }
 
     // leader 专用：整批一次 Append + 可选 Sync（在 mu_ 外执行）。
