@@ -32,6 +32,7 @@
 //   case20: Reset 删除旧 WAL segment 失败必须返回错误，不能静默遗留可恢复旧记录。
 //   case21: WAL generation/segment 文件名数字别名必须拒绝，避免重复标识与不确定重放顺序。
 //   case22: uint32 segment index 耗尽时不得回绕为 base WAL 或 segment 0。
+//   case23: Reset 与后台 WAL segment 预建/轮转并发时不得遗留或删除活动段。
 // 注意事项: 可传 argv[1]=1..22 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -1339,13 +1340,19 @@ namespace {
         const std::string base_path = (dir / "WAL-778.log").generic_string();
 
         lsm::WAL::Tuning tuning;
-        tuning.sync_interval_us = 1000000;  // Start budget mode without a short seal loop.
+        tuning.bytes_per_sync = 1;  // Force the background seal/fallback path.
         {
-            lsm::WAL wal(active_path, false, 1, false, tuning);
+            lsm::WAL wal(active_path, false, 1, true, tuning);
             Check(wal.OpenStatus().ok(), "case22 open WAL at maximum uint32 segment index");
             Check(wal.Append("max-index", "value", lsm::RecordType::kValue).ok(),
                 "case22 append remains valid at maximum segment index");
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            const auto deadline = std::chrono::steady_clock::now() +
+                std::chrono::seconds(2);
+            while (wal.GetWriteStats().sync_calls == 0 &&
+                std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            Check(wal.GetWriteStats().sync_calls > 0,
+                "case22 background sync attempted segment exhaustion fallback");
             Check(lsm::FileSystem::Default()->FileExists(base_path).IsNotFound(),
                 "case22 segment allocator does not wrap and create the base WAL path");
             std::vector<lsm::WAL::Record> records;
@@ -1532,6 +1539,83 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case23: Reset must serialize with background segment precreation. Stress
+    // repeated reset/append overlap, then prove a post-reset synced record is
+    // the only record left in the base WAL and remains recoverable.
+    // ------------------------------------------------------------------------
+    void TestResetSerializesWithSegmentPreparation() {
+        const fs::path dir = Root() / "reset_segment_preparation_race";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string wal_path = (dir / "WAL-779.log").generic_string();
+
+        lsm::WAL::Tuning tuning;
+        tuning.bytes_per_sync = 1;
+        std::atomic<int> appended{ 0 };
+        std::atomic<int> write_errors{ 0 };
+        std::atomic<int> reset_errors{ 0 };
+        {
+            lsm::WAL wal(wal_path, false, 1, true, tuning);
+            Check(wal.OpenStatus().ok(), "case23 open segmented WAL");
+
+            const auto prepare_deadline = std::chrono::steady_clock::now() +
+                std::chrono::seconds(2);
+            while (wal.GetWriteStats().segment_dirs == 0 &&
+                std::chrono::steady_clock::now() < prepare_deadline)
+                std::this_thread::yield();
+            Check(wal.GetWriteStats().segment_dirs > 0,
+                "case23 background thread prepared initial WAL segments");
+
+            std::atomic<bool> writer_done{ false };
+            std::thread writer([&] {
+                for (int i = 0; i < 1200; ++i) {
+                    const std::string key = "race-" + std::to_string(i);
+                    const lsm::Status status = wal.Append(
+                        key, "payload-" + std::to_string(i),
+                        lsm::RecordType::kValue);
+                    if (!status.ok()) write_errors.fetch_add(1, std::memory_order_relaxed);
+                    else appended.fetch_add(1, std::memory_order_release);
+                    if ((i & 7) == 0) std::this_thread::yield();
+                }
+                writer_done.store(true, std::memory_order_release);
+            });
+
+            std::thread resetter([&] {
+                for (int i = 1; i <= 8; ++i) {
+                    const int target = i * 40;
+                    while (appended.load(std::memory_order_acquire) < target &&
+                        !writer_done.load(std::memory_order_acquire))
+                        std::this_thread::yield();
+                    if (!wal.Reset().ok())
+                        reset_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+
+            writer.join();
+            resetter.join();
+            Check(write_errors.load(std::memory_order_relaxed) == 0,
+                "case23 concurrent appends complete without WAL errors");
+            Check(reset_errors.load(std::memory_order_relaxed) == 0,
+                "case23 repeated Reset calls succeed during segment switching");
+
+            Check(wal.Reset().ok(), "case23 final quiescent Reset succeeds");
+            Check(wal.Append("after-reset", "stable",
+                lsm::RecordType::kValue, nullptr, true).ok(),
+                "case23 synced post-reset record is accepted");
+        }
+
+        {
+            lsm::WAL recovered(wal_path, false, 1);
+            std::vector<lsm::WAL::Record> records;
+            const lsm::Status status = recovered.Recover(0, &records);
+            Check(status.ok() && records.size() == 1 &&
+                records[0].key == "after-reset" && records[0].value == "stable",
+                "case23 post-reset WAL is intact and contains no stale records");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1558,6 +1642,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 20) { Step("case20 Reset propagates old WAL segment deletion failure"); TestResetPropagatesSegmentDeleteFailure(); }
     if (only == 0 || only == 21) { Step("case21 reject non-canonical WAL filenames"); TestNonCanonicalWalNamesRejected(); }
     if (only == 0 || only == 22) { Step("case22 WAL segment index exhaustion does not wrap"); TestWalSegmentIndexExhaustionDoesNotWrap(); }
+    if (only == 0 || only == 23) { Step("case23 Reset serializes with segment preparation"); TestResetSerializesWithSegmentPreparation(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
