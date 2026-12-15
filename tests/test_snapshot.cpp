@@ -143,9 +143,7 @@ namespace {
             const lsm::Status status = wal.Recover(0, &part,
                 lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true);
             if (!status.ok()) return status;
-            records->insert(records->end(),
-                std::make_move_iterator(part.begin()),
-                std::make_move_iterator(part.end()));
+            for (auto& record : part) records->push_back(std::move(record));
         }
         std::sort(records->begin(), records->end(),
             [](const lsm::WAL::Record& a, const lsm::WAL::Record& b) {
