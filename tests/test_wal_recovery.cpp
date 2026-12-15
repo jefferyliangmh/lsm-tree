@@ -34,7 +34,8 @@
 //   case22: uint32 segment index 耗尽时不得回绕为 base WAL 或 segment 0。
 //   case23: Reset 与后台 WAL segment 预建/轮转并发时不得遗留或删除活动段。
 //   case24: Reset 替换 WAL 后必须同步文件与目录；目录同步失败不能报告成功。
-// 注意事项: 可传 argv[1]=1..24 单跑某个 case；默认全跑。磁盘格式常量与
+//   case25: 活动 WAL generation 中间 segment 缺失时必须拒绝不完整恢复。
+// 注意事项: 可传 argv[1]=1..25 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -53,6 +54,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <new>
 #ifdef _WIN32
@@ -1657,6 +1659,107 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case25: A missing middle segment can hide acknowledged records while
+    // later segment sequence numbers still increase. Recovery must fail closed.
+    // ------------------------------------------------------------------------
+    void TestDbRejectsMissingMiddleWalSegment() {
+        const fs::path dir = Root() / "missing_middle_wal_segment";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.wal_bytes_per_sync = 1;
+        opt.write_buffer_bytes = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 1024ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+        opt.level0_trigger = 100000;
+        opt.bg_interval_ms = 60000;
+
+        {
+            lsm::DB db(opt);
+            Check(db.Put("seed", "seed-value").ok(),
+                "case25 seed initial WAL generation");
+            Check(db.Flush().ok(),
+                "case25 flush seed and create a numbered active WAL generation");
+
+            int write_errors = 0;
+            const std::string value(64 * 1024, 'w');
+            for (int i = 0; i < 80; ++i) {
+                if (!db.Put("segment-key-" + std::to_string(i), value).ok())
+                    ++write_errors;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            Check(write_errors == 0,
+                "case25 writes complete while budget WAL rotates segments");
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+
+        uint64_t generation = 0;
+        std::map<uint32_t, fs::path> segments;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("WAL-", 0) != 0 || name.size() <= 8 ||
+                name.compare(name.size() - 4, 4, ".log") != 0)
+                continue;
+            const std::string body = name.substr(4, name.size() - 8);
+            const size_t separator = body.find('_');
+            const uint64_t candidate_generation = std::stoull(
+                body.substr(0, separator));
+            const uint32_t segment = separator == std::string::npos
+                ? 0 : static_cast<uint32_t>(std::stoul(body.substr(separator + 1)));
+            if (candidate_generation > generation) {
+                generation = candidate_generation;
+                segments.clear();
+            }
+            if (candidate_generation == generation)
+                segments.emplace(segment, entry.path());
+        }
+
+        const bool has_middle = generation != 0 &&
+            segments.count(0) && segments.count(1) && segments.count(2);
+        std::error_code size_error;
+        const uint64_t segment1_size = has_middle
+            ? fs::file_size(segments.at(1), size_error) : 0;
+        const bool segment1_nonempty = has_middle && !size_error && segment1_size > 0;
+        size_error.clear();
+        const uint64_t segment2_size = has_middle
+            ? fs::file_size(segments.at(2), size_error) : 0;
+        const bool segment2_nonempty = has_middle && !size_error && segment2_size > 0;
+        Check(has_middle && segment1_nonempty && segment2_nonempty,
+            "case25 fixture contains nonempty consecutive segments 0, 1, and 2");
+
+        if (has_middle && segment1_nonempty && segment2_nonempty) {
+            lsm::WAL segment_reader(segments.at(1).generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> middle_records;
+            const lsm::Status read_status = segment_reader.Recover(0,
+                &middle_records, lsm::WalRecoveryMode::kAbsoluteConsistency,
+                nullptr, true);
+            Check(read_status.ok() && !middle_records.empty(),
+                "case25 middle segment contains complete recoverable records");
+
+            const lsm::Status removed =
+                lsm::FileSystem::Default()->DeleteFile(segments.at(1).generic_string());
+            Check(removed.ok(), "case25 remove the middle WAL segment");
+
+            bool rejected = false;
+            std::string message;
+            try {
+                lsm::DB reopened(opt);
+            }
+            catch (const std::exception& e) {
+                rejected = true;
+                message = e.what();
+            }
+            Check(rejected && message.find("missing segment") != std::string::npos,
+                "case25 recovery rejects a WAL generation with a missing middle segment");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1685,6 +1788,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 22) { Step("case22 WAL segment index exhaustion does not wrap"); TestWalSegmentIndexExhaustionDoesNotWrap(); }
     if (only == 0 || only == 23) { Step("case23 Reset serializes with segment preparation"); TestResetSerializesWithSegmentPreparation(); }
     if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
+    if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
