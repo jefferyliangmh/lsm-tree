@@ -1276,10 +1276,57 @@ namespace {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // case26: SST file number zero is reserved. Recovery must enforce the same
+    // invariant as runtime VersionEdit commit validation for both Add and Delete.
+    // ------------------------------------------------------------------------
+    void TestManifestRejectsSstFileNumberZero() {
+        {
+            const fs::path dir = Root() / "manifest_add_sst_zero";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+
+            fs::path source;
+            uint64_t size = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() == ".sst") {
+                    source = entry.path();
+                    size = fs::file_size(source);
+                    break;
+                }
+            }
+            Check(!source.empty(), "case26 locate an existing SST fixture");
+            if (!source.empty()) {
+                fs::copy_file(source, dir / "0.sst",
+                    fs::copy_options::overwrite_existing);
+                lsm::VersionEdit invalid;
+                invalid.AddFile(0, 0,
+                    lsm::MakeInternalKey(Key(0), 1, lsm::ValueType::kValue),
+                    lsm::MakeInternalKey(Key(4), 5, lsm::ValueType::kValue),
+                    size);
+                AppendBytes(ManifestPath(dir), EncodeRecord(invalid));
+                Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                    "case26 MANIFEST AddFile with SST number zero is rejected");
+            }
+            fs::remove_all(dir);
+        }
+        {
+            const fs::path dir = Root() / "manifest_delete_sst_zero";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            lsm::VersionEdit invalid;
+            invalid.DeleteFile(0, 0);
+            AppendBytes(ManifestPath(dir), EncodeRecord(invalid));
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                "case26 MANIFEST DeleteFile with SST number zero is rejected");
+            fs::remove_all(dir);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..21 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..26 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
@@ -1308,6 +1355,7 @@ int main(int argc, char** argv) {
         { 23, "case23 DeleteFile level 与 live SST 不匹配时拒绝恢复", TestManifestDeleteLevelMustMatchLiveSst },
         { 24, "case24 拒绝重复 tag 与空 VersionEdit 记录", TestManifestRejectsDuplicateAndEmptyVersionedEdits },
         { 25, "case25 拒绝重复 SST file identity 操作", TestManifestRejectsDuplicateSstIdentityOperations },
+        { 26, "case26 拒绝 SST file number zero", TestManifestRejectsSstFileNumberZero },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
