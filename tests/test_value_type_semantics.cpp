@@ -187,6 +187,7 @@ void TestRecovery() {
         opt.db_path = FreshPath("lsm_vtype_recovery");
         opt.sync_wal = false;
         lsm::DB db(opt);
+        const uint64_t initial_compactions = db.GetStats().compactions;
         db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
 
         db.Put("persist_key", "base_value");
@@ -339,9 +340,15 @@ void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
 
         const lsm::Status compacted = db.Compact();
         Check(compacted.ok(), "six-file L0 subcompaction completes");
+        Check(db.GetStats().compactions > initial_compactions,
+            "six-file fixture actually executes an L0 compaction/subcompaction");
 
         std::string after;
-        Check(db.Get("z", &after).ok() && after == "base1new",
+        const lsm::Status after_status = db.Get("z", &after);
+        if (!after_status.ok() || after != "base1new")
+            std::printf("[DIAG] after compaction status=%s value='%s' expected='base1new'\\n",
+                after_status.ToString().c_str(), after.c_str());
+        Check(after_status.ok() && after == "base1new",
             "subcompaction must not PartialMerge an operand older than a later-segment Put");
 
         std::string levels;
@@ -354,7 +361,11 @@ void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
         lsm::DB reopened(opt);
         reopened.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
         std::string after_reopen;
-        Check(reopened.Get("z", &after_reopen).ok() && after_reopen == "base1new",
+        const lsm::Status reopen_status = reopened.Get("z", &after_reopen);
+        if (!reopen_status.ok() || after_reopen != "base1new")
+            std::printf("[DIAG] after reopen status=%s value='%s' expected='base1new'\\n",
+                reopen_status.ToString().c_str(), after_reopen.c_str());
+        Check(reopen_status.ok() && after_reopen == "base1new",
             "subcompaction merge barrier result survives reopen");
     }
     fs::remove_all(db_path);

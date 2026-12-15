@@ -1330,7 +1330,14 @@ namespace lsm {
                             if (a.user_key != b.user_key) return a.user_key < b.user_key;
                             return a.seq > b.seq;
                         });
-                    const bool can_drop = input.is_bottommost && snaps.empty();
+                    // Subcompaction centralizes every input SST's merge metadata in
+                    // its first key-range segment, but latest_data_seq and
+                    // dropped_tombstone_keys below are local to this segment.
+                    // Therefore this segment cannot prove that a Put/Delete in a
+                    // later segment does not separate two operands. Preserve all
+                    // operands verbatim; the read path will enforce sequence barriers.
+                    // Normal (non-subcompaction) Run retains the bottommost fast path.
+                    const bool can_drop = false;
                     for (size_t i = 0; i < all_mos.size(); ) {
                         const std::string& key = all_mos[i].user_key;
                         // The first segment owns the complete metadata set.
