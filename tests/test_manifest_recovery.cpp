@@ -1754,9 +1754,9 @@ namespace {
         Check(!truncated.Decode(zero_generation.data(), zero_generation.size()),
             "case33 zero WAL generation identity is rejected");
 
-        std::string invalid_schema = std::string(4, '\\0');
+        std::string invalid_schema = std::string(4, '\0');
         invalid_schema[0] = 9;
-        invalid_schema.append(std::string(4, '\\0'));
+        invalid_schema.append(std::string(4, '\0'));
         invalid_schema[4] = 2;
         Check(!truncated.Decode(invalid_schema.data(), invalid_schema.size()),
             "case33 unsupported WAL tracking schema version is rejected");
