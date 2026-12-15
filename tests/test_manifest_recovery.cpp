@@ -460,7 +460,7 @@ namespace {
         opt.db_path = dir.generic_string();
         opt.sync_wal = true;
         opt.wal_sync_interval_us = 0;
-        opt.manifest_compaction_records = 3;   // 初始快照 1 + 预留 1 + flush edit 触发重写
+        opt.manifest_compaction_records = 4;   // WAL create + durable boundary + rotation create + flush edit
         opt.manifest_compaction_bytes = 0;
         opt.file_number_reservation_size = 64;
         opt.write_buffer_bytes = 0;
@@ -500,7 +500,7 @@ namespace {
         opt.db_path = dir.generic_string();
         opt.sync_wal = true;
         opt.wal_sync_interval_us = 0;
-        opt.manifest_compaction_records = 3;
+        opt.manifest_compaction_records = 4;
         opt.manifest_compaction_bytes = 0;
         opt.file_number_reservation_size = 64;
         opt.write_buffer_bytes = 0;
@@ -559,10 +559,11 @@ namespace {
             test::ScopedFileSystemOverride override_fs(&injected);
             {
                 lsm::DB db(opt);
-                plan->Arm(test::FaultPoint::kAppend, "MANIFEST-",
-                    test::FaultAction::kThrowException);
-
                 Check(db.Put(Key(0), Val(0)).ok(), "case9 WAL 写入成功");
+                // Put 的 durable-boundary MANIFEST append 是协议的一部分；
+                // 跳过 rotation generation-create append，在 flush VersionEdit 处注入。
+                plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 1,
+                    test::FaultAction::kThrowException);
                 const lsm::Status flush = db.Flush();
                 Check(!flush.ok(), "case9 MANIFEST Append 异常转换为 IOError");
                 Check(!plan->IsArmed(), "case9 MANIFEST 异常注入已命中");
@@ -839,7 +840,7 @@ namespace {
                 Check(db.Flush().ok(), "case14 seed Flush 预留后续文件号");
 
                 Check(db.Put(Key(1), Val(1)).ok(), "case14 目标写入成功");
-                plan->Arm(test::FaultPoint::kAppend, "MANIFEST-",
+                plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 1,
                     test::FaultAction::kThrowExceptionAfter);
                 const lsm::Status flush = db.Flush();
                 Check(!flush.ok(), "case14 MANIFEST Append 写入后抛异常返回 IOError");

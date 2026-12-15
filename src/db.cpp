@@ -885,19 +885,23 @@ namespace lsm {
                 break;
             }
         }
-        // MANIFEST-tracked WAL files cannot be deleted by point-in-time recovery
-        // without a matching durable VersionEdit that lowers the tracked high-water
-        // mark. Until that transaction exists, fail closed and leave every file intact.
-        if (pit_stopped && wal_tracking_enabled)
+        // For MANIFEST-tracked WALs, point-in-time recovery may truncate only an
+        // unconfirmed tail when every later published segment is empty. Nonempty
+        // later segments would need a transactional high-water rollback, so fail
+        // closed rather than deleting files that MANIFEST still declares.
+        if (pit_stopped && wal_tracking_enabled &&
+            later_nonempty_wal_count[pit_replayed_count] != 0)
             throw std::runtime_error(
-                "point-in-time recovery cannot discard MANIFEST-tracked WAL without metadata transaction");
+                "point-in-time recovery stopped before later nonempty MANIFEST-tracked WAL data");
 
-        // kPointInTime 停点善后：删除更晚代际的 WAL 文件并收缩活动代际清单，
+        // kPointInTime 停点善后：legacy WAL 可删除更晚代际；tracked WAL 保留
+        // MANIFEST 已发布的空后缀，避免未经事务提交就降低高水位。
         // 保证下次打开不会重放一致点之后的不可信数据。删除失败则拒绝打开
         //（宁可报错，不能留下"半恢复"状态）。此为该模式的显式语义，非默认行为。
-        if (pit_stopped) {
-            // B.6: 只读打开不删任何文件——一致点之后的代际仅从内存清单剔除
-            //（本实例不可见），磁盘原样保留，留给读写打开时按模式裁决。
+        if (pit_stopped && !wal_tracking_enabled) {
+            // Legacy WAL has no MANIFEST high-water to preserve. Keep the historic
+            // point-in-time behavior: delete the untrusted suffix for writable opens
+            // and hide it from this read-only instance.
             if (!impl_->read_only_) {
                 for (size_t wi = pit_replayed_count; wi < wal_inputs.size(); ++wi) {
                     Status del = FileSystem::Default()->DeleteFile(wal_inputs[wi].path);
@@ -2425,6 +2429,8 @@ namespace lsm {
     // 线程安全: 见下方 P1-6 锁协议；可由写者或后台 flush 线程并发调用，
     //       impl_->rotate_mu_（异步模式）或 impl_->write_mu_ 独占（同步模式）保证串行。
     Status DB::RotateMemtable() {
+        if (impl_->versions_.CommitStateUncertain())
+            return Status::IOError("reopen required: MANIFEST commit state is uncertain");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))

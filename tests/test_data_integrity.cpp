@@ -193,10 +193,12 @@ static void TestWalSyncFailureThreeFacts() {
     opt.wal_sync_interval_us = 0;   // 严格每批 fsync——注入点才会命中
     {
         auto plan = std::make_shared<test::FaultPlan>();
-        plan->Arm(test::FaultPoint::kSync, ".log", test::FaultAction::kError);
         test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
         test::ScopedFileSystemOverride override_fs(&injected);
         lsm::DB db(opt);
+        // The initial tracked segment must be created and synced before arming;
+        // inject the user record's WAL Sync, not generation bootstrap.
+        plan->Arm(test::FaultPoint::kSync, ".log", test::FaultAction::kError);
         lsm::Status s = db.Put("victim", "value");
         const bool caller_saw_error = !s.ok();
         CHECK(caller_saw_error, "#1 ① 调用方看到错误");
