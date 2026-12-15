@@ -10,6 +10,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -68,6 +69,11 @@ namespace lsm {
             uint64_t sync_calls = 0;       // 实际 Sync 调用次数（用于确定性验证预算刷盘）
         };
 
+        struct MetadataCallbacks {
+            std::function<Status(uint32_t first_segment, uint32_t last_segment)> publish_segments;
+            std::function<Status(uint32_t segment, uint64_t durable_size)> durable_boundary;
+        };
+
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
         struct Tuning {
             // 已废弃：原「自旋 + atomic::wait」等待路径已删除（阶段 1 简化），
@@ -111,7 +117,8 @@ namespace lsm {
         // 是 OPEN_ALWAYS，会在只读场景下创建/改动 WAL 文件），file_ 保持空，
         // 后续任何写入被既有 "!file_" 守卫拒绝；仅供 DB::OpenReadOnly 重放使用。
         WAL(std::string path, bool sync, uint64_t initial_sequence,
-            bool collect_write_path_stats, const Tuning& tuning, bool read_only);
+            bool collect_write_path_stats, const Tuning& tuning, bool read_only,
+            MetadataCallbacks metadata_callbacks = {});
         ~WAL();
 
         // 单条写入：内部走与 AppendBatch 相同的组提交协议。
@@ -177,6 +184,9 @@ namespace lsm {
         WriteStats GetWriteStats() const noexcept;
 
     private:
+        Status CommitSegmentRange(uint32_t first_segment, uint32_t last_segment);
+        Status CommitDurableBoundary(uint32_t segment, uint64_t durable_size);
+
         // 待刷盘队列元素：一条（或一整批拼接的）编码字节 + 领取的票号。
         struct PendingWrite {
             std::string record;   // 仅 legacy 编码路径使用
@@ -257,7 +267,8 @@ namespace lsm {
         bool        sync_;                    // true=调用方要求持久化（严格或预算）
         bool        budget_mode_ = false;     // true=后台按时间/字节刷盘，写者不等 fsync
         bool        collect_write_path_stats_;  // 统计开关（关闭时零开销）
-        Tuning      tuning_;                  // 写路径调优（默认全关=旧行为）
+        Tuning      tuning_;
+        MetadataCallbacks metadata_callbacks_;                  // 写路径调优（默认全关=旧行为）
         std::atomic<uint64_t> bytes_{ 0 };    // 本轮累计写入字节（轮转依据）
         // 以下为分段统计计数器：relaxed 原子累加，仅统计开关打开时更新。
         std::atomic<uint64_t> mutex_wait_ns_{ 0 };

@@ -145,10 +145,12 @@ namespace lsm {
     // OPEN_ALWAYS，会创建缺失文件或改动目录项，违反只读打开"零文件改动"契约。
     // file_ 保持 nullptr，Append/AppendBatch 的既有 "!file_" 守卫直接拒写。
     WAL::WAL(std::string path, bool sync, uint64_t initial_sequence,
-        bool collect_write_path_stats, const Tuning& tuning, bool read_only)
+        bool collect_write_path_stats, const Tuning& tuning, bool read_only,
+        MetadataCallbacks metadata_callbacks)
         : path_(std::move(path)), sync_(sync),
         collect_write_path_stats_(collect_write_path_stats),
         tuning_(tuning),
+        metadata_callbacks_(std::move(metadata_callbacks)),
         next_sequence_(initial_sequence) {
         cas_flushed_seq_.store(initial_sequence - 1, std::memory_order_relaxed);
         // 带序号 tail：CAS 路径的 seq 由入队序号分配，基线 = initial_sequence-1，
@@ -545,6 +547,9 @@ namespace lsm {
                 continue;
 
             Status st;
+            bool did_sync = false;
+            uint32_t synced_segment = 0;
+            uint64_t synced_size = 0;
             const Slice write_slice = direct_record
                 ? Slice(*direct_record) : Slice(buf);
             const size_t write_size = write_slice.size();
@@ -580,6 +585,11 @@ namespace lsm {
                                 st = file_->Sync();
                                 if (collect_write_path_stats_)
                                     sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
+                                if (st.ok()) {
+                                    did_sync = true;
+                                    synced_segment = segment_index_;
+                                    synced_size = file_->Size();
+                                }
                                 if (st.ok() && budget_mode_)
                                     unsynced_bytes_.store(0, std::memory_order_relaxed);
                             } else if (budget_mode_) {
@@ -607,6 +617,9 @@ namespace lsm {
                     st = Status(Code::kIOError);
                 }
             }
+
+            if (st.ok() && did_sync)
+                st = CommitDurableBoundary(synced_segment, synced_size);
 
             if (collect_write_path_stats_) {
                 batches_.fetch_add(1, std::memory_order_relaxed);
@@ -1305,6 +1318,24 @@ namespace lsm {
 
     // 一次预建最多 8 个空段，目录只同步一次。封口时从池里取，不再每个
     // 10ms 窗口都建文件并 SyncDir。已经写入的段不覆盖、不删除，恢复还要读。
+    Status WAL::CommitSegmentRange(uint32_t first_segment, uint32_t last_segment) {
+        if (!metadata_callbacks_.publish_segments) return Status::OK();
+        try { return metadata_callbacks_.publish_segments(first_segment, last_segment); }
+        catch (const std::exception& e) {
+            return Status::IOError(std::string("WAL segment metadata callback threw: ") + e.what());
+        }
+        catch (...) { return Status::IOError("WAL segment metadata callback threw"); }
+    }
+
+    Status WAL::CommitDurableBoundary(uint32_t segment, uint64_t durable_size) {
+        if (!metadata_callbacks_.durable_boundary) return Status::OK();
+        try { return metadata_callbacks_.durable_boundary(segment, durable_size); }
+        catch (const std::exception& e) {
+            return Status::IOError(std::string("WAL durable-boundary callback threw: ") + e.what());
+        }
+        catch (...) { return Status::IOError("WAL durable-boundary callback threw"); }
+    }
+
     Status WAL::PrepareNextSegment() {
         if (!segment_switch_) return Status::OK();
         // File creation happens outside io_mu_ so appends can continue. Keep a
@@ -1402,16 +1433,24 @@ namespace lsm {
             return dir;
         }
         segment_dirs_.fetch_add(1, std::memory_order_relaxed);
+        Status metadata_status = CommitSegmentRange(begin,
+            begin + static_cast<uint32_t>(need) - 1);
+        if (!metadata_status.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (last_error_.ok()) last_error_ = metadata_status;
+            return metadata_status; // preserve files: MANIFEST commit may be uncertain
+        }
         std::lock_guard<std::mutex> io(io_mu_);
         const int have = (next_ ? 1 : 0) + static_cast<int>(segment_pool_.size());
         if (static_cast<uint64_t>(segment_index_) +
             static_cast<uint64_t>(have) + 1 != static_cast<uint64_t>(begin)) {
-            for (auto& item : made) item.file.reset();
-            for (auto it = made.rbegin(); it != made.rend(); ++it) {
-                const Status removed = FileSystem::Default()->DeleteFile(it->path);
-                if (!removed.ok() && !removed.IsNotFound()) break;
+            Status mismatch = Status::Corruption(
+                "WAL segment publication state changed after MANIFEST high-water commit");
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (last_error_.ok()) last_error_ = mismatch;
             }
-            return Status::OK();
+            return mismatch; // files are MANIFEST-referenced; never delete them here
         }
         for (auto& seg : made) {
             if (!next_) {
@@ -1428,6 +1467,9 @@ namespace lsm {
 
     void WAL::SyncFileInPlace() {
         Status st;
+        uint32_t synced_segment = 0;
+        uint64_t synced_size = 0;
+        bool did_sync = false;
         {
             std::lock_guard<std::mutex> io(io_mu_);
             if (!file_) return;
@@ -1441,11 +1483,18 @@ namespace lsm {
             }
             if (collect_write_path_stats_)
                 sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
-            if (st.ok()) unsynced_bytes_.store(0, std::memory_order_relaxed);
+            if (st.ok()) {
+                synced_segment = segment_index_;
+                synced_size = file_->Size();
+                did_sync = true;
+                unsynced_bytes_.store(0, std::memory_order_relaxed);
+            }
         }
+        if (st.ok() && did_sync)
+            st = CommitDurableBoundary(synced_segment, synced_size);
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
-            last_error_ = st;
+            if (last_error_.ok()) last_error_ = st;
         }
     }
 
@@ -1483,6 +1532,7 @@ namespace lsm {
         // 锁顺序与 Reset 一致：先 mu_ 再 io_mu_。落盘在两把锁之外。
         Status failed;
         std::unique_ptr<WritableFile> sealed;
+        uint32_t sealed_segment_index = 0;
         bool sync_in_place = false;
         {
             std::lock_guard<std::mutex> commit(mu_);
@@ -1497,6 +1547,7 @@ namespace lsm {
                 sync_in_place = true;
             }
             else {
+                sealed_segment_index = segment_index_;
                 sealed = std::move(file_);
                 file_ = std::move(next_);
                 segment_index_ = next_index_;
@@ -1533,9 +1584,11 @@ namespace lsm {
         Status st = sealed->Sync();
         if (collect_write_path_stats_)
             sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
+        if (st.ok())
+            st = CommitDurableBoundary(sealed_segment_index, sealed->Size());
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
-            last_error_ = st;
+            if (last_error_.ok()) last_error_ = st;
         }
     }
 
@@ -1580,6 +1633,10 @@ namespace lsm {
     // batch_sync=本批有写者要求强制 fsync；与全局 sync_ 取 OR 决定是否 Sync。
     Status WAL::FlushBatch(const std::vector<PendingWrite>& batch,
         const std::string* direct_buf, bool batch_sync) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!last_error_.ok()) return last_error_;
+        }
         const std::string* payload_buf = direct_buf;
         if (!direct_buf) {
             size_t total = 0;
@@ -1594,6 +1651,9 @@ namespace lsm {
         if (written_bytes == 0) return Status::OK();
 
         bool kick_sync = false;
+        bool did_sync = false;
+        uint32_t synced_segment = 0;
+        uint64_t synced_size = 0;
         Status st;
         {
             std::lock_guard<std::mutex> io(io_mu_);
@@ -1627,6 +1687,9 @@ namespace lsm {
                 if (collect_write_path_stats_)
                     sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
                 if (!st.ok()) return st;
+                did_sync = true;
+                synced_segment = segment_index_;
+                synced_size = file_->Size();
                 if (budget_mode_) {
                     // 显式 sync 批已整文件落盘（Sync 覆盖此前所有未刷字节）。
                     // 累计后在 io_mu_ 内清零，与 SealActiveSegment 的读-判-清
@@ -1640,6 +1703,14 @@ namespace lsm {
                 if (!st.ok()) return st;
                 unsynced_bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
                 kick_sync = true;
+            }
+        }
+        if (did_sync) {
+            st = CommitDurableBoundary(synced_segment, synced_size);
+            if (!st.ok()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (last_error_.ok()) last_error_ = st;
+                return st;
             }
         }
         if (kick_sync) sync_cv_.notify_one();
