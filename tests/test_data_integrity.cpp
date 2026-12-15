@@ -1889,6 +1889,37 @@ static void TestFullIntegrityBypassesMetaCache() {
     }
 }
 
+// Footer bytes are parsed and cached at Open. The offline verifier must reread
+// the current footer instead of trusting cached offsets/magic after external damage.
+static void TestFullIntegrityBypassesFooterCache() {
+    std::printf("=== SST full integrity bypasses Footer cache ===\\n");
+    TmpDir dir("lsm_integrity_bypass_footer_cache");
+    lsm::Options opt;
+    opt.use_bloom = true;
+    const fs::path path = dir.p / "903.sst";
+    {
+        lsm::TableBuilder builder(path.string(), opt);
+        const std::string ikey = lsm::MakeInternalKey(
+            "footer-key", 9, lsm::ValueType::kValue);
+        builder.Add(lsm::Slice(ikey), lsm::Slice("value"));
+        CHECK(builder.Finish().ok(), "Footer cache fixture SST built");
+    }
+
+    auto reader = lsm::TableReader::Open(path.string(), nullptr);
+    CHECK(static_cast<bool>(reader), "Footer cache fixture reader opens");
+    if (!reader) return;
+    const uint64_t size = fs::file_size(path);
+    const bool damaged = size >= 44 &&
+        FlipByte(path.string(), size - 44 + 32); // Footer magic
+    CHECK(damaged, "fixture flips the on-disk Footer magic after TableReader::Open");
+    if (damaged) {
+        const lsm::Status status = reader->ValidateFullIntegrity();
+        CHECK(status.IsCorruption() &&
+              status.ToString().find("footer changed since open") != std::string::npos,
+            "full integrity scan rereads Footer and rejects changed magic");
+    }
+}
+
 // A valid-looking Bloom bitmap with cleared bits can return false for a key
 // that is physically present. Full verification must reread Bloom bytes and
 // compare every actual data key against the filter.
@@ -2486,6 +2517,7 @@ int main(int argc, char** argv) {
     TestSstFullIntegrityAcrossBlockBoundaries();
     TestFullIntegrityBypassesBlockCache();
     TestFullIntegrityBypassesMetaCache();
+    TestFullIntegrityBypassesFooterCache();
     TestFullIntegrityDetectsBloomFalseNegative();
     TestDbVerifyIntegrityApi();
     TestLegacyMetaWithoutTrailerCompatibility();

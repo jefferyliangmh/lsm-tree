@@ -391,6 +391,7 @@ namespace lsm {
         // Validate invariants shared by single-file and batched SST open paths:
         // sorted internal-key separators and gap-free, ordered data block handles.
         bool ValidateIndexLayout() const;
+        Status ValidateFooterOnDisk() const;
 
         // 功能: 在索引上按 user key 二分，返回可能包含目标的块下标
         //   （最后一个首键 <= user_key 的块；目标小于全部首键时返回 0）。
@@ -410,6 +411,8 @@ namespace lsm {
         std::unique_ptr<RandomAccessFile> file_;        // 随机读句柄（平台层保证并发读安全）
         uint64_t                          file_number_ = 0;  // 文件号（缓存键成分）
         uint64_t                          file_size_ = 0;    // 文件字节数（越界校验上界）
+        uint64_t                          index_off_ = 0;     // Footer 中的索引区起点
+        uint64_t                          index_size_ = 0;    // Footer 中的索引区长度
         std::shared_ptr<ShardedLRUCache>  cache_;       // 共享块缓存（可为空=不缓存）
 
         // C4 独立预取缓冲：块偏移 → 已校验块体（不含 trailer）。仅启用

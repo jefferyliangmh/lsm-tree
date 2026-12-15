@@ -763,6 +763,8 @@ private:
         if (!InRange(index_off, index_size, file_size_)) return false;
         if (!InRange(bloom_off, bloom_size, file_size_)) return false;
 
+        index_off_ = index_off;
+        index_size_ = index_size;
         bloom_off_ = bloom_off;
         bloom_size_ = bloom_size;
         // data_end_: 数据区上界 = bloom 区起点（数据块必须在其之前）。
@@ -1768,6 +1770,10 @@ private:
         uint64_t payload_start,
         uint64_t bloom_off, uint64_t bloom_size,
         uint64_t index_off, uint64_t index_size) {
+        index_off_ = index_off;
+        index_size_ = index_size;
+        bloom_off_ = bloom_off;
+        bloom_size_ = bloom_size;
         // 分支: 有 bloom 子区 → 校验相对偏移落在缓冲内后构造过滤器。
         if (bloom_size > 0) {
             if (bloom_off < payload_start) return false;
@@ -1855,6 +1861,40 @@ private:
         return expected_offset == data_end_;
     }
 
+    Status TableReader::ValidateFooterOnDisk() const {
+        if (!file_ || file_size_ < 44)
+            return Status::Corruption("SST footer is unavailable: " + path_);
+
+        uint64_t current_size = 0;
+        Status size_status = FileSystem::Default()->GetFileSize(path_, &current_size);
+        if (!size_status.ok()) return size_status;
+        if (current_size != file_size_)
+            return Status::Corruption("SST file size changed since open: " + path_);
+
+        char footer[44];
+        Slice result;
+        Status st = file_->Read(file_size_ - 44, sizeof(footer), &result, footer);
+        if (!st.ok()) return st;
+        if (result.size() != sizeof(footer))
+            return Status::Corruption("short SST footer read: " + path_);
+
+        uint64_t index_off = 0, index_size = 0, bloom_off = 0, bloom_size = 0;
+        uint32_t magic = 0, meta_off = 0, meta_size = 0;
+        std::memcpy(&index_off, footer, 8);
+        std::memcpy(&index_size, footer + 8, 8);
+        std::memcpy(&bloom_off, footer + 16, 8);
+        std::memcpy(&bloom_size, footer + 24, 8);
+        std::memcpy(&magic, footer + 32, 4);
+        std::memcpy(&meta_off, footer + 36, 4);
+        std::memcpy(&meta_size, footer + 40, 4);
+        if (magic != kSSTMagic || index_off != index_off_ ||
+            index_size != index_size_ || bloom_off != bloom_off_ ||
+            bloom_size != bloom_size_ || meta_off != meta_off_ ||
+            meta_size != meta_size_)
+            return Status::Corruption("SST footer changed since open: " + path_);
+        return Status::OK();
+    }
+
     Status TableReader::ValidateFullIntegrity(std::string* smallest_ikey,
         std::string* largest_ikey, uint64_t* max_sequence,
         uint64_t* blocks_checked) {
@@ -1862,6 +1902,8 @@ private:
         if (largest_ikey) largest_ikey->clear();
         if (max_sequence) *max_sequence = 0;
         if (blocks_checked) *blocks_checked = 0;
+        Status footer_status = ValidateFooterOnDisk();
+        if (!footer_status.ok()) return footer_status;
         EnsureMetaLoaded();
         if (!meta_status_.ok()) return meta_status_;
         if (!ValidateIndexLayout())
