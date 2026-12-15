@@ -393,7 +393,7 @@ namespace lsm {
         // 参数: handle 块位置；block 出参。返回: OK / IOError / Corruption。
         // 线程安全: const，可并发；缓存与计数各自线程安全。
         Status ReadBlock(const BlockHandle& handle,
-            std::shared_ptr<Block>* block) const;
+            std::shared_ptr<Block>* block, bool bypass_cache = false) const;
 
         // 以下成员打开完成后不可变（除 telemetry_ 发布前设置），读者无锁并发访问。
         std::string                       path_;        // 文件路径
