@@ -46,7 +46,7 @@
 //   case31: MANIFEST boundary type tags and same-user internal-key ordering are validated;
 //           an empty SST cannot be registered as a live file.
 //   case32: Empty user key, single-entry SST and metadata-only SST ranges remain valid.
-// 注意事项: 可传 argv[1]=1..36 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..37 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1969,6 +1969,43 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case37: the MANIFEST's legacy cutoff is explicit. Older untracked WALs
+    // remain in the legacy/unverified replay set, but a nonempty untracked
+    // generation above that cutoff is an integrity failure.
+    // ------------------------------------------------------------------------
+    void TestDbRejectsUntrackedWalAboveLegacyCutoff() {
+        const fs::path dir = Root() / "untracked_wal_above_legacy_cutoff";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        { std::ofstream legacy(dir / "wal.log", std::ios::binary); }
+        { std::ofstream old_numbered(dir / "WAL-5.log", std::ios::binary); }
+        uint64_t tracked_generation = 0;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case37 initialize MANIFEST for legacy cutoff fixture");
+            do {
+                Check(versions.NewFileNumber(&tracked_generation).ok(),
+                    "case37 reserve a new tracked generation number");
+            } while (tracked_generation <= 5);
+            { std::ofstream active(dir / ("WAL-" +
+                std::to_string(tracked_generation) + ".log"), std::ios::binary); }
+            lsm::VersionEdit edit;
+            edit.EnableWalTracking(5);
+            edit.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, tracked_generation);
+            Check(versions.LogAndApply(&edit, {}).ok(),
+                "case37 commit tracking marker with explicit legacy cutoff");
+        }
+        { std::ofstream untracked(dir / "WAL-7.log", std::ios::binary); untracked << "x"; }
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case37 DB Open rejects nonempty untracked generation above legacy cutoff");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2012,6 +2049,7 @@ int main(int argc, char** argv) {
         { 34, "case34 WAL MANIFEST 状态机、快照与恢复", TestWalMetadataStateMachineAndSnapshotRecovery },
         { 35, "case35 DB 拒绝缺失 MANIFEST 高水位 WAL 段", TestDbRejectsMissingManifestTrackedHighestWalSegment },
         { 36, "case36 WAL 孤儿编号推进全局文件号", TestOrphanWalGenerationAdvancesFileNumber },
+        { 37, "case37 DB 拒绝 legacy cutoff 之后的未跟踪 WAL", TestDbRejectsUntrackedWalAboveLegacyCutoff },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
