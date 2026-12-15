@@ -529,10 +529,10 @@ namespace lsm {
                 wal_inputs.push_back({ entry.generation, entry.segment,
                     impl_->opt_.db_path + "/" + entry.name });
         }
-        // 只读: 不虚构 wal.log 占位项——该文件可能不存在，只读重放只消费实存文件。
-        if (!impl_->read_only_ && wal_inputs.empty() && minimum_log == 0 && manifest_sequence == 0)
-            wal_inputs.push_back({ 0, 0, impl_->opt_.db_path + "/wal.log" });
-
+        // A brand-new empty database has no WAL records to replay. Do not
+        // invent a wal.log input before it exists: the active WAL is created
+        // below, after recovery. Missing WALs referenced by a non-empty
+        // MANIFEST were rejected above and are never treated as synthetic.
         // Probe logical WAL sizes once. Precreated future segments are legitimate
         // zero-length files; only a nonempty later file proves that an earlier
         // segment was sealed and followed by acknowledged data. If such a later
