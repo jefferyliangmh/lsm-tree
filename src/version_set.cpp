@@ -80,7 +80,7 @@ namespace lsm {
         // 线程安全: 调用方持 mu_（Recover 内）。
         bool DecodeManifestRecord(const char* data, size_t size,
             bool versioned, VersionEdit* edit) {
-            if (size == 0) return false;
+            if (size == 0 || (versioned && size == 1)) return false;
             // 分支: v2 记录先核对版本字节，再跳过它解码 edit。
             if (versioned) {
                 if (static_cast<uint8_t>(data[0]) != kManifestRecordVersion)
