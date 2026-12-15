@@ -371,6 +371,9 @@ namespace lsm {
             uint64_t payload_start,
             uint64_t bloom_off, uint64_t bloom_size,
             uint64_t index_off, uint64_t index_size);
+        // Validate invariants shared by single-file and batched SST open paths:
+        // sorted internal-key separators and gap-free, ordered data block handles.
+        bool ValidateIndexLayout() const;
 
         // 功能: 在索引上按 user key 二分，返回可能包含目标的块下标
         //   （最后一个首键 <= user_key 的块；目标小于全部首键时返回 0）。
