@@ -1701,6 +1701,19 @@ namespace lsm {
         if (tuning_.preallocate_bytes > 0)
             replacement->SetPreallocation(tuning_.preallocate_bytes);
 
+        // Reset is successful only after the empty active file and the directory
+        // entries (all removed old segments plus the replacement) are durable.
+        st = replacement->Sync();
+        if (!st.ok()) {
+            last_error_ = st;
+            return st;
+        }
+        st = FileSystem::Default()->SyncDir(ParentDir(path_));
+        if (!st.ok()) {
+            last_error_ = st;
+            return st;
+        }
+
         file_ = std::move(replacement);
         bytes_.store(0, std::memory_order_relaxed);
         return Status::OK();
