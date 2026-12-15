@@ -192,6 +192,7 @@ namespace lsm {
         uint32_t offset = 0;
         uint32_t restart_index = 0;
         std::string previous_key;
+        std::string first_key;
         while (offset < restarts_offset_) {
             bool is_restart = false;
             if (restart_index < num_restarts_) {
