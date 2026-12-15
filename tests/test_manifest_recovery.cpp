@@ -35,7 +35,8 @@
 //   case20: LastSequence 在合法 CRC 记录中回退——恢复必须拒绝，不得重新分配旧序列号。
 //   case21: LogNumber 在合法 CRC 记录中回退——恢复必须拒绝，不得重新扫描过期 WAL。
 //   case23: DeleteFile 的 level 必须与 live SST 元数据一致，错误层号不能静默删文件。
-// 注意事项: 可传 argv[1]=1..23 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case24: VersionEdit 单例 tag 不允许重复，v2 记录不能只有版本字节没有 edit。
+// 注意事项: 可传 argv[1]=1..24 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1173,6 +1174,61 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case24: Duplicate singleton fields and a version-only v2 payload are
+    // malformed records even when their outer CRC is valid.
+    // ------------------------------------------------------------------------
+    void TestManifestRejectsDuplicateAndEmptyVersionedEdits() {
+        const fs::path dir = Root() / "duplicate_manifest_tags";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 5);
+        const fs::path manifest = ManifestPath(dir);
+        const std::string original = ReadBytes(manifest);
+
+        auto append_v2_payload = [&](const std::string& payload) {
+            std::string record;
+            PutU32LE(&record,
+                static_cast<uint32_t>(payload.size()) | kManifestFlag);
+            PutU32LE(&record, lsm::CRC32C::Compute(payload.data(), payload.size()));
+            record.append(payload);
+            AppendBytes(manifest, record);
+        };
+
+        // MakeFlushedDb(5) commits LastSequence=5. Repeating the same value
+        // avoids triggering the separate monotonicity check on older decoders.
+        std::string duplicate_payload(1, static_cast<char>(2));
+        PutU32LE(&duplicate_payload, 1);
+        for (unsigned shift = 0; shift < 64; shift += 8)
+            duplicate_payload.push_back(static_cast<char>((5ull >> shift) & 0xFF));
+        PutU32LE(&duplicate_payload, 1);
+        for (unsigned shift = 0; shift < 64; shift += 8)
+            duplicate_payload.push_back(static_cast<char>((5ull >> shift) & 0xFF));
+        append_v2_payload(duplicate_payload);
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case24 duplicate LastSequence tag is rejected despite valid CRC");
+
+        {
+            std::ofstream out(manifest, std::ios::binary | std::ios::trunc);
+            out.write(original.data(), static_cast<std::streamsize>(original.size()));
+        }
+        append_v2_payload(std::string(1, static_cast<char>(2)));
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case24 version-only v2 record with empty edit is rejected");
+
+        {
+            std::ofstream out(manifest, std::ios::binary | std::ios::trunc);
+            out.write(original.data(), static_cast<std::streamsize>(original.size()));
+        }
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            lsm::DB db(opt);
+            CheckKeys(db, 5, "case24 restoring the original MANIFEST preserves all SST data");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1203,6 +1259,7 @@ int main(int argc, char** argv) {
         { 21, "case21 MANIFEST LogNumber 回退拒绝恢复", TestManifestHighWaterMarksCannotRegress },
         { 22, "case22 compaction 发布失败后旧读视图仍可用", TestCompactionSuperVersionInstallFailureKeepsOldReadersUsable },
         { 23, "case23 DeleteFile level 与 live SST 不匹配时拒绝恢复", TestManifestDeleteLevelMustMatchLiveSst },
+        { 24, "case24 拒绝重复 tag 与空 VersionEdit 记录", TestManifestRejectsDuplicateAndEmptyVersionedEdits },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
