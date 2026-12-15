@@ -7,7 +7,8 @@
 //   - CreateFileW + ReadFile/WriteFile + OVERLAPPED（等价 POSIX pread/pwrite）
 //   - Sync 用 FlushFileBuffers
 //   - RenameFile 用 MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-//   - SyncDir 用 FILE_FLAG_BACKUP_SEMANTICS + FlushFileBuffers
+//   - SyncDir 尝试 FILE_FLAG_BACKUP_SEMANTICS + FlushFileBuffers；底层明确报告
+//     ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED 时 best-effort 放行，不能等同 POSIX fsync(dirfd)
 //
 // 性能相关: LSM_WIN_LOCKFREE_READ=1 时读路径去锁（OVERLAPPED 等价 pread），
 //   实测读吞吐 +14.8%（P1 5.1）；Flush 为无操作，避免 FlushFileBuffers 风暴。
