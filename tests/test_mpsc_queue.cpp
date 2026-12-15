@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "lsm/mpsc_queue.h"
+#include "port/atomic128.h"
 
 static int g_failures = 0;
 #define CHECK(c, what) do { \
@@ -19,7 +20,23 @@ static int g_failures = 0;
 } while (0)
 
 int main() {
-    // 测试 1：单生产者，drain 顺序正确。
+    // Atomic 16-byte MOVDQA load/store is an Intel architectural guarantee,
+    // not a generic AVX guarantee. AMD and unknown vendors must use the mutex.
+    constexpr uint32_t kCx16Avx = (1u << 13) | (1u << 28);
+    CHECK(lsm::port::SupportsIntelAvxAtomic128LoadStore(
+        0x756e6547u, 0x49656e69u, 0x6c65746eu, kCx16Avx),
+        "Intel CX16+AVX enables atomic 128-bit load/store");
+    CHECK(!lsm::port::SupportsIntelAvxAtomic128LoadStore(
+        0x68747541u, 0x69746e65u, 0x444d4163u, kCx16Avx),
+        "AMD CX16+AVX does not assume Intel 128-bit load/store atomicity");
+    CHECK(!lsm::port::SupportsIntelAvxAtomic128LoadStore(
+        0, 0, 0, kCx16Avx),
+        "unknown CPU vendors use the mutex fallback");
+    CHECK(!lsm::port::SupportsIntelAvxAtomic128LoadStore(
+        0x756e6547u, 0x49656e69u, 0x6c65746eu, 1u << 13),
+        "Intel without AVX uses the mutex fallback");
+
+    // 测试 1：单生产者，drain 顺序正确.
     {
         lsm::MpscQueue<int> q;
         const int kN = 1000;
