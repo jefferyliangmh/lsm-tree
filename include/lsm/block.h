@@ -120,6 +120,9 @@ public:
     // restart point 个数（≈ 条目数 / restart_interval，粗略规模指标，用于诊断）
     size_t NumRestarts() const { return num_restarts_; }
     size_t size() const { return data_.size(); }   // 块体字节数（不含 trailer）
+    // Slow structural verifier for diagnostics: validate restart offsets, every
+    // entry boundary/prefix, internal-key domain, and strict in-block key order.
+    bool ValidateStructure() const;
     // C.5: 返回块体字节只读指针（供迭代器路径从 Block 提取块体复用解析逻辑）。
     //   data_ 存活期间有效（Block 生命周期内）。
     const char* data_ptr() const { return data_.data(); }
