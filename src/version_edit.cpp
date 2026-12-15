@@ -126,6 +126,10 @@ std::string VersionEdit::Encode() const {
         PutU64(out, boundary.durable_size);
         PutU64(out, boundary.last_sequence);
     }
+    if (has_wal_tracking_marker_) {
+        PutU32(out, 9);
+        PutU32(out, 1);  // WAL tracking metadata schema version
+    }
     return out;
 }
 
@@ -225,7 +229,7 @@ bool VersionEdit::Decode(const char* data, size_t size) {
             if (!GetU64(p, lim, generation) || generation == 0) return false;
             const uint8_t action = static_cast<uint8_t>(*p++);
             if (action < static_cast<uint8_t>(WalGenerationAction::kCreate) ||
-                action > static_cast<uint8_t>(WalGenerationAction::kObsolete))
+                action > static_cast<uint8_t>(WalGenerationAction::kSnapshot))
                 return false;
             if (!GetU32(p, lim, segment)) return false;
             const auto typed_action = static_cast<WalGenerationAction>(action);
@@ -243,6 +247,11 @@ bool VersionEdit::Decode(const char* data, size_t size) {
                 boundary.generation == 0)
                 return false;
             wal_durable_boundaries_.push_back(boundary);
+        } else if (tag == 9) {
+            uint32_t version = 0;
+            if (has_wal_tracking_marker_ || !GetU32(p, lim, version) || version != 1)
+                return false;
+            has_wal_tracking_marker_ = true;
         } else {
             // 分支: 未知 tag → 判损坏（无前向兼容跳过机制）。
             return false;

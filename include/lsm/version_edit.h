@@ -83,6 +83,7 @@ public:
         kCreate = 1,          // generation 建立，segment 0 已持久化并可发布
         kPublishSegment = 2,  // 追加发布下一个连续 segment
         kObsolete = 3,        // replay floor 已推进，该 generation 不再参与恢复
+        kSnapshot = 4,        // MANIFEST 快照中一次性声明 generation 的最高 segment
     };
     struct WalGenerationEdit {
         uint64_t generation = 0;
@@ -111,6 +112,8 @@ public:
     const std::vector<WalDurableBoundary>& WalDurableBoundaries() const {
         return wal_durable_boundaries_;
     }
+    void EnableWalTracking() noexcept { has_wal_tracking_marker_ = true; }
+    bool HasWalTrackingMarker() const noexcept { return has_wal_tracking_marker_; }
 
     // 功能: 序列化为 MANIFEST 记录载荷（tag+载荷平铺，仅写已设置字段）。
     // 返回: 编码字节串。磁盘格式，禁止改动（有逐字节回归守护）。const 可并发。
@@ -132,6 +135,7 @@ private:
     std::vector<std::pair<int, uint64_t>> deleted_files_;  // 本次删除的 (层号,文件号)
     std::vector<WalGenerationEdit> wal_generation_edits_;
     std::vector<WalDurableBoundary> wal_durable_boundaries_;
+    bool has_wal_tracking_marker_ = false;
 };
 
 } // namespace lsm

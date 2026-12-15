@@ -1696,6 +1696,7 @@ namespace {
     void TestWalManifestEditTagsRoundTripAndRejectMalformed() {
         lsm::VersionEdit edit;
         edit.SetLastSequence(91);
+        edit.EnableWalTracking();
         edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kCreate, 700, 0);
         edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kPublishSegment, 700, 1);
         edit.AddWalGeneration(lsm::VersionEdit::WalGenerationAction::kPublishSegment, 700, 2);
@@ -1724,6 +1725,8 @@ namespace {
             decoded.WalDurableBoundaries()[1].durable_size == 256 &&
             decoded.WalDurableBoundaries()[1].last_sequence == 91,
             "case33 durable boundary fields are preserved");
+        Check(decoded.HasWalTrackingMarker(),
+            "case33 WAL tracking schema marker survives round-trip");
         Check(decoded.Encode() == encoded,
             "case33 WAL metadata encoding is canonical and stable");
 
@@ -1750,6 +1753,13 @@ namespace {
         for (size_t i = 4; i < 12; ++i) zero_generation[i] = 0;
         Check(!truncated.Decode(zero_generation.data(), zero_generation.size()),
             "case33 zero WAL generation identity is rejected");
+
+        std::string invalid_schema = std::string(4, '\\0');
+        invalid_schema[0] = 9;
+        invalid_schema.append(std::string(4, '\\0'));
+        invalid_schema[4] = 2;
+        Check(!truncated.Decode(invalid_schema.data(), invalid_schema.size()),
+            "case33 unsupported WAL tracking schema version is rejected");
 
         lsm::VersionEdit invalid_segment;
         invalid_segment.AddWalGeneration(
