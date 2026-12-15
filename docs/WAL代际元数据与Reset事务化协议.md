@@ -29,17 +29,17 @@
 - 元数据记录长度及 CRC32C；
 - 保留字段必须写零，读取时拒绝未知不兼容版本或非零保留字段。
 
-该高水位表示“该 generation 中，已经完成数据文件和目录项持久化、且允许 WAL 写者使用的最高 segment 编号”，不是目录扫描推测值，也不是单纯的最大文件名。
+该高水位表示“该 generation 中，已经完成数据文件和目录项持久化、且允许 WAL 写者使用的最高 segment 编号”，不是目录扫描推测值，也不是单纯的最大文件名。元数据还必须记录每个已 Sync segment 的持久化长度（或等价的最后 Sync 边界）；恢复不得把小于已记录持久化长度的文件当作可容忍尾部半写。活动 segment 的 Sync 成功只有在对应持久化边界元数据也成功提交后，才能作为强持久化成功向调用方确认。
 
 ## 3. Segment 发布顺序
 
 发布一个或一批新 segment 时必须遵循以下顺序：
 
 1. 在 generation 的准备锁下确定连续的待发布编号，并预留所有内存容器容量。
-2. 创建每个 segment 文件；对每个文件执行文件 Sync，确保空文件实体和长度持久化。
-3. 对 WAL 所在目录执行 SyncDir，确保这些文件名持久化。
-4. 通过同目录临时文件写入新元数据；Sync 临时文件；原子 Rename 替换正式 `.meta`；再次 SyncDir。
-5. 只有以上步骤全部成功，才允许将新 segment 句柄发布到 `next_` / `segment_pool_`，从而允许写路径使用它们。
+2. 在同一目录创建唯一临时文件（不直接暴露最终 segment 文件名），对临时文件执行文件 Sync，确保空文件实体和长度持久化。
+3. 将临时文件原子 Rename 到最终 segment 名称；POSIX 随后 SyncDir，Windows 依赖 RenameFile 的 MOVEFILE_WRITE_THROUGH 并仍检查 SyncDir 返回值。不得把 Windows 对目录 FlushFileBuffers 不支持的 best-effort OK 误写成与 POSIX fsync(dirfd) 等价；平台能力矩阵必须明确记录该差异。
+4. 通过同目录临时文件写入新元数据；Sync 临时文件；原子 Rename 替换正式 `.meta`；再次执行平台要求的目录持久化操作。
+5. 重新以追加方式打开最终 segment 文件，检查其长度仍为 0；只有以上步骤全部成功，才允许将新 segment 句柄发布到 `next_` / `segment_pool_`，从而允许写路径使用它们。
 
 任一步骤失败都不得发布新 segment。失败遗留的未发布文件只能是空文件；清理失败时可留作孤儿，但恢复必须根据元数据将其识别为未发布对象，不得重放其内容。若发现高水位之外的 segment 非空，恢复必须 fail-closed。
 
@@ -109,7 +109,7 @@ Reset 不再对当前 generation 做“先删旧段、再创建空段”的原�
 - 因此，本协议后续实现不能只记录最高 segment 编号。还必须明确每个已确认持久化边界：至少记录已 Sync 的文件长度（必要时包括对应 sequence/checksum），并在恢复时拒绝将小于已确认长度的 WAL 当作可容忍尾部半写。否则“最高 segment 仍存在但文件尾部被截短”仍可能造成已确认数据丢失。
 - SQLite WAL checkpoint 的顺序是先 Sync WAL，再把内容回写数据库，最后 Sync 数据库；只有完整 checkpoint 且没有旧读事务依赖 WAL 后，才允许 reset/reuse WAL。参考：[SQLite Write-Ahead Logging](https://www.sqlite.org/wal.html)。本项目的对应约束是：旧 WAL 只有在 SST 已持久化、MANIFEST replay floor 已持久化推进后才能回收；Reset 必须先发布独立的新 generation，不能先破坏旧日志。
 
-特别注意：RocksDB 文档也指出，升级前已经存在、但从未被 MANIFEST 跟踪的旧 WAL 不会因启用跟踪选项而自动获得历史完整性证明。因此本项目不得在 Open 时仅根据当前目录扫描结果自动补写可信高水位或已 Sync 长度。
+特别注意：RocksDB 文档也指出，升级前已经存在、但从未被 MANIFEST 跟踪的旧 WAL 不会因启用跟踪选项而自动获得历史完整性证明。因此本项目不得在 Open 时仅根据当前目录扫描结果自动补写可信高水位或已 Sync 长度。Windows 的现有 `RenameFile` 使用 `MOVEFILE_WRITE_THROUGH`，而 `SyncDir` 对 NTFS 不支持目录 FlushFileBuffers 的特定错误按平台能力返回 OK；因此不能把“调用 SyncDir 返回 OK”单独视为跨平台等价的目录 fsync 证明。新 segment 必须采用“临时文件 Sync + 原子 Rename（Windows write-through）+ 平台目录持久化能力检查”的发布方式，并在验收报告中分别陈述 POSIX 与 Windows 的持久性保证边界。
 
 ## 9. 实施验收门槛
 
