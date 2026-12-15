@@ -40,7 +40,7 @@
 //   case26: SST file number zero is rejected in both AddFile and DeleteFile.
 //   case27: backup directory entry must be synced before truncating the original MANIFEST.
 //   case28: MANIFEST tail truncation must be synced before recovery succeeds.
-// 注意事项: 可传 argv[1]=1..29 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..30 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1177,6 +1177,64 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case30: ValidateKeyRange is enforced before every live Version publication,
+    // not only on restart. A wrong range must never reach point-read selection.
+    // ------------------------------------------------------------------------
+    void TestRuntimeVersionCommitRejectsNarrowSstRange() {
+        const fs::path dir = Root() / "runtime_sst_range_mismatch";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 5);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+        const lsm::Status recovered = versions.Recover();
+        Check(recovered.ok(), "case30 recover VersionSet fixture");
+        if (!recovered.ok()) {
+            fs::remove_all(dir);
+            return;
+        }
+
+        const auto current = versions.Current();
+        int target_level = -1;
+        lsm::Version::FileMeta target{};
+        bool found = false;
+        for (size_t level = 0; level < current->levels.size() && !found; ++level) {
+            if (!current->levels[level].empty()) {
+                target_level = static_cast<int>(level);
+                target = current->levels[level].front();
+                found = true;
+            }
+        }
+        Check(found, "case30 locate a live SST to re-register");
+        if (!found) {
+            fs::remove_all(dir);
+            return;
+        }
+
+        lsm::VersionEdit edit;
+        edit.DeleteFile(target_level, target.number);
+        edit.AddFile(target_level, target.number,
+            lsm::MakeInternalKey(Key(1), lsm::kMaxAssignableSequenceNumber,
+                lsm::ValueType::kValue),
+            lsm::MakeInternalKey(Key(3), 0, lsm::ValueType::kDeletion),
+            target.file_size, target.last_sequence);
+
+        const std::string manifest_before = ReadBytes(ManifestPath(dir));
+        const lsm::Status status = versions.LogAndApply(&edit, { target.reader });
+        Check(status.IsCorruption(),
+            "case30 runtime LogAndApply rejects SST range that hides actual keys");
+        Check(versions.Current()->levels[target_level].size() ==
+                current->levels[target_level].size(),
+            "case30 rejected range leaves current Version unchanged");
+        Check(ReadBytes(ManifestPath(dir)) == manifest_before,
+            "case30 rejected range is not appended to MANIFEST");
+
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // cases20/21: MANIFEST is an ordered commit log. The durable sequence and
     // minimum WAL generation are monotone high-water marks; a later CRC-valid
     // record must not move either one backwards.
@@ -1507,6 +1565,7 @@ int main(int argc, char** argv) {
         { 27, "case27 备份目录项未持久化时拒绝截断", TestBackupDirectorySyncFailure },
         { 28, "case28 MANIFEST 截断未 Sync 时拒绝恢复", TestManifestTailTruncateSyncFailure },
         { 29, "case29 MANIFEST SST 范围必须覆盖真实键", TestManifestSstRangeMustCoverActualKeys },
+        { 30, "case30 运行期 Version 提交必须验证 SST 范围", TestRuntimeVersionCommitRejectsNarrowSstRange },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
