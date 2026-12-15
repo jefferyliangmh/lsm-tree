@@ -1,0 +1,113 @@
+# WAL 代际元数据与 Reset 事务化协议
+
+> 状态：实施设计（尚未代表代码已实现或测试通过）
+>
+> 基线：`correctness/integrity-gate-20261213b` 当前审查 HEAD
+>
+> 目标：关闭正确性审查台账 R-13（最高 WAL segment 丢失不可检测）与 R-15（Reset 多文件删除的部分成功会丢失已确认记录）。WAL v2 单条记录的字节格式保持不变。
+
+## 1. 已确认的现状与问题
+
+1. `DB::Open` 对 WAL 文件名按 generation、segment 排序，并拒绝可见的中间段缺失；但它只能检查当前目录中可见的文件，无法知道最高编号段是否曾经存在而后被删除。
+2. `WAL::PrepareNextSegment` 会预建最多 8 个 segment，先创建文件、同步目录，再把句柄发布到内存池。当前没有持久化记录“已发布最高 segment”的独立证据。
+3. `WAL::Reset` 在关闭写入准入并排空写者后，仍逐个删除同一 generation 的 segment。删除中途失败时，之前已删除的 segment 不可恢复；错误返回只能阻止继续写入，不能恢复被删除的已确认记录。
+4. DB 的生产 MemTable 轮转不是调用 `WAL::Reset`：它创建新的 WAL generation，并在持锁提交区切换 WAL、MemTable 和 SuperVersion。该生产切换路径也必须纳入 generation 元数据协议，不能只修 WAL 独立方法。
+
+## 2. Generation 元数据
+
+每个新式 WAL generation 使用独立元数据文件：
+
+- WAL 数据：`WAL-<generation>.log`、`WAL-<generation>_<segment>.log`
+- 持久化元数据：`WAL-<generation>.meta`
+- 原子替换暂存文件：同目录唯一临时文件；临时文件不得被当作有效元数据。
+
+元数据至少包含：
+
+- 固定 magic 和元数据格式版本；
+- generation 编号；
+- 单调递增的 `highest_published_segment`；
+- 元数据记录长度及 CRC32C；
+- 保留字段必须写零，读取时拒绝未知不兼容版本或非零保留字段。
+
+该高水位表示“该 generation 中，已经完成数据文件和目录项持久化、且允许 WAL 写者使用的最高 segment 编号”，不是目录扫描推测值，也不是单纯的最大文件名。
+
+## 3. Segment 发布顺序
+
+发布一个或一批新 segment 时必须遵循以下顺序：
+
+1. 在 generation 的准备锁下确定连续的待发布编号，并预留所有内存容器容量。
+2. 创建每个 segment 文件；对每个文件执行文件 Sync，确保空文件实体和长度持久化。
+3. 对 WAL 所在目录执行 SyncDir，确保这些文件名持久化。
+4. 通过同目录临时文件写入新元数据；Sync 临时文件；原子 Rename 替换正式 `.meta`；再次 SyncDir。
+5. 只有以上步骤全部成功，才允许将新 segment 句柄发布到 `next_` / `segment_pool_`，从而允许写路径使用它们。
+
+任一步骤失败都不得发布新 segment。失败遗留的未发布文件只能是空文件；清理失败时可留作孤儿，但恢复必须根据元数据将其识别为未发布对象，不得重放其内容。若发现高水位之外的 segment 非空，恢复必须 fail-closed。
+
+元数据高水位只增不减。segment 轮转使用已发布的预建 segment，不需要再次推进高水位。
+
+## 4. 恢复校验
+
+对 MANIFEST replay floor 及以上的每个带元数据 generation：
+
+1. 元数据必须存在、可完整读取、CRC 正确，generation 必须与文件名一致。
+2. segment 0 至 `highest_published_segment` 必须全部存在，编号连续；任何一个缺失（包括最高段）都拒绝打开。
+3. 高水位之外的遗留文件只有在可证明为空时才可作为未发布孤儿处理；非空即损坏，拒绝打开。
+4. 只读打开不得修改文件或元数据；它执行同样的完整性校验，但不清理孤儿。
+5. 高水位元数据缺失或损坏不得通过“扫描现存 WAL 后重建高水位”自动修复，因为这会把已丢失的最高段误判为从未存在。
+
+旧格式兼容策略：
+
+- 只有 segment 0、没有编号后续 segment 的旧 generation 可以按 legacy 单段方式读取；它不具备新式高水位证明，诊断结果必须标记为 legacy/unverified。
+- 发现编号后续 segment、但没有有效元数据的旧 generation，必须拒绝自动升级为已验证状态。目录扫描只能证明当前文件连续，不能证明历史最高段没有丢失。
+- 旧式多段 WAL 的迁移必须是显式流程：先在用户可保留原始目录副本的前提下验证现有段、恢复并固化数据，再创建带元数据的新 generation；不能在普通 Open 中悄悄补写高水位。
+
+## 5. Generation 切换与旧代际回收
+
+DB 生产轮转必须保证：
+
+1. 新 generation 的 segment 0、初始元数据及目录项均完成持久化后，才可进入 DB 内存状态提交区。
+2. WAL、MemTable、immutable 队列和 SuperVersion 的发布仍作为一个受锁保护的提交步骤；提交失败时旧 generation 保持可恢复，新 generation 只能留下空的、未引用的 generation。
+3. MANIFEST replay floor 推进前，旧 generation 的数据和元数据均不得删除。
+4. MANIFEST replay floor 已持久化推进后，旧 generation 的数据文件和元数据才可回收；回收中断留下的旧文件必须被识别为 obsolete，不得重新纳入 replay。
+5. 元数据回收失败不能回滚已提交的 MANIFEST，也不能删除仍被 replay floor 引用的 generation。
+
+## 6. Reset 的事务语义
+
+Reset 不再对当前 generation 做“先删旧段、再创建空段”的原地操作。
+
+事务化 Reset 必须创建一个全新的、唯一 generation：
+
+1. 关闭当前 WAL 的写入准入，等待所有已准入写者、leader、缓冲写入和后台 Sync 完成；任何最终 Sync 错误都中止 Reset。
+2. 新 generation 的 segment 0 和初始元数据按第 3 节顺序持久化。
+3. 只有新 generation 完整可恢复后，才发布新的活动 WAL 路径/代际。
+4. 新 generation 发布前失败：旧 generation 保持完整、可恢复；新文件可作为未引用孤儿。
+5. 新 generation 发布后，旧 generation 进入 obsolete 状态，延迟回收；删除任何旧文件失败都不能使新 generation 失效。
+6. Reset 的调用方必须提供由 DB 文件编号分配器保证唯一的 generation 标识；独立 WAL 使用者也必须提供不冲突的目标路径。禁止在 WAL 类内部猜测一个可能与 SST/MANIFEST 文件编号冲突的 generation。
+
+若现有无参数 `Reset()` 无法获得唯一的新 generation 标识，则必须调整其接口或将其变为显式失败的兼容入口；不得继续执行不安全的原地删除算法。
+
+## 7. 故障注入矩阵
+
+至少覆盖以下故障点，并对每个故障点分别执行“操作返回错误 / 进程立即退出 / 重新打开 / 再次退出并重开”的组合：
+
+- segment 文件创建失败、文件 Sync 失败、目录 Sync 失败；
+- 元数据临时文件创建、写入、Sync、Rename、Rename 后目录 Sync 失败；
+- 元数据损坏、CRC 错误、generation 不匹配、版本不支持；
+- 删除最高 segment、删除中间 segment、删除 segment 0；
+- 高水位外空文件、非空文件、编号空洞；
+- Reset 在新 generation 创建前、文件持久化后、元数据提交后、活动代际发布前后崩溃；
+- MANIFEST replay floor 提交前后崩溃；
+- 旧 generation 数据文件回收和元数据回收分别失败；
+- Reset 与写入、预算刷盘、segment 预建、DB 析构并发；
+- POSIX 与 Windows 的文件 Sync、原子替换和目录持久化能力差异。
+
+每个恢复测试都必须验证全部已确认记录的 key/value/type/sequence，不只验证 Open 是否成功；恢复不确定、元数据不完整或无法证明持久化的情况不得判定为 PASS。
+
+## 8. 实施验收门槛
+
+- 新式 generation 的最高 segment 被删除时，Open 必须 fail-closed。
+- Reset 的任意删除故障不得使此前已确认记录不可恢复。
+- 每个状态转移都有可重复的故障注入测试和对应恢复断言。
+- WAL v2 记录格式逐字节守护保持通过。
+- Linux GCC、Linux TSan、Windows MSVC 全量清理后重建并通过相关回归。
+- 审查台账逐项记录代码、测试、运行结果和未关闭限制；未完成或无法证明的项目不得标记为已修复。
