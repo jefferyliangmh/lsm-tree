@@ -282,6 +282,59 @@ namespace {
         return callbacks;
     }
 
+    // Deterministically construct a tracked multi-segment WAL fixture without
+    // depending on background rotation timing. Each file is synced and its
+    // directory entry persisted before the matching MANIFEST publication.
+    lsm::Status CreateTrackedWalSegmentsForTest(
+        lsm::VersionSet& versions, const fs::path& dir,
+        const std::vector<std::string>& segment_bytes,
+        const std::vector<uint64_t>& last_sequences,
+        uint64_t* generation, std::vector<uint64_t>* durable_sizes) {
+        if (!generation || !durable_sizes || segment_bytes.empty() ||
+            segment_bytes.size() != last_sequences.size())
+            return lsm::Status::InvalidArgument("invalid tracked WAL fixture inputs");
+        lsm::Status st = versions.NewFileNumber(generation);
+        if (!st.ok()) return st;
+        durable_sizes->clear();
+        for (size_t index = 0; index < segment_bytes.size(); ++index) {
+            const uint32_t segment = static_cast<uint32_t>(index);
+            const std::string filename = segment == 0
+                ? "WAL-" + std::to_string(*generation) + ".log"
+                : "WAL-" + std::to_string(*generation) + "_" +
+                    std::to_string(segment) + ".log";
+            const std::string path = (dir / filename).generic_string();
+            std::unique_ptr<lsm::WritableFile> file;
+            st = lsm::FileSystem::Default()->NewAppendableFile(path, &file);
+            if (!st.ok()) return st;
+            if (file->Size() != 0)
+                return lsm::Status::Corruption("tracked WAL fixture path is not empty");
+            st = file->Append(lsm::Slice(segment_bytes[index]));
+            if (!st.ok()) return st;
+            st = file->Sync();
+            if (!st.ok()) return st;
+            const uint64_t durable_size = file->Size();
+            file.reset();
+            st = lsm::FileSystem::Default()->SyncDir(dir.generic_string());
+            if (!st.ok()) return st;
+
+            lsm::VersionEdit publish;
+            publish.AddWalGeneration(segment == 0
+                ? lsm::VersionEdit::WalGenerationAction::kCreate
+                : lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                *generation, segment);
+            st = versions.LogAndApply(&publish, {});
+            if (!st.ok()) return st;
+
+            lsm::VersionEdit boundary;
+            boundary.AddWalDurableBoundary(
+                *generation, segment, durable_size, last_sequences[index]);
+            st = versions.LogAndApply(&boundary, {});
+            if (!st.ok()) return st;
+            durable_sizes->push_back(durable_size);
+        }
+        return lsm::Status::OK();
+    }
+
     constexpr uint32_t kManifestV2Flag = 0x80000000u;
 
     std::string EncodeManifestV2(const lsm::VersionEdit& edit) {
@@ -1886,7 +1939,7 @@ namespace {
         opt.db_path = dir.generic_string();
         opt.sync_wal = true;
         opt.wal_sync_interval_us = 0;
-        opt.wal_bytes_per_sync = 1;
+        opt.wal_bytes_per_sync = 0;
         opt.write_buffer_bytes = 0;
         opt.memtable_entries = 100000;
         opt.memtable_bytes = 1024ull * 1024 * 1024;
@@ -1902,57 +1955,19 @@ namespace {
         }
 
         uint64_t generation = 0;
-        uint64_t durable_segment0 = 0;
-        const std::string value(64 * 1024, 'w');
-        lsm::WAL::Tuning tuning;
+        std::vector<uint64_t> durable_sizes;
         {
             lsm::VersionSet versions(opt.db_path, opt, nullptr);
             Check(versions.Recover().ok() && versions.WalTrackingEnabled(),
-                "case33 recover tracked MANIFEST before WAL tail injection");
-            const auto states = versions.WalGenerations();
-            for (const auto& [id, state] : states)
-                if (!state.obsolete) generation = std::max(generation, id);
-            Check(generation != 0, "case33 locate active MANIFEST-tracked generation");
-            const fs::path active_base =
-                dir / ("WAL-" + std::to_string(generation) + ".log");
-            auto callbacks = MakeWalMetadataCallbacks(versions, generation);
-            {
-                lsm::WAL writer(active_base.generic_string(), true, 2, true, tuning,
-                    false, std::move(callbacks));
-                Check(writer.OpenStatus().ok(),
-                    "case33 MANIFEST-tracked WAL generation opens");
-                for (int i = 0; i < 3; ++i) {
-                    Check(writer.Append("segment-key-" + std::to_string(i), value,
-                        lsm::RecordType::kValue).ok(),
-                        "case33 append record to next WAL segment");
-                    const uint64_t target_sync = static_cast<uint64_t>(i + 1);
-                    const auto deadline = std::chrono::steady_clock::now() +
-                        std::chrono::seconds(3);
-                    while (writer.GetWriteStats().sync_calls < target_sync &&
-                        std::chrono::steady_clock::now() < deadline)
-                        std::this_thread::yield();
-                    Check(writer.GetWriteStats().sync_calls >= target_sync,
-                        "case33 background sync sealed each written WAL segment");
-                }
-            }
-            const auto committed = versions.WalGenerations().at(generation);
-            const auto boundary = committed.durable_segments.find(0);
-            if (boundary != committed.durable_segments.end() &&
-                boundary->second.has_durable_boundary)
-                durable_segment0 = boundary->second.durable_size;
-
-            const uint64_t original_size = fs::file_size(active_base);
-            Check(durable_segment0 > 0 && original_size == durable_segment0,
-                "case33 segment zero ends at the MANIFEST durable boundary");
-            std::unique_ptr<lsm::WritableFile> tail_file;
-            lsm::Status tail_status = lsm::FileSystem::Default()->NewAppendableFile(
-                active_base.generic_string(), &tail_file);
-            const std::string torn_header("\x01\x02", 2);
-            if (tail_status.ok()) tail_status = tail_file->Append(lsm::Slice(torn_header));
-            tail_file.reset(); // deliberately do not Sync the partial tail
-            Check(tail_status.ok(), "case33 append an unconfirmed partial header to segment zero");
-            Check(fs::file_size(active_base) == durable_segment0 + torn_header.size(),
-                "case33 partial tail lies beyond the last durable MANIFEST boundary");
+                "case33 recover tracked MANIFEST before constructing WAL fixture");
+            std::vector<std::string> segment_bytes(3);
+            EncodeV2(&segment_bytes[0], 2, lsm::ValueType::kValue, "segment-0", "value-0");
+            EncodeV2(&segment_bytes[1], 3, lsm::ValueType::kValue, "segment-1", "value-1");
+            EncodeV2(&segment_bytes[2], 4, lsm::ValueType::kValue, "segment-2", "value-2");
+            const lsm::Status created = CreateTrackedWalSegmentsForTest(
+                versions, dir, segment_bytes, {2, 3, 4}, &generation, &durable_sizes);
+            Check(created.ok() && generation != 0 && durable_sizes.size() == 3,
+                "case33 create three synced segments and commit each MANIFEST boundary");
         }
 
         const fs::path segment0 =
@@ -1961,21 +1976,30 @@ namespace {
             ("WAL-" + std::to_string(generation) + "_1.log");
         const fs::path segment2 = dir /
             ("WAL-" + std::to_string(generation) + "_2.log");
-        std::error_code size_error;
-        const bool segments_nonempty = generation != 0 && fs::exists(segment0) &&
-            fs::exists(segment1) && fs::exists(segment2) &&
-            fs::file_size(segment0, size_error) > 0 && !size_error &&
-            fs::file_size(segment1, size_error) > 0 && !size_error &&
-            fs::file_size(segment2, size_error) > 0 && !size_error;
+        const bool segments_nonempty = generation != 0 && durable_sizes.size() == 3 &&
+            fs::exists(segment0) && fs::exists(segment1) && fs::exists(segment2) &&
+            fs::file_size(segment0) == durable_sizes[0] &&
+            fs::file_size(segment1) == durable_sizes[1] &&
+            fs::file_size(segment2) == durable_sizes[2];
         Check(segments_nonempty,
-            "case33 fixture contains nonempty consecutive segments 0, 1, and 2");
+            "case33 fixture contains three nonempty segments at their committed durable lengths");
 
-        if (segments_nonempty && durable_segment0 > 0) {
+        if (segments_nonempty) {
+            std::unique_ptr<lsm::WritableFile> tail_file;
+            lsm::Status tail_status = lsm::FileSystem::Default()->NewAppendableFile(
+                segment0.generic_string(), &tail_file);
+            const std::string torn_header("\x01\x02", 2);
+            if (tail_status.ok()) tail_status = tail_file->Append(lsm::Slice(torn_header));
+            tail_file.reset(); // deliberately do not Sync the partial tail
+            Check(tail_status.ok(), "case33 append an unconfirmed partial header to segment zero");
             const uint64_t damaged_size = fs::file_size(segment0);
+            Check(damaged_size == durable_sizes[0] + torn_header.size(),
+                "case33 partial tail lies beyond the last durable MANIFEST boundary");
+
             bool rejected = false;
             std::string message;
             try {
-                lsm::DB reopened(opt);
+                lsm::DB reopened(opt); // Earlier non-final segment corruption must fail closed.
             }
             catch (const std::exception& e) {
                 rejected = true;
