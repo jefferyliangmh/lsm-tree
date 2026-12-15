@@ -35,6 +35,7 @@
 #include "lsm/options.h"
 #include "lsm/snapshot.h"
 #include "lsm/sstable.h"
+#include "lsm/wal.h"
 #include "test_support.h"
 
 #include <atomic>
@@ -462,6 +463,8 @@ namespace {
         std::string v1, v2;
         bool immutable_ok = true;
         bool monotonic_ok = true;
+        int first_mismatch_key = -1;
+        uint64_t first_mismatch_snapshot = 0;
         uint64_t prev_seq = 0;
         // 写者运行期间反复取快照: 每个快照两遍全键扫描必须逐键一致。
         for (int round = 0; round < 10; ++round) {
@@ -473,6 +476,8 @@ namespace {
                 auto st2 = db.Get(Key(i), &v2, s.get());
                 if (st1.ToString() != st2.ToString() || (st1.ok() && v1 != v2)) {
                     if (immutable_ok) {
+                        first_mismatch_key = i;
+                        first_mismatch_snapshot = s->Sequence();
                         std::printf("[ DIAG ] case9 snapshot_seq=%llu key=%s "
                             "first={%s, value_size=%zu, value='%s'} "
                             "second={%s, value_size=%zu, value='%s'}\\n",
@@ -486,6 +491,30 @@ namespace {
             }
         }
         for (auto& t : writers) t.join();
+        if (first_mismatch_key >= 0) {
+            // Read the finished WAL without modifying it to distinguish a bad
+            // snapshot boundary from a transient MemTable lookup miss.
+            lsm::WAL wal((dir / "wal.log").generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto wal_status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true);
+            if (wal_status.ok()) {
+                for (const auto& record : records) {
+                    if (record.key == Key(first_mismatch_key)) {
+                        std::printf("[ DIAG ] case9 key_seq=%llu snapshot_seq=%llu "
+                            "record_type=%u value='%s'\\n",
+                            static_cast<unsigned long long>(record.sequence),
+                            static_cast<unsigned long long>(first_mismatch_snapshot),
+                            static_cast<unsigned>(record.type), record.value.c_str());
+                    }
+                }
+            } else {
+                std::printf("[ DIAG ] case9 WAL sequence probe failed: %s\\n",
+                    wal_status.ToString().c_str());
+            }
+            std::fflush(stdout);
+        }
         Check(write_errors.load() == 0, "case9 并发写全部成功");
         Check(monotonic_ok, "case9 快照序号单调不回退");
         Check(immutable_ok, "case9 同一快照两遍扫描逐键一致（无空洞）");
