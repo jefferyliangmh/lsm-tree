@@ -26,11 +26,11 @@
 //   - memtable_bytes=64MiB：写入不触发自动轮转，Flush 由本进程显式调用。
 //   - file_number_reservation_size=1：每次取号都追加 MANIFEST 预留记录，
 //     文件号与记录数完全确定（便于 current_* 模式精确装填重命名时点）。
-//   - manifest_compaction_records=3 / bytes=0：第三次 MANIFEST 追加后触发
-//     快照重写（WriteSnapshotLocked → SetCurrentFileLocked → Rename）。
-//   - current_* 模式：先做两次 Flush 预热（各产生一条 flush edit，把记录数
-//     推到 2），装填 kRenameFile 崩溃计划，第三次 Flush 的 edit 追加使记录数
-//     达 3 → 触发快照重写 → 在 CURRENT 重命名前/后被杀。
+//   - manifest_compaction_records=27：tracked bootstrap 3 条 + 12 条 Put
+//     durable-boundary + 3 次 Flush 各 4 条（WAL/SST 取号、generation 创建、
+//     flush edit）。
+//   - current_* 模式：两次预热 Flush 后，第三次 Flush 的 SST edit 达到 27
+//     条阈值，触发快照重写，并在 CURRENT 重命名前/后被杀。
 // 退出码: 3=按计划在注入点被杀（预期）；0=未命中计划正常跑完（驱动判失败）；
 //         1=参数/写库错误；2=打开库异常。
 // ============================================================================

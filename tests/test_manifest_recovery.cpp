@@ -769,7 +769,7 @@ namespace {
         opt.db_path = dir.generic_string();
         opt.sync_wal = true;
         opt.wal_sync_interval_us = 0;
-        opt.manifest_compaction_records = 3;
+        opt.manifest_compaction_records = 6;
         opt.manifest_compaction_bytes = 0;
         opt.file_number_reservation_size = 64;
         opt.write_buffer_bytes = 0;

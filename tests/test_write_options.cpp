@@ -195,7 +195,7 @@ namespace {
             opt.sync_wal = true;
             opt.wal_sync_interval_us = 0;   // 严格每批 fsync（故障注入精确命中）
             lsm::DB db(opt);
-            plan->Arm(test::FaultPoint::kSync, ".log");
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
             lsm::WriteOptions wo;   // sync=false
             auto st = db.Put(Key(0), Val(0), wo);
             Check(!st.ok() && st.code() == lsm::Code::kIOError,
@@ -402,7 +402,7 @@ namespace {
             opt.wal_group_commit_us = 0;
             opt.wal_preallocate_bytes = 0;
             lsm::DB db(opt);
-            plan->Arm(test::FaultPoint::kSync, ".log");
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
             bool ok = true;
             for (int i = 0; i < N; ++i)
                 if (!db.Put(Key(i), Val(i)).ok()) { ok = false; break; }

@@ -20,8 +20,9 @@
 // 用法: lsm_crash_test <worker_exe 路径> [case 号 1..11]
 //   CTest 注册为 add_test(NAME crash COMMAND lsm_crash_test
 //   $<TARGET_FILE:lsm_crash_worker>)；不传 case 号则十一模式全跑。
-// 注意事项: 每模式独立目录 temp/lsm_crash_tests/<mode>；驱动先建空库
-//   （MANIFEST 仅初始快照 1 条记录），worker 以 reservation=1 确定性追加。
+// 注意事项: 每模式独立目录 temp/lsm_crash_tests/<mode>；驱动先建空库。
+//   tracked WAL bootstrap 后 MANIFEST 初始计数为 3（快照、文件号预留、
+//   generation 创建）；worker 以 reservation=1 确定性追加，current_* 阈值为27。
 //   子进程退出码必须为 3（按计划被杀）；0=注入未命中，判失败。
 // ============================================================================
 #include "lsm/db.h"
