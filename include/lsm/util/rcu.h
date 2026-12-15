@@ -128,6 +128,10 @@ namespace util {
             return pending_free_.size();
         }
 
+        static size_t LiveDomainsForTesting() noexcept {
+            return live_domains_.load(std::memory_order_acquire);
+        }
+
         // 功能: 获取当前读视图并增加读者引用（用完必须 Unref）。
         // 线程安全: 可与 Install / PurgeObsolete / 其它 GetReadView 并发。
         T* GetReadView() {
@@ -247,21 +251,31 @@ namespace util {
         static constexpr int kMaxSlots = 4096;
 
         struct Domain {
+            Domain() noexcept {
+                live_domains_.fetch_add(1, std::memory_order_relaxed);
+            }
+            ~Domain() {
+                live_domains_.fetch_sub(1, std::memory_order_relaxed);
+            }
             std::atomic<bool> alive{ true };
             // unique_ptr 保证地址稳定：增长 vector 不会挪动已发布的 atomic。
             std::vector<std::unique_ptr<std::atomic<T*>>> slots;
         };
 
-        // 每线程一条链，按 Domain 找自己的 slot。节点持 shared_ptr，使
-        // 线程退出清 slot 时 Domain 还活着（DB 可能已经析构）。
+        // 每线程一条链，按 Domain 找自己的 slot。TLS 节点只持 weak_ptr：
+        // RcuManager 析构后 Domain/slot vector 可立即释放，TLS 节点不会悬空解引用。
         // 链本身用 TlsList 包一层：thread_local 指针析构不会 delete 指向的
         // 节点，不包的话退出的线程会把 hazard 永久留在槽里。
         struct TlsNode {
-            std::shared_ptr<Domain> domain;
+            std::weak_ptr<Domain> domain;
             std::atomic<T*>* slot = nullptr;   // 登记时记下地址，之后不再碰 vector
             TlsNode* next = nullptr;
             ~TlsNode() {
-                if (slot) slot->store(nullptr, std::memory_order_seq_cst);
+                // 只有 Domain 仍存活时 slot 地址才有效。
+                if (slot) {
+                    const auto owner = domain.lock();
+                    if (owner) slot->store(nullptr, std::memory_order_seq_cst);
+                }
             }
         };
         struct TlsList {
@@ -279,8 +293,21 @@ namespace util {
         // 快路径只读线程私有链表，不碰 mu_。槽地址在登记时记下：vector
         // 日后 push_back 会搬迁 unique_ptr，但 atomic 对象本身地址不变。
         std::atomic<T*>* AcquireSlot() {
-            for (TlsNode* n = tls_.head; n; n = n->next) {
-                if (n->domain == domain_) return n->slot;
+            // Remove registrations whose manager has already been destroyed.
+            // This keeps the per-thread chain bounded when DB objects are opened
+            // and closed repeatedly on long-lived worker threads.
+            TlsNode** link = &tls_.head;
+            while (*link) {
+                TlsNode* n = *link;
+                const auto owner = n->domain.lock();
+                if (!owner) {
+                    *link = n->next;
+                    n->next = nullptr;
+                    delete n;
+                    continue;
+                }
+                if (owner.get() == domain_.get()) return n->slot;
+                link = &n->next;
             }
             std::lock_guard<std::mutex> lk(mu_);
             if (!domain_->alive.load(std::memory_order_relaxed)) return nullptr;
@@ -324,6 +351,7 @@ namespace util {
             return false;
         }
 
+        inline static std::atomic<size_t> live_domains_{ 0 };
         std::mutex mu_;
         std::shared_ptr<Domain> domain_;
         std::atomic<T*> current_{ nullptr };
