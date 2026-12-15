@@ -32,9 +32,9 @@ namespace lsm {
     }
 
     DBIterator::DBIterator(SuperVersion* sv, uint64_t snapshot_seq, std::string prefix,
-        const MergeOperator* merge_op)
+        std::shared_ptr<const MergeOperator> merge_op)
         : sv_(sv), snapshot_seq_(snapshot_seq), prefix_(std::move(prefix)),
-          merge_op_(merge_op) {
+          merge_op_(std::move(merge_op)) {
         // Construction owns the caller's SuperVersion reference from entry.
         // If building source vectors or the initial seek allocates unsuccessfully,
         // return a valid error iterator so the caller can inspect status().
