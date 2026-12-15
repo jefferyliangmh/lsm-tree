@@ -1987,10 +1987,22 @@ namespace {
             lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
             Check(versions.Recover().ok(),
                 "case37 initialize MANIFEST for legacy cutoff fixture");
-            do {
-                Check(versions.NewFileNumber(&tracked_generation).ok(),
+            for (int attempt = 0; attempt < 8 && tracked_generation <= 5; ++attempt) {
+                const lsm::Status reserve_status =
+                    versions.NewFileNumber(&tracked_generation);
+                Check(reserve_status.ok(),
                     "case37 reserve a new tracked generation number");
-            } while (tracked_generation <= 5);
+                if (!reserve_status.ok()) {
+                    fs::remove_all(dir);
+                    return;
+                }
+            }
+            Check(tracked_generation > 5,
+                "case37 tracked generation is above the legacy cutoff");
+            if (tracked_generation <= 5) {
+                fs::remove_all(dir);
+                return;
+            }
             { std::ofstream active(dir / ("WAL-" +
                 std::to_string(tracked_generation) + ".log"), std::ios::binary); }
             lsm::VersionEdit edit;
