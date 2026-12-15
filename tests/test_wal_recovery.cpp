@@ -33,6 +33,7 @@
 //   case21: WAL generation/segment 文件名数字别名必须拒绝，避免重复标识与不确定重放顺序。
 //   case22: uint32 segment index 耗尽时不得回绕为 base WAL 或 segment 0。
 //   case23: Reset 与后台 WAL segment 预建/轮转并发时不得遗留或删除活动段。
+//   case24: 后台同步线程异常退出仍必须执行最终 Sync。
 //   case24: Reset 替换 WAL 后必须同步文件与目录；目录同步失败不能报告成功。
 //   case25: 活动 WAL generation 中间 segment 缺失时必须拒绝不完整恢复。
 //   case26: POSIX NewAppendableFile 的 AppendAt 必须尊重显式偏移，不得被 O_APPEND 覆盖。
@@ -2044,6 +2045,45 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // case24: an exception escaping SyncLoop must still run FinalSync before
+    // the WAL object closes, preserving budget-mode writes on orderly shutdown.
+    void TestSyncLoopExceptionStillFinalSyncs() {
+        const fs::path dir = Root() / "sync_loop_exception_final_sync";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string wal_path = (dir / "WAL-780.log").generic_string();
+
+        lsm::WAL::Tuning tuning;
+        tuning.sync_interval_us = 1000000;
+        {
+            lsm::WAL wal(wal_path, false, 1, true, tuning);
+            Check(wal.OpenStatus().ok(), "case24 open budget-mode WAL");
+            Check(wal.Append("exception-final-sync", "preserved",
+                lsm::RecordType::kValue).ok(),
+                "case24 append accepted record before injected sync-loop exception");
+            wal.FailSyncLoopForTesting();
+
+            const auto deadline = std::chrono::steady_clock::now() +
+                std::chrono::seconds(2);
+            while (wal.GetWriteStats().sync_calls == 0 &&
+                std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            Check(wal.GetWriteStats().sync_calls > 0,
+                "case24 exception exit executes final file Sync");
+        }
+
+        {
+            lsm::WAL recovered(wal_path, false, 1);
+            std::vector<lsm::WAL::Record> records;
+            const lsm::Status status = recovered.Recover(0, &records);
+            Check(status.ok() && records.size() == 1 &&
+                records[0].key == "exception-final-sync" &&
+                records[0].value == "preserved",
+                "case24 final-synced record survives WAL reopen and recovery");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2071,6 +2111,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 21) { Step("case21 reject non-canonical WAL filenames"); TestNonCanonicalWalNamesRejected(); }
     if (only == 0 || only == 22) { Step("case22 WAL segment index exhaustion does not wrap"); TestWalSegmentIndexExhaustionDoesNotWrap(); }
     if (only == 0 || only == 23) { Step("case23 Reset serializes with segment preparation"); TestResetSerializesWithSegmentPreparation(); }
+    if (only == 0 || only == 24) { Step("case24 SyncLoop exception still final-syncs WAL"); TestSyncLoopExceptionStillFinalSyncs(); }
     if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
