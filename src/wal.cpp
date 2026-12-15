@@ -1630,7 +1630,16 @@ namespace lsm {
             const uint32_t last = std::max(segment_index_, opened_index_);
             for (uint32_t i = 0; i <= last; ++i) {
                 const std::string segment = SegmentPath(i);
-                if (segment != path_) FileSystem::Default()->DeleteFile(segment);
+                if (segment == path_) continue;
+                const Status removed = FileSystem::Default()->DeleteFile(segment);
+                // A missing older segment is harmless, but any other deletion
+                // failure means Reset has not removed the previous generation.
+                // Do not report success or reopen the active WAL while stale
+                // records may still be discovered during generation recovery.
+                if (!removed.ok() && !removed.IsNotFound()) {
+                    last_error_ = removed;
+                    return removed;
+                }
             }
             segment_index_ = opened_index_;
         }
