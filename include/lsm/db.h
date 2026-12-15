@@ -134,7 +134,7 @@ namespace lsm {
         std::vector<uint64_t> compaction_tasks_by_level;
     };
 
-    // 全库物理完整性扫描结果。计数只在 VerifyIntegrity 成功时有效。
+    // 当前 Version 中 live SST 的物理完整性扫描结果；不代表 MemTable/WAL 已扫描。计数仅成功时有效。
     struct IntegrityReport {
         uint64_t sst_files_checked = 0;
         uint64_t data_blocks_checked = 0;
@@ -279,11 +279,13 @@ namespace lsm {
         //   检查点内容 = Flush 完成瞬间的一致性点，其后的写入不进检查点。
         // 注意: 失败时 best-effort 清理已建文件，目录本身保留；磁盘格式零变化。
         Status CreateCheckpoint(const std::string& dir);
-        // 全库只读完整性扫描：固定一个不可变 Version 快照，逐个读取所有 live
-        // SST 的全部数据块并验证 CRC、块结构、块内/跨块顺序、Index separator；
-        // 同时核对 MANIFEST 文件号/大小/键范围/最大序列号/Meta 标志及层布局。
-        // 调用前可用 OpenReadOnly 保证 MANIFEST 与需重放 WAL 已通过恢复检查。
-        // 不修改磁盘，不扫描 replay floor 以下的 obsolete WAL，也不验证业务期望值。
+        // live-SST 物理完整性扫描：固定一个不可变 Version 快照，逐个读取该快照
+        // 中所有 live SST 的全部数据块并验证 CRC、块结构、块内/跨块顺序、
+        // Index separator；同时核对 MANIFEST 文件号/大小/键范围/最大序列号/
+        // Meta 标志及层布局。共享 Version/TableReader 所有权保证并发 compaction
+        // 删除路径名后，本次扫描仍可通过已打开的文件句柄/映射完成读取。
+        // 不扫描 mutable/immutable MemTable、WAL 字节或 replay floor 以下的 obsolete
+        // WAL，也不验证业务期望值；正常 DB Open 已单独执行 MANIFEST/WAL 恢复校验。
         // report 可空；仅成功时填充统计。显式昂贵操作，适用于诊断/离线核查。
         Status VerifyIntegrity(IntegrityReport* report = nullptr);
         // 用当前假阳性窗口调整后续 SSTable 的 bloom bits。后台循环也会调用。
