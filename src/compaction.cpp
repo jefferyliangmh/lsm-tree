@@ -1072,22 +1072,10 @@ namespace lsm {
                         ++total_written;
                     }
                     else {
-                        // Subcompaction centralizes all input merge operands in the
-                        // first key-range segment, while this segment sees only its
-                        // own data keys. Dropping a bottommost Delete here would
-                        // leave older operands in the metadata owner segment with no
-                        // sequence barrier; a later FullMerge would resurrect them.
-                        // Keep every Delete in subcompaction output. A subsequent
-                        // serial compaction can safely prune both the tombstone and
-                        // operands after evaluating the complete key history.
-                        if (!out_has_entry) {
-                            out_smallest.assign(c.Key().data(), c.Key().size());
-                            out_has_entry = true;
-                        }
-                        out_largest.assign(c.Key().data(), c.Key().size());
-                        if (cur_seq > out_max_seq) out_max_seq = cur_seq;
-                        builder->Add(c.Key(), c.Value());
-                        ++total_written;
+                        // 最底层 + 无快照丢弃墓碑：记录 key→seq，meta 传递时丢弃旧 operand。
+                        std::string uk_str(uk.data(), uk.size());
+                        auto& v = dropped_tombstone_keys[uk_str];
+                        if (cur_seq > v) v = cur_seq;
                     }
                 }
             }
@@ -1283,6 +1271,21 @@ namespace lsm {
         size_t total_written = 0;
         std::map<std::string, uint64_t> dropped_tombstone_keys;
         std::map<std::string, uint64_t> latest_data_seq;
+        // All input merge operands are written to the first subcompaction segment.
+        // Precompute their oldest sequence so each segment can retain a bottommost
+        // Delete exactly when it is needed to fence an older operand in that metadata.
+        std::map<std::string, uint64_t> oldest_operand_seq_by_key;
+        for (const auto& reader : readers) {
+            if (!reader) continue;
+            const auto* operands = reader->MetaMergeOperands();
+            if (!operands) continue;
+            for (const auto& operand : *operands) {
+                auto [it, inserted] = oldest_operand_seq_by_key.emplace(
+                    operand.user_key, operand.seq);
+                if (!inserted && operand.seq < it->second)
+                    it->second = operand.seq;
+            }
+        }
         bool metadata_written = false;
         const std::vector<uint64_t>& snaps = input.active_snapshots;
         size_t snap_idx = snaps.size();
@@ -1500,7 +1503,16 @@ namespace lsm {
                         ++total_written;
                     }
                 } else {
-                    if (!input.is_bottommost || !snaps.empty()) {
+                    const std::string uk_str(uk.data(), uk.size());
+                    const auto older_operand = oldest_operand_seq_by_key.find(uk_str);
+                    const bool fences_older_operand =
+                        older_operand != oldest_operand_seq_by_key.end() &&
+                        older_operand->second < cur_seq;
+                    if (!input.is_bottommost || !snaps.empty() || fences_older_operand) {
+                        // Preserve a bottommost Delete only when it is required by
+                        // snapshots or to keep an older Merge operand from being
+                        // replayed as a no-base FullMerge. Unrelated tombstones retain
+                        // the normal bottommost reclamation behavior.
                         if (!out_has_entry) {
                             out_smallest.assign(c.Key().data(), c.Key().size());
                             out_has_entry = true;
@@ -1510,9 +1522,8 @@ namespace lsm {
                         builder->Add(c.Key(), c.Value());
                         ++total_written;
                     } else {
-                        std::string uk_str(uk.data(), uk.size());
-                        auto& v = dropped_tombstone_keys[uk_str];
-                        if (cur_seq > v) v = cur_seq;
+                        auto& dropped = dropped_tombstone_keys[uk_str];
+                        if (cur_seq > dropped) dropped = cur_seq;
                     }
                 }
             }
