@@ -1824,6 +1824,69 @@ static void TestFullIntegrityBypassesBlockCache() {
     }
 }
 
+// Full verification must reread MetaBlock bytes even if normal reads already
+// parsed and cached the tombstone/operand vectors in this TableReader.
+static void TestFullIntegrityBypassesMetaCache() {
+    std::printf("=== SST full integrity bypasses MetaBlock cache ===\\n");
+    TmpDir dir("lsm_integrity_bypass_meta_cache");
+    lsm::Options opt;
+    opt.db_path = dir.p.generic_string();
+    std::string sst_path;
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put("a", "one").ok(), "meta cache fixture point value");
+        CHECK(db.DeleteRange("b", "d").ok(), "meta cache fixture range tombstone");
+        CHECK(db.Flush().ok(), "meta cache fixture flush");
+    }
+    for (const auto& entry : fs::directory_iterator(dir.p)) {
+        if (entry.path().extension() == ".sst") {
+            sst_path = entry.path().string();
+            break;
+        }
+    }
+    CHECK(!sst_path.empty(), "meta cache fixture SST exists");
+    if (sst_path.empty()) return;
+
+    auto reader = lsm::TableReader::Open(sst_path, nullptr);
+    CHECK(static_cast<bool>(reader), "meta cache fixture reader opens");
+    if (!reader) return;
+    const auto* tombstones = reader->MetaRangeTombstones();
+    CHECK(tombstones && !tombstones->empty(),
+        "normal read path parses and warms MetaBlock");
+
+    uint32_t meta_off = 0;
+    uint32_t meta_size = 0;
+    bool damaged = false;
+    {
+        std::fstream file(sst_path, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekg(0, std::ios::end);
+        const auto length = file.tellg();
+        if (length >= std::streamoff(44)) {
+            file.seekg(length - std::streamoff(8));
+            file.read(reinterpret_cast<char*>(&meta_off), sizeof(meta_off));
+            file.read(reinterpret_cast<char*>(&meta_size), sizeof(meta_size));
+            if (file && meta_off != 0 && meta_size != 0) {
+                char byte = 0;
+                file.seekg(static_cast<std::streamoff>(meta_off));
+                if (file.read(&byte, 1)) {
+                    byte ^= 0x01;
+                    file.seekp(static_cast<std::streamoff>(meta_off));
+                    file.write(&byte, 1);
+                    file.flush();
+                    damaged = file.good();
+                }
+            }
+        }
+    }
+    CHECK(damaged, "fixture damages on-disk MetaBlock after warming parsed metadata");
+    if (damaged) {
+        const lsm::Status status = reader->ValidateFullIntegrity();
+        CHECK(status.IsCorruption() &&
+              status.ToString().find("MetaBlock CRC32C mismatch") != std::string::npos,
+            "full integrity scan rereads and detects damaged MetaBlock despite warm parsed cache");
+    }
+}
+
 // Exercise the same full-SST verifier through the public DB API, including
 // the read-only open path used by offline tooling.
 static void TestDbVerifyIntegrityApi() {
@@ -2365,6 +2428,7 @@ int main(int argc, char** argv) {
     TestSstIndexLayoutCorruption();
     TestSstFullIntegrityAcrossBlockBoundaries();
     TestFullIntegrityBypassesBlockCache();
+    TestFullIntegrityBypassesMetaCache();
     TestDbVerifyIntegrityApi();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
