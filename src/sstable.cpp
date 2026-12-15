@@ -1855,6 +1855,31 @@ private:
         return expected_offset == data_end_;
     }
 
+    Status TableReader::ValidateFullIntegrity() const {
+        if (!ValidateIndexLayout())
+            return Status::Corruption("invalid SST index layout: " + path_);
+
+        // This lower-bound probe sorts before every persistable internal key:
+        // empty user key, the reserved maximum sequence, and the maximum type.
+        const std::string first_probe = MakeInternalKey(
+            std::string(), kMaxSequenceNumber, ValueType::kMaxValueType);
+        for (const auto& entry : index_) {
+            std::shared_ptr<Block> block;
+            Status st = ReadBlock(entry.handle, &block);
+            if (!st.ok()) return st;
+            if (!block) return Status::Corruption("SST data block is unavailable: " + path_);
+
+            Block::SeekScratch scratch;
+            Slice first_key, first_value;
+            if (!block->Seek(Slice(first_probe), &scratch, &first_key, &first_value) ||
+                CompareInternal(first_key, Slice(entry.ikey)) != 0) {
+                return Status::Corruption(
+                    "SST index separator does not match its data block: " + path_);
+            }
+        }
+        return Status::OK();
+    }
+
     // Meta block 懒加载: 首次查询时读取并解析
     void TableReader::EnsureMetaLoaded() {
         std::call_once(meta_load_once_, [this] {
