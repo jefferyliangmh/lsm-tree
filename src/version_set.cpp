@@ -594,7 +594,20 @@ namespace lsm {
             if (!st.ok())
                 return Status::IOError(
                     "cannot back up MANIFEST before tail repair: " + st.ToString());
+            // The backup file contents alone are not enough: persist its directory
+            // entry before truncating the only original MANIFEST copy.
+            st = fs->SyncDir(db_path_);
+            if (!st.ok())
+                return Status::IOError(
+                    "cannot persist MANIFEST backup before tail repair: " + st.ToString());
             st = fs->TruncateFile(manifest_path, record_start);
+            if (!st.ok()) return st;
+            // POSIX ftruncate is not durable until the file is synced. Reopen and
+            // Sync before continuing recovery or allowing later MANIFEST appends.
+            std::unique_ptr<WritableFile> repaired_manifest;
+            st = fs->NewAppendableFile(manifest_path, &repaired_manifest);
+            if (!st.ok()) return st;
+            st = repaired_manifest->Sync();
             if (!st.ok()) return st;
             // 审计: 修复动作必须留痕（原始字节在备份文件中，可人工回退）。
             std::fprintf(stderr,
