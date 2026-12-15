@@ -2824,10 +2824,14 @@ namespace lsm {
                 impl_->immutable_mems_.front().memtable != pending.memtable)
                 return Status::Corruption("immutable flush queue changed unexpectedly");
 
+            // Keep segment/Sync callbacks ordered with the replay-floor advance.
+            std::lock_guard<std::mutex> metadata_lock(impl_->wal_metadata_mu_);
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 st = Status::IOError("reopen required");
-            else
-                st = impl_->versions_.LogAndApply(&edit, { reader });
+            else {
+                st = impl_->AddWalObsoleteGenerations(&edit, next_log_number);
+                if (st.ok()) st = impl_->versions_.LogAndApply(&edit, { reader });
+            }
             if (st.ok()) {
                 version_committed = true;
                 if (impl_->opt_.collect_write_path_stats && pending.enqueued_ms > 0) {
@@ -3044,9 +3048,11 @@ namespace lsm {
                     if (impl_->immutable_mems_.empty() ||
                         impl_->immutable_mems_.front().memtable != j.pending.memtable)
                         return Status::Corruption("immutable flush queue changed unexpectedly");
+                    std::lock_guard<std::mutex> metadata_lock(impl_->wal_metadata_mu_);
                     if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                         return Status::IOError("reopen required");
-                    st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                    st = impl_->AddWalObsoleteGenerations(&edit, j.next_log_number);
+                    if (st.ok()) st = impl_->versions_.LogAndApply(&edit, { j.reader });
                     if (!st.ok()) return st;
                     *version_committed = true;
                     if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
@@ -3169,10 +3175,13 @@ namespace lsm {
                 if (impl_->immutable_mems_.empty() ||
                     impl_->immutable_mems_.front().memtable != j.pending.memtable)
                     return Status::Corruption("immutable flush queue changed unexpectedly");
+                std::lock_guard<std::mutex> metadata_lock(impl_->wal_metadata_mu_);
                 if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                     st = Status::IOError("reopen required");
-                else
-                    st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                else {
+                    st = impl_->AddWalObsoleteGenerations(&edit, j.next_log_number);
+                    if (st.ok()) st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                }
                 if (st.ok()) version_committed = true;
                 if (!st.ok()) {
                     // Keep the queue unchanged; the caller applies the existing
