@@ -1887,6 +1887,62 @@ static void TestFullIntegrityBypassesMetaCache() {
     }
 }
 
+// A valid-looking Bloom bitmap with cleared bits can return false for a key
+// that is physically present. Full verification must reread Bloom bytes and
+// compare every actual data key against the filter.
+static void TestFullIntegrityDetectsBloomFalseNegative() {
+    std::printf("=== SST full integrity detects Bloom false negatives ===\\n");
+    TmpDir dir("lsm_integrity_bloom_false_negative");
+    lsm::Options opt;
+    opt.use_bloom = true;
+    opt.filter_kind = lsm::FilterKind::kStandard;
+    const fs::path path = dir.p / "902.sst";
+    {
+        lsm::TableBuilder builder(path.string(), opt);
+        const std::string ikey = lsm::MakeInternalKey(
+            "bloom-key", 7, lsm::ValueType::kValue);
+        CHECK(builder.Add(lsm::Slice(ikey), lsm::Slice("value")).ok(),
+            "Bloom false-negative fixture adds data key");
+        CHECK(builder.Finish().ok(), "Bloom false-negative fixture SST built");
+    }
+
+    auto reader = lsm::TableReader::Open(path.string(), nullptr);
+    CHECK(static_cast<bool>(reader), "Bloom false-negative fixture reader opens");
+    if (!reader) return;
+    const auto before = reader->Get(lsm::Slice("bloom-key"));
+    CHECK(before.status.ok() && before.found,
+        "original Bloom filter permits lookup of its data key");
+
+    uint64_t bloom_off = 0, bloom_size = 0;
+    bool damaged = false;
+    {
+        std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekg(0, std::ios::end);
+        const auto length = file.tellg();
+        if (length >= std::streamoff(44)) {
+            const auto footer = length - std::streamoff(44);
+            file.seekg(footer + std::streamoff(16));
+            file.read(reinterpret_cast<char*>(&bloom_off), sizeof(bloom_off));
+            file.read(reinterpret_cast<char*>(&bloom_size), sizeof(bloom_size));
+            if (file && bloom_size > 1) {
+                // Preserve the final k byte; clear every bit in the Bloom bitmap.
+                std::string zeros(static_cast<size_t>(bloom_size - 1), '\0');
+                file.seekp(static_cast<std::streamoff>(bloom_off));
+                file.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+                file.flush();
+                damaged = file.good();
+            }
+        }
+    }
+    CHECK(damaged, "fixture clears Bloom bits after TableReader has opened the SST");
+    if (damaged) {
+        const lsm::Status status = reader->ValidateFullIntegrity();
+        CHECK(status.IsCorruption() &&
+              status.ToString().find("Bloom filter has a false negative") != std::string::npos,
+            "full scan rereads Bloom bytes and rejects a false-negative filter");
+    }
+}
+
 // Exercise the same full-SST verifier through the public DB API, including
 // the read-only open path used by offline tooling.
 static void TestDbVerifyIntegrityApi() {
@@ -2429,6 +2485,7 @@ int main(int argc, char** argv) {
     TestSstFullIntegrityAcrossBlockBoundaries();
     TestFullIntegrityBypassesBlockCache();
     TestFullIntegrityBypassesMetaCache();
+    TestFullIntegrityDetectsBloomFalseNegative();
     TestDbVerifyIntegrityApi();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
