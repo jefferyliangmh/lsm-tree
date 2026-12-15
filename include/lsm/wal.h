@@ -153,6 +153,12 @@ namespace lsm {
         // WAL 文件（test_lsm Reset 并发用例守护：写者交错 Reset 后旧内容清空）。
         Status Reset();
 
+        // 测试钩子：注入后台同步线程异常，验证异常退出仍执行最终 Sync。
+        void FailSyncLoopForTesting() noexcept {
+            fail_sync_loop_for_testing_.store(true, std::memory_order_release);
+            sync_cv_.notify_all();
+        }
+
         // 本轮 WAL 累计写入字节数（Reset 清零），DB 据此触发轮转。
         uint64_t BytesWritten() const noexcept {
             return bytes_.load(std::memory_order_relaxed);
@@ -317,6 +323,7 @@ namespace lsm {
         std::mutex              sync_mu_;
         std::condition_variable sync_cv_;
         std::atomic<bool>       stop_sync_{ false };
+        std::atomic<bool>       fail_sync_loop_for_testing_{ false };
         std::jthread           sync_thread_;
         std::atomic<uint64_t>   unsynced_bytes_{ 0 };
         std::string             segment_stem_;
