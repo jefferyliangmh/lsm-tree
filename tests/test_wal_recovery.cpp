@@ -2024,44 +2024,18 @@ namespace {
     void TestResetFromNonzeroSegmentRestartsAtZero() {
         const fs::path dir = Root() / "reset_from_nonzero_segment";
         fs::remove_all(dir);
-        fs::create_directories(dir);
+        const fs::path standalone = dir / "standalone";
+        fs::create_directories(standalone);
 
-        lsm::Options opt;
-        opt.db_path = dir.generic_string();
-        opt.sync_wal = true;
-        {
-            lsm::DB empty(opt);
-            Check(empty.Put("seed", "seed-value").ok(),
-                "case27 initialize DB metadata and legacy WAL");
-            Check(empty.Flush().ok(),
-                "case27 persist seed and establish manifest recovery state");
-        }
-
-        // Reuse the actual active WAL generation that MANIFEST now references.
-        // This avoids inventing a generation outside the persisted replay floor.
-        uint64_t generation = 0;
-        for (const auto& entry : fs::directory_iterator(dir)) {
-            const std::string name = entry.path().filename().string();
-            if (name.rfind("WAL-", 0) != 0 || name.size() <= 8 ||
-                name.compare(name.size() - 4, 4, ".log") != 0)
-                continue;
-            const std::string body = name.substr(4, name.size() - 8);
-            if (body.find('_') != std::string::npos) continue;
-            const uint64_t candidate = std::stoull(body);
-            generation = std::max(generation, candidate);
-        }
-        Check(generation != 0,
-            "case27 locate active WAL generation referenced by MANIFEST");
-        if (generation == 0) {
-            fs::remove_all(dir);
-            return;
-        }
-        const std::string stem = (dir / ("WAL-" + std::to_string(generation))).generic_string();
+        // A DB-owned WAL generation is protected by its MANIFEST high-water
+        // anchor and cannot be reset through the standalone WAL API. Exercise
+        // the legacy standalone Reset contract in an isolated directory.
+        const std::string stem = (standalone / "WAL-900").generic_string();
         const std::string base_path = stem + ".log";
         const std::string active_path = stem + "_1.log";
-
         {
             lsm::WAL base(base_path, false, 2);
+            Check(base.OpenStatus().ok(), "case27 create standalone segment zero");
             Check(base.Append("old-base", "must-be-cleared",
                 lsm::RecordType::kValue).ok(),
                 "case27 create segment-zero record");
@@ -2069,12 +2043,12 @@ namespace {
         {
             lsm::WAL active(active_path, false, 3);
             Check(active.OpenStatus().ok(),
-                "case27 reopen WAL directly from nonzero active segment");
+                "case27 reopen standalone WAL directly from nonzero active segment");
             Check(active.Append("old-active", "must-be-cleared",
                 lsm::RecordType::kValue).ok(),
                 "case27 create nonzero-segment record");
             Check(active.Reset().ok(),
-                "case27 Reset succeeds from nonzero active segment");
+                "case27 standalone Reset succeeds from nonzero active segment");
             Check(lsm::FileSystem::Default()->FileExists(base_path).ok(),
                 "case27 Reset recreates canonical segment zero");
             Check(lsm::FileSystem::Default()->FileExists(active_path).IsNotFound(),
@@ -2088,20 +2062,9 @@ namespace {
                 records[0].key == "after-reset" && records[0].value == "fresh-value",
                 "case27 post-reset WAL contains only the new record");
         }
-
-        {
-            lsm::DB reopened(opt);
-            std::string value;
-            Check(reopened.Get("after-reset", &value).ok() && value == "fresh-value",
-                "case27 DB recovery accepts the reset generation and reads new data");
-            Check(reopened.Get("old-base", &value).IsNotFound() &&
-                reopened.Get("old-active", &value).IsNotFound(),
-                "case27 records cleared by Reset do not reappear after DB reopen");
-            Check(reopened.Get("seed", &value).ok() && value == "seed-value",
-                "case27 earlier flushed SST data remains readable");
-        }
         fs::remove_all(dir);
     }
+
     // ------------------------------------------------------------------------
     // case28: A failed active WAL open must not start background segment creation.
     // ------------------------------------------------------------------------
@@ -2446,6 +2409,8 @@ namespace {
             lsm::WAL wal((dir / "WAL-901.log").generic_string(),
                 false, 1, false, tuning, false, callbacks);
             Check(wal.OpenStatus().ok(), "case36 callback WAL opens");
+            Check(wal.Reset().IsInvalidArgument(),
+                "case36 MANIFEST-tracked WAL rejects non-transactional Reset");
             {
                 std::unique_lock<std::mutex> lock(callback_mu);
                 Check(callback_cv.wait_for(lock, std::chrono::seconds(5),
