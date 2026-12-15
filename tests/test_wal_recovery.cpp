@@ -31,7 +31,8 @@
 //   case19: 最后一个可分配序列号经过 WAL→SST→重开保持原值；哨兵之后的写入被拒绝。
 //   case20: Reset 删除旧 WAL segment 失败必须返回错误，不能静默遗留可恢复旧记录。
 //   case21: WAL generation/segment 文件名数字别名必须拒绝，避免重复标识与不确定重放顺序。
-// 注意事项: 可传 argv[1]=1..21 单跑某个 case；默认全跑。磁盘格式常量与
+//   case22: uint32 segment index 耗尽时不得回绕为 base WAL 或 segment 0。
+// 注意事项: 可传 argv[1]=1..22 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1322,6 +1323,36 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case22: The uint32 segment index must never wrap to segment zero/base WAL.
+    // ------------------------------------------------------------------------
+    void TestWalSegmentIndexExhaustionDoesNotWrap() {
+        const fs::path dir = Root() / "wal_segment_index_exhaustion";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string active_path =
+            (dir / "WAL-778_4294967295.log").generic_string();
+        const std::string base_path = (dir / "WAL-778.log").generic_string();
+
+        lsm::WAL::Tuning tuning;
+        tuning.sync_interval_us = 1000000;  // Start budget mode without a short seal loop.
+        {
+            lsm::WAL wal(active_path, false, 1, false, tuning);
+            Check(wal.OpenStatus().ok(), "case22 open WAL at maximum uint32 segment index");
+            Check(wal.Append("max-index", "value", lsm::RecordType::kValue).ok(),
+                "case22 append remains valid at maximum segment index");
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            Check(lsm::FileSystem::Default()->FileExists(base_path).IsNotFound(),
+                "case22 segment allocator does not wrap and create the base WAL path");
+            std::vector<lsm::WAL::Record> records;
+            const lsm::Status recovered = wal.Recover(0, &records);
+            Check(recovered.ok() && records.size() == 1 &&
+                  records[0].key == "max-index" && records[0].value == "value",
+                "case22 maximum-index WAL record remains recoverable");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case21: WAL filenames are canonical identifiers. Numeric aliases (leading
     // zeroes) must be rejected rather than producing duplicate generation/segment
     // identities whose replay order and active append target are ambiguous.
@@ -1510,6 +1541,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 19) { Step("case19 last assignable sequence persists through SST"); TestLastAssignableSequenceSurvivesFlushAndReopen(); }
     if (only == 0 || only == 20) { Step("case20 Reset propagates old WAL segment deletion failure"); TestResetPropagatesSegmentDeleteFailure(); }
     if (only == 0 || only == 21) { Step("case21 reject non-canonical WAL filenames"); TestNonCanonicalWalNamesRejected(); }
+    if (only == 0 || only == 22) { Step("case22 WAL segment index exhaustion does not wrap"); TestWalSegmentIndexExhaustionDoesNotWrap(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
