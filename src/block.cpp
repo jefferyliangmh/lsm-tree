@@ -172,7 +172,8 @@ namespace lsm {
     // read path keeps Block construction O(1); this scan proves the restart array
     // points to real entry boundaries and that all prefix-compressed keys are ordered.
     bool Block::ValidateStructure(std::string* first_key_out,
-        std::string* last_key_out, uint64_t* max_sequence_out) const {
+        std::string* last_key_out, uint64_t* max_sequence_out,
+        EntryValidator entry_validator, void* validator_context) const {
         if (num_restarts_ == 0 ||
             static_cast<uint64_t>(restarts_offset_) +
                 static_cast<uint64_t>(num_restarts_) * 4 + 4 != data_.size())
@@ -225,6 +226,8 @@ namespace lsm {
                 return false;
             if (!previous_key.empty() &&
                 CompareInternal(Slice(previous_key), key) >= 0)
+                return false;
+            if (entry_validator && !entry_validator(key, validator_context))
                 return false;
             if (previous_key.empty()) first_key = current_key;
 
