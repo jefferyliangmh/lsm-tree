@@ -337,7 +337,7 @@ namespace {
         fs::remove_all(dir);
         MakeFlushedDb(dir, 3);
         const fs::path manifest = ManifestPath(dir);
-        AppendBytes(manifest, std::string("\\x01\\x02", 2));
+        AppendBytes(manifest, std::string("\x01\x02", 2));
         const std::string original = ReadBytes(manifest);
 
         auto plan = std::make_shared<test::FaultPlan>();
@@ -363,7 +363,7 @@ namespace {
         fs::remove_all(dir);
         MakeFlushedDb(dir, 3);
         const fs::path manifest = ManifestPath(dir);
-        AppendBytes(manifest, std::string("\\x01\\x02", 2));
+        AppendBytes(manifest, std::string("\x01\x02", 2));
         const std::string original = ReadBytes(manifest);
         const std::string backup_path = manifest.generic_string() + ".corrupt-bak";
 
