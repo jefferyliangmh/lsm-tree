@@ -192,11 +192,14 @@ namespace lsm {
         uint32_t restart_index = 0;
         std::string previous_key;
         while (offset < restarts_offset_) {
-            uint32_t restart = 0;
-            std::memcpy(&restart, data_.data() + restarts_offset_ +
-                static_cast<size_t>(restart_index) * 4, sizeof(restart));
-            if (restart < offset) return false;
-            const bool is_restart = restart == offset;
+            bool is_restart = false;
+            if (restart_index < num_restarts_) {
+                uint32_t restart = 0;
+                std::memcpy(&restart, data_.data() + restarts_offset_ +
+                    static_cast<size_t>(restart_index) * 4, sizeof(restart));
+                if (restart < offset) return false;
+                is_restart = restart == offset;
+            }
 
             uint32_t shared = 0, non_shared = 0, value_len = 0;
             uint32_t key_offset = 0, next_offset = 0;
