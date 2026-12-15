@@ -494,6 +494,7 @@ namespace {
         auto options = OptFor(dir);
         options.memtable_entries = 100000;
         options.memtable_bytes = 64ull * 1024 * 1024;
+        options.write_buffer_bytes = 0; // separate read-only WAL probe must see all appends immediately
         options.bg_interval_ms = 60000; // no periodic flush/rotation in this watermark test
         lsm::DB db(options);
         constexpr int kWriters = 4;
