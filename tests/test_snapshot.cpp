@@ -563,16 +563,31 @@ namespace {
                                 current_it->Key().ToString() == Key(i);
                             if (current_found) current_value = current_it->Value().ToString();
                         }
+                        // A MultiGet pins one SuperVersion for the whole request.
+                        // Comparing it with independent point Gets distinguishes a
+                        // transient read-view/publication issue from a shared lookup
+                        // predicate (Bloom/range/MVCC) issue.
+                        const auto multi = db.MultiGet(
+                            std::vector<std::string>{ Key(i) }, s.get());
+                        const std::string multi_status = multi.empty()
+                            ? "empty-result" : multi[0].first.ToString();
+                        const std::string multi_value = multi.empty()
+                            ? std::string{} : multi[0].second;
+                        std::string retry_value;
+                        const lsm::Status retry_status = db.Get(Key(i), &retry_value, s.get());
                         std::printf("[ DIAG ] case9 snapshot_seq=%llu key=%s "
                             "first={%s, value_size=%zu, value='%s'} "
                             "second={%s, value_size=%zu, value='%s'} "
                             "pinned_iter={found=%d, value='%s'} "
-                            "current_iter={found=%d, value='%s'}\n",
+                            "current_iter={found=%d, value='%s'} "
+                            "multi_get={%s, value='%s'} retry_get={%s, value='%s'}\n",
                             static_cast<unsigned long long>(s->Sequence()), Key(i).c_str(),
                             st1.ToString().c_str(), v1.size(), v1.c_str(),
                             st2.ToString().c_str(), v2.size(), v2.c_str(),
                             pinned_found ? 1 : 0, pinned_value.c_str(),
-                            current_found ? 1 : 0, current_value.c_str());
+                            current_found ? 1 : 0, current_value.c_str(),
+                            multi_status.c_str(), multi_value.c_str(),
+                            retry_status.ToString().c_str(), retry_value.c_str());
                         std::fflush(stdout);
                     }
                     immutable_ok = false;
