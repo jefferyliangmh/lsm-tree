@@ -2430,6 +2430,18 @@ namespace {
                 "case36 explicit Sync waits for durable-boundary callback");
             Check(wal.StopAndSync().ok(),
                 "case36 successful metadata callbacks permit clean StopAndSync");
+            const auto published_snapshot = published;
+            bool retained = !published_snapshot.empty();
+            if (retained) {
+                for (uint32_t segment = 1;
+                    segment <= published_snapshot.front().second; ++segment) {
+                    const fs::path prepared = dir /
+                        ("WAL-901_" + std::to_string(segment) + ".log");
+                    retained = retained && fs::exists(prepared);
+                }
+            }
+            Check(retained,
+                "case36 final Sync closes but retains every MANIFEST-published segment");
         }
         {
             std::lock_guard<std::mutex> lock(callback_mu);

@@ -1514,7 +1514,20 @@ namespace lsm {
     void WAL::FinalSync() {
         SyncFileInPlace();
         std::lock_guard<std::mutex> io(io_mu_);
-        DiscardReadySegments();
+        if (metadata_callbacks_.publish_segments) {
+            // Every prepared segment has already crossed the MANIFEST high-water
+            // commit before its handle was published. Deleting these files here
+            // would leave durable metadata pointing at missing segments after a
+            // normal shutdown or an aborted DB rotation. Close handles, but retain
+            // the committed empty segment files for recovery/reopen.
+            next_.reset();
+            for (auto& segment : segment_pool_) segment.file.reset();
+        }
+        else {
+            // Standalone/legacy WALs without an authoritative metadata owner may
+            // still discard speculative prebuild files during final shutdown.
+            DiscardReadySegments();
+        }
     }
 
     // 把当前文件封口并在锁外刷盘，写者改往下一段追加。
