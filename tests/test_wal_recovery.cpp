@@ -1323,6 +1323,9 @@ namespace {
                 fs::remove(entry.path());
         }
 
+        // Keep the required legacy replay-floor WAL present and empty so
+        // this fixture reaches the intended cross-generation sequence check.
+        WriteBytes(dir / "wal.log", "");
         std::string older, newer;
         EncodeV2(&older, 5, lsm::ValueType::kValue, Key(0), Val(0));
         EncodeV2(&newer, 3, lsm::ValueType::kValue, Key(1), Val(1));
