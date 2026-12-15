@@ -1079,8 +1079,7 @@ static void TestCorruptSstReadIsNotNotFound() {
             message.find("Corruption") != std::string::npos ||
             message.find("checksum mismatch") != std::string::npos;
     }
-    CHECK(corruption_reported,
-        "corrupt SST is reported as corruption during open or point read");
+    CHECK(corruption_reported);
     SafeRemoveAll(path);
 }
 
