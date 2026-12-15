@@ -4,12 +4,13 @@
 // 模块: 平台层（128 位原子 lock-free 特化）
 // 职责: 提供 16 字节原子的 lock-free load/store/CAS。x86-64 上 MSVC 用
 //   _InterlockedCompareExchange128、GCC/Clang 用 lock cmpxchg16b 内联汇编，
-//   配合 SSE 对齐 16 字节读写（仅在 GenuineIntel 且 CPUID 报告 CX16 + AVX 时使用），摆脱
+//   配合 SSE 对齐 16 字节读写（仅在 GenuineIntel/AuthenticAMD 且 CPUID 报告 CX16 + AVX 时使用），摆脱
 //   std::atomic 对 16 字节结构的 libatomic/内部锁回退。
 //
 // CPU 兼容性:
-//   - cmpxchg16b 需 CPUID ECX[13]（CX16）；SSE MOVDQA 的 16B 原子 load/store
-//     还要求 CPUID ECX[28]（AVX），不能仅凭 CX16 就启用。运行时检测一次；
+//   - cmpxchg16b 需 CPUID ECX[13]（CX16）；Intel SDM 与 AMD APM Vol.2
+//     对 AVX CPU 的对齐 16B load/store 给出原子性保证；运行时检测 vendor
+//     与 CX16+AVX，一次缓存；未知厂商不假定具备相同保证。
 //     不满足完整条件时回退 mutex（不依赖 libatomic）。
 //   - ARM64 本轮回退 mutex；LDXP/STXP 或 LSE CASP 特化留待后续。
 //   - 非 x86-64 一律回退 mutex。
