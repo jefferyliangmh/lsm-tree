@@ -1746,7 +1746,7 @@ namespace {
             const size_t separator = body.find('_');
             try {
                 highest_generation = std::max(highest_generation,
-                    std::stoull(body.substr(0, separator)));
+                    static_cast<uint64_t>(std::stoull(body.substr(0, separator))));
             } catch (...) {}
         }
         const uint64_t generation = highest_generation + 1;
