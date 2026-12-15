@@ -29,16 +29,16 @@
 //   case17: 不同 WAL 代际之间序列号回退——DB 必须拒绝打开，不得静默跳过记录。
 //   case18: WAL v2 的保留 56 位查询哨兵序列号即使 CRC 正确也必须拒绝。
 //   case19: 最后一个可分配序列号经过 WAL→SST→重开保持原值；哨兵之后的写入被拒绝。
-//   case20: Reset 删除旧 WAL segment 失败必须返回错误，不能静默遗留可恢复旧记录。
+//   case20: 无参 Reset 缺少代际提交锚点时必须 fail-closed，保留所有旧段与写入能力。
 //   case21: WAL generation/segment 文件名数字别名必须拒绝，避免重复标识与不确定重放顺序。
 //   case22: uint32 segment index 耗尽时不得回绕为 base WAL 或 segment 0。
-//   case23: Reset 与后台 WAL segment 预建/轮转并发时不得遗留或删除活动段。
+//   case23: 后台 segment 预建期间的无参 Reset 必须 fail-closed，不得改变活动段。
 //   case31: 后台同步线程异常退出仍必须执行最终 Sync，并公开返回 sticky 错误。
 //   case32: DB 轮转必须检查旧 WAL 的最终 Sync 状态，失败时 fail-closed。
-//   case24: Reset 替换 WAL 后必须同步文件与目录；目录同步失败不能报告成功。
+//   case24: 无参 Reset 必须在任何目录操作前 fail-closed，不得消费目录同步故障注入。
 //   case25: 活动 WAL generation 中间 segment 缺失时必须拒绝不完整恢复。
 //   case26: POSIX NewAppendableFile 的 AppendAt 必须尊重显式偏移，不得被 O_APPEND 覆盖。
-//   case27: 从非零活动 segment 重置后必须回到 segment 0，且 DB 可重新打开。
+//   case27: 从非零活动 segment 调用无参 Reset 必须 fail-closed，并保留两个段。
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
 //   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
 //   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
@@ -1543,7 +1543,7 @@ namespace {
     // case20: the legacy no-argument Reset has no transaction anchor and must
     // reject before deleting any old or active WAL segment.
     // ------------------------------------------------------------------------
-    void TestResetPropagatesSegmentDeleteFailure() {
+    void TestNoArgumentResetFailsClosedPreservingSegments() {
         const fs::path dir = Root() / "reset_segment_delete_failure";
         fs::remove_all(dir);
         fs::create_directories(dir);
@@ -1675,7 +1675,7 @@ namespace {
     // ------------------------------------------------------------------------
     // case24: the disabled no-argument Reset must not attempt directory mutation.
     // ------------------------------------------------------------------------
-    void TestResetPropagatesDirectorySyncFailure() {
+    void TestNoArgumentResetDoesNotAttemptDirectorySync() {
         const fs::path dir = Root() / "reset_directory_sync_failure";
         fs::remove_all(dir);
         fs::create_directories(dir);
@@ -1717,7 +1717,7 @@ namespace {
     // case23: while background segment preparation and writes run, the legacy
     // no-argument Reset must reject without deleting any published segment.
     // ------------------------------------------------------------------------
-    void TestResetSerializesWithSegmentPreparation() {
+    void TestNoArgumentResetFailsClosedDuringSegmentPreparation() {
         const fs::path dir = Root() / "reset_segment_preparation_race";
         fs::remove_all(dir);
         fs::create_directories(dir);
@@ -2033,7 +2033,7 @@ namespace {
     // case27: Reset may be called on a WAL reopened at a nonzero segment.
     // It must recreate segment zero, not leave a generation starting at _N.
     // ------------------------------------------------------------------------
-    void TestResetFromNonzeroSegmentRestartsAtZero() {
+    void TestNoArgumentResetFromNonzeroSegmentFailsClosed() {
         const fs::path dir = Root() / "reset_from_nonzero_segment";
         fs::remove_all(dir);
         const fs::path standalone = dir / "standalone";
@@ -2698,17 +2698,17 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 17) { Step("case17 cross-generation sequence regression rejected"); TestDbRejectsCrossGenerationSequenceRegression(); }
     if (only == 0 || only == 18) { Step("case18 56-bit sequence sentinel rejected"); TestInternalKeySequenceSentinelRejected(); }
     if (only == 0 || only == 19) { Step("case19 last assignable sequence persists through SST"); TestLastAssignableSequenceSurvivesFlushAndReopen(); }
-    if (only == 0 || only == 20) { Step("case20 Reset propagates old WAL segment deletion failure"); TestResetPropagatesSegmentDeleteFailure(); }
+    if (only == 0 || only == 20) { Step("case20 no-argument Reset fails closed"); TestNoArgumentResetFailsClosedPreservingSegments(); }
     if (only == 0 || only == 21) { Step("case21 reject non-canonical WAL filenames"); TestNonCanonicalWalNamesRejected(); }
     if (only == 0 || only == 22) { Step("case22 WAL segment index exhaustion does not wrap"); TestWalSegmentIndexExhaustionDoesNotWrap(); }
-    if (only == 0 || only == 23) { Step("case23 Reset serializes with segment preparation"); TestResetSerializesWithSegmentPreparation(); }
+    if (only == 0 || only == 23) { Step("case23 no-argument Reset fails closed during segment preparation"); TestNoArgumentResetFailsClosedDuringSegmentPreparation(); }
     if (only == 0 || only == 31) { Step("case31 SyncLoop exception still final-syncs WAL"); TestSyncLoopExceptionStillFinalSyncs(); }
     if (only == 0 || only == 32) { Step("case32 DB rotation checks old WAL final Sync status"); TestDbRotationChecksOldWalFinalSync(); }
     if (only == 0 || only == 33) { Step("case33 reject torn non-final WAL segment"); TestDbRejectsTornNonFinalWalSegment(); }
-    if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
+    if (only == 0 || only == 24) { Step("case24 no-argument Reset does not attempt directory sync"); TestNoArgumentResetDoesNotAttemptDirectorySync(); }
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
-    if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
+    if (only == 0 || only == 27) { Step("case27 no-argument Reset from nonzero segment fails closed"); TestNoArgumentResetFromNonzeroSegmentFailsClosed(); }
     if (only == 0 || only == 28) { Step("case28 failed active WAL open does not precreate segments"); TestFailedActiveWalOpenDoesNotPrecreateSegments(); }
     if (only == 0 || only == 29) { Step("case29 WAL tail truncation is synced"); TestWalTailTruncateSyncFailure(); }
     if (only == 0 || only == 30) { Step("case30 reject missing legacy WAL with later generation present"); TestDbRejectsMissingLegacyWalWithLaterGenerationPresent(); }
