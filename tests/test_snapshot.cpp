@@ -480,7 +480,7 @@ namespace {
                         first_mismatch_snapshot = s->Sequence();
                         std::printf("[ DIAG ] case9 snapshot_seq=%llu key=%s "
                             "first={%s, value_size=%zu, value='%s'} "
-                            "second={%s, value_size=%zu, value='%s'}\\n",
+                            "second={%s, value_size=%zu, value='%s'}\n",
                             static_cast<unsigned long long>(s->Sequence()), Key(i).c_str(),
                             st1.ToString().c_str(), v1.size(), v1.c_str(),
                             st2.ToString().c_str(), v2.size(), v2.c_str());
@@ -503,14 +503,14 @@ namespace {
                 for (const auto& record : records) {
                     if (record.key == Key(first_mismatch_key)) {
                         std::printf("[ DIAG ] case9 key_seq=%llu snapshot_seq=%llu "
-                            "record_type=%u value='%s'\\n",
+                            "record_type=%u value='%s'\n",
                             static_cast<unsigned long long>(record.sequence),
                             static_cast<unsigned long long>(first_mismatch_snapshot),
                             static_cast<unsigned>(record.type), record.value.c_str());
                     }
                 }
             } else {
-                std::printf("[ DIAG ] case9 WAL sequence probe failed: %s\\n",
+                std::printf("[ DIAG ] case9 WAL sequence probe failed: %s\n",
                     wal_status.ToString().c_str());
             }
             std::fflush(stdout);
