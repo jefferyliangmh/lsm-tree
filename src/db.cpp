@@ -1857,7 +1857,7 @@ namespace lsm {
         const uint64_t seq = snap ? snap->Sequence()
             : impl_->completed_seq_.load(std::memory_order_acquire);
         auto it = std::unique_ptr<DBIterator>(
-            new DBIterator(view_guard.get(), seq, {}, impl_->merge_op_.get()));
+            new DBIterator(view_guard.get(), seq, {}, impl_->merge_op_));
         view_guard.release();  // DBIterator now owns the SuperVersion reference.
         return it;
     }
@@ -1871,7 +1871,7 @@ namespace lsm {
             impl_->version_mgr_.GetReadView(), unref_view);
         const uint64_t seq = impl_->completed_seq_.load(std::memory_order_acquire);
         auto it = std::unique_ptr<DBIterator>(
-            new DBIterator(view_guard.get(), seq, prefix, impl_->merge_op_.get()));
+            new DBIterator(view_guard.get(), seq, prefix, impl_->merge_op_));
         view_guard.release();  // DBIterator now owns the SuperVersion reference.
         return it;
     }
