@@ -363,7 +363,7 @@ namespace {
             opt.wal_group_commit_us = 0;
             opt.wal_preallocate_bytes = 0;
             lsm::DB db(opt);
-            plan->Arm(test::FaultPoint::kSync, ".log");
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
             lsm::WriteOptions wo;
             wo.sync = true;
             auto st = db.Put(Key(0), Val(0), wo);
