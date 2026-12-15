@@ -40,6 +40,7 @@
 #include <map>
 #include <new>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace lsm {
 
@@ -761,10 +762,6 @@ namespace lsm {
         const auto valid_level = [this](int level) noexcept {
             return level >= 0 && level < opt_.max_levels;
         };
-        for (const auto& deleted : edit->DeletedFiles()) {
-            if (!valid_level(deleted.first))
-                return Status::InvalidArgument("delete references an invalid SST level");
-        }
         for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
             const auto& added = edit->AddedFiles()[i];
             if (!valid_level(added.level))
@@ -776,6 +773,72 @@ namespace lsm {
         }
         if (commit_state_uncertain_)
             return Status::IOError("MANIFEST commit state is uncertain; reopen database");
+
+        // Validate file identity semantics before preparing a candidate. A file
+        // number is globally unique in a Version; DeleteFile is keyed by both
+        // level and number at runtime, so MANIFEST recovery must use the same rule.
+        if (!edit->DeletedFiles().empty() || !edit->AddedFiles().empty()) {
+            try {
+                std::unordered_map<uint64_t, int> current_levels;
+                size_t current_files = 0;
+                for (const auto& level : current_->levels)
+                    current_files += level.size();
+                current_levels.reserve(current_files);
+                for (size_t level = 0; level < current_->levels.size(); ++level) {
+                    for (const auto& file : current_->levels[level]) {
+                        if (!current_levels.emplace(file.number,
+                            static_cast<int>(level)).second)
+                            return Status::Corruption(
+                                "current Version contains duplicate SST file numbers");
+                    }
+                }
+
+                std::unordered_map<uint64_t, int> deleted_levels;
+                deleted_levels.reserve(edit->DeletedFiles().size());
+                for (const auto& deleted : edit->DeletedFiles()) {
+                    if (!valid_level(deleted.first))
+                        return Status::InvalidArgument(
+                            "delete references an invalid SST level");
+                    if (deleted.second == 0)
+                        return Status::InvalidArgument("delete references SST file number zero");
+                    if (!deleted_levels.emplace(deleted.second, deleted.first).second)
+                        return Status::InvalidArgument(
+                            "VersionEdit deletes the same SST file number more than once");
+                    const auto current = current_levels.find(deleted.second);
+                    if (current != current_levels.end() && current->second != deleted.first)
+                        return Status::InvalidArgument(
+                            "delete level does not match the live SST file");
+                }
+
+                std::unordered_map<uint64_t, bool> added_numbers;
+                added_numbers.reserve(edit->AddedFiles().size());
+                for (const auto& added : edit->AddedFiles()) {
+                    if (added.file_number == 0)
+                        return Status::InvalidArgument("add references SST file number zero");
+                    if (!added_numbers.emplace(added.file_number, true).second)
+                        return Status::InvalidArgument(
+                            "VersionEdit adds the same SST file number more than once");
+                    const auto current = current_levels.find(added.file_number);
+                    if (current != current_levels.end()) {
+                        const auto deleted = deleted_levels.find(added.file_number);
+                        if (deleted == deleted_levels.end() ||
+                            deleted->second != current->second)
+                            return Status::InvalidArgument(
+                                "VersionEdit adds an SST file number that is already live");
+                    }
+                }
+            }
+            catch (const std::exception& e) {
+                std::fprintf(stderr,
+                    "[VersionSet] file identity validation failed: %s\\n", e.what());
+                return Status(Code::kIOError);
+            }
+            catch (...) {
+                std::fprintf(stderr,
+                    "[VersionSet] file identity validation failed\\n");
+                return Status(Code::kIOError);
+            }
+        }
 
         // Build the complete successor before the durable commit. No allocation,
         // sorting or layout refresh may remain after Append+Sync succeeds.
