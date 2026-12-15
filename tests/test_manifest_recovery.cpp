@@ -1783,6 +1783,7 @@ namespace {
         opt.manifest_compaction_bytes = 0;
 
         uint64_t first_generation = 0;
+        uint64_t next_generation = 0;
         {
             lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
             Check(versions.Recover().ok(), "case34 initialize empty VersionSet");
@@ -1849,7 +1850,6 @@ namespace {
                 found->second.durable_segments.at(1).last_sequence == 17,
                 "case34 snapshot compaction preserves WAL generation state");
 
-            uint64_t next_generation = 0;
             Check(reopened.NewFileNumber(&next_generation).ok() &&
                 next_generation > first_generation,
                 "case34 allocate a strictly newer WAL generation");
@@ -1915,8 +1915,6 @@ namespace {
             Check(versions.LogAndApply(&edit, {}).ok(),
                 "case35 MANIFEST commits segment 1 as published");
         }
-        lsm::Options open_opt;
-        open_opt.db_path = dir.generic_string();
         Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
             "case35 DB Open rejects missing highest MANIFEST-published segment");
         fs::remove_all(dir);
