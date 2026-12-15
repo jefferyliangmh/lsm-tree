@@ -1827,7 +1827,7 @@ static void TestFullIntegrityBypassesBlockCache() {
 // Full verification must reread MetaBlock bytes even if normal reads already
 // parsed and cached the tombstone/operand vectors in this TableReader.
 static void TestFullIntegrityBypassesMetaCache() {
-    std::printf("=== SST full integrity bypasses MetaBlock cache ===\\n");
+    std::printf("=== SST full integrity bypasses MetaBlock cache ===\n");
     TmpDir dir("lsm_integrity_bypass_meta_cache");
     lsm::Options opt;
     opt.db_path = dir.p.generic_string();
