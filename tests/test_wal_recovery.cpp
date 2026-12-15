@@ -35,7 +35,8 @@
 //   case23: Reset 与后台 WAL segment 预建/轮转并发时不得遗留或删除活动段。
 //   case24: Reset 替换 WAL 后必须同步文件与目录；目录同步失败不能报告成功。
 //   case25: 活动 WAL generation 中间 segment 缺失时必须拒绝不完整恢复。
-// 注意事项: 可传 argv[1]=1..25 单跑某个 case；默认全跑。磁盘格式常量与
+//   case26: POSIX NewAppendableFile 的 AppendAt 必须尊重显式偏移，不得被 O_APPEND 覆盖。
+// 注意事项: 可传 argv[1]=1..26 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1760,6 +1761,46 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case26: NewAppendableFile must preserve WritableFile::AppendAt's absolute
+    // offset semantics. Linux pwrite on an O_APPEND fd otherwise writes at EOF.
+    // ------------------------------------------------------------------------
+    void TestAppendAtOnAppendableFileHonorsOffset() {
+        const fs::path dir = Root() / "appendable_append_at";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string path = (dir / "append.log").generic_string();
+        auto* filesystem = lsm::FileSystem::Default();
+
+        {
+            std::unique_ptr<lsm::WritableFile> file;
+            lsm::Status status = filesystem->NewWritableFile(path, &file);
+            Check(status.ok(), "case26 create initial file");
+            if (status.ok()) {
+                status = file->Append(lsm::Slice("abcdef"));
+                Check(status.ok(), "case26 write initial contents");
+                if (status.ok()) Check(file->Sync().ok(), "case26 sync initial contents");
+            }
+        }
+        {
+            std::unique_ptr<lsm::WritableFile> file;
+            lsm::Status status = filesystem->NewAppendableFile(path, &file);
+            Check(status.ok(), "case26 reopen with NewAppendableFile");
+            if (status.ok()) {
+                status = file->AppendAt(lsm::Slice("XY"), 2);
+                Check(status.ok(), "case26 overwrite at explicit offset");
+                if (status.ok()) {
+                    status = file->Append(lsm::Slice("!"));
+                    Check(status.ok(), "case26 Append still uses logical end after overwrite");
+                }
+                if (status.ok()) Check(file->Sync().ok(), "case26 sync appendable file");
+            }
+        }
+        Check(ReadBytes(path) == "abXYef!",
+            "case26 explicit AppendAt offset is honored and logical append end is preserved");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1789,6 +1830,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 23) { Step("case23 Reset serializes with segment preparation"); TestResetSerializesWithSegmentPreparation(); }
     if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
+    if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
