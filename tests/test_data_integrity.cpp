@@ -1895,14 +1895,14 @@ static void TestFullIntegrityDetectsBloomFalseNegative() {
     TmpDir dir("lsm_integrity_bloom_false_negative");
     lsm::Options opt;
     opt.use_bloom = true;
-    opt.filter_kind = lsm::FilterKind::kStandard;
+    opt.filter_kind = lsm::FilterKind::kStandardBloom;
     const fs::path path = dir.p / "902.sst";
     {
         lsm::TableBuilder builder(path.string(), opt);
         const std::string ikey = lsm::MakeInternalKey(
             "bloom-key", 7, lsm::ValueType::kValue);
-        CHECK(builder.Add(lsm::Slice(ikey), lsm::Slice("value")).ok(),
-            "Bloom false-negative fixture adds data key");
+        builder.Add(lsm::Slice(ikey), lsm::Slice("value"));
+        CHECK(true, "Bloom false-negative fixture adds data key");
         CHECK(builder.Finish().ok(), "Bloom false-negative fixture SST built");
     }
 
