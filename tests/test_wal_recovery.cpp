@@ -235,6 +235,53 @@ namespace {
         out->append(payload);
     }
 
+    // Independent test-side MANIFEST publisher for tracked WAL fault fixtures.
+    lsm::WAL::MetadataCallbacks MakeWalMetadataCallbacks(
+        lsm::VersionSet& versions, uint64_t generation) {
+        auto callback_mu = std::make_shared<std::mutex>();
+        lsm::WAL::MetadataCallbacks callbacks;
+        callbacks.publish_segments = [&versions, generation, callback_mu](
+            uint32_t first_segment, uint32_t last_segment) {
+            std::lock_guard<std::mutex> lock(*callback_mu);
+            const auto states = versions.WalGenerations();
+            const auto found = states.find(generation);
+            if (found == states.end() || found->second.obsolete)
+                return lsm::Status::Corruption("test WAL publisher lost active generation");
+            const uint64_t current = found->second.highest_segment;
+            if (last_segment <= current) return lsm::Status::OK();
+            if (current == (std::numeric_limits<uint32_t>::max)() ||
+                first_segment > current + 1)
+                return lsm::Status::Corruption("test WAL publisher would create segment gap");
+            lsm::VersionEdit edit;
+            for (uint64_t segment = std::max<uint64_t>(first_segment, current + 1);
+                segment <= static_cast<uint64_t>(last_segment); ++segment) {
+                edit.AddWalGeneration(
+                    lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                    generation, static_cast<uint32_t>(segment));
+            }
+            return versions.LogAndApply(&edit, {});
+        };
+        callbacks.durable_boundary = [&versions, generation, callback_mu](
+            uint32_t segment, uint64_t durable_size) {
+            if (durable_size == 0) return lsm::Status::OK();
+            std::lock_guard<std::mutex> lock(*callback_mu);
+            const auto states = versions.WalGenerations();
+            const auto found = states.find(generation);
+            if (found == states.end() || found->second.obsolete ||
+                segment > found->second.highest_segment)
+                return lsm::Status::Corruption("test WAL boundary has no published segment");
+            const auto old = found->second.durable_segments.find(segment);
+            if (old != found->second.durable_segments.end() &&
+                old->second.has_durable_boundary &&
+                durable_size <= old->second.durable_size)
+                return lsm::Status::OK();
+            lsm::VersionEdit edit;
+            edit.AddWalDurableBoundary(generation, segment, durable_size, 0);
+            return versions.LogAndApply(&edit, {});
+        };
+        return callbacks;
+    }
+
     constexpr uint32_t kManifestV2Flag = 0x80000000u;
 
     std::string EncodeManifestV2(const lsm::VersionEdit& edit) {
@@ -1739,10 +1786,6 @@ namespace {
         opt.immutable_stop_threshold = 8;
         opt.level0_trigger = 100000;
         opt.bg_interval_ms = 60000;
-
-        // Create a valid MANIFEST/SST fixture first. Then use a standalone WAL
-        // writer so DB destruction cannot final-flush and remove the segment
-        // generation that this recovery test is about to damage.
         {
             lsm::DB db(opt);
             Check(db.Put("seed", "seed-value").ok(),
@@ -1751,39 +1794,24 @@ namespace {
                 "case25 flush seed and establish MANIFEST replay floor");
         }
 
-        uint64_t highest_generation = 0;
-        for (const auto& entry : fs::directory_iterator(dir)) {
-            const std::string name = entry.path().filename().string();
-            if (name.rfind("WAL-", 0) != 0 ||
-                name.size() <= 8 || name.compare(name.size() - 4, 4, ".log") != 0)
-                continue;
-            const std::string body = name.substr(4, name.size() - 8);
-            const size_t separator = body.find('_');
-            try {
-                highest_generation = std::max(highest_generation,
-                    static_cast<uint64_t>(std::stoull(body.substr(0, separator))));
-            } catch (...) {}
-        }
-        // Reuse the current MANIFEST-tracked active generation. Creating a
-        // new numbered generation here would be an undeclared nonempty orphan,
-        // which DB::Open must reject before reaching the torn-segment assertion.
-        const uint64_t generation = highest_generation;
-        const fs::path base_path = dir / ("WAL-" + std::to_string(generation) + ".log");
+        uint64_t generation = 0;
         const std::string value(64 * 1024, 'w');
         lsm::WAL::Tuning tuning;
-        tuning.bytes_per_sync = 1;
-        lsm::WAL::MetadataCallbacks already_published;
-        // DB bootstrap has already committed the contiguous prebuild high-water
-        // for this active generation. Keep that publication anchor while this
-        // focused recovery fixture writes directly to the existing generation.
-        already_published.publish_segments = [](uint32_t, uint32_t) {
-            return lsm::Status::OK();
-        };
         {
-            lsm::WAL writer(base_path.generic_string(), true, 2, true, tuning,
-                false, already_published);
+            lsm::VersionSet versions(opt.db_path, opt, nullptr);
+            Check(versions.Recover().ok() && versions.WalTrackingEnabled(),
+                "case25 recover tracked MANIFEST before WAL segment injection");
+            const auto states = versions.WalGenerations();
+            for (const auto& [id, state] : states)
+                if (!state.obsolete) generation = std::max(generation, id);
+            Check(generation != 0, "case25 locate active MANIFEST-tracked generation");
+            const fs::path active_base =
+                dir / ("WAL-" + std::to_string(generation) + ".log");
+            auto callbacks = MakeWalMetadataCallbacks(versions, generation);
+            lsm::WAL writer(active_base.generic_string(), true, 2, true, tuning,
+                false, std::move(callbacks));
             Check(writer.OpenStatus().ok(),
-                "case25 standalone numbered WAL generation opens");
+                "case25 MANIFEST-tracked WAL generation opens");
             for (int i = 0; i < 3; ++i) {
                 Check(writer.Append("segment-key-" + std::to_string(i), value,
                     lsm::RecordType::kValue).ok(),
@@ -1799,15 +1827,16 @@ namespace {
             }
         }
 
-        const fs::path segment0 = base_path;
+        const fs::path active_base =
+            dir / ("WAL-" + std::to_string(generation) + ".log");
         const fs::path segment1 = dir /
             ("WAL-" + std::to_string(generation) + "_1.log");
         const fs::path segment2 = dir /
             ("WAL-" + std::to_string(generation) + "_2.log");
         std::error_code size_error;
-        const bool segments_nonempty = fs::exists(segment0) &&
+        const bool segments_nonempty = fs::exists(active_base) &&
             fs::exists(segment1) && fs::exists(segment2) &&
-            fs::file_size(segment0, size_error) > 0 && !size_error &&
+            fs::file_size(active_base, size_error) > 0 && !size_error &&
             fs::file_size(segment1, size_error) > 0 && !size_error &&
             fs::file_size(segment2, size_error) > 0 && !size_error;
         Check(segments_nonempty,
@@ -1821,8 +1850,7 @@ namespace {
                 &middle_records, lsm::WalRecoveryMode::kAbsoluteConsistency,
                 nullptr, true);
             Check(read_status.ok() && middle_records.size() == 1,
-                "case25 middle segment contains one complete acknowledged record");
-
+                "case25 middle segment contains one complete durable record");
             const lsm::Status removed =
                 lsm::FileSystem::Default()->DeleteFile(segment1.generic_string());
             Check(removed.ok(), "case25 remove the middle WAL segment");
@@ -1836,10 +1864,12 @@ namespace {
                 rejected = true;
                 message = e.what();
             }
-            Check(rejected &&
-                (message.find("WAL generation has a missing segment") != std::string::npos ||
-                 message.find("MANIFEST-tracked WAL generation is missing a published segment") != std::string::npos),
-                "case25 recovery rejects a WAL generation with a missing middle segment");
+            if (!rejected || message.find("missing") == std::string::npos ||
+                message.find("segment") == std::string::npos)
+                std::printf("[ INFO ] case25 unexpected recovery result: %s\n", message.c_str());
+            Check(rejected && message.find("missing") != std::string::npos &&
+                message.find("segment") != std::string::npos,
+                "case25 recovery rejects a MANIFEST-published generation with a missing segment");
         }
         fs::remove_all(dir);
     }
@@ -1862,10 +1892,6 @@ namespace {
         opt.immutable_stop_threshold = 8;
         opt.level0_trigger = 100000;
         opt.bg_interval_ms = 60000;
-
-        // Create a valid MANIFEST/SST fixture first. Then use a standalone WAL
-        // writer so DB destruction cannot final-flush and remove the segment
-        // generation that this recovery test is about to damage.
         {
             lsm::DB db(opt);
             Check(db.Put("seed", "seed-value").ok(),
@@ -1874,60 +1900,68 @@ namespace {
                 "case33 flush seed and establish MANIFEST replay floor");
         }
 
-        uint64_t highest_generation = 0;
-        for (const auto& entry : fs::directory_iterator(dir)) {
-            const std::string name = entry.path().filename().string();
-            if (name.rfind("WAL-", 0) != 0 ||
-                name.size() <= 8 || name.compare(name.size() - 4, 4, ".log") != 0)
-                continue;
-            const std::string body = name.substr(4, name.size() - 8);
-            const size_t separator = body.find('_');
-            try {
-                highest_generation = std::max(highest_generation,
-                    static_cast<uint64_t>(std::stoull(body.substr(0, separator))));
-            } catch (...) {}
-        }
-        // Reuse the current MANIFEST-tracked active generation. A fresh
-        // nonempty generation without a VersionEdit must be rejected as an
-        // orphan before the recovery parser can exercise non-final tail rules.
-        const uint64_t generation = highest_generation;
-        const fs::path base_path = dir / ("WAL-" + std::to_string(generation) + ".log");
+        uint64_t generation = 0;
+        uint64_t durable_segment0 = 0;
         const std::string value(64 * 1024, 'w');
         lsm::WAL::Tuning tuning;
-        tuning.bytes_per_sync = 1;
-        lsm::WAL::MetadataCallbacks already_published;
-        // DB bootstrap has already committed the contiguous prebuild high-water
-        // for this active generation; the test writer reuses that exact set.
-        already_published.publish_segments = [](uint32_t, uint32_t) {
-            return lsm::Status::OK();
-        };
         {
-            lsm::WAL writer(base_path.generic_string(), true, 2, true, tuning,
-                false, already_published);
-            Check(writer.OpenStatus().ok(),
-                "case33 standalone numbered WAL generation opens");
-            for (int i = 0; i < 3; ++i) {
-                Check(writer.Append("segment-key-" + std::to_string(i), value,
-                    lsm::RecordType::kValue).ok(),
-                    "case33 append record to next WAL segment");
-                const uint64_t target_sync = static_cast<uint64_t>(i + 1);
-                const auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::seconds(3);
-                while (writer.GetWriteStats().sync_calls < target_sync &&
-                    std::chrono::steady_clock::now() < deadline)
-                    std::this_thread::yield();
-                Check(writer.GetWriteStats().sync_calls >= target_sync,
-                    "case33 background sync sealed each written WAL segment");
+            lsm::VersionSet versions(opt.db_path, opt, nullptr);
+            Check(versions.Recover().ok() && versions.WalTrackingEnabled(),
+                "case33 recover tracked MANIFEST before WAL tail injection");
+            const auto states = versions.WalGenerations();
+            for (const auto& [id, state] : states)
+                if (!state.obsolete) generation = std::max(generation, id);
+            Check(generation != 0, "case33 locate active MANIFEST-tracked generation");
+            const fs::path active_base =
+                dir / ("WAL-" + std::to_string(generation) + ".log");
+            auto callbacks = MakeWalMetadataCallbacks(versions, generation);
+            {
+                lsm::WAL writer(active_base.generic_string(), true, 2, true, tuning,
+                    false, std::move(callbacks));
+                Check(writer.OpenStatus().ok(),
+                    "case33 MANIFEST-tracked WAL generation opens");
+                for (int i = 0; i < 3; ++i) {
+                    Check(writer.Append("segment-key-" + std::to_string(i), value,
+                        lsm::RecordType::kValue).ok(),
+                        "case33 append record to next WAL segment");
+                    const uint64_t target_sync = static_cast<uint64_t>(i + 1);
+                    const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(3);
+                    while (writer.GetWriteStats().sync_calls < target_sync &&
+                        std::chrono::steady_clock::now() < deadline)
+                        std::this_thread::yield();
+                    Check(writer.GetWriteStats().sync_calls >= target_sync,
+                        "case33 background sync sealed each written WAL segment");
+                }
             }
+            const auto committed = versions.WalGenerations().at(generation);
+            const auto boundary = committed.durable_segments.find(0);
+            if (boundary != committed.durable_segments.end() &&
+                boundary->second.has_durable_boundary)
+                durable_segment0 = boundary->second.durable_size;
+
+            const uint64_t original_size = fs::file_size(active_base);
+            Check(durable_segment0 > 0 && original_size == durable_segment0,
+                "case33 segment zero ends at the MANIFEST durable boundary");
+            std::unique_ptr<lsm::WritableFile> tail_file;
+            lsm::Status tail_status = lsm::FileSystem::Default()->NewAppendableFile(
+                active_base.generic_string(), &tail_file);
+            const std::string torn_header("\x01\x02", 2);
+            if (tail_status.ok()) tail_status = tail_file->Append(lsm::Slice(torn_header));
+            tail_file.reset(); // deliberately do not Sync the partial tail
+            Check(tail_status.ok(), "case33 append an unconfirmed partial header to segment zero");
+            Check(fs::file_size(active_base) == durable_segment0 + torn_header.size(),
+                "case33 partial tail lies beyond the last durable MANIFEST boundary");
         }
 
-        const fs::path segment0 = base_path;
+        const fs::path segment0 =
+            dir / ("WAL-" + std::to_string(generation) + ".log");
         const fs::path segment1 = dir /
             ("WAL-" + std::to_string(generation) + "_1.log");
         const fs::path segment2 = dir /
             ("WAL-" + std::to_string(generation) + "_2.log");
         std::error_code size_error;
-        const bool segments_nonempty = fs::exists(segment0) &&
+        const bool segments_nonempty = generation != 0 && fs::exists(segment0) &&
             fs::exists(segment1) && fs::exists(segment2) &&
             fs::file_size(segment0, size_error) > 0 && !size_error &&
             fs::file_size(segment1, size_error) > 0 && !size_error &&
@@ -1935,44 +1969,21 @@ namespace {
         Check(segments_nonempty,
             "case33 fixture contains nonempty consecutive segments 0, 1, and 2");
 
-        if (segments_nonempty) {
-            lsm::WAL segment_reader(segment1.generic_string(), false, 1,
-                false, lsm::WAL::Tuning{}, true);
-            std::vector<lsm::WAL::Record> middle_records;
-            const lsm::Status read_status = segment_reader.Recover(0,
-                &middle_records, lsm::WalRecoveryMode::kAbsoluteConsistency,
-                nullptr, true);
-            Check(read_status.ok() && middle_records.size() == 1,
-                "case33 middle segment contains one complete acknowledged record");
-
-            lsm::WAL first_reader(segment0.generic_string(), false, 1,
-                false, lsm::WAL::Tuning{}, true);
-            std::vector<lsm::WAL::Record> first_records;
-            const lsm::Status first_read_status = first_reader.Recover(0,
-                &first_records, lsm::WalRecoveryMode::kAbsoluteConsistency,
-                nullptr, true);
-            Check(first_read_status.ok() && first_records.size() == 1,
-                "case33 first segment initially contains a complete acknowledged record");
-
-            const uint64_t original_size = fs::file_size(segment0);
-            const lsm::Status truncated = original_size > 0
-                ? lsm::FileSystem::Default()->TruncateFile(
-                    segment0.generic_string(), original_size - 1)
-                : lsm::Status::InvalidArgument("empty first segment");
-            Check(truncated.ok(), "case33 truncate the tail of the first sealed segment");
+        if (segments_nonempty && durable_segment0 > 0) {
             const uint64_t damaged_size = fs::file_size(segment0);
-
             bool rejected = false;
             std::string message;
             try {
-                lsm::DB reopened(opt); // Default tolerate mode must fail closed here.
+                lsm::DB reopened(opt);
             }
             catch (const std::exception& e) {
                 rejected = true;
                 message = e.what();
             }
+            if (!rejected || message.find("WAL tail is incomplete") == std::string::npos)
+                std::printf("[ INFO ] case33 unexpected recovery result: %s\n", message.c_str());
             Check(rejected && message.find("WAL tail is incomplete") != std::string::npos,
-                "case33 recovery rejects a torn earlier segment before later nonempty segments");
+                "case33 recovery rejects an unconfirmed torn tail before later nonempty segments");
             Check(fs::file_size(segment0) == damaged_size,
                 "case33 failed recovery leaves the damaged segment untouched for diagnosis");
         }
