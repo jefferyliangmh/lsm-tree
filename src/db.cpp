@@ -2216,9 +2216,6 @@ namespace lsm {
                 for (const auto& immutable : impl_->immutable_mems_)
                     next_immutables.push_back(immutable.memtable);
                 next_immutables.push_back(old);
-                if (impl_->opt_.collect_write_path_stats && impl_->wal_)
-                    old_wal_stats = impl_->wal_->GetWriteStats();
-
                 // Stop the old budget-sync worker and obtain its final Sync status
                 // before publishing the new view or retiring the old WAL object.
                 // A destructor cannot propagate a failed final Sync to the DB.
@@ -2226,6 +2223,8 @@ namespace lsm {
                     old_wal_sync_stopped = true;
                     st = impl_->wal_->StopAndSync();
                     if (!st.ok()) {
+                        if (impl_->opt_.collect_write_path_stats)
+                            old_wal_stats = impl_->wal_->GetWriteStats();
                         impl_->superversion_publish_failed_.store(
                             true, std::memory_order_release);
                         impl_->memtable_cv_.notify_all();
@@ -2234,6 +2233,8 @@ namespace lsm {
                         return st;
                     }
                 }
+                if (impl_->opt_.collect_write_path_stats && impl_->wal_)
+                    old_wal_stats = impl_->wal_->GetWriteStats();
 
                 // Publish the complete future read view first. Readers may observe
                 // it immediately; writers and maintenance are excluded by the
