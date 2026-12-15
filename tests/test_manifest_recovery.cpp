@@ -46,7 +46,7 @@
 //   case31: MANIFEST boundary type tags and same-user internal-key ordering are validated;
 //           an empty SST cannot be registered as a live file.
 //   case32: Empty user key, single-entry SST and metadata-only SST ranges remain valid.
-// 注意事项: 可传 argv[1]=1..37 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..38 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -2019,6 +2019,52 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // case38: File-number reservation may trigger MANIFEST snapshot compaction.
+    // The just-returned number must remain reserved for the caller's WAL generation.
+    void TestFileNumberReservationSnapshotDoesNotConsumeAllocatedWalNumber() {
+        const fs::path dir = Root() / "file_number_reservation_snapshot";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.file_number_reservation_size = 1;
+        opt.manifest_compaction_records = 1;
+        opt.manifest_compaction_bytes = 0;
+
+        uint64_t generation = 0;
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case38 initialize VersionSet before reservation-triggered snapshot");
+            Check(versions.NewFileNumber(&generation).ok() && generation != 0,
+                "case38 allocate a file number while MANIFEST compaction threshold is one");
+            lsm::VersionEdit create;
+            create.EnableWalTracking(0);
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, generation, 0);
+            Check(versions.LogAndApply(&create, {}).ok(),
+                "case38 allocated number remains inside persisted reservation after snapshot");
+            const auto states = versions.WalGenerations();
+            const auto found = states.find(generation);
+            Check(versions.WalTrackingEnabled() && found != states.end() &&
+                !found->second.obsolete && found->second.highest_segment == 0,
+                "case38 MANIFEST tracks the exact allocated generation");
+        }
+
+        {
+            lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
+            Check(reopened.Recover().ok(),
+                "case38 reopen after reservation-triggered snapshot");
+            const auto states = reopened.WalGenerations();
+            Check(reopened.WalTrackingEnabled() && states.count(generation) == 1,
+                "case38 snapshot preserves the created WAL generation");
+            uint64_t next = 0;
+            Check(reopened.NewFileNumber(&next).ok() && next > generation,
+                "case38 next allocation cannot reuse or precede the WAL generation");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2063,6 +2109,7 @@ int main(int argc, char** argv) {
         { 35, "case35 DB 拒绝缺失 MANIFEST 高水位 WAL 段", TestDbRejectsMissingManifestTrackedHighestWalSegment },
         { 36, "case36 WAL 孤儿编号推进全局文件号", TestOrphanWalGenerationAdvancesFileNumber },
         { 37, "case37 DB 拒绝 legacy cutoff 之后的未跟踪 WAL", TestDbRejectsUntrackedWalAboveLegacyCutoff },
+        { 38, "case38 文件号预留触发快照不抢占调用方号码", TestFileNumberReservationSnapshotDoesNotConsumeAllocatedWalNumber },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

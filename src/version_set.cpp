@@ -1144,6 +1144,8 @@ namespace lsm {
 
         const uint64_t previous_manifest = manifest_number_;  // 旧 MANIFEST 号（切换后回收）
         const bool had_manifest = static_cast<bool>(manifest_file_);  // 是否已有旧文件可删
+        if (next_file_number_ == (std::numeric_limits<uint64_t>::max)())
+            return Status::Corruption("file number space exhausted before MANIFEST snapshot");
 
         const uint64_t new_manifest_number = next_file_number_++;  // 新 MANIFEST 占用一个全局文件号
         std::string manifest_path = db_path_ + "/MANIFEST-" +
@@ -1345,20 +1347,28 @@ namespace lsm {
             return Status::IOError("MANIFEST commit state is uncertain; reopen database");
         if (next_file_number_ == (std::numeric_limits<uint64_t>::max)())
             return Status::Corruption("file number space exhausted");
-        // 分支: 预留号池耗尽 → 先持久化一次批量预留再发号。
+        // 分支: 预留号池耗尽 → 先占住本次号码，再持久化后续预留区间。
+        // 必须在 LogAndApplyLocked 前递增 next_file_number_：该提交可能触发
+        // MANIFEST 快照，而快照本身也要分配文件号。若等提交返回后才递增，
+        // 快照会抢走当前尚未返回的号码，随后 WAL generation 事件就会落在
+        // reserved_file_number_end_ 之外。
         if (next_file_number_ >= reserved_file_number_end_) {
-            // 批量预留：一次 MANIFEST 追加换取多个连续文件号，降低元数据写频率。
+            const uint64_t allocated = next_file_number_++;
             const uint64_t kReservationSize =
                 opt_.file_number_reservation_size == 0 ? 1
                 : opt_.file_number_reservation_size;
-            // 分支: 预留会越过 uint64 上限 → 拒绝（防回绕重发小号）。
-            if (next_file_number_ > (std::numeric_limits<uint64_t>::max)() -
-                kReservationSize)
-                return Status::Corruption("file number reservation overflow");
+            const uint64_t max_number =
+                (std::numeric_limits<uint64_t>::max)();
+            // 留出当前已占号码及潜在快照号码；逼近上限时将预留上界钳在 max。
+            const uint64_t new_reserved_end =
+                next_file_number_ > max_number - kReservationSize
+                ? max_number : next_file_number_ + kReservationSize;
             VersionEdit reservation;
-            reservation.SetNextFileNumber(next_file_number_ + kReservationSize);
+            reservation.SetNextFileNumber(new_reserved_end);
             Status st = LogAndApplyLocked(&reservation, {});
             if (!st.ok()) return st;
+            *number = allocated;
+            return Status::OK();
         }
         *number = next_file_number_++;
         return Status::OK();
