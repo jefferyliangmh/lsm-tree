@@ -1768,6 +1768,41 @@ static void TestSstFullIntegrityAcrossBlockBoundaries() {
     }
 }
 
+// Exercise the same full-SST verifier through the public DB API, including
+// the read-only open path used by offline tooling.
+static void TestDbVerifyIntegrityApi() {
+    std::printf("=== DB full integrity API ===\n");
+    TmpDir dir("lsm_db_verify_integrity_api");
+    lsm::Options opt;
+    opt.db_path = dir.p.generic_string();
+    opt.bg_interval_ms = 50;
+
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put("a", "one").ok(), "integrity API seed key a");
+        CHECK(db.Put("c", "three").ok(), "integrity API seed key c");
+        CHECK(db.Put("e", "five").ok(), "integrity API seed key e");
+        CHECK(db.DeleteRange("b", "d").ok(), "integrity API range tombstone");
+        CHECK(db.Flush().ok(), "integrity API flush data and metadata");
+
+        lsm::IntegrityReport report;
+        const lsm::Status status = db.VerifyIntegrity(&report);
+        CHECK(status.ok(), "writable DB full integrity scan succeeds");
+        CHECK(report.sst_files_checked > 0 && report.data_blocks_checked > 0 &&
+              report.meta_sst_files > 0,
+            "integrity report counts data blocks and Meta-bearing SSTs");
+
+        auto read_only = lsm::DB::OpenReadOnly(opt);
+        lsm::IntegrityReport read_only_report;
+        const lsm::Status read_only_status =
+            read_only->VerifyIntegrity(&read_only_report);
+        CHECK(read_only_status.ok(), "read-only DB full integrity scan succeeds");
+        CHECK(read_only_report.sst_files_checked == report.sst_files_checked &&
+              read_only_report.data_blocks_checked == report.data_blocks_checked,
+            "read-only and writable snapshots verify the same live SST set");
+    }
+}
+
 // ---------------- 补充: 旧版无 trailer Meta SST 向后兼容 ----------------
 static void TestLegacyMetaWithoutTrailerCompatibility() {
     std::printf("=== Legacy SST Meta without CRC trailer compatibility ===\n");
@@ -2235,6 +2270,7 @@ int main() {
     TestSstMetadataCorruption();
     TestSstIndexLayoutCorruption();
     TestSstFullIntegrityAcrossBlockBoundaries();
+    TestDbVerifyIntegrityApi();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
     TestIteratorOwnsMergeOperator();
