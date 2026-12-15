@@ -798,6 +798,16 @@ namespace lsm {
                 readers[i]->FileSize() != added.file_size)
                 return Status::InvalidArgument(
                     "added SST reader number/size does not match VersionEdit metadata");
+            // Do not durably publish a Version whose MANIFEST interval could hide
+            // records in the already-built SST. Recovery repeats this validation,
+            // but waiting until reopen would leave point reads incorrect meanwhile.
+            Status range_st = readers[i]->ValidateKeyRange(
+                added.smallest_ikey, added.largest_ikey);
+            if (!range_st.ok()) {
+                if (range_st.IsCorruption()) return range_st;
+                return Status::IOError(
+                    "cannot validate added SST key range: " + range_st.ToString());
+            }
         }
         if (commit_state_uncertain_)
             return Status::IOError("MANIFEST commit state is uncertain; reopen database");
