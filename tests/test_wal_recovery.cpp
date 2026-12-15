@@ -1757,13 +1757,24 @@ namespace {
                     static_cast<uint64_t>(std::stoull(body.substr(0, separator))));
             } catch (...) {}
         }
-        const uint64_t generation = highest_generation + 1;
+        // Reuse the current MANIFEST-tracked active generation. Creating a
+        // new numbered generation here would be an undeclared nonempty orphan,
+        // which DB::Open must reject before reaching the torn-segment assertion.
+        const uint64_t generation = highest_generation;
         const fs::path base_path = dir / ("WAL-" + std::to_string(generation) + ".log");
         const std::string value(64 * 1024, 'w');
         lsm::WAL::Tuning tuning;
         tuning.bytes_per_sync = 1;
+        lsm::WAL::MetadataCallbacks already_published;
+        // DB bootstrap has already committed the contiguous prebuild high-water
+        // for this active generation. Keep that publication anchor while this
+        // focused recovery fixture writes directly to the existing generation.
+        already_published.publish_segments = [](uint32_t, uint32_t) {
+            return lsm::Status::OK();
+        };
         {
-            lsm::WAL writer(base_path.generic_string(), true, 2, true, tuning);
+            lsm::WAL writer(base_path.generic_string(), true, 2, true, tuning,
+                false, already_published);
             Check(writer.OpenStatus().ok(),
                 "case25 standalone numbered WAL generation opens");
             for (int i = 0; i < 3; ++i) {
