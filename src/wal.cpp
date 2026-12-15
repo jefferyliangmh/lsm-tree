@@ -213,12 +213,22 @@ namespace lsm {
             });
     }
 
-    WAL::~WAL() {
+    Status WAL::StopAndSync() {
         if (sync_thread_.joinable()) {
             stop_sync_.store(true, std::memory_order_release);
             sync_cv_.notify_all();
             sync_thread_.join();
         }
+        std::lock_guard<std::mutex> lk(mu_);
+        return last_error_;
+    }
+
+    WAL::~WAL() {
+        // Destructors cannot propagate a durability error. Callers that retire a
+        // live WAL generation must use StopAndSync() and inspect its result first.
+        try { (void)StopAndSync(); }
+        catch (...) {}
+
         const bool old_in_hold =
             cas_hold_head_ != nullptr && cas_old_head_ == cas_hold_tail_;
         auto* node = cas_hold_head_;
