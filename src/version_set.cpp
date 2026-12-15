@@ -555,7 +555,11 @@ namespace lsm {
             // 关键: Delete 的 level 是磁盘语义的一部分，必须与当前文件
             // 元数据一致。运行期 RemoveFileDeferred 按 (level, number) 删除；
             // Recover 若只按 number 删除，会让内存提交与重开回放分叉。
+            std::set<uint64_t> deleted_numbers_in_record;
             for (const auto& df : edit.DeletedFiles()) {
+                if (!deleted_numbers_in_record.insert(df.second).second)
+                    return Status::Corruption(
+                        "MANIFEST deletes the same SST file number more than once");
                 auto it = final_files.find(df.second);
                 if (it != final_files.end()) {
                     if (it->second.level != df.first)
