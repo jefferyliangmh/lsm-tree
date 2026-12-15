@@ -1769,6 +1769,61 @@ static void TestSstFullIntegrityAcrossBlockBoundaries() {
     }
 }
 
+// The offline verifier must bypass a warm block cache; otherwise it can
+// validate an old in-memory Block after the underlying SST bytes were damaged.
+static void TestFullIntegrityBypassesBlockCache() {
+    std::printf("=== SST full integrity bypasses block cache ===\n");
+    TmpDir dir("lsm_integrity_bypass_cache");
+    lsm::Options opt;
+    opt.block_size = 34;
+    opt.use_bloom = false;
+    const fs::path path = dir.p / "901.sst";
+    {
+        lsm::TableBuilder builder(path.string(), opt);
+        const std::string value = "v";
+        for (const char* user_key : {"a", "b", "c", "d"}) {
+            const std::string ikey = lsm::MakeInternalKey(
+                user_key, 1, lsm::ValueType::kValue);
+            builder.Add(lsm::Slice(ikey), lsm::Slice(value));
+        }
+        CHECK(builder.Finish().ok(), "cache bypass fixture SST built");
+    }
+
+    auto cache = std::make_shared<lsm::ShardedLRUCache>(1u << 20, 0);
+    {
+        auto warm = lsm::TableReader::Open(path.string(), cache);
+        CHECK(static_cast<bool>(warm), "cache bypass fixture reader opens");
+        if (warm) {
+            const auto result = warm->Get(lsm::Slice("a"));
+            CHECK(result.status.ok() && result.found,
+                "point read warms the first data block in shared cache");
+        }
+    }
+
+    bool damaged = false;
+    {
+        std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+        char byte = 0;
+        if (file.read(&byte, 1)) {
+            byte ^= 0x01;
+            file.seekp(0);
+            file.write(&byte, 1);
+            file.flush();
+            damaged = file.good();
+        }
+    }
+    CHECK(damaged, "fixture mutates on-disk data block after warming cache");
+
+    auto reader = lsm::TableReader::Open(path.string(), cache);
+    CHECK(static_cast<bool>(reader), "damaged SST footer/index still open for full scan");
+    if (reader) {
+        const lsm::Status status = reader->ValidateFullIntegrity();
+        CHECK(status.IsCorruption() &&
+              status.ToString().find("checksum mismatch") != std::string::npos,
+            "full integrity scan rereads disk and detects damage despite warm cache");
+    }
+}
+
 // Exercise the same full-SST verifier through the public DB API, including
 // the read-only open path used by offline tooling.
 static void TestDbVerifyIntegrityApi() {
@@ -2309,6 +2364,7 @@ int main(int argc, char** argv) {
     TestSstMetadataCorruption();
     TestSstIndexLayoutCorruption();
     TestSstFullIntegrityAcrossBlockBoundaries();
+    TestFullIntegrityBypassesBlockCache();
     TestDbVerifyIntegrityApi();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
