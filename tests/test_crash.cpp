@@ -22,7 +22,7 @@
 //   $<TARGET_FILE:lsm_crash_worker>)；不传 case 号则十一模式全跑。
 // 注意事项: 每模式独立目录 temp/lsm_crash_tests/<mode>；驱动先建空库。
 //   tracked WAL bootstrap 后 MANIFEST 初始计数为 3（快照、文件号预留、
-//   generation 创建）；worker 以 reservation=1 确定性追加，current_* 阈值为27。
+//   generation 创建）；worker 以 reservation=1 确定性追加，current_* 阈值为24。
 //   子进程退出码必须为 3（按计划被杀）；0=注入未命中，判失败。
 // ============================================================================
 #include "lsm/db.h"
