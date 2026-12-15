@@ -1683,6 +1683,10 @@ namespace lsm {
             replacement->SetPreallocation(tuning_.preallocate_bytes);
 
         file_ = std::move(replacement);
+        // A successful Reset has removed/truncated every segment in this WAL
+        // generation, so the prior sticky append/cleanup error is no longer
+        // relevant and the freshly opened log may accept new writes.
+        last_error_ = Status::OK();
         bytes_.store(0, std::memory_order_relaxed);
         return Status::OK();
     }
