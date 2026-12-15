@@ -41,7 +41,7 @@ namespace lsm {
         //   merge_op 非空时，遍历会收集该 key 的 merge operand 并 FullMerge（与
         //   点查 Get 同一口径）；空则只返回数据区 value。
         DBIterator(SuperVersion* sv, uint64_t snapshot_seq, std::string prefix = {},
-            const MergeOperator* merge_op = nullptr);
+            std::shared_ptr<const MergeOperator> merge_op = nullptr);
         ~DBIterator();
         // Deterministic fault hook: the next Advance throws bad_alloc.
         static void FailNextAdvanceForTesting() noexcept;
@@ -106,7 +106,7 @@ namespace lsm {
         SuperVersion* sv_;                 // 持有的读视图（析构 Unref）
         uint64_t snapshot_seq_;            // 可见性上界
         std::string prefix_;               // 前缀模式的前缀（空 = 全量遍历）
-        const MergeOperator* merge_op_ = nullptr;  // Merge 算子（空 = 不合并）
+        std::shared_ptr<const MergeOperator> merge_op_;  // Merge 算子（空 = 不合并）
         std::vector<std::unique_ptr<Source>> sources_;  // 按优先级新→旧
         // meta 区 operand 的 user_key（去重 + 升序），供迭代器归并时补全
         // 「数据区无可见记录、但 operand 可见」的 key（纯 Merge 或墓碑在快照之后）。
