@@ -1505,8 +1505,10 @@ namespace {
             }
             Check(active.Reset().ok(),
                 "case20 Reset can be retried after the delete fault is removed");
-            Check(lsm::FileSystem::Default()->FileExists(base_path).IsNotFound(),
-                "case20 successful retry removes the stale older segment");
+            Check(lsm::FileSystem::Default()->FileExists(base_path).ok(),
+                "case20 successful Reset recreates canonical segment zero");
+            Check(lsm::FileSystem::Default()->FileExists(active_path).IsNotFound(),
+                "case20 successful Reset removes the old nonzero active segment");
             Check(!active.Append("after-reset", "must-remain-rejected",
                 lsm::RecordType::kValue).ok(),
                 "case20 prior sticky failure remains fail-closed after Reset retry");
