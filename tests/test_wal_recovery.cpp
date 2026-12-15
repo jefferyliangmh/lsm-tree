@@ -385,7 +385,7 @@ namespace {
         const fs::path wal_path = dir / "WAL-782.log";
         std::string good;
         EncodeV2(&good, 1, lsm::ValueType::kValue, Key(0), Val(0));
-        const std::string torn = good + std::string("\\x01\\x02\\x03", 3);
+        const std::string torn = good + std::string("\x01\x02\x03", 3);
         WriteBytes(wal_path, torn);
 
         auto plan = std::make_shared<test::FaultPlan>();
