@@ -90,6 +90,89 @@ namespace lsm {
             // 分支: 旧 v1 记录无版本字节，直接解码（只读兼容路径）。
             return edit->Decode(data, size);
         }
+
+        // 把一条 VersionEdit 中的 WAL 元数据事件应用到候选状态。
+        // runtime 提交与 Recover 共用同一状态机，避免内存提交和重放语义分叉。
+        Status ApplyWalMetadataEdits(const VersionEdit& edit,
+            VersionSet::WalGenerationMap* generations, bool* tracking_enabled,
+            uint64_t log_number, uint64_t next_file_number,
+            bool recovery, bool allow_snapshot) {
+            const auto fail = [recovery](const char* message) {
+                return recovery ? Status::Corruption(message)
+                                : Status::InvalidArgument(message);
+            };
+            bool has_wal_metadata = edit.HasWalTrackingMarker() ||
+                !edit.WalGenerationEdits().empty() ||
+                !edit.WalDurableBoundaries().empty();
+
+            for (const auto& event : edit.WalGenerationEdits()) {
+                if (event.generation == 0 || event.generation >= next_file_number)
+                    return fail("MANIFEST WAL generation is outside the reserved file-number range");
+                auto it = generations->find(event.generation);
+                switch (event.action) {
+                case VersionEdit::WalGenerationAction::kCreate: {
+                    if (event.segment != 0 || it != generations->end() ||
+                        (!generations->empty() &&
+                            event.generation <= generations->rbegin()->first))
+                        return fail("MANIFEST WAL generation creation is duplicate or regressed");
+                    generations->emplace(event.generation,
+                        VersionSet::WalGenerationState{});
+                    break;
+                }
+                case VersionEdit::WalGenerationAction::kPublishSegment: {
+                    if (it == generations->end() || it->second.obsolete ||
+                        it->second.highest_segment == (std::numeric_limits<uint32_t>::max)() ||
+                        event.segment != it->second.highest_segment + 1)
+                        return fail("MANIFEST WAL segment publication is not contiguous");
+                    it->second.highest_segment = event.segment;
+                    break;
+                }
+                case VersionEdit::WalGenerationAction::kObsolete: {
+                    if (event.segment != 0 || it == generations->end() ||
+                        it->second.obsolete || event.generation >= log_number)
+                        return fail("MANIFEST WAL generation became obsolete before replay floor advanced");
+                    it->second.obsolete = true;
+                    break;
+                }
+                case VersionEdit::WalGenerationAction::kSnapshot: {
+                    if (!recovery || !allow_snapshot || it != generations->end() ||
+                        (!generations->empty() &&
+                            event.generation <= generations->rbegin()->first))
+                        return fail("MANIFEST WAL generation snapshot is invalid in this context");
+                    VersionSet::WalGenerationState state;
+                    state.highest_segment = event.segment;
+                    generations->emplace(event.generation, std::move(state));
+                    break;
+                }
+                default:
+                    return fail("MANIFEST WAL generation action is unknown");
+                }
+            }
+
+            for (const auto& boundary : edit.WalDurableBoundaries()) {
+                if (boundary.generation == 0 ||
+                    boundary.last_sequence > kMaxAssignableSequenceNumber)
+                    return fail("MANIFEST WAL durable boundary has an invalid identity or sequence");
+                auto generation = generations->find(boundary.generation);
+                if (generation == generations->end() || generation->second.obsolete ||
+                    boundary.segment > generation->second.highest_segment ||
+                    boundary.durable_size == 0)
+                    return fail("MANIFEST WAL durable boundary references an unpublished segment");
+                auto& segment = generation->second.durable_segments[boundary.segment];
+                if (segment.has_durable_boundary &&
+                    (boundary.durable_size < segment.durable_size ||
+                        boundary.last_sequence < segment.last_sequence ||
+                        (boundary.durable_size == segment.durable_size &&
+                            boundary.last_sequence == segment.last_sequence)))
+                    return fail("MANIFEST WAL durable boundary regressed or made no progress");
+                segment.has_durable_boundary = true;
+                segment.durable_size = boundary.durable_size;
+                segment.last_sequence = boundary.last_sequence;
+            }
+
+            if (has_wal_metadata) *tracking_enabled = true;
+            return Status::OK();
+        }
     }
 
     // 功能: 解析「前缀+纯数字+后缀」形态的文件名，取出文件号
@@ -556,6 +639,11 @@ namespace lsm {
             if (edit.HasNextFileNumber())
                 next_file_number_ = std::max(next_file_number_, edit.NextFileNumber());
 
+            Status wal_metadata_status = ApplyWalMetadataEdits(edit,
+                &wal_generations_, &wal_tracking_enabled_, log_number_,
+                next_file_number_, true, true);
+            if (!wal_metadata_status.ok()) return wal_metadata_status;
+
             // 关键: Delete 的 level 是磁盘语义的一部分，必须与当前文件
             // 元数据一致。运行期 RemoveFileDeferred 按 (level, number) 删除；
             // Recover 若只按 number 删除，会让内存提交与重开回放分叉。
@@ -895,7 +983,14 @@ namespace lsm {
         const uint64_t new_reserved_end = edit->HasNextFileNumber()
             ? std::max(reserved_file_number_end_, edit->NextFileNumber())
             : reserved_file_number_end_;
+        WalGenerationMap new_wal_generations;
+        bool new_wal_tracking_enabled = wal_tracking_enabled_;
         try {
+            new_wal_generations = wal_generations_;
+            Status wal_metadata_status = ApplyWalMetadataEdits(*edit,
+                &new_wal_generations, &new_wal_tracking_enabled,
+                new_log_number, new_reserved_end, false, false);
+            if (!wal_metadata_status.ok()) return wal_metadata_status;
             if (fail_next_candidate_preparation_for_testing_.exchange(
                     false, std::memory_order_acq_rel))
                 throw std::bad_alloc();
@@ -947,6 +1042,8 @@ namespace lsm {
         last_sequence_ = new_last_sequence;
         log_number_ = new_log_number;
         reserved_file_number_end_ = new_reserved_end;
+        wal_generations_ = std::move(new_wal_generations);
+        wal_tracking_enabled_ = new_wal_tracking_enabled;
 
         // Snapshot compaction is best-effort post-commit maintenance. It must
         // never report a durable edit as failed, since callers may then delete
@@ -1028,6 +1125,20 @@ namespace lsm {
         edit.SetLastSequence(last_sequence_);
         edit.SetLogNumber(log_number_);
         edit.SetNextFileNumber(next_file_number_);
+        if (wal_tracking_enabled_) {
+            edit.EnableWalTracking();
+            for (const auto& [generation, state] : wal_generations_) {
+                if (state.obsolete) continue;
+                edit.AddWalGeneration(
+                    VersionEdit::WalGenerationAction::kSnapshot,
+                    generation, state.highest_segment);
+                for (const auto& [segment, boundary] : state.durable_segments) {
+                    if (boundary.has_durable_boundary)
+                        edit.AddWalDurableBoundary(generation, segment,
+                            boundary.durable_size, boundary.last_sequence);
+                }
+            }
+        }
         // 循环: 双层遍历把当前版本全部存活文件登记为 AddFile——快照
         // 自足，回放这一条记录即可恢复完整层布局。
         for (size_t level = 0; level < current_->levels.size(); ++level) {
@@ -1065,6 +1176,10 @@ namespace lsm {
         manifest_records_ = 1;
         manifest_bytes_ = record.size() + 2 * sizeof(uint32_t);  // +长度头+CRC 头各 4B
         reserved_file_number_end_ = next_file_number_;  // 快照已含新预留上界
+        for (auto it = wal_generations_.begin(); it != wal_generations_.end();) {
+            if (it->second.obsolete) it = wal_generations_.erase(it);
+            else ++it;
+        }
 
         // CURRENT 已指向新 MANIFEST，旧文件可以回收。删除失败不影响正确性
         // （Recover 会清理孤儿 MANIFEST），只记日志。
@@ -1234,6 +1349,14 @@ namespace lsm {
     // 已提交最大序列号 / 当前 WAL 文件号（持 mu_ 读，简单 getter）。
     uint64_t VersionSet::LastSequence() const { std::lock_guard lk(mu_); return last_sequence_; }
     uint64_t VersionSet::LogNumber() const { std::lock_guard lk(mu_); return log_number_; }
+    bool VersionSet::WalTrackingEnabled() const {
+        std::lock_guard lk(mu_);
+        return wal_tracking_enabled_;
+    }
+    VersionSet::WalGenerationMap VersionSet::WalGenerations() const {
+        std::lock_guard lk(mu_);
+        return wal_generations_;
+    }
 
     // ============================================================================
     // SnapshotForCheckpoint：B.4 检查点元数据一致性复制

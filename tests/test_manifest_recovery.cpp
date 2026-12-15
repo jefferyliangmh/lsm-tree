@@ -46,7 +46,7 @@
 //   case31: MANIFEST boundary type tags and same-user internal-key ordering are validated;
 //           an empty SST cannot be registered as a live file.
 //   case32: Empty user key, single-entry SST and metadata-only SST ranges remain valid.
-// 注意事项: 可传 argv[1]=1..33 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..34 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1769,6 +1769,105 @@ namespace {
             "case33 segment publication cannot publish segment zero");
     }
 
+    // ------------------------------------------------------------------------
+    // case34: VersionSet applies WAL metadata as a monotonic state machine,
+    // persists it through MANIFEST replay and full snapshot compaction.
+    // ------------------------------------------------------------------------
+    void TestWalMetadataStateMachineAndSnapshotRecovery() {
+        const fs::path dir = Root() / "wal_manifest_state_machine";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.manifest_compaction_records = 3;
+        opt.manifest_compaction_bytes = 0;
+
+        uint64_t first_generation = 0;
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(), "case34 initialize empty VersionSet");
+            Check(!versions.WalTrackingEnabled(),
+                "case34 old/empty MANIFEST begins without WAL tracking marker");
+            Check(versions.NewFileNumber(&first_generation).ok(),
+                "case34 reserve first WAL generation identity");
+
+            lsm::VersionEdit create;
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, first_generation);
+            Check(versions.LogAndApply(&create, {}).ok(),
+                "case34 create first tracked WAL generation");
+
+            lsm::VersionEdit publish;
+            publish.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                first_generation, 1);
+            Check(versions.LogAndApply(&publish, {}).ok(),
+                "case34 publish contiguous segment one");
+
+            lsm::VersionEdit boundary;
+            boundary.AddWalDurableBoundary(first_generation, 1, 256, 17);
+            Check(versions.LogAndApply(&boundary, {}).ok(),
+                "case34 persist segment durable boundary");
+            const auto state = versions.WalGenerations();
+            const auto found = state.find(first_generation);
+            Check(versions.WalTrackingEnabled() && found != state.end() &&
+                found->second.highest_segment == 1 &&
+                found->second.durable_segments.count(1) == 1 &&
+                found->second.durable_segments.at(1).durable_size == 256 &&
+                found->second.durable_segments.at(1).last_sequence == 17,
+                "case34 runtime state contains published high-water and durable boundary");
+
+            const std::string manifest_before = ReadBytes(ManifestPath(dir));
+            lsm::VersionEdit regressed;
+            regressed.AddWalDurableBoundary(first_generation, 1, 128, 16);
+            Check(!versions.LogAndApply(&regressed, {}).ok(),
+                "case34 regressed durable boundary is rejected before append");
+            Check(ReadBytes(ManifestPath(dir)) == manifest_before,
+                "case34 rejected boundary does not mutate MANIFEST bytes");
+
+            lsm::VersionEdit gap;
+            gap.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                first_generation, 3);
+            Check(!versions.LogAndApply(&gap, {}).ok(),
+                "case34 non-contiguous segment publication is rejected");
+        }
+
+        {
+            lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
+            Check(reopened.Recover().ok(),
+                "case34 reopen replays tracked WAL metadata");
+            const auto state = reopened.WalGenerations();
+            const auto found = state.find(first_generation);
+            Check(reopened.WalTrackingEnabled() && found != state.end() &&
+                found->second.highest_segment == 1 &&
+                found->second.durable_segments.count(1) == 1 &&
+                found->second.durable_segments.at(1).durable_size == 256 &&
+                found->second.durable_segments.at(1).last_sequence == 17,
+                "case34 snapshot compaction preserves WAL generation state");
+
+            uint64_t next_generation = 0;
+            Check(reopened.NewFileNumber(&next_generation).ok() &&
+                next_generation > first_generation,
+                "case34 allocate a strictly newer WAL generation");
+            lsm::VersionEdit rotate;
+            rotate.SetLogNumber(next_generation);
+            rotate.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, next_generation);
+            rotate.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kObsolete, first_generation);
+            Check(reopened.LogAndApply(&rotate, {}).ok(),
+                "case34 replay floor advance and old generation obsoletion commit together");
+            const auto rotated = reopened.WalGenerations();
+            Check(rotated.find(first_generation) != rotated.end() &&
+                rotated.at(first_generation).obsolete &&
+                rotated.find(next_generation) != rotated.end() &&
+                !rotated.at(next_generation).obsolete,
+                "case34 obsolete generation remains explicit until snapshot rewrite");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1809,6 +1908,7 @@ int main(int argc, char** argv) {
         { 31, "case31 MANIFEST internal-key 边界必须合法有序", TestManifestInternalKeyBoundariesValidated },
         { 32, "case32 空 key 与 Meta-only SST 范围兼容", TestManifestRangeValidEdgeCases },
         { 33, "case33 WAL MANIFEST 元数据标签编解码与损坏拒绝", TestWalManifestEditTagsRoundTripAndRejectMalformed },
+        { 34, "case34 WAL MANIFEST 状态机、快照与恢复", TestWalMetadataStateMachineAndSnapshotRecovery },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

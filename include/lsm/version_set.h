@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -138,6 +139,17 @@ namespace lsm {
     // 线程安全: 公开方法内部持 mu_（除无锁快路径），可多线程并发调用。
     class VersionSet {
     public:
+        struct WalSegmentState {
+            bool has_durable_boundary = false;
+            uint64_t durable_size = 0;
+            uint64_t last_sequence = 0;
+        };
+        struct WalGenerationState {
+            uint32_t highest_segment = 0;
+            bool obsolete = false;
+            std::map<uint32_t, WalSegmentState> durable_segments;
+        };
+        using WalGenerationMap = std::map<uint64_t, WalGenerationState>;
         // 功能: 建空 VersionSet（levels 按 max_levels 预置、各层标记 disjoint）。
         // 参数: db_path 库目录；cache 全库共享的 block cache（传给各 TableReader）。
         // 注意: 构造后需调用 Recover 才有真实状态。
@@ -194,6 +206,8 @@ namespace lsm {
 
         uint64_t LastSequence() const;   // 已提交的最大序列号（持 mu_ 读）
         uint64_t LogNumber() const;      // 当前 WAL 文件号（持 mu_ 读）
+        bool WalTrackingEnabled() const;
+        WalGenerationMap WalGenerations() const;
 
         // 功能: 分配下一个全局唯一文件号（写入 *number）。
         // 原理: 批量预留——号池耗尽时一次 MANIFEST 追加预留
@@ -259,6 +273,8 @@ namespace lsm {
         std::shared_ptr<Version> current_;  // 当前版本；替换即发布，旧版本靠引用存活
         uint64_t last_sequence_ = 0;     // 已提交最大序列号（条数语义，单调递增）
         uint64_t log_number_ = 0;        // 当前 WAL 文件号
+        bool wal_tracking_enabled_ = false;  // MANIFEST 已启用 WAL 生命周期/边界跟踪
+        WalGenerationMap wal_generations_;   // 含 obsolete 标记；快照仅保留仍需 replay 的代际
         uint64_t next_file_number_ = 1;  // 下一个待分配文件号（单调递增）
         uint64_t reserved_file_number_end_ = 1;  // 已持久化预留的号池上界（不含）
         uint64_t manifest_number_ = 1;   // 当前 MANIFEST 的文件号
