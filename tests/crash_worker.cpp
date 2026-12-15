@@ -26,11 +26,11 @@
 //   - memtable_bytes=64MiB：写入不触发自动轮转，Flush 由本进程显式调用。
 //   - file_number_reservation_size=1：每次取号都追加 MANIFEST 预留记录，
 //     文件号与记录数完全确定（便于 current_* 模式精确装填重命名时点）。
-//   - manifest_compaction_records=27：tracked bootstrap 3 条 + 12 条 Put
-//     durable-boundary + 3 次 Flush 各 4 条（WAL/SST 取号、generation 创建、
-//     flush edit）。
-//   - current_* 模式：两次预热 Flush 后，第三次 Flush 的 SST edit 达到 27
-//     条阈值，触发快照重写，并在 CURRENT 重命名前/后被杀。
+//   - manifest_compaction_records=28：tracked bootstrap、12 条 Put durable
+//     boundaries 和两次预热 Flush 后，MANIFEST 记录数为 27；第三次 Flush
+//     的首个元数据提交将计数推进到 28，触发快照重写。
+//   - current_* 模式：先完成两次预热 Flush，再在第三次 Flush 前装填 Rename
+//     故障；阈值 28 确保快照切换发生在已装填的故障窗口内。
 // 退出码: 3=按计划在注入点被杀（预期）；0=未命中计划正常跑完（驱动判失败）；
 //         1=参数/写库错误；2=打开库异常。
 // ============================================================================
@@ -335,7 +335,7 @@ int main(int argc, char** argv) {
     opt.wal_sync_interval_us = 0;              // 普通崩溃矩阵使用严格每批 fsync
     opt.memtable_bytes = 64ull * 1024 * 1024;  // 不自动轮转
     opt.file_number_reservation_size = 1;      // 取号即追加预留记录（确定性）
-    opt.manifest_compaction_records = 27;      // tracked bootstrap + 12 durable boundaries + 3×(WAL/SST reservations, creates and flush edits)
+    opt.manifest_compaction_records = 28;      // 27 records after bootstrap, 12 durable boundaries and two warm-up Flushes; third Flush triggers snapshot
     opt.manifest_compaction_bytes = 0;         // 关闭字节维度（只用条数）
     // 关写缓冲：崩溃注入点（SST AppendAt / WAL Append）需精确命中底层
     // 系统调用；库默认 64KiB 缓冲会聚合小写、偏移注入时点，子进程不被杀。
@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
             lsm::DB db(opt);
             for (int i = 0; i < 3; ++i)
                 if (!PutConfirmed(db, side, i).ok()) return 1;
-            plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 3,
+            plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 2,
                 mode == "manifest_partial" ? test::FaultAction::kKillPartial
                                            : test::FaultAction::kKillAfter);
             const lsm::Status flush_status = db.Flush();
