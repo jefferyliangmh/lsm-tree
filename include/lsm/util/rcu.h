@@ -67,9 +67,9 @@ namespace util {
         }
 
         // 功能: 释放当前视图与全部待回收旧视图。
-        // 调用契约: 没有在途的 GetReadView / 读者。Domain 可能仍被线程的
-        // TLS 登记项握着（避免线程退出时写已释放的 slot），但 alive 置位后
-        // 不再被 Purge 扫描；槽里残留的只是指针位型，不会被解引用。
+        // 调用契约: 没有在途的 GetReadView / 读者。TLS 登记项只持 weak_ptr；
+        // manager 释放最后一个 strong ref 后 Domain/slots 可立即析构，线程退出
+        // 或下次 AcquireSlot 清理过期节点时不会解引用已经失效的 slot 地址。
         ~RcuManager() {
             domain_->alive.store(false, std::memory_order_seq_cst);
             delete current_.load(std::memory_order_seq_cst);
