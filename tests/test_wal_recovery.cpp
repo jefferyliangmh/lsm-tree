@@ -38,7 +38,8 @@
 //   case26: POSIX NewAppendableFile 的 AppendAt 必须尊重显式偏移，不得被 O_APPEND 覆盖。
 //   case27: 从非零活动 segment 重置后必须回到 segment 0，且 DB 可重新打开。
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
-// 注意事项: 可传 argv[1]=1..28 单跑某个 case；默认全跑。磁盘格式常量与
+//   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
+// 注意事项: 可传 argv[1]=1..29 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -369,6 +370,46 @@ namespace {
             auto st = w.Recover(0, &recs, lsm::WalRecoveryMode::kPointInTime, &stopped);
             Check(st.ok() && stopped && RecordsMatch(recs, expect) && ReadBytes(wal) == good,
                 "case2 point-in-time 尾部半写停点截断");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case29: A WAL tail repair is incomplete until the truncated file length
+    // has been synced. Propagate a Sync failure instead of accepting recovery.
+    // ------------------------------------------------------------------------
+    void TestWalTailTruncateSyncFailure() {
+        const fs::path dir = Root() / "wal_tail_truncate_sync_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const fs::path wal_path = dir / "WAL-782.log";
+        std::string good;
+        EncodeV2(&good, 1, lsm::ValueType::kValue, Key(0), Val(0));
+        const std::string torn = good + std::string("\\x01\\x02\\x03", 3);
+        WriteBytes(wal_path, torn);
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1);
+            test::ScopedFileSystemOverride override_fs(&injected);
+            plan->Arm(test::FaultPoint::kSync, wal_path.generic_string());
+            std::vector<lsm::WAL::Record> records;
+            const lsm::Status status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail);
+            Check(!status.ok() && records.size() == 1,
+                "case29 WAL recovery propagates Sync failure after tail truncation");
+            Check(!plan->IsArmed(), "case29 truncated WAL Sync failure was consumed");
+        }
+        Check(ReadBytes(wal_path) == good,
+            "case29 the incomplete tail is removed even though durability was not confirmed");
+        {
+            lsm::WAL reopened(wal_path.generic_string(), false, 1);
+            std::vector<lsm::WAL::Record> records;
+            Check(reopened.Recover(0, &records,
+                lsm::WalRecoveryMode::kAbsoluteConsistency).ok() && records.size() == 1,
+                "case29 a subsequent strict recovery reads the complete prefix");
         }
         fs::remove_all(dir);
     }
@@ -1947,6 +1988,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
     if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
     if (only == 0 || only == 28) { Step("case28 failed active WAL open does not precreate segments"); TestFailedActiveWalOpenDoesNotPrecreateSegments(); }
+    if (only == 0 || only == 29) { Step("case29 WAL tail truncation is synced"); TestWalTailTruncateSyncFailure(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
