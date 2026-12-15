@@ -4096,6 +4096,17 @@ namespace lsm {
                 Status st = fs->CreateDirIfMissing(*it);
                 if (!st.ok()) return st;
             }
+            // Persist each newly-created path component in its containing
+            // directory. SyncDir(dir) at the end only persists entries *inside*
+            // the checkpoint; without syncing its parent, a successful return
+            // could still lose the checkpoint directory name after a crash.
+            for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) {
+                std::filesystem::path created(*it);
+                std::filesystem::path parent = created.parent_path();
+                if (parent.empty()) parent = ".";
+                Status st = fs->SyncDir(parent.generic_string());
+                if (!st.ok()) return st;
+            }
         }
         // 分支: 目录已存在且非空 → 拒绝（防混入旧文件破坏检查点自足性）。
         {

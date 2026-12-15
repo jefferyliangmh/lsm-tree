@@ -24,7 +24,9 @@
 //   case10: 预算模式预建段 1..8 后创建检查点，所有 MANIFEST-published 段均须存在并可重开。
 //   case11: 两个线程同时 CreateCheckpoint，验证 gate 串行化且两份快照均可独立打开。
 //   case12: 两个线程争用同一目标目录，恰有一个成功，另一个拒绝已完成的非空目录。
-// 注意事项: 可传 argv[1]=1..12 单跑某个 case；默认全跑。注入文件系统用 RAII
+//   case13: 嵌套检查点目录的父目录 SyncDir 失败时，CreateCheckpoint 必须报错；
+//           不得把仅同步了检查点内部文件的结果报告为成功，故障解除后可重试。
+// 注意事项: 可传 argv[1]=1..13 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
 #include "lsm/db.h"
@@ -700,6 +702,48 @@ namespace {
         fs::remove_all(ckpt);
     }
 
+    // ------------------------------------------------------------------------
+    // case13: a checkpoint directory's own name must be durable in its parent.
+    // SyncDir(checkpoint) only persists entries inside the directory; it does
+    // not persist the checkpoint directory entry in the parent directory.
+    // ------------------------------------------------------------------------
+    void Case13() {
+        Step("case13: checkpoint parent-directory durability");
+        const fs::path db_dir = Root() / "case13_db";
+        const fs::path parent = Root() / "case13_parent_sync" / "nested";
+        const fs::path checkpoint = parent / "checkpoint";
+        fs::remove_all(db_dir);
+        fs::remove_all(Root() / "case13_parent_sync");
+        MakeFlushedDb(db_dir, 4);
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride override_fs(&injected);
+        lsm::DB db(OptFor(db_dir));
+
+        plan->Arm(test::FaultPoint::kSyncDir, parent.generic_string());
+        const lsm::Status failed = db.CreateCheckpoint(checkpoint.generic_string());
+        Check(!failed.ok(),
+            "case13 parent SyncDir failure prevents successful checkpoint return");
+        Check(!plan->IsArmed(),
+            "case13 parent SyncDir failure injection was actually reached");
+        Check(fs::exists(checkpoint) && fs::is_empty(checkpoint),
+            "case13 failed parent SyncDir leaves only an empty target directory");
+
+        const lsm::Status retried = db.CreateCheckpoint(checkpoint.generic_string());
+        Check(retried.ok(),
+            "case13 checkpoint succeeds after parent SyncDir fault is consumed");
+        auto opened = lsm::DB::OpenReadOnly(OptFor(checkpoint));
+        Check(opened != nullptr,
+            "case13 checkpoint is independently readable after successful retry");
+        if (opened)
+            CheckKeys(*opened, 4, "case13 retried checkpoint retains all source keys");
+        opened.reset();
+
+        fs::remove_all(db_dir);
+        fs::remove_all(Root() / "case13_parent_sync");
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -707,7 +751,7 @@ int main(int argc, char** argv) {
     struct CaseEntry { int id; void (*fn)(); };
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
-        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11}, {12, Case12},
+        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11}, {12, Case12}, {13, Case13},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();
