@@ -1266,6 +1266,10 @@ namespace lsm {
     // 10ms 窗口都建文件并 SyncDir。已经写入的段不覆盖、不删除，恢复还要读。
     Status WAL::PrepareNextSegment() {
         if (!segment_switch_) return Status::OK();
+        // File creation happens outside io_mu_ so appends can continue. Keep a
+        // separate gate across that interval: Reset must not enumerate/delete
+        // segment paths while a preparation is creating or publishing them.
+        std::lock_guard<std::mutex> prepare(segment_prepare_mu_);
         constexpr int kPool = 8;
         uint32_t begin = 0;
         int need = 0;
@@ -1383,7 +1387,12 @@ namespace lsm {
             SyncFileInPlace();
             return;
         }
-        if (!next_) {
+        bool need_prepare = false;
+        {
+            std::lock_guard<std::mutex> io(io_mu_);
+            need_prepare = !next_;
+        }
+        if (need_prepare) {
             Status prep = PrepareNextSegment();
             if (!prep.ok()) {
                 std::fprintf(stderr,
@@ -1457,7 +1466,14 @@ namespace lsm {
 
     void WAL::SyncLoop() {
         while (!stop_sync_.load(std::memory_order_acquire)) {
-            if (segment_switch_ && !next_) (void)PrepareNextSegment();
+            if (segment_switch_) {
+                bool need_prepare = false;
+                {
+                    std::lock_guard<std::mutex> io(io_mu_);
+                    need_prepare = !next_;
+                }
+                if (need_prepare) (void)PrepareNextSegment();
+            }
             std::unique_lock<std::mutex> lk(sync_mu_);
             const auto slice = tuning_.sync_interval_us > 0
                 ? std::chrono::microseconds(tuning_.sync_interval_us)
@@ -1615,6 +1631,9 @@ namespace lsm {
         });
         --reset_waiters_;
 
+        // PrepareNextSegment creates files outside io_mu_. Exclude the entire
+        // create/publish interval before deleting this generation's segments.
+        std::lock_guard<std::mutex> prepare(segment_prepare_mu_);
         std::lock_guard<std::mutex> io(io_mu_);
         // 换文件前先排空用户态缓冲；预算模式下还要 fsync，避免截断丢失
         // 已经返回给调用方、但尚未持久化的记录。
