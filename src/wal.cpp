@@ -1262,7 +1262,7 @@ namespace lsm {
             const Status removed = FileSystem::Default()->DeleteFile(it->path);
             if (!removed.ok() && !removed.IsNotFound()) {
                 std::fprintf(stderr,
-                    "[lsm] failed to discard prepared WAL segment %s: %s\\n",
+                    "[lsm] failed to discard prepared WAL segment %s: %s\n",
                     it->path.c_str(), removed.ToString().c_str());
                 can_delete_lower = false;
                 break;
@@ -1272,7 +1272,7 @@ namespace lsm {
             const Status removed = FileSystem::Default()->DeleteFile(first_prepared);
             if (!removed.ok() && !removed.IsNotFound())
                 std::fprintf(stderr,
-                    "[lsm] failed to discard prepared WAL segment %s: %s\\n",
+                    "[lsm] failed to discard prepared WAL segment %s: %s\n",
                     first_prepared.c_str(), removed.ToString().c_str());
         }
         segment_pool_.clear();
