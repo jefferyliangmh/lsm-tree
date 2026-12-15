@@ -171,7 +171,8 @@ namespace lsm {
     // Expensive verifier used by TableReader::ValidateFullIntegrity(). The normal
     // read path keeps Block construction O(1); this scan proves the restart array
     // points to real entry boundaries and that all prefix-compressed keys are ordered.
-    bool Block::ValidateStructure() const {
+    bool Block::ValidateStructure(std::string* first_key_out,
+        std::string* last_key_out) const {
         if (num_restarts_ == 0 ||
             static_cast<uint64_t>(restarts_offset_) +
                 static_cast<uint64_t>(num_restarts_) * 4 + 4 != data_.size())
@@ -222,12 +223,17 @@ namespace lsm {
             if (!previous_key.empty() &&
                 CompareInternal(Slice(previous_key), key) >= 0)
                 return false;
+            if (previous_key.empty()) first_key = current_key;
 
             previous_key.swap(current_key);
             offset = next_offset;
             if (is_restart) ++restart_index;
         }
-        return offset == restarts_offset_ && restart_index == num_restarts_;
+        if (offset != restarts_offset_ || restart_index != num_restarts_)
+            return false;
+        if (first_key_out) *first_key_out = std::move(first_key);
+        if (last_key_out) *last_key_out = std::move(previous_key);
+        return true;
     }
 
     // 功能: 解码 offset 处 entry 的三个 varint 头（shared/non_shared/value_len），
