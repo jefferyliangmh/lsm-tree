@@ -42,7 +42,7 @@
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
 //   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
 //   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
-// 注意事项: 可传 argv[1]=1..35 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..36 单跑某个 case；默认全跑。磁盘格式常量与
 // 注意事项: 可传 argv[1]=1..29 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -2384,6 +2384,88 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case36: WAL metadata callbacks run after segment/file durability and
+    // before publication; a failed metadata commit becomes sticky fail-closed.
+    // ------------------------------------------------------------------------
+    void TestWalMetadataCallbacksAndStickyFailure() {
+        const fs::path dir = Root() / "wal_metadata_callbacks";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        lsm::WAL::Tuning tuning;
+        tuning.sync_interval_us = 10000;
+        std::mutex callback_mu;
+        std::condition_variable callback_cv;
+        std::vector<std::pair<uint32_t, uint32_t>> published;
+        std::vector<std::pair<uint32_t, uint64_t>> boundaries;
+        bool publish_called = false;
+        lsm::WAL::MetadataCallbacks callbacks;
+        callbacks.publish_segments = [&](uint32_t first, uint32_t last) {
+            std::lock_guard<std::mutex> lock(callback_mu);
+            published.emplace_back(first, last);
+            publish_called = true;
+            callback_cv.notify_all();
+            return lsm::Status::OK();
+        };
+        callbacks.durable_boundary = [&](uint32_t segment, uint64_t size) {
+            std::lock_guard<std::mutex> lock(callback_mu);
+            boundaries.emplace_back(segment, size);
+            return lsm::Status::OK();
+        };
+        {
+            lsm::WAL wal((dir / "WAL-901.log").generic_string(),
+                false, 1, false, tuning, false, callbacks);
+            Check(wal.OpenStatus().ok(), "case36 callback WAL opens");
+            {
+                std::unique_lock<std::mutex> lock(callback_mu);
+                Check(callback_cv.wait_for(lock, std::chrono::seconds(5),
+                    [&] { return publish_called; }),
+                    "case36 segment publish callback is invoked by prebuild");
+            }
+            uint64_t sequence = 0;
+            Check(wal.Append("callback-key", "callback-value",
+                lsm::RecordType::kValue, &sequence, true).ok() && sequence == 1,
+                "case36 explicit Sync waits for durable-boundary callback");
+            Check(wal.StopAndSync().ok(),
+                "case36 successful metadata callbacks permit clean StopAndSync");
+        }
+        {
+            std::lock_guard<std::mutex> lock(callback_mu);
+            Check(!published.empty() && published.front().first == 1 &&
+                published.front().second >= published.front().first,
+                "case36 segment high-water callback covers a contiguous prepared range");
+            Check(std::any_of(boundaries.begin(), boundaries.end(),
+                [](const auto& item) { return item.first == 0 && item.second > 0; }),
+                "case36 explicit Sync persists segment-zero durable boundary");
+        }
+
+        bool failed_publish_called = false;
+        lsm::WAL::MetadataCallbacks failing;
+        failing.publish_segments = [&](uint32_t, uint32_t) {
+            std::lock_guard<std::mutex> lock(callback_mu);
+            failed_publish_called = true;
+            callback_cv.notify_all();
+            return lsm::Status::IOError("injected MANIFEST publish failure");
+        };
+        {
+            lsm::WAL wal((dir / "WAL-902.log").generic_string(),
+                false, 1, false, tuning, false, failing);
+            {
+                std::unique_lock<std::mutex> lock(callback_mu);
+                Check(callback_cv.wait_for(lock, std::chrono::seconds(5),
+                    [&] { return failed_publish_called; }),
+                    "case36 failing segment callback is reached");
+            }
+            const lsm::Status stopped = wal.StopAndSync();
+            Check(!stopped.ok(),
+                "case36 metadata callback failure remains sticky through StopAndSync");
+            Check(!wal.Append("must-fail", "value", lsm::RecordType::kValue).ok(),
+                "case36 WAL refuses writes after metadata callback failure");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2423,6 +2505,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 30) { Step("case30 reject missing legacy WAL with later generation present"); TestDbRejectsMissingLegacyWalWithLaterGenerationPresent(); }
     if (only == 0 || only == 34) { Step("case34 fresh empty database skips synthetic WAL probe"); TestFreshEmptyDatabaseSkipsSyntheticWalProbe(); }
     if (only == 0 || only == 35) { Step("case35 MANIFEST durable boundary constrains WAL recovery"); TestManifestDurableBoundaryConstrainsWalRecovery(); }
+    if (only == 0 || only == 36) { Step("case36 WAL metadata callbacks and sticky failure"); TestWalMetadataCallbacksAndStickyFailure(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

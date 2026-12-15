@@ -1421,6 +1421,19 @@ namespace lsm {
                 }
                 return st;
             }
+            st = seg.file->Sync();
+            if (!st.ok()) {
+                seg.file.reset();
+                const Status current_removed = FileSystem::Default()->DeleteFile(seg.path);
+                for (auto& item : made) item.file.reset();
+                if (current_removed.ok() || current_removed.IsNotFound()) {
+                    for (auto it = made.rbegin(); it != made.rend(); ++it) {
+                        const Status removed = FileSystem::Default()->DeleteFile(it->path);
+                        if (!removed.ok() && !removed.IsNotFound()) break;
+                    }
+                }
+                return st;
+            }
             made.push_back(std::move(seg));
         }
         const Status dir = FileSystem::Default()->SyncDir(ParentDir(segment_stem_));
@@ -1490,7 +1503,7 @@ namespace lsm {
                 unsynced_bytes_.store(0, std::memory_order_relaxed);
             }
         }
-        if (st.ok() && did_sync)
+        if (st.ok() && did_sync && synced_size != 0)
             st = CommitDurableBoundary(synced_segment, synced_size);
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);

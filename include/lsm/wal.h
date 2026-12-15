@@ -267,8 +267,8 @@ namespace lsm {
         bool        sync_;                    // true=调用方要求持久化（严格或预算）
         bool        budget_mode_ = false;     // true=后台按时间/字节刷盘，写者不等 fsync
         bool        collect_write_path_stats_;  // 统计开关（关闭时零开销）
-        Tuning      tuning_;
-        MetadataCallbacks metadata_callbacks_;                  // 写路径调优（默认全关=旧行为）
+        Tuning      tuning_;                  // 写路径调优（默认全关=旧行为）
+        MetadataCallbacks metadata_callbacks_;
         std::atomic<uint64_t> bytes_{ 0 };    // 本轮累计写入字节（轮转依据）
         // 以下为分段统计计数器：relaxed 原子累加，仅统计开关打开时更新。
         std::atomic<uint64_t> mutex_wait_ns_{ 0 };
