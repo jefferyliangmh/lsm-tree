@@ -295,9 +295,9 @@ void TestCompactionSortInvariant() {
 }
 
 
-// 测试 7: Subcompaction 的 Merge Operand PartialMerge 不得跨越后续分段中的 Put。
-// 输入至少 6 个 L0 SST，z 的旧/new operand 分别位于 Put(base1) 前后；
-// z 被分配到后续 subcompaction 段，而全部 operand 元数据由首段承载。
+// 测试 7: Subcompaction 的 Merge Operand 不得跨越 Put/Delete 屏障。
+// 输入至少 6 个 L0 SST：z 覆盖 Put 屏障，b2/y 覆盖首段与后续段 Delete 屏障；
+// 验证 Compaction 后及重开后读值一致，且全部 operand 元数据由首段承载。
 void TestSubcompactionMergeOperandsRespectPutAndDeleteBarriers() {
     std::printf("\n--- Test 7: subcompaction merge operands respect Put/Delete barriers ---\n");
     const std::string db_path = FreshPath("lsm_vtype_subcompaction_merge_barrier");

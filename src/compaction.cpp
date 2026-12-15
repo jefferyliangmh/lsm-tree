@@ -21,11 +21,11 @@
 //   - 归并丢弃规则（B.3 快照感知）：同一 user key 恒保留最新一条；
 //     旧版本仅当它是某个活跃快照（Input.active_snapshots，升序）可见的
 //     最新版时才保留（游标自最大快照向小推进；无快照时零开销退化为原规则）。
-//     删除标记（kDeletion）在非最底层保留（下层可能还有旧值）；最底层
-//     （is_bottommost）默认丢弃墓碑回收空间，但两种情形必须保留：
-//     ① 墓碑本身被活跃快照覆盖（快照要看到「当时已删除」）；
-//     ② 最新墓碑之下存在更早快照——其可见旧值被保留在输出中，丢墓碑
-//        会让当前读越过删除看到旧值复活（遮蔽保留）。
+//     删除标记（kDeletion）在非最底层保留（下层可能还有旧值）；串行归并
+//     的最底层默认丢弃墓碑，但快照需要它，或它必须阻断更早的 Merge Operand
+//     时保留。Subcompaction 将 operand 元数据集中到首段，因此还会按每 key
+//     最小 operand sequence 精确保留需要的 Delete 屏障；无旧 operand 依赖的
+//     bottommost tombstone 仍可回收。
 //   - pipelined_compaction_io=true：Run 前先 PrefetchDataBlocks 批量
 //     异步预取输入文件数据块（随机读转顺序读），归并计算与读 I/O 重叠。
 // 性能相关: compaction 是写放大主因；输入选取决定归并量，归并循环是
@@ -1223,9 +1223,9 @@ namespace lsm {
     // 单段归并：与 SyncCompactionIO::Run 主循环同构；显式边界标志允许
     // 空字符串作为合法 user key，不再与无界分区哨兵冲突。
     // 元数据归属：只有首个 key-range segment 写入所有输入 SST 的 range
-    // tombstone 与 merge operand。dropped_tombstone_keys/latest_data_seq 是段内数据，
-    // 首段无法获知后续段中的 Put/Delete 屏障，因此首段必须原样保留全部 operand，
-    // 不做跨段丢弃或 PartialMerge；非 subcompaction 的 Run 仍可使用全局快路径。
+    // tombstone 与 merge operand。各 segment 的数据 key map 仅覆盖本段；所有
+    // operand 原样保留且不跨段 PartialMerge。bottommost Delete 仅在快照需要，
+    // 或其 sequence 晚于某个旧 operand 时保留为屏障，避免 no-base FullMerge 复活旧值。
     Status SyncCompactionIO::MergeOneSegment(
         const CompactionPolicy::Input& input,
         const std::vector<std::shared_ptr<TableReader>>& readers,
