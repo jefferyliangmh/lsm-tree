@@ -42,6 +42,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -57,6 +59,33 @@ namespace {
         return std::string(buf);
     }
     std::string Val(int i) { return "value-" + std::to_string(i) + "-payload"; }
+
+    // Diagnostic helper: count complete framed records in the MANIFEST named
+    // by CURRENT. Read-only; used to calibrate the crash matrix from observed counts.
+    size_t CountCurrentManifestRecords(const std::string& db_dir) {
+        std::ifstream current(db_dir + "/CURRENT", std::ios::binary);
+        std::string manifest_name;
+        if (!std::getline(current, manifest_name) || manifest_name.empty()) return 0;
+        if (!manifest_name.empty() && manifest_name.back() == '\r')
+            manifest_name.pop_back();
+        std::ifstream manifest(db_dir + "/" + manifest_name, std::ios::binary);
+        if (!manifest) return 0;
+        const std::string bytes((std::istreambuf_iterator<char>(manifest)),
+            std::istreambuf_iterator<char>());
+        size_t offset = 0;
+        size_t count = 0;
+        while (bytes.size() - offset >= 2 * sizeof(uint32_t)) {
+            uint32_t encoded_length = 0;
+            std::memcpy(&encoded_length, bytes.data() + offset, sizeof(encoded_length));
+            const uint32_t payload_length = encoded_length & 0x7fffffffU;
+            const size_t header = 2 * sizeof(uint32_t);
+            if (payload_length == 0 ||
+                payload_length > bytes.size() - offset - header) break;
+            offset += header + payload_length;
+            ++count;
+        }
+        return count;
+    }
 
     // 功能: 打开 side_file（追加模式）；失败返回 nullptr。
     std::FILE* OpenSide(const char* path) {
@@ -432,10 +461,14 @@ int main(int argc, char** argv) {
             // 两次预热后第三次 Flush 的 SST edit 达阈值并触发 CURRENT 切换。
             for (int i = 0; i < 6; ++i)
                 if (!PutConfirmed(db, side, i).ok()) return 1;
-            if (!db.Flush().ok()) return 1;   // 预热①（edit → 记录数 1）
+            if (!db.Flush().ok()) return 1;   // 预热①
+            std::fprintf(stderr, "[crash-worker] current warmup1 manifest_records=%zu\n",
+                CountCurrentManifestRecords(db_dir));
             for (int i = 6; i < 9; ++i)
                 if (!PutConfirmed(db, side, i).ok()) return 1;
-            if (!db.Flush().ok()) return 1;   // 预热②（edit → 记录数 2）
+            if (!db.Flush().ok()) return 1;   // 预热②
+            std::fprintf(stderr, "[crash-worker] current warmup2 manifest_records=%zu\n",
+                CountCurrentManifestRecords(db_dir));
             for (int i = 9; i < 12; ++i)
                 if (!PutConfirmed(db, side, i).ok()) return 1;
             auto plan = std::make_shared<test::FaultPlan>();
@@ -446,8 +479,9 @@ int main(int argc, char** argv) {
                 new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
             const lsm::Status flush_status = db.Flush(); // 预期在 CURRENT 切换前/后被杀
             std::fprintf(stderr,
-                "[crash-worker] current injection missed: flush=%s armed=%d\n",
-                flush_status.ToString().c_str(), plan->IsArmed() ? 1 : 0);
+                "[crash-worker] current injection missed: flush=%s armed=%d manifest_records=%zu\n",
+                flush_status.ToString().c_str(), plan->IsArmed() ? 1 : 0,
+                CountCurrentManifestRecords(db_dir));
             return 0;
         }
 
