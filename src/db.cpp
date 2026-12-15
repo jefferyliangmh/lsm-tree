@@ -4066,6 +4066,10 @@ namespace lsm {
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (dir.empty()) return Status::InvalidArgument("empty checkpoint directory");
+        // Serialize before inspecting/creating the target directory. Otherwise two
+        // concurrent calls to the same empty path can both pass GetChildren before
+        // either publishes files, then the second call may overwrite the first.
+        std::unique_lock checkpoint_serial_lock(impl_->checkpoint_serial_mu_);
         // 分支: 目标与主库同目录（规范化比较，防 "./db" 与 "db" 别名绕过）。
         if (CanonicalDbPath(dir) == CanonicalDbPath(impl_->opt_.db_path))
             return Status::InvalidArgument("checkpoint directory must differ from db_path");
@@ -4106,10 +4110,6 @@ namespace lsm {
         // pre-existing non-empty directory that must remain untouched.
         owns_output_directory = true;
 
-        // Serialize checkpoint creation separately: a second checkpoint must
-        // not hold write_mu_ while waiting for the first gate, because the first
-        // checkpoint's Flush may itself need the exclusive write lock to rotate.
-        std::unique_lock checkpoint_serial_lock(impl_->checkpoint_serial_mu_);
         // Close write admission at a shared-mutex boundary. Existing writers drain
         // before checkpoint_active_ is published; later writers release their
         // shared lock and wait until the checkpoint has a complete durable image.
