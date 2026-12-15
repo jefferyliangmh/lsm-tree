@@ -288,8 +288,17 @@ namespace {
         Check(clean, buf);
 
         // ⑦ 库仍可用：续写新键 + Flush + 析构，再次重开校验新旧数据都在。
-        bool writable = db->Put("after-crash-key", "after-crash-value").ok() &&
-            db->Flush().ok();
+        const lsm::Status post_crash_put =
+            db->Put("after-crash-key", "after-crash-value");
+        const lsm::Status post_crash_flush =
+            post_crash_put.ok() ? db->Flush() : post_crash_put;
+        if (!post_crash_put.ok())
+            std::printf("[ INFO ] %s post-crash Put failed: %s\\n",
+                mode.c_str(), post_crash_put.ToString().c_str());
+        else if (!post_crash_flush.ok())
+            std::printf("[ INFO ] %s post-crash Flush failed: %s\\n",
+                mode.c_str(), post_crash_flush.ToString().c_str());
+        const bool writable = post_crash_put.ok() && post_crash_flush.ok();
         std::snprintf(buf, sizeof(buf), "%s 崩溃后可续写并 Flush", mode.c_str());
         Check(writable, buf);
         db.reset();

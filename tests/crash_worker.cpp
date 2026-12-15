@@ -397,7 +397,7 @@ int main(int argc, char** argv) {
                 mode == "manifest_partial" ? test::FaultAction::kKillPartial
                                            : test::FaultAction::kKillAfter);
             (void)db.Flush();
-            std::fprintf(stderr, "[crash-worker] manifest injection missed\\n");
+            std::fprintf(stderr, "[crash-worker] manifest injection missed\n");
             return 0;
         }
 

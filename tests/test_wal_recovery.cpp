@@ -1851,6 +1851,7 @@ namespace {
         uint64_t generation = 0;
         const std::string value(64 * 1024, 'w');
         lsm::WAL::Tuning tuning;
+        tuning.bytes_per_sync = 1;
         {
             lsm::VersionSet versions(opt.db_path, opt, nullptr);
             Check(versions.Recover().ok() && versions.WalTrackingEnabled(),
@@ -2314,8 +2315,20 @@ namespace {
         opt.bg_interval_ms = 60000;
         {
             lsm::DB db(opt);
-            Check(fs::exists(dir / "wal.log"),
-                "case34 active legacy WAL is created after empty recovery");
+            bool tracked_base_wal_exists = false;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                const std::string name = entry.path().filename().string();
+                if (name.rfind("WAL-", 0) == 0 &&
+                    entry.path().extension() == ".log" &&
+                    name.find('_') == std::string::npos) {
+                    tracked_base_wal_exists = true;
+                    break;
+                }
+            }
+            Check(tracked_base_wal_exists,
+                "case34 active MANIFEST-tracked WAL generation is created after empty recovery");
+            Check(!fs::exists(dir / "wal.log"),
+                "case34 fresh tracked DB does not fabricate a legacy wal.log");
             Check(db.Put("fresh-key", "fresh-value").ok(),
                 "case34 first write succeeds on a new empty database");
             Check(db.Flush().ok(),
