@@ -1656,6 +1656,7 @@ namespace lsm {
                 uint32_t candidate_index = 0;
                 bool switchable = false;
                 DescribeWalPath(child, &candidate_stem, &candidate_index, &switchable);
+                (void)candidate_index;
                 if (!switchable || candidate_stem != stem_name) continue;
                 const std::string segment = directory == "."
                     ? child : directory + "/" + child;
