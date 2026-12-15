@@ -1725,71 +1725,80 @@ namespace {
         opt.level0_trigger = 100000;
         opt.bg_interval_ms = 60000;
 
+        // Create a valid MANIFEST/SST fixture first. Then use a standalone WAL
+        // writer so DB destruction cannot final-flush and remove the segment
+        // generation that this recovery test is about to damage.
         {
             lsm::DB db(opt);
             Check(db.Put("seed", "seed-value").ok(),
                 "case25 seed initial WAL generation");
             Check(db.Flush().ok(),
-                "case25 flush seed and create a numbered active WAL generation");
-
-            int write_errors = 0;
-            const std::string value(64 * 1024, 'w');
-            for (int i = 0; i < 80; ++i) {
-                if (!db.Put("segment-key-" + std::to_string(i), value).ok())
-                    ++write_errors;
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            Check(write_errors == 0,
-                "case25 writes complete while budget WAL rotates segments");
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                "case25 flush seed and establish MANIFEST replay floor");
         }
 
-        uint64_t generation = 0;
-        std::map<uint32_t, fs::path> segments;
+        uint64_t highest_generation = 0;
         for (const auto& entry : fs::directory_iterator(dir)) {
             const std::string name = entry.path().filename().string();
-            if (name.rfind("WAL-", 0) != 0 || name.size() <= 8 ||
-                name.compare(name.size() - 4, 4, ".log") != 0)
+            if (name.rfind("WAL-", 0) != 0 ||
+                name.size() <= 8 || name.compare(name.size() - 4, 4, ".log") != 0)
                 continue;
             const std::string body = name.substr(4, name.size() - 8);
             const size_t separator = body.find('_');
-            const uint64_t candidate_generation = std::stoull(
-                body.substr(0, separator));
-            const uint32_t segment = separator == std::string::npos
-                ? 0 : static_cast<uint32_t>(std::stoul(body.substr(separator + 1)));
-            if (candidate_generation > generation) {
-                generation = candidate_generation;
-                segments.clear();
+            try {
+                highest_generation = std::max(highest_generation,
+                    std::stoull(body.substr(0, separator)));
+            } catch (...) {}
+        }
+        const uint64_t generation = highest_generation + 1;
+        const fs::path base_path = dir / ("WAL-" + std::to_string(generation) + ".log");
+        const std::string value(64 * 1024, 'w');
+        lsm::WAL::Tuning tuning;
+        tuning.bytes_per_sync = 1;
+        {
+            lsm::WAL writer(base_path.generic_string(), true, 2, true, tuning);
+            Check(writer.OpenStatus().ok(),
+                "case25 standalone numbered WAL generation opens");
+            for (int i = 0; i < 3; ++i) {
+                Check(writer.Append("segment-key-" + std::to_string(i), value,
+                    lsm::RecordType::kValue).ok(),
+                    "case25 append record to next WAL segment");
+                const uint64_t target_sync = static_cast<uint64_t>(i + 1);
+                const auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(3);
+                while (writer.GetWriteStats().sync_calls < target_sync &&
+                    std::chrono::steady_clock::now() < deadline)
+                    std::this_thread::yield();
+                Check(writer.GetWriteStats().sync_calls >= target_sync,
+                    "case25 background sync sealed each written WAL segment");
             }
-            if (candidate_generation == generation)
-                segments.emplace(segment, entry.path());
         }
 
-        const bool has_middle = generation != 0 &&
-            segments.count(0) && segments.count(1) && segments.count(2);
+        const fs::path segment0 = base_path;
+        const fs::path segment1 = dir /
+            ("WAL-" + std::to_string(generation) + "_1.log");
+        const fs::path segment2 = dir /
+            ("WAL-" + std::to_string(generation) + "_2.log");
         std::error_code size_error;
-        const uint64_t segment1_size = has_middle
-            ? fs::file_size(segments.at(1), size_error) : 0;
-        const bool segment1_nonempty = has_middle && !size_error && segment1_size > 0;
-        size_error.clear();
-        const uint64_t segment2_size = has_middle
-            ? fs::file_size(segments.at(2), size_error) : 0;
-        const bool segment2_nonempty = has_middle && !size_error && segment2_size > 0;
-        Check(has_middle && segment1_nonempty && segment2_nonempty,
+        const bool segments_nonempty = fs::exists(segment0) &&
+            fs::exists(segment1) && fs::exists(segment2) &&
+            fs::file_size(segment0, size_error) > 0 && !size_error &&
+            fs::file_size(segment1, size_error) > 0 && !size_error &&
+            fs::file_size(segment2, size_error) > 0 && !size_error;
+        Check(segments_nonempty,
             "case25 fixture contains nonempty consecutive segments 0, 1, and 2");
 
-        if (has_middle && segment1_nonempty && segment2_nonempty) {
-            lsm::WAL segment_reader(segments.at(1).generic_string(), false, 1,
+        if (segments_nonempty) {
+            lsm::WAL segment_reader(segment1.generic_string(), false, 1,
                 false, lsm::WAL::Tuning{}, true);
             std::vector<lsm::WAL::Record> middle_records;
             const lsm::Status read_status = segment_reader.Recover(0,
                 &middle_records, lsm::WalRecoveryMode::kAbsoluteConsistency,
                 nullptr, true);
-            Check(read_status.ok() && !middle_records.empty(),
-                "case25 middle segment contains complete recoverable records");
+            Check(read_status.ok() && middle_records.size() == 1,
+                "case25 middle segment contains one complete acknowledged record");
 
             const lsm::Status removed =
-                lsm::FileSystem::Default()->DeleteFile(segments.at(1).generic_string());
+                lsm::FileSystem::Default()->DeleteFile(segment1.generic_string());
             Check(removed.ok(), "case25 remove the middle WAL segment");
 
             bool rejected = false;
