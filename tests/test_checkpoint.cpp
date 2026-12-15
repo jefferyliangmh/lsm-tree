@@ -22,7 +22,7 @@
 //   case9: SnapshotForCheckpoint 写 MANIFEST 时 Append 抛异常——CreateCheckpoint
 //          返回 IOError，清理本次创建的半成品文件；注入解除后同目录可重试成功。
 //   case10: 预算模式预建段 1..8 后创建检查点，所有 MANIFEST-published 段均须存在并可重开。
-// 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。注入文件系统用 RAII
+// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
 #include "lsm/db.h"
@@ -614,6 +614,45 @@ namespace {
         fs::remove_all(ckpt);
     }
 
+
+    // ------------------------------------------------------------------------
+    // case11: concurrent CreateCheckpoint calls serialize their write gates
+    // without blocking the first checkpoint's internal Flush/rotation.
+    // ------------------------------------------------------------------------
+    void Case11() {
+        Step("case11: concurrent checkpoint serialization");
+        const fs::path dir = Root() / "case11";
+        const fs::path ckpt_a = Root() / "case11_a";
+        const fs::path ckpt_b = Root() / "case11_b";
+        fs::remove_all(dir);
+        fs::remove_all(ckpt_a);
+        fs::remove_all(ckpt_b);
+        lsm::DB db(OptFor(dir));
+        for (int i = 0; i < 32; ++i)
+            Check(db.Put(Key(i), Val(i)).ok(), "case11 seed write");
+
+        lsm::Status status_a;
+        lsm::Status status_b;
+        std::thread first([&] { status_a = db.CreateCheckpoint(ckpt_a.generic_string()); });
+        std::thread second([&] { status_b = db.CreateCheckpoint(ckpt_b.generic_string()); });
+        first.join();
+        second.join();
+        Check(status_a.ok() && status_b.ok(),
+            "case11 two concurrent checkpoint calls both complete successfully");
+
+        auto a = lsm::DB::OpenReadOnly(OptFor(ckpt_a));
+        auto b = lsm::DB::OpenReadOnly(OptFor(ckpt_b));
+        Check(a != nullptr && b != nullptr,
+            "case11 both serialized checkpoints independently open read-only");
+        if (a) CheckKeys(*a, 32, "case11 first checkpoint contains all pre-gate writes");
+        if (b) CheckKeys(*b, 32, "case11 second checkpoint contains all pre-gate writes");
+        b.reset();
+        a.reset();
+        fs::remove_all(dir);
+        fs::remove_all(ckpt_a);
+        fs::remove_all(ckpt_b);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -621,7 +660,7 @@ int main(int argc, char** argv) {
     struct CaseEntry { int id; void (*fn)(); };
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
-        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10},
+        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();
