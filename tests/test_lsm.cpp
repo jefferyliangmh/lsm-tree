@@ -1038,9 +1038,9 @@ static void TestMissingManifestSstIsNotSilentlySalvaged() {
     SafeRemoveAll(path);
 }
 
-// 验证意图: SST 首字节被翻转（破坏块内容/校验和）后，Get 必须返回
-// Corruption 类错误而非 NotFound——守护"损坏≠不存在"的状态语义，
-// 否则上层会把坏数据当成键从未写入。
+// 验证意图: SST 首字节被翻转（破坏块内容/校验和）后，损坏必须在
+// Recover 的首末块校验或后续 Get 中报告为 Corruption/IOError，而非 NotFound。
+// 早期恢复校验允许在 DB 构造期就发现损坏，因此不再要求错误只能由 Get 触发。
 static void TestCorruptSstReadIsNotNotFound() {
     std::string path = FreshPath("corrupt_sst");
     lsm::Options opt;
@@ -1066,13 +1066,21 @@ static void TestCorruptSstReadIsNotNotFound() {
         file.seekp(0);
         file.write(&byte, 1);
     }
-    {
+    bool corruption_reported = false;
+    try {
         lsm::DB db(opt);
         std::string value;
-        auto status = db.Get("corrupt_me", &value);
-        CHECK(!status.ok());
-        CHECK(!status.IsNotFound());
+        const auto status = db.Get("corrupt_me", &value);
+        corruption_reported = !status.ok() && !status.IsNotFound();
     }
+    catch (const std::exception& e) {
+        const std::string message = e.what();
+        corruption_reported =
+            message.find("Corruption") != std::string::npos ||
+            message.find("checksum mismatch") != std::string::npos;
+    }
+    CHECK(corruption_reported,
+        "corrupt SST is reported as corruption during open or point read");
     SafeRemoveAll(path);
 }
 
