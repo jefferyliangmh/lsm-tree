@@ -71,7 +71,7 @@ namespace lsm {
 
         struct MetadataCallbacks {
             std::function<Status(uint32_t first_segment, uint32_t last_segment)> publish_segments;
-            std::function<Status(uint32_t segment, uint64_t durable_size)> durable_boundary;
+            std::function<Status(uint32_t segment, uint64_t durable_size, uint64_t last_sequence)> durable_boundary;
         };
 
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
@@ -185,12 +185,13 @@ namespace lsm {
 
     private:
         Status CommitSegmentRange(uint32_t first_segment, uint32_t last_segment);
-        Status CommitDurableBoundary(uint32_t segment, uint64_t durable_size);
+        Status CommitDurableBoundary(uint32_t segment, uint64_t durable_size, uint64_t last_sequence);
 
         // 待刷盘队列元素：一条（或一整批拼接的）编码字节 + 领取的票号。
         struct PendingWrite {
             std::string record;   // 仅 legacy 编码路径使用
             uint64_t    ticket;   // 票号：刷盘进度以「票号 < 水位」判定完成
+            uint64_t    last_sequence; // 本队列元素最后一条真实编码记录的序列号
         };
 
         // CAS leader 快速路径的队列节点：一条编码好的记录 + 序列号。
@@ -213,7 +214,7 @@ namespace lsm {
         // batch_sync=本批有写者显式要求 fsync：无条件返回前 Sync；
         // 全局 sync_ 仅在未开预算时才逐批 Sync（预算模式交后台封口刷盘）。
         Status FlushBatch(const std::vector<PendingWrite>& batch,
-            const std::string* direct_buf, bool batch_sync);
+            const std::string* direct_buf, bool batch_sync, uint64_t last_sequence);
         // 多写者且本批真要 fsync 时，短暂放开锁让跟随者入队，再合并成一次刷盘。
         void MaybeGather(std::unique_lock<std::mutex>& lk, uint64_t my_ticket);
         void SyncLoop();
@@ -311,6 +312,7 @@ namespace lsm {
         // 复用的批容器与 I/O 缓冲：swap 而非 move，保住容量避免每批重新分配。
         std::vector<PendingWrite> batch_scratch_;
         std::string active_buf_;   // 就地编码路径：当前批的记录字节累积处
+        uint64_t active_buffer_last_sequence_ = 0; // mu_ 保护：active_buf_ 最后一条已编码记录序号
         std::string io_buf_;       // legacy 路径：leader 拼接整批的复用缓冲
         bool        leader_active_ = false;  // 是否有 leader 正在 mu_ 外刷盘
         bool        gathering_ = false;      // leader 已放开锁，正在等跟随者入队
@@ -348,6 +350,7 @@ namespace lsm {
         std::atomic<bool>       sync_thread_failed_{ false };
         std::jthread           sync_thread_;
         std::atomic<uint64_t>   unsynced_bytes_{ 0 };
+        uint64_t active_segment_last_sequence_ = 0; // io_mu_ 保护：当前 file_ 最后一条已追加记录序号
         std::string             segment_stem_;
         uint32_t                segment_index_ = 0;
         uint32_t                opened_index_ = 0;

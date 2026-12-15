@@ -472,6 +472,7 @@ namespace lsm {
 
             const uint64_t start = cas_flushed_seq_.load(std::memory_order_acquire) + 1;
             size_t n = 0;
+            uint64_t last_record_sequence = 0;
             bool full = false;
             buf.clear();
             const std::string* direct_record = nullptr;
@@ -480,6 +481,7 @@ namespace lsm {
                 if (node->value.seq < start) break;
                 if (node->value.seq != start + n) break;
                 if (!node->value.abandon) {
+                    last_record_sequence = node->value.seq;
                     const size_t record_size = node->value.record.size();
                     if (buf.empty() && n == 0 && record_size > kSeg) {
                         direct_record = &node->value.record;
@@ -550,6 +552,7 @@ namespace lsm {
             bool did_sync = false;
             uint32_t synced_segment = 0;
             uint64_t synced_size = 0;
+            uint64_t synced_sequence = 0;
             const Slice write_slice = direct_record
                 ? Slice(*direct_record) : Slice(buf);
             const size_t write_size = write_slice.size();
@@ -576,6 +579,13 @@ namespace lsm {
                             : std::chrono::steady_clock::time_point{};
                         st = file_->Append(write_slice);
                         if (st.ok()) {
+                            if (last_record_sequence == 0) {
+                                st = Status::Corruption("WAL CAS batch has bytes but no record sequence");
+                            } else {
+                                active_segment_last_sequence_ = last_record_sequence;
+                            }
+                        }
+                        if (st.ok()) {
                             if (need_sync || (sync_ && !budget_mode_)) {
                                 const auto s0 = collect_write_path_stats_
                                     ? std::chrono::steady_clock::now()
@@ -589,6 +599,7 @@ namespace lsm {
                                     did_sync = true;
                                     synced_segment = segment_index_;
                                     synced_size = file_->Size();
+                                    synced_sequence = active_segment_last_sequence_;
                                 }
                                 if (st.ok() && budget_mode_)
                                     unsynced_bytes_.store(0, std::memory_order_relaxed);
@@ -619,7 +630,7 @@ namespace lsm {
             }
 
             if (st.ok() && did_sync)
-                st = CommitDurableBoundary(synced_segment, synced_size);
+                st = CommitDurableBoundary(synced_segment, synced_size, synced_sequence);
 
             if (collect_write_path_stats_) {
                 batches_.fetch_add(1, std::memory_order_relaxed);
@@ -819,6 +830,7 @@ namespace lsm {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             try {
                 active_buf_.append(*combined);
+                active_buffer_last_sequence_ = first + static_cast<uint64_t>(entries.size()) - 1;
             } catch (...) {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
@@ -835,6 +847,7 @@ namespace lsm {
                 uint64_t seq = first;
                 for (const auto& e : entries)
                     EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
+                active_buffer_last_sequence_ = first + static_cast<uint64_t>(entries.size()) - 1;
             } catch (...) {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
@@ -870,7 +883,8 @@ namespace lsm {
                     combined.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
                     combined.append(payload);
                 }
-                pending_.push_back({ std::move(combined), my_ticket });
+                pending_.push_back({ std::move(combined), my_ticket,
+                    first + static_cast<uint64_t>(entries.size()) - 1 });
             } catch (...) {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
@@ -908,8 +922,11 @@ namespace lsm {
                 pending_sync_ = false;
                 std::string direct;
                 uint64_t batch_end;
+                uint64_t batch_last_sequence = 0;
                 if (tuning_.direct_encode) {
                     direct.swap(active_buf_);
+                    batch_last_sequence = active_buffer_last_sequence_;
+                    active_buffer_last_sequence_ = 0;
                     // 只发布已经接进缓冲的票号。锁外还在编码的写者票号更高，
                     // 不能算进这批，否则他们的字节还没进 WAL 票号就被发布。
                     batch_end = append_ticket_.load(std::memory_order_relaxed);
@@ -917,6 +934,7 @@ namespace lsm {
                 else {
                     batch_scratch_.swap(pending_);
                     batch_end = batch_scratch_.back().ticket + 1;
+                    batch_last_sequence = batch_scratch_.back().last_sequence;
                 }
                 if (collect_write_path_stats_) {
                     batches_.fetch_add(1, std::memory_order_relaxed);
@@ -930,7 +948,8 @@ namespace lsm {
                 Status st;
                 try {
                     st = FlushBatch(batch_scratch_,
-                        tuning_.direct_encode ? &direct : nullptr, batch_sync);
+                        tuning_.direct_encode ? &direct : nullptr, batch_sync,
+                        batch_last_sequence);
                 } catch (...) {
                     // A throwing WritableFile adapter or batch-buffer allocation
                     // must not strand leader_active_ or its ticket followers.
@@ -1053,6 +1072,7 @@ namespace lsm {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             try {
                 active_buf_.append(*record);
+                active_buffer_last_sequence_ = assigned_sequence;
             } catch (...) {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
@@ -1081,7 +1101,7 @@ namespace lsm {
                 record.append(reinterpret_cast<const char*>(&length), sizeof(length));
                 record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
                 record.append(payload);
-                pending_.push_back({ std::move(record), my_ticket });
+                pending_.push_back({ std::move(record), my_ticket, assigned_sequence });
             } catch (...) {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
@@ -1116,9 +1136,12 @@ namespace lsm {
 
                 std::string direct;
                 uint64_t batch_end;
+                uint64_t batch_last_sequence = 0;
                 if (tuning_.direct_encode) {
                     // active_buf_ 里就是本批全部字节，无需再拼接。
                     direct.swap(active_buf_);
+                    batch_last_sequence = active_buffer_last_sequence_;
+                    active_buffer_last_sequence_ = 0;
                     // 只发布已经接进缓冲的票号。锁外还在编码的写者票号更高，
                     // 不能算进这批，否则他们的字节还没进 WAL 票号就被发布。
                     batch_end = append_ticket_.load(std::memory_order_relaxed);
@@ -1127,6 +1150,7 @@ namespace lsm {
                     // swap 而非 move：pending_ 保留已分配的容量，下一批不再扩容。
                     batch_scratch_.swap(pending_);
                     batch_end = batch_scratch_.back().ticket + 1;
+                    batch_last_sequence = batch_scratch_.back().last_sequence;
                 }
                 if (collect_write_path_stats_) {
                     batches_.fetch_add(1, std::memory_order_relaxed);
@@ -1140,7 +1164,8 @@ namespace lsm {
                 Status st;
                 try {
                     st = FlushBatch(batch_scratch_,
-                        tuning_.direct_encode ? &direct : nullptr, batch_sync);
+                        tuning_.direct_encode ? &direct : nullptr, batch_sync,
+                        batch_last_sequence);
                 } catch (...) {
                     // A throwing WritableFile adapter or batch-buffer allocation
                     // must not strand leader_active_ or its ticket followers.
@@ -1337,9 +1362,10 @@ namespace lsm {
         catch (...) { return Status::IOError("WAL segment metadata callback threw"); }
     }
 
-    Status WAL::CommitDurableBoundary(uint32_t segment, uint64_t durable_size) {
+    Status WAL::CommitDurableBoundary(uint32_t segment, uint64_t durable_size,
+        uint64_t last_sequence) {
         if (!metadata_callbacks_.durable_boundary) return Status::OK();
-        try { return metadata_callbacks_.durable_boundary(segment, durable_size); }
+        try { return metadata_callbacks_.durable_boundary(segment, durable_size, last_sequence); }
         catch (const std::exception& e) {
             return Status::IOError(std::string("WAL durable-boundary callback threw: ") + e.what());
         }
@@ -1492,6 +1518,7 @@ namespace lsm {
         Status st;
         uint32_t synced_segment = 0;
         uint64_t synced_size = 0;
+        uint64_t synced_sequence = 0;
         bool did_sync = false;
         {
             std::lock_guard<std::mutex> io(io_mu_);
@@ -1509,12 +1536,17 @@ namespace lsm {
             if (st.ok()) {
                 synced_segment = segment_index_;
                 synced_size = file_->Size();
+                synced_sequence = active_segment_last_sequence_;
                 did_sync = true;
                 unsynced_bytes_.store(0, std::memory_order_relaxed);
             }
         }
-        if (st.ok() && did_sync && synced_size != 0)
-            st = CommitDurableBoundary(synced_segment, synced_size);
+        if (st.ok() && did_sync && synced_size != 0) {
+            if (synced_sequence == 0 && metadata_callbacks_.durable_boundary)
+                st = Status::Corruption("nonempty WAL segment has no durable sequence boundary");
+            else
+                st = CommitDurableBoundary(synced_segment, synced_size, synced_sequence);
+        }
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
             if (last_error_.ok()) last_error_ = st;
@@ -1569,6 +1601,7 @@ namespace lsm {
         Status failed;
         std::unique_ptr<WritableFile> sealed;
         uint32_t sealed_segment_index = 0;
+        uint64_t sealed_last_sequence = 0;
         bool sync_in_place = false;
         {
             std::lock_guard<std::mutex> commit(mu_);
@@ -1584,9 +1617,11 @@ namespace lsm {
             }
             else {
                 sealed_segment_index = segment_index_;
+                sealed_last_sequence = active_segment_last_sequence_;
                 sealed = std::move(file_);
                 file_ = std::move(next_);
                 segment_index_ = next_index_;
+                active_segment_last_sequence_ = 0;
                 next_path_.clear();
                 unsynced_bytes_.store(0, std::memory_order_relaxed);
                 if (!segment_pool_.empty()) {
@@ -1621,7 +1656,11 @@ namespace lsm {
         if (collect_write_path_stats_)
             sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
         if (st.ok())
-            st = CommitDurableBoundary(sealed_segment_index, sealed->Size());
+            if (sealed->Size() != 0 && sealed_last_sequence == 0 &&
+                metadata_callbacks_.durable_boundary)
+                st = Status::Corruption("sealed WAL segment has no durable sequence boundary");
+            else
+                st = CommitDurableBoundary(sealed_segment_index, sealed->Size(), sealed_last_sequence);
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
             if (last_error_.ok()) last_error_ = st;
@@ -1668,7 +1707,7 @@ namespace lsm {
     // 否则把 batch 各记录拼进成员 io_buf_（容量跨批复用）。
     // batch_sync=本批有写者要求强制 fsync；与全局 sync_ 取 OR 决定是否 Sync。
     Status WAL::FlushBatch(const std::vector<PendingWrite>& batch,
-        const std::string* direct_buf, bool batch_sync) {
+        const std::string* direct_buf, bool batch_sync, uint64_t last_sequence) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!last_error_.ok()) return last_error_;
@@ -1685,11 +1724,14 @@ namespace lsm {
         }
         const size_t written_bytes = payload_buf->size();
         if (written_bytes == 0) return Status::OK();
+        if (last_sequence == 0 && metadata_callbacks_.durable_boundary)
+            return Status::Corruption("WAL durable Sync batch has no last record sequence");
 
         bool kick_sync = false;
         bool did_sync = false;
         uint32_t synced_segment = 0;
         uint64_t synced_size = 0;
+        uint64_t synced_sequence = 0;
         Status st;
         {
             std::lock_guard<std::mutex> io(io_mu_);
@@ -1704,6 +1746,7 @@ namespace lsm {
             if (collect_write_path_stats_)
                 append_io_ns_.fetch_add(NanosSince(append_started), std::memory_order_relaxed);
             if (!st.ok()) return st;
+            active_segment_last_sequence_ = last_sequence;
 
             bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
 
@@ -1726,6 +1769,7 @@ namespace lsm {
                 did_sync = true;
                 synced_segment = segment_index_;
                 synced_size = file_->Size();
+                synced_sequence = active_segment_last_sequence_;
                 if (budget_mode_) {
                     // 显式 sync 批已整文件落盘（Sync 覆盖此前所有未刷字节）。
                     // 累计后在 io_mu_ 内清零，与 SealActiveSegment 的读-判-清
@@ -1742,7 +1786,7 @@ namespace lsm {
             }
         }
         if (did_sync) {
-            st = CommitDurableBoundary(synced_segment, synced_size);
+            st = CommitDurableBoundary(synced_segment, synced_size, synced_sequence);
             if (!st.ok()) {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (last_error_.ok()) last_error_ = st;
@@ -1912,6 +1956,7 @@ namespace lsm {
         file_ = std::move(replacement);
         bytes_.store(0, std::memory_order_relaxed);
         unsynced_bytes_.store(0, std::memory_order_relaxed);
+        active_segment_last_sequence_ = 0;
         return Status::OK();
     }
 } // namespace lsm

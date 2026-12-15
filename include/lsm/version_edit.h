@@ -94,7 +94,7 @@ public:
         uint64_t generation = 0;
         uint32_t segment = 0;
         uint64_t durable_size = 0;  // 文件中已由 WAL Sync 确认的字节长度
-        uint64_t last_sequence = 0; // durable_size 范围内最后一条记录序号；0 表示 legacy/空
+        uint64_t last_sequence = 0; // durable_size>0 时必须为范围内最后一条真实记录序号
     };
 
     void AddWalGeneration(WalGenerationAction action, uint64_t generation,

@@ -162,7 +162,7 @@ namespace lsm {
             }
 
             for (const auto& boundary : edit.WalDurableBoundaries()) {
-                if (boundary.generation == 0 ||
+                if (boundary.generation == 0 || boundary.last_sequence == 0 ||
                     boundary.last_sequence > kMaxAssignableSequenceNumber)
                     return fail("MANIFEST WAL durable boundary has an invalid identity or sequence");
                 auto generation = generations->find(boundary.generation);
@@ -172,11 +172,9 @@ namespace lsm {
                     return fail("MANIFEST WAL durable boundary references an unpublished segment");
                 auto& segment = generation->second.durable_segments[boundary.segment];
                 if (segment.has_durable_boundary &&
-                    (boundary.durable_size < segment.durable_size ||
-                        boundary.last_sequence < segment.last_sequence ||
-                        (boundary.durable_size == segment.durable_size &&
-                            boundary.last_sequence == segment.last_sequence)))
-                    return fail("MANIFEST WAL durable boundary regressed or made no progress");
+                    (boundary.durable_size <= segment.durable_size ||
+                        boundary.last_sequence <= segment.last_sequence))
+                    return fail("MANIFEST WAL durable size/sequence boundary did not advance together");
                 segment.has_durable_boundary = true;
                 segment.durable_size = boundary.durable_size;
                 segment.last_sequence = boundary.last_sequence;

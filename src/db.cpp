@@ -340,8 +340,11 @@ namespace lsm {
         }
 
         Status CommitWalDurableBoundary(uint64_t generation,
-            uint32_t segment, uint64_t durable_size) {
-            if (durable_size == 0) return Status::OK();
+            uint32_t segment, uint64_t durable_size, uint64_t last_sequence) {
+            if (durable_size == 0) return last_sequence == 0
+                ? Status::OK() : Status::InvalidArgument("empty WAL boundary has a sequence");
+            if (last_sequence == 0 || last_sequence > kMaxAssignableSequenceNumber)
+                return Status::Corruption("WAL durable boundary has no valid last sequence");
             std::lock_guard<std::mutex> metadata_lock(wal_metadata_mu_);
             try {
                 const auto states = versions_.WalGenerations();
@@ -352,11 +355,19 @@ namespace lsm {
                         "WAL durable boundary references an absent/obsolete/unpublished segment");
                 const auto old = found->second.durable_segments.find(segment);
                 if (old != found->second.durable_segments.end() &&
-                    old->second.has_durable_boundary &&
-                    durable_size <= old->second.durable_size)
-                    return Status::OK(); // a later concurrent Sync may have committed first
+                    old->second.has_durable_boundary) {
+                    const uint64_t old_size = old->second.durable_size;
+                    const uint64_t old_sequence = old->second.last_sequence;
+                    if (durable_size < old_size && last_sequence <= old_sequence)
+                        return Status::OK(); // an older Sync callback arrived after a newer one
+                    if (durable_size == old_size && last_sequence == old_sequence)
+                        return Status::OK(); // duplicate Sync of the same stable prefix
+                    if (durable_size <= old_size || last_sequence <= old_sequence)
+                        return Status::Corruption(
+                            "WAL durable size/sequence boundary did not advance together");
+                }
                 VersionEdit edit;
-                edit.AddWalDurableBoundary(generation, segment, durable_size, 0);
+                edit.AddWalDurableBoundary(generation, segment, durable_size, last_sequence);
                 return versions_.LogAndApply(&edit, {});
             }
             catch (const std::exception& e) {
@@ -374,8 +385,8 @@ namespace lsm {
                 return CommitWalSegmentRange(generation, first_segment, last_segment);
             };
             callbacks.durable_boundary = [this, generation](
-                uint32_t segment, uint64_t durable_size) {
-                return CommitWalDurableBoundary(generation, segment, durable_size);
+                uint32_t segment, uint64_t durable_size, uint64_t last_sequence) {
+                return CommitWalDurableBoundary(generation, segment, durable_size, last_sequence);
             };
             return callbacks;
         }

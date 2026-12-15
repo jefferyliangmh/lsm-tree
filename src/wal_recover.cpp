@@ -29,7 +29,8 @@ namespace lsm {
         if (stopped_early) *stopped_early = false;
         if (last_sequence > kMaxAssignableSequenceNumber ||
             durable_last_sequence > kMaxAssignableSequenceNumber ||
-            (durable_size == 0 && durable_last_sequence != 0))
+            (durable_size == 0 && durable_last_sequence != 0) ||
+            (durable_size != 0 && durable_last_sequence == 0))
             return Status::Corruption("WAL recovery sequence or durable boundary is outside its domain");
 
         std::unique_ptr<RandomAccessFile> rf;
@@ -189,8 +190,7 @@ namespace lsm {
                 if (p == durable_size) {
                     durable_boundary_reached = true;
                     durable_boundary_sequence = record_sequence;
-                    if (durable_last_sequence != 0 &&
-                        durable_boundary_sequence != durable_last_sequence)
+                    if (durable_boundary_sequence != durable_last_sequence)
                         return Status::Corruption(
                             "WAL sequence at MANIFEST durable boundary does not match metadata");
                 }
