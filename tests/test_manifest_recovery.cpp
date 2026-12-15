@@ -1747,7 +1747,7 @@ namespace {
             "case33 unknown generation event action is rejected");
 
         std::string zero_generation = create_bytes;
-        std::fill(zero_generation.begin() + 4, zero_generation.begin() + 12, '\\0');
+        for (size_t i = 4; i < 12; ++i) zero_generation[i] = 0;
         Check(!truncated.Decode(zero_generation.data(), zero_generation.size()),
             "case33 zero WAL generation identity is rejected");
 
@@ -1762,7 +1762,7 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..32 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..33 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
