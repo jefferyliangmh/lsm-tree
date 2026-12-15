@@ -1362,6 +1362,14 @@ namespace lsm {
         g_fail_next_point_read_for_testing.store(true, std::memory_order_release);
     }
 
+    void DB::FailActiveWalSyncLoopForTesting() noexcept {
+        try {
+            std::lock_guard lk(impl_->memtable_mu_);
+            if (impl_->wal_) impl_->wal_->FailSyncLoopForTesting();
+        }
+        catch (...) {}
+    }
+
     // ============================================================================
     // 读路径：完全无锁
     // ============================================================================
