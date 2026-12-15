@@ -20,8 +20,8 @@
 //   case7: 空库检查点可创建可打开；只读实例创建返回 IOError。
 //   case8: 复制回退（替身 LinkFile 恒失败）+ 检查点上取快照读旧值。
 //   case9: SnapshotForCheckpoint 写 MANIFEST 时 Append 抛异常——CreateCheckpoint
-//   case10: 预算模式预建段 1..8 后创建检查点，所有 MANIFEST-published 段均须存在并可重开。
 //          返回 IOError，清理本次创建的半成品文件；注入解除后同目录可重试成功。
+//   case10: 预算模式预建段 1..8 后创建检查点，所有 MANIFEST-published 段均须存在并可重开。
 // 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
