@@ -189,11 +189,32 @@ namespace lsm {
         // 线程安全: 仅构造线程使用，无并发。
         struct CtorLockGuard {
             void** handle;
+            bool* registered;
+            const std::string* key;
             bool dismissed = false;
-            ~CtorLockGuard() {
-                if (!dismissed && *handle) {
-                    FileSystem::Default()->UnlockFile(*handle);
+            ~CtorLockGuard() noexcept {
+                if (dismissed) return;
+                // Release the OS lock before removing the process-local reservation.
+                // Otherwise another same-process opener could pass the registry while
+                // the previous constructor still owns the inter-process lock.
+                if (handle && *handle) {
+                    void* owned = *handle;
                     *handle = nullptr;
+                    try { FileSystem::Default()->UnlockFile(owned); }
+                    catch (...) {
+                        std::fprintf(stderr, "[DB ctor] UnlockFile raised during rollback\\n");
+                    }
+                }
+                if (registered && *registered && key) {
+                    try {
+                        std::lock_guard lk(g_open_dirs_mu);
+                        auto it = g_open_dirs.find(*key);
+                        if (it != g_open_dirs.end()) g_open_dirs.erase(it);
+                        *registered = false;
+                    }
+                    catch (...) {
+                        std::fprintf(stderr, "[DB ctor] open-directory rollback failed\\n");
+                    }
                 }
             }
         };
@@ -321,38 +342,36 @@ namespace lsm {
             Status st_exists = FileSystem::Default()->FileExists(impl_->opt_.db_path);
             if (!st_exists.ok())
                 throw std::runtime_error("open read-only db dir: " + st_exists.ToString());
-            // 只读: 不取 LOCK、不登记 g_open_dirs——LOCK 在 Windows 按句柄互斥，
-            // 取锁会阻止同目录读写实例并存；只读实例不写任何文件，无需互斥。
+            // 只读实例不取 LOCK、不登记 g_open_dirs，可与读写实例并存。
         }
         else {
             Status st_dir = FileSystem::Default()->CreateDirIfMissing(impl_->opt_.db_path);
             if (!st_dir.ok())
                 throw std::runtime_error("create db dir: " + st_dir.ToString());
+            impl_->lock_key_ = CanonicalDbPath(impl_->opt_.db_path);
+        }
 
-            // ★ 进程间互斥必须在 Recover 之前取得：否则两个进程会同时重放 WAL、
-            // 同时追加 MANIFEST、同时做 compaction，元数据互相覆盖。
+        // Install rollback before reserving the in-process key or opening LOCK.
+        // POSIX fcntl locks are process-associated: opening a second fd and then
+        // unlocking it can release the first DB instance's lock in this process.
+        CtorLockGuard ctor_lock_guard{
+            &impl_->lock_handle_, &impl_->lock_registered_, &impl_->lock_key_ };
+        if (!impl_->read_only_) {
+            {
+                std::lock_guard lk(g_open_dirs_mu);
+                if (g_open_dirs.find(impl_->lock_key_) != g_open_dirs.end())
+                    throw std::runtime_error(
+                        "db dir already opened in this process: " + impl_->opt_.db_path);
+                g_open_dirs.emplace(impl_->lock_key_, 1);
+                impl_->lock_registered_ = true;
+            }
+            // Reserve locally before LockFile: a same-process second open must be
+            // rejected before it can open/close another fd for the same fcntl lock.
             Status st_lock = FileSystem::Default()->LockFile(impl_->opt_.db_path + "/LOCK",
                 &impl_->lock_handle_);
             if (!st_lock.ok())
                 throw std::runtime_error(
                     "lock db dir (already opened by another process?): " + st_lock.ToString());
-        }
-        // ★ 加锁成功即安装栈上守卫：此后任何中途抛异常都由栈展开释放锁，
-        // 弥补 ~DB() 在部分构造对象上不执行的缺口（见 CtorLockGuard 注释）。
-        // 只读路径 impl_->lock_handle_ 恒为 nullptr，守卫无操作，安装仅为结构统一。
-        CtorLockGuard ctor_lock_guard{ &impl_->lock_handle_ };
-
-        // 同进程重复打开：POSIX fcntl 不会拒绝，这里统一拒绝，保证双平台一致。
-        // 只读实例不参与该互斥（可与读写实例及多个只读实例并存）。
-        if (!impl_->read_only_) {
-            impl_->lock_key_ = CanonicalDbPath(impl_->opt_.db_path);
-            std::lock_guard lk(g_open_dirs_mu);
-            if (g_open_dirs.find(impl_->lock_key_) != g_open_dirs.end()) {
-                FileSystem::Default()->UnlockFile(impl_->lock_handle_);
-                impl_->lock_handle_ = nullptr;
-                throw std::runtime_error(
-                    "db dir already opened in this process: " + impl_->opt_.db_path);
-            }
         }
 
         // 选项合法性校验（错误分支）：stop 阈值必须为正且 >= slowdown，
@@ -635,30 +654,9 @@ namespace lsm {
         if (!impl_->read_only_) {
             impl_->scheduler_ = std::make_unique<BackgroundScheduler>(
                 impl_->opt_.flush_threads, impl_->opt_.compaction_threads);
-
-            // Complete the only allocating registry operation before starting bg_.
-            // If map insertion throws, no thread exists and constructor unwinding is
-            // straightforward. Once bg_ starts, no potentially throwing constructor
-            // work is allowed to remain.
-            {
-                std::lock_guard lk(g_open_dirs_mu);
-                ++g_open_dirs[impl_->lock_key_];
-            }
-            impl_->lock_registered_ = true;
-            try {
-                impl_->bg_ = std::jthread([this] { BackgroundLoop(); });
-            }
-            catch (...) {
-                // jthread construction failed, so no background thread was started.
-                // Undo the process-local registration because DB::~DB will not run
-                // for an incompletely constructed object.
-                impl_->lock_registered_ = false;
-                std::lock_guard lk(g_open_dirs_mu);
-                auto it = g_open_dirs.find(impl_->lock_key_);
-                if (it != g_open_dirs.end() && --it->second <= 0)
-                    g_open_dirs.erase(it);
-                throw;
-            }
+            // Any failure here unwinds through CtorLockGuard, which releases both
+            // the OS lock and the process-local reservation in the correct order.
+            impl_->bg_ = std::jthread([this] { BackgroundLoop(); });
         }
         // 构造成功：解除栈上守卫，锁所有权交还 impl_->lock_handle_ 成员，由 ~DB 释放。
         // 此后不再有任何抛异常路径，守卫即便保留也无副作用，dismiss 仅为语义清晰。
