@@ -501,9 +501,16 @@ namespace lsm {
                 return entry.generation == minimum_log;
             }))
             throw std::runtime_error("MANIFEST references a missing WAL generation");
-        if (minimum_log == 0 && !legacy_wal_exists && wal_generations.empty() &&
-            manifest_sequence != 0)
-            throw std::runtime_error("database is missing its referenced WAL");
+        // A zero replay floor means the legacy wal.log is still the oldest
+        // required generation. The presence of a newer numbered generation does
+        // not replace it: the legacy file may contain acknowledged records from
+        // the immutable table that was rotated before the first flush committed.
+        // Replaying only later WALs would accept a sequence gap and silently lose
+        // those earlier records.
+        if (minimum_log == 0 && !legacy_wal_exists &&
+            (!wal_generations.empty() || manifest_sequence != 0))
+            throw std::runtime_error(
+                "database is missing its referenced legacy WAL generation");
 
         // 构造重放清单：只取 >= minimum_log 的代际（更旧的已被 flush 固化，
         // 其 WAL 已可删除）。全新空库（无 MANIFEST 数据且无 WAL）补一个
