@@ -1248,18 +1248,36 @@ namespace lsm {
     }
 
     void WAL::DiscardReadySegments() {
-        if (next_) {
-            const std::string orphan = next_path_;
-            next_.reset();
-            next_path_.clear();
-            if (!orphan.empty()) FileSystem::Default()->DeleteFile(orphan);
+        // Close every prepared handle before deleting any path. Delete from the
+        // highest index down and stop at the first real error: if cleanup is
+        // interrupted, the remaining prepared suffix stays contiguous after the
+        // active segment instead of leaving holes in the WAL generation.
+        const std::string first_prepared = next_path_;
+        next_.reset();
+        for (auto& seg : segment_pool_) seg.file.reset();
+
+        bool can_delete_lower = true;
+        for (auto it = segment_pool_.rbegin(); it != segment_pool_.rend(); ++it) {
+            if (it->path.empty()) continue;
+            const Status removed = FileSystem::Default()->DeleteFile(it->path);
+            if (!removed.ok() && !removed.IsNotFound()) {
+                std::fprintf(stderr,
+                    "[lsm] failed to discard prepared WAL segment %s: %s\\n",
+                    it->path.c_str(), removed.ToString().c_str());
+                can_delete_lower = false;
+                break;
+            }
         }
-        for (auto& seg : segment_pool_) {
-            const std::string path = seg.path;
-            seg.file.reset();
-            if (!path.empty()) FileSystem::Default()->DeleteFile(path);
+        if (can_delete_lower && !first_prepared.empty()) {
+            const Status removed = FileSystem::Default()->DeleteFile(first_prepared);
+            if (!removed.ok() && !removed.IsNotFound())
+                std::fprintf(stderr,
+                    "[lsm] failed to discard prepared WAL segment %s: %s\\n",
+                    first_prepared.c_str(), removed.ToString().c_str());
         }
         segment_pool_.clear();
+        next_path_.clear();
+        next_index_ = 0;
     }
 
     // 一次预建最多 8 个空段，目录只同步一次。封口时从池里取，不再每个
