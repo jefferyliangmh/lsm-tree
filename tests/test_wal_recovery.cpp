@@ -39,6 +39,8 @@
 //   case27: 从非零活动 segment 重置后必须回到 segment 0，且 DB 可重新打开。
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
 //   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
+//   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
+// 注意事项: 可传 argv[1]=1..29 单跑某个 case；默认全跑。磁盘格式常量与
 // 注意事项: 可传 argv[1]=1..29 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -1967,6 +1969,78 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case30: LogNumber==0 means the legacy wal.log is still required. A newer
+    // numbered WAL can begin at a later sequence, so replaying it alone would
+    // silently skip acknowledged records from the legacy generation.
+    // ------------------------------------------------------------------------
+    void TestDbRejectsMissingLegacyWalWithLaterGenerationPresent() {
+        const fs::path dir = Root() / "missing_legacy_wal_with_later_generation";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+        opt.bg_interval_ms = 60000;
+
+        // Establish a valid empty MANIFEST whose replay floor remains zero.
+        {
+            lsm::DB empty(opt);
+        }
+
+        const std::string legacy_path = (dir / "wal.log").generic_string();
+        const std::string later_path = (dir / "WAL-900.log").generic_string();
+        uint64_t legacy_sequence = 0;
+        uint64_t later_sequence = 0;
+        {
+            lsm::WAL legacy(legacy_path, true, 1);
+            Check(legacy.OpenStatus().ok(), "case30 create legacy WAL");
+            Check(legacy.Append("legacy-only", "must-not-be-lost",
+                lsm::RecordType::kValue, &legacy_sequence).ok(),
+                "case30 append first acknowledged legacy record");
+        }
+        {
+            lsm::WAL later(later_path, true, 2);
+            Check(later.OpenStatus().ok(), "case30 create later numbered WAL");
+            Check(later.Append("later-record", "later-value",
+                lsm::RecordType::kValue, &later_sequence).ok(),
+                "case30 append later-generation record");
+        }
+        Check(legacy_sequence == 1 && later_sequence == 2,
+            "case30 fixture has increasing sequence numbers across generations");
+
+        const lsm::Status removed =
+            lsm::FileSystem::Default()->DeleteFile(legacy_path);
+        Check(removed.ok(), "case30 remove required legacy WAL while later WAL remains");
+
+        bool rejected = false;
+        std::string message;
+        try {
+            lsm::DB reopened(opt);
+            std::string value;
+            const bool legacy_lost =
+                reopened.Get("legacy-only", &value).IsNotFound();
+            const bool later_found =
+                reopened.Get("later-record", &value).ok() && value == "later-value";
+            Check(!legacy_lost,
+                "case30 recovery must never silently omit legacy acknowledged data");
+            Check(later_found,
+                "case30 later numbered WAL record remains independently readable");
+        }
+        catch (const std::exception& e) {
+            rejected = true;
+            message = e.what();
+        }
+        Check(rejected && message.find("legacy WAL") != std::string::npos,
+            "case30 recovery rejects missing legacy replay-floor WAL");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2000,6 +2074,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
     if (only == 0 || only == 28) { Step("case28 failed active WAL open does not precreate segments"); TestFailedActiveWalOpenDoesNotPrecreateSegments(); }
     if (only == 0 || only == 29) { Step("case29 WAL tail truncation is synced"); TestWalTailTruncateSyncFailure(); }
+    if (only == 0 || only == 30) { Step("case30 reject missing legacy WAL with later generation present"); TestDbRejectsMissingLegacyWalWithLaterGenerationPresent(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
