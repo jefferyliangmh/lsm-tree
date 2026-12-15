@@ -159,6 +159,10 @@ namespace lsm {
             sync_cv_.notify_all();
         }
 
+        bool SyncThreadFailedForTesting() const noexcept {
+            return sync_thread_failed_.load(std::memory_order_acquire);
+        }
+
         // 本轮 WAL 累计写入字节数（Reset 清零），DB 据此触发轮转。
         uint64_t BytesWritten() const noexcept {
             return bytes_.load(std::memory_order_relaxed);
@@ -324,6 +328,7 @@ namespace lsm {
         std::condition_variable sync_cv_;
         std::atomic<bool>       stop_sync_{ false };
         std::atomic<bool>       fail_sync_loop_for_testing_{ false };
+        std::atomic<bool>       sync_thread_failed_{ false };
         std::jthread           sync_thread_;
         std::atomic<uint64_t>   unsynced_bytes_{ 0 };
         std::string             segment_stem_;
