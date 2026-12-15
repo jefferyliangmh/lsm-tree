@@ -1374,7 +1374,8 @@ namespace {
             std::unique_ptr<lsm::WritableFile> file;
             const lsm::Status status =
                 lsm::FileSystem::Default()->NewWritableFile(path, &file);
-            Check(status.ok(), "case21 create WAL filename fixture " + path);
+            const std::string message = "case21 create WAL filename fixture " + path;
+            Check(status.ok(), message.c_str());
         };
         auto expect_rejected = [&](const char* name, const char* alias) {
             const fs::path dir = Root() / name;
@@ -1395,8 +1396,10 @@ namespace {
                 rejected = true;
                 message = e.what();
             }
+            const std::string check_message =
+                std::string("case21 reject ambiguous WAL alias ") + alias;
             Check(rejected && message.find("malformed WAL segment filename") != std::string::npos,
-                std::string("case21 reject ambiguous WAL alias ") + alias);
+                check_message.c_str());
             fs::remove_all(dir);
         };
         expect_rejected("wal_generation_alias", "WAL-01.log");
