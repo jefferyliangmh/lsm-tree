@@ -1235,6 +1235,160 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case31: MANIFEST boundaries must themselves be valid ordered internal keys.
+    // ------------------------------------------------------------------------
+    void TestManifestInternalKeyBoundariesValidated() {
+        // A legal user-key interval with an invalid type byte must not enter Version.
+        {
+            const fs::path dir = Root() / "manifest_invalid_boundary_type";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t number = 0, size = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() != ".sst") continue;
+                number = std::stoull(entry.path().stem().string());
+                size = fs::file_size(entry.path());
+                break;
+            }
+            Check(number != 0 && size != 0, "case31 locate SST for invalid-tag fixture");
+            if (number != 0 && size != 0) {
+                lsm::VersionEdit invalid;
+                invalid.DeleteFile(0, number);
+                invalid.AddFile(0, number,
+                    lsm::MakeInternalKey(Key(0), 1, lsm::ValueType::kMaxValueType),
+                    lsm::MakeInternalKey(Key(99), 0, lsm::ValueType::kDeletion), size);
+                AppendBytes(ManifestPath(dir), EncodeRecord(invalid));
+                bool rejected = false;
+                try {
+                    lsm::Options opt;
+                    opt.db_path = dir.generic_string();
+                    lsm::DB db(opt);
+                } catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find(
+                        "invalid internal-key boundary") != std::string::npos;
+                }
+                Check(rejected,
+                    "case31 invalid MANIFEST boundary ValueType is rejected as corruption");
+            }
+            fs::remove_all(dir);
+        }
+
+        // For one user key, seq=0 sorts after the maximum sequence sentinel.
+        // Those endpoint tags are individually permitted for conservative bounds,
+        // but using them in reverse order is not a valid [smallest, largest] pair.
+        {
+            const fs::path dir = Root() / "manifest_reversed_internal_bounds";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 1);
+            uint64_t number = 0, size = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() != ".sst") continue;
+                number = std::stoull(entry.path().stem().string());
+                size = fs::file_size(entry.path());
+                break;
+            }
+            Check(number != 0 && size != 0, "case31 locate single-key SST");
+            if (number != 0 && size != 0) {
+                lsm::VersionEdit invalid;
+                invalid.DeleteFile(0, number);
+                invalid.AddFile(0, number,
+                    lsm::MakeInternalKey(Key(0), 0, lsm::ValueType::kDeletion),
+                    lsm::MakeInternalKey(Key(0), lsm::kMaxSequenceNumber,
+                        lsm::ValueType::kValue), size);
+                AppendBytes(ManifestPath(dir), EncodeRecord(invalid));
+                bool rejected = false;
+                try {
+                    lsm::Options opt;
+                    opt.db_path = dir.generic_string();
+                    lsm::DB db(opt);
+                } catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find(
+                        "smallest internal key exceeds largest") != std::string::npos;
+                }
+                Check(rejected,
+                    "case31 reversed same-user internal-key bounds are rejected");
+            }
+            fs::remove_all(dir);
+        }
+
+        // A structurally readable, zero-entry SST must never become a live Version
+        // file: it cannot contribute any point or metadata key to candidate lookup.
+        {
+            const fs::path dir = Root() / "manifest_empty_sst";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 1);
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            uint64_t number = 1000000;
+            while (fs::exists(dir / (std::to_string(number) + ".sst"))) ++number;
+            const fs::path empty_path = dir / (std::to_string(number) + ".sst");
+            uint64_t size = 0;
+            {
+                lsm::TableBuilder builder(empty_path.generic_string(), opt);
+                const lsm::Status finish = builder.Finish();
+                Check(finish.ok(), "case31 create structurally valid empty SST");
+                size = builder.ApproxSize();
+            }
+            Check(size != 0, "case31 empty SST has a valid footer and physical size");
+            if (size != 0) {
+                lsm::VersionEdit invalid;
+                invalid.AddFile(0, number,
+                    lsm::MakeInternalKey(Key(0), lsm::kMaxAssignableSequenceNumber,
+                        lsm::ValueType::kValue),
+                    lsm::MakeInternalKey(Key(99), 0, lsm::ValueType::kDeletion), size);
+                AppendBytes(ManifestPath(dir), EncodeRecord(invalid));
+                bool rejected = false;
+                try {
+                    lsm::DB db(opt);
+                } catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find(
+                        "empty SST with no data or metadata keys") != std::string::npos;
+                }
+                Check(rejected, "case31 empty SST cannot be registered as live");
+            }
+            fs::remove_all(dir);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // case32: Empty user keys, single-entry SSTs and metadata-only SSTs are
+    // legitimate and their conservative internal-key bounds must still open.
+    // ------------------------------------------------------------------------
+    void TestManifestRangeValidEdgeCases() {
+        const fs::path dir = Root() / "manifest_range_valid_edge_cases";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        {
+            lsm::DB db(opt);
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            Check(db.Put("", "empty-user-key-value").ok(),
+                "case32 write an empty user key");
+            Check(db.Flush().ok(),
+                "case32 flush a single-entry SST whose user key is empty");
+            Check(db.Merge("meta-only-empty-data", "operand").ok(),
+                "case32 create a merge-only key without point data");
+            Check(db.Flush().ok(),
+                "case32 flush a metadata-only SST");
+        }
+        Check(TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case32 empty-key and meta-only SST bounds pass strict recovery");
+        {
+            lsm::DB reopened(opt);
+            reopened.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            std::string value;
+            const auto empty_status = reopened.Get("", &value);
+            Check(empty_status.ok() && value == "empty-user-key-value",
+                "case32 empty user key remains readable after reopen");
+            const auto meta_status = reopened.Get("meta-only-empty-data", &value);
+            Check(meta_status.ok() && value == "operand",
+                "case32 metadata-only SST remains readable after reopen");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // cases20/21: MANIFEST is an ordered commit log. The durable sequence and
     // minimum WAL generation are monotone high-water marks; a later CRC-valid
     // record must not move either one backwards.
@@ -1532,7 +1686,7 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..28 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..32 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
@@ -1566,6 +1720,8 @@ int main(int argc, char** argv) {
         { 28, "case28 MANIFEST 截断未 Sync 时拒绝恢复", TestManifestTailTruncateSyncFailure },
         { 29, "case29 MANIFEST SST 范围必须覆盖真实键", TestManifestSstRangeMustCoverActualKeys },
         { 30, "case30 运行期 Version 提交必须验证 SST 范围", TestRuntimeVersionCommitRejectsNarrowSstRange },
+        { 31, "case31 MANIFEST internal-key 边界必须合法有序", TestManifestInternalKeyBoundariesValidated },
+        { 32, "case32 空 key 与 Meta-only SST 范围兼容", TestManifestRangeValidEdgeCases },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
