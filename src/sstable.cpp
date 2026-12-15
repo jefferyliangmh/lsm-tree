@@ -1870,6 +1870,8 @@ private:
             Status st = ReadBlock(entry.handle, &block);
             if (!st.ok()) return st;
             if (!block) return Status::Corruption("SST data block is unavailable: " + path_);
+            if (!block->ValidateStructure())
+                return Status::Corruption("invalid SST data block entry/restart structure: " + path_);
 
             Block::SeekScratch scratch;
             Slice first_key, first_value;
