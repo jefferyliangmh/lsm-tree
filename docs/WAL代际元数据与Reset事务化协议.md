@@ -13,110 +13,83 @@
 3. `WAL::Reset` 在关闭写入准入并排空写者后，仍逐个删除同一 generation 的 segment。删除中途失败时，之前已删除的 segment 不可恢复；错误返回只能阻止继续写入，不能恢复被删除的已确认记录。
 4. DB 的生产 MemTable 轮转不是调用 `WAL::Reset`：它创建新的 WAL generation，并在持锁提交区切换 WAL、MemTable 和 SuperVersion。该生产切换路径也必须纳入 generation 元数据协议，不能只修 WAL 独立方法。
 
-## 2. Generation 元数据
+## 2. DB 模式的权威 Generation 元数据
 
-每个新式 WAL generation 使用独立元数据文件：
+DB 模式不以 WAL 同目录的 `.meta` / `.sync` sidecar 作为权威事实来源。当前实现以 MANIFEST 为唯一权威锚点，VersionEdit tag 7/8/9 分别记录 generation lifecycle/high-water、durable byte+sequence boundary 和 tracking schema/legacy cutoff。
 
-- WAL 数据：`WAL-<generation>.log`、`WAL-<generation>_<segment>.log`
-- 持久化元数据：`WAL-<generation>.meta`
-- 原子替换暂存文件：同目录唯一临时文件；临时文件不得被当作有效元数据。
+- Tag 7：`u64 generation + u8 action + u32 segment`。
+- Tag 8：`u64 generation + u32 segment + u64 durable_size + u64 last_sequence`。
+- Tag 9：`u32 schema_version + u64 legacy_max_generation`。
 
-元数据至少包含：
+Tag 7 action：
+- `kCreate`：generation 的 segment 0 已创建、文件 Sync、目录操作完成；对应 MANIFEST edit 持久化后才允许构造/发布活动 WAL。
+- `kPublishSegment`：连续发布预建 segment 范围；不允许跳号或重复覆盖已提交 high-water。
+- `kObsolete`：replay floor 已持久化推进后，将旧 generation 标记为 obsolete。
+- `kSnapshot`：仅用于 MANIFEST 全量快照重建 generation 状态。
 
-- 固定 magic 和元数据格式版本；
-- generation 编号；
-- 单调递增的 `highest_published_segment`；
-- 元数据记录长度及 CRC32C；
-- 保留字段必须写零，读取时拒绝未知不兼容版本或非零保留字段。
+Tag 8 durable boundary 必须对应一个完整 WAL record 前缀，记录最后已确认的 byte length 与真实最后 sequence。边界长度和 sequence 必须同时单调推进；重复的同一稳定边界允许幂等。非空 WAL 文件若没有可解释的 sequence boundary，不能被强 Sync 确认。
 
-该高水位表示“该 generation 中，已经完成数据文件和目录项持久化、且允许 WAL 写者使用的最高 segment 编号”，不是目录扫描推测值，也不是单纯的最大文件名。元数据还必须记录每个已 Sync segment 的持久化长度（或等价的最后 Sync 边界）；恢复不得把小于已记录持久化长度的文件当作可容忍尾部半写。活动 segment 的 Sync 成功只有在对应持久化边界元数据也成功提交后，才能作为强持久化成功向调用方确认。
+Tag 9 的 cutoff 将未受 MANIFEST 跟踪的历史 generation 明确留在 legacy/unverified 域。cutoff 首次启用后不可随普通 Open 重新扫描目录而改变；所有新 tracked generation 必须严格大于 cutoff。MANIFEST 是 DB 模式的独立锚点，CRC 只保护记录内容，不允许通过当前目录扫描补造缺失事件。
 
-## 2.1 每段持久化边界日志（避免把长度表塞进代际元数据）
+### 2.1 已放弃的 sidecar-only 方案
 
-单个 generation 的高水位文件只负责证明“哪些 segment 名称已发布”，不应在每次写入 Sync 时重写一个随 segment 数量增长的整表。每个已发布 segment 另有一个固定格式的追加式边界日志：
+早期设计曾提出 generation `.meta` 与逐段追加式 `.sync` journal。该方案因 sidecar 可以整体删除/回退、CRC 无法证明其存在性而被否决。它们目前不是生产协议的一部分，也不能作为恢复判断的依据。除非未来引入独立锚定与一致性证明，否则不得仅靠 sidecar 解决 R-13。
 
-- `WAL-<generation>_<segment>.sync`；segment 0 对应 `WAL-<generation>.sync`。
-- 固定长度记录至少包含 magic、sidecar 格式版本、segment index、WAL durable length、CRC32C；保留字段必须为零。
-- 初始化时必须先创建 sidecar 并写入、Sync 一条 durable length=0 的基准记录。sidecar 与 WAL segment 都完成文件 Sync 和目录持久化后，才允许 generation 高水位覆盖该 segment。
-- 每次 WAL 文件 Sync 成功后，才向对应 sidecar 追加一条新的 durable length 记录并 Sync sidecar。只有 sidecar Sync 成功，调用方才可把这次 WAL Sync 视为完整的强持久化确认。
-- 边界长度必须单调不减，且不得超过 WAL 文件的逻辑长度。sidecar 更新必须串行化；如果并发 Sync 结果乱序到达，较小边界不得覆盖较大边界。
-- sidecar 末尾不足一个完整记录的字节，只能作为最后一次未完成追加的残留忽略；完整长度记录 CRC 错误、字段非法、index 不匹配、长度回退或越过 WAL 文件长度都必须 fail-closed。基准记录缺失或损坏不得忽略。
-- 恢复必须确保 WAL 解析游标至少完整走到最后一个已确认 durable length；在 durable length 之前遇到半条记录、CRC 错误或非法记录必须拒绝打开。durable length 之后的字节属于未确认窗口，可按现有尾部策略处理；不能把该窗口中的半写当作已确认数据。
-- WAL 记录 v2 字节格式不变；`.sync` 是独立 sidecar 格式，必须有独立的字节级守护和故障注入。
+### 2.2 锁序与提交边界
 
-这一设计使高水位更新只发生在 segment 预建批次发布时，而每次 Sync 只追加一个固定长度边界记录，避免 O(segment_count) 元数据重写。
+WAL callback 不能在 `io_mu_` / `mu_` 临界区内直接持久化 MANIFEST，以免引入 WAL→VersionSet 与 DB 写锁的反向锁序。当前 WAL 在完成文件 I/O 后调用 metadata callback；DB 侧以 `wal_metadata_mu_` 串行化对应的 VersionSet edit。提交失败必须转成 WAL sticky error / DB fail-closed，不能把 WAL 文件 Sync 成功误报为端到端 durable success。
 
-## 2.2 独立锚定约束：sidecar 不能成为唯一事实来源（本轮新增的阻断项）
+## 3. Segment 发布顺序（当前实现）
 
-上一版协议存在一个完整性缺口：如果 .meta 或 .sync 本身被删除/回退，而恢复只根据当前目录判断是否属于 legacy，那么恢复仍可能把“元数据丢失”误判为“旧格式从未有元数据”。给 sidecar 加 CRC 只能检测内容损坏，不能检测整个 sidecar 消失；在同一目录中增加第二个 sidecar 也不能形成独立证明。
+1. 在 `segment_prepare_mu_` 下确定连续的 segment 编号，并在任何文件创建前预留 `segment_pool_` 与局部准备容器容量。
+2. 以最终 segment 路径调用 `NewAppendableFile`，采用不截断语义；将句柄包装后对新段文件执行 `Sync()`。
+3. 对 generation 目录执行 `SyncDir`。POSIX 目录 fsync 成功才构成目录项持久化证明；Windows 明确 unsupported 的目录 flush 目前只能按平台 best-effort 能力记录，不能称为 POSIX 等价保证；其它错误必须传播。
+4. 调用 WAL metadata callback，将连续 high-water 事件通过 MANIFEST Append+Sync 提交。
+5. 只有 MANIFEST 提交成功后，才在 `io_mu_` 下将句柄发布到 `next_` / `segment_pool_`。发布前若内存状态与已提交编号不一致，进入 sticky corruption 状态，并保留 MANIFEST 已引用文件，不得删除。
 
-因此，**独立 sidecar 不能作为 DB 模式下最高 segment 和已确认 Sync 边界的唯一权威记录**。数据库必须有一个独立于 WAL generation 文件的提交锚点。首选锚点是 MANIFEST：
+当前实现没有采用早期草案中的临时文件 Rename 流程，而是直接创建最终路径的空文件。其安全前提是：在 MANIFEST high-water 提交之前，写路径绝不能使用该文件；因此崩溃遗留的未提交对象必须为空。恢复允许忽略可证明为空的未发布孤儿；非空未跟踪文件必须 fail-closed。任何代码路径若可能在 high-water commit 前向该文件写入数据，均违反协议。
 
-1. MANIFEST 必须记录每个仍在 replay 范围内的 WAL generation 的身份、创建/obsolete 生命周期和最高已发布 segment；segment 文件与目录项完成持久化后，先提交对应 MANIFEST 记录，之后才允许发布给写路径。
-2. 每个必须提供强持久性保证的 WAL Sync，顺序为：WAL 数据文件 Sync → MANIFEST 追加并 Sync 对应 generation/segment/durable length（必要时含最后 sequence/checksum）→ 才向显式强同步调用方返回成功。MANIFEST 提交失败必须让 WAL/DB 进入 sticky fail-closed 状态。
-3. 恢复以 MANIFEST 中的 WAL 集合和高水位为准，对照磁盘检查缺失 generation、缺失最高/中间 segment、文件长度小于最后已确认 durable length。不得通过扫描现存文件重建缺失的 MANIFEST 事实。
-4. .meta / .sync 可作为本地缓存、诊断副本或降低恢复成本的校验材料，但不能取代 MANIFEST 的权威记录。若 sidecar 与 MANIFEST 不一致，拒绝打开。
-5. 只有 MANIFEST replay floor 已推进且 generation 被标记 obsolete 后，才可回收其 WAL 和 sidecar；回收失败仅允许留下可识别的 obsolete 文件。
+DB 创建新 generation 的顺序是：创建唯一 generation 的 segment 0 → 确认文件长度为 0 → 文件 Sync → 关闭创建句柄 → SyncDir → MANIFEST tracking marker / kCreate（必要时同时设置初始 LogNumber）持久化 → 构造 WAL 对象。若 MANIFEST 提交状态不确定，DB 必须冻结并要求重开，不能继续写入。
 
-该方案意味着需要扩展 VersionEdit/MANIFEST（例如新增 WAL generation 与 durable boundary 记录 tag），并让 WAL 在 segment 发布/强 Sync 时通过受控回调提交 VersionSet 元数据。必须先完成锁序、提交状态不确定、MANIFEST snapshot 重写、只读打开、Checkpoint 和旧格式迁移的设计，不能把回调直接放进现有 io_mu_ 临界区。
+## 4. 恢复校验与旧格式兼容
 
-**Standalone WAL 的限制也必须显式定义**：不受 DB VersionSet/MANIFEST 管理的独立 WAL，不能声称具有 DB 级“最高 segment 丢失可检测”证明。要么为 standalone WAL 提供调用方持有的独立 durable metadata sink/anchor，要么将它限定为 legacy/unverified 模式并拒绝在缺少锚点时承诺强完整性。不得悄悄复用一个可被一起删除的 sidecar 来宣称已解决 R-13。
+DB Open 必须以 MANIFEST tracked-generation 集合为准：
 
-此项是实现前置条件。由于它涉及 MANIFEST 磁盘格式扩展和 WAL/VersionSet API/回调边界，按仓库事务规则属于重大变更；在获得明确批准前，只做审计、协议完善和不依赖该格式变更的工作，不提交生产实现。
-## 3. Segment 发布顺序
+1. 对仍在 replay 范围内的每个 active generation，segment 0..high-water 必须全部存在，不能只检查中间编号；最高段缺失同样拒绝。
+2. 文件实际长度不得小于 MANIFEST durable_size；WAL parser 必须完整验证 durable boundary 内的 record header、payload、CRC、record boundary 和最后 sequence。
+3. durable boundary 之后的完整记录属于未确认窗口，可以按 WAL 恢复策略解析；尾部半写按对应 recovery mode 处理，但不能越过或破坏已确认 boundary。
+4. high-water 之外的空预建孤儿可忽略；非空孤儿、缺失 tracked segment、generation identity 不匹配、boundary 内损坏或截短必须拒绝。
+5. 只读 Open 不得截断 WAL、删除孤儿或改写 MANIFEST；它必须执行相同的缺失段/长度/记录完整性检查。
 
-发布一个或一批新 segment 时必须遵循以下顺序：
+Legacy 边界：
+- 旧 MANIFEST 没有 tag 7–9 时，不具有新式 generation 高水位和 durable boundary 证明；不得从目录扫描结果自动生成可信 cutoff。
+- schema cutoff 以内的旧 generation 仍属 legacy/unverified；即使当前可见段连续，也不代表历史最高段未丢失。
+- cutoff 之后的非空未跟踪新式 generation 是未提交数据，必须 fail-closed；空对象可视为未发布孤儿。
+- 旧格式多段 WAL 的显式迁移仍未完成。普通 Open 不得静默升级或破坏性迁移；迁移必须保留原始目录副本，并证明旧数据 replay、SST 固化和 MANIFEST replay floor 的提交顺序。
 
-1. 在 generation 的准备锁下确定连续的待发布编号，并预留所有内存容器容量。
-2. 在同一目录创建唯一临时文件（不直接暴露最终 segment 文件名），对临时文件执行文件 Sync，确保空文件实体和长度持久化。
-3. 将临时文件原子 Rename 到最终 segment 名称；POSIX 随后 SyncDir，Windows 依赖 RenameFile 的 MOVEFILE_WRITE_THROUGH 并仍检查 SyncDir 返回值。不得把 Windows 对目录 FlushFileBuffers 不支持的 best-effort OK 误写成与 POSIX fsync(dirfd) 等价；平台能力矩阵必须明确记录该差异。
-4. 通过同目录临时文件写入新元数据；Sync 临时文件；原子 Rename 替换正式 `.meta`；再次执行平台要求的目录持久化操作。
-5. 重新以追加方式打开最终 segment 文件，检查其长度仍为 0；只有以上步骤全部成功，才允许将新 segment 句柄发布到 `next_` / `segment_pool_`，从而允许写路径使用它们。
+## 5. DB Generation 切换与旧代际回收
 
-任一步骤失败都不得发布新 segment。失败遗留的未发布文件只能是空文件；清理失败时可留作孤儿，但恢复必须根据元数据将其识别为未发布对象，不得重放其内容。若发现高水位之外的 segment 非空，恢复必须 fail-closed。
+当前 DB 生产轮转已接入 MANIFEST tracked generation：
 
-元数据高水位只增不减。segment 轮转使用已发布的预建 segment，不需要再次推进高水位。
+1. 通过 DB 文件号分配器取得不冲突的新 generation identity。
+2. 新 generation segment 0 文件 Sync、目录操作完成，并提交 MANIFEST kCreate。
+3. 构造新 WAL；旧 WAL 必须 `StopAndSync()` 成功，任何 sticky error 都中止切换。
+4. 在 DB 写路径/内存态提交区中衔接 WAL、MemTable、immutable 队列和 SuperVersion 的发布；失败时不得暴露半成品读视图。
+5. Flush 将 SST AddFile、LastSequence、LogNumber/replay floor 和低于 floor 的 generation obsolete 状态按同一 MANIFEST edit 提交；只有提交成功后才允许回收旧 WAL。
+6. 回收失败只能留下已由 MANIFEST 标记 obsolete 的文件，不得重新纳入 replay，也不得回滚已提交的 MANIFEST。
 
-## 4. 恢复校验
+以上不等于所有提交点已完成 kill/reopen 验证；尤其要覆盖 MANIFEST commit uncertain、snapshot compaction、Checkpoint、只读 Open 和二次崩溃。
 
-对 MANIFEST replay floor 及以上的每个带元数据 generation：
+## 6. Reset 的事务语义与当前 API
 
-1. 元数据必须存在、可完整读取、CRC 正确，generation 必须与文件名一致。
-2. segment 0 至 `highest_published_segment` 必须全部存在，编号连续；任何一个缺失（包括最高段）都拒绝打开。
-3. 高水位之外的遗留文件只有在可证明为空时才可作为未发布孤儿处理；非空即损坏，拒绝打开。
-4. 只读打开不得修改文件或元数据；它执行同样的完整性校验，但不清理孤儿。
-5. 高水位元数据缺失或损坏不得通过“扫描现存 WAL 后重建高水位”自动修复，因为这会把已丢失的最高段误判为从未存在。
+Reset 不得对当前 generation 原地逐段删除。
 
-旧格式兼容策略：
-
-- 只有 segment 0、没有编号后续 segment 的旧 generation 可以按 legacy 单段方式读取；它不具备新式高水位证明，诊断结果必须标记为 legacy/unverified。
-- 发现编号后续 segment、但没有有效元数据的旧 generation，必须拒绝自动升级为已验证状态。目录扫描只能证明当前文件连续，不能证明历史最高段没有丢失。
-- 旧式多段 WAL 的迁移必须是显式流程：先在用户可保留原始目录副本的前提下验证现有段、恢复并固化数据，再创建带元数据的新 generation；不能在普通 Open 中悄悄补写高水位。
-
-## 5. Generation 切换与旧代际回收
-
-DB 生产轮转必须保证：
-
-1. 新 generation 的 segment 0、初始元数据及目录项均完成持久化后，才可进入 DB 内存状态提交区。
-2. WAL、MemTable、immutable 队列和 SuperVersion 的发布仍作为一个受锁保护的提交步骤；提交失败时旧 generation 保持可恢复，新 generation 只能留下空的、未引用的 generation。
-3. MANIFEST replay floor 推进前，旧 generation 的数据和元数据均不得删除。
-4. MANIFEST replay floor 已持久化推进后，旧 generation 的数据文件和元数据才可回收；回收中断留下的旧文件必须被识别为 obsolete，不得重新纳入 replay。
-5. 元数据回收失败不能回滚已提交的 MANIFEST，也不能删除仍被 replay floor 引用的 generation。
-
-## 6. Reset 的事务语义
-
-Reset 不再对当前 generation 做“先删旧段、再创建空段”的原地操作。
-
-事务化 Reset 必须创建一个全新的、唯一 generation：
-
-1. 关闭当前 WAL 的写入准入，等待所有已准入写者、leader、缓冲写入和后台 Sync 完成；任何最终 Sync 错误都中止 Reset。
-2. 新 generation 的 segment 0 和初始元数据按第 3 节顺序持久化。
-3. 只有新 generation 完整可恢复后，才发布新的活动 WAL 路径/代际。
-4. 新 generation 发布前失败：旧 generation 保持完整、可恢复；新文件可作为未引用孤儿。
-5. 新 generation 发布后，旧 generation 进入 obsolete 状态，延迟回收；删除任何旧文件失败都不能使新 generation 失效。
-6. Reset 的调用方必须提供由 DB 文件编号分配器保证唯一的 generation 标识；独立 WAL 使用者也必须提供不冲突的目标路径。禁止在 WAL 类内部猜测一个可能与 SST/MANIFEST 文件编号冲突的 generation。
-
-若现有无参数 `Reset()` 无法获得唯一的新 generation 标识，则必须调整其接口或将其变为显式失败的兼容入口；不得继续执行不安全的原地删除算法。
+- 当前无参数 `WAL::Reset()` 已 fail-closed 返回 InvalidArgument，不改变 WAL 文件或目录，也不清除 sticky error。
+- DB 生产轮转使用独立新 generation，并非调用 `WAL::Reset()`。
+- standalone transactional Reset 尚未实现。它必须接收由调用方/DB 文件号分配器保证唯一的新 generation identity，并提供独立权威提交锚点；缺少 MANIFEST 或等价外部 durable metadata sink 时，不得宣称具备 R-13 完整性保证。
+- 事务化 Reset 必须先 drain active writers、CAS leader、buffered writes 与后台 Sync；final Sync 或元数据提交失败即 abort，旧 generation 保持完整。
+- 新 generation segment 0 文件 Sync、目录持久化和权威元数据提交成功后，才允许切换活动 WAL；新 generation 发布后旧 generation 才可标记 obsolete 并延迟回收。
+- 每个提交点都必须覆盖故障返回、进程立即退出、重开和二次崩溃；任意旧段删除失败不能影响新 generation 或已确认数据。
 
 ## 7. 故障注入矩阵
 
