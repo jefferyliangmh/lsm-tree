@@ -40,7 +40,13 @@
 //   case26: SST file number zero is rejected in both AddFile and DeleteFile.
 //   case27: backup directory entry must be synced before truncating the original MANIFEST.
 //   case28: MANIFEST tail truncation must be synced before recovery succeeds.
-// 注意事项: 可传 argv[1]=1..30 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case29: CRC-valid MANIFEST SST ranges that exclude real data/meta keys are rejected;
+//           conservative wider user-key bounds remain backward-compatible.
+//   case30: Runtime LogAndApply rejects a narrowed range before MANIFEST append/publication.
+//   case31: MANIFEST boundary type tags and same-user internal-key ordering are validated;
+//           an empty SST cannot be registered as a live file.
+//   case32: Empty user key, single-entry SST and metadata-only SST ranges remain valid.
+// 注意事项: 可传 argv[1]=1..32 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
