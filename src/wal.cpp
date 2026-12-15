@@ -1705,7 +1705,14 @@ namespace lsm {
                     return removed;
                 }
             }
-            segment_index_ = opened_index_;
+            // Reset starts a fresh WAL generation from canonical segment zero.
+            // The object may have been reopened on WAL-<generation>_<n>.log after
+            // a crash; recreating that same suffix alone would leave a generation
+            // with no segment zero, which DB recovery correctly rejects as a gap.
+            path_ = SegmentPath(0);
+            segment_index_ = 0;
+            opened_index_ = 0;
+            next_index_ = 0;
         }
         std::unique_ptr<WritableFile> replacement;
         Status st = FileSystem::Default()->NewWritableFile(path_, &replacement);
@@ -1735,6 +1742,7 @@ namespace lsm {
 
         file_ = std::move(replacement);
         bytes_.store(0, std::memory_order_relaxed);
+        unsynced_bytes_.store(0, std::memory_order_relaxed);
         return Status::OK();
     }
 } // namespace lsm
