@@ -298,8 +298,8 @@ void TestCompactionSortInvariant() {
 // 测试 7: Subcompaction 的 Merge Operand PartialMerge 不得跨越后续分段中的 Put。
 // 输入至少 6 个 L0 SST，z 的旧/new operand 分别位于 Put(base1) 前后；
 // z 被分配到后续 subcompaction 段，而全部 operand 元数据由首段承载。
-void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
-    std::printf("\n--- Test 7: subcompaction merge operands respect later-segment Put ---\n");
+void TestSubcompactionMergeOperandsRespectPutAndDeleteBarriers() {
+    std::printf("\n--- Test 7: subcompaction merge operands respect Put/Delete barriers ---\n");
     const std::string db_path = FreshPath("lsm_vtype_subcompaction_merge_barrier");
     fs::remove_all(db_path);
 
@@ -318,16 +318,16 @@ void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
         db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
 
         Check(db.Put("a", "marker-a").ok() &&
-            db.Put("y", "ybase0").ok() && db.Put("z", "base0").ok() && db.Flush().ok(),
+            db.Put("b2", "bbase0").ok() && db.Put("y", "ybase0").ok() && db.Put("z", "base0").ok() && db.Flush().ok(),
             "subcompaction fixture L0 file 1");
         Check(db.Put("b", "marker-b").ok() &&
-            db.Merge("y", "yold").ok() && db.Merge("z", "old").ok() && db.Flush().ok(),
+            db.Merge("b2", "bold").ok() && db.Merge("y", "yold").ok() && db.Merge("z", "old").ok() && db.Flush().ok(),
             "subcompaction fixture L0 file 2");
         Check(db.Put("c", "marker-c").ok() &&
-            db.Delete("y").ok() && db.Put("z", "base1").ok() && db.Flush().ok(),
+            db.Delete("b2").ok() && db.Delete("y").ok() && db.Put("z", "base1").ok() && db.Flush().ok(),
             "subcompaction fixture L0 file 3");
         Check(db.Put("d", "marker-d").ok() &&
-            db.Merge("y", "ynew").ok() && db.Merge("z", "new").ok() && db.Flush().ok(),
+            db.Merge("b2", "bnew").ok() && db.Merge("y", "ynew").ok() && db.Merge("z", "new").ok() && db.Flush().ok(),
             "subcompaction fixture L0 file 4");
         Check(db.Put("e", "marker-e").ok() && db.Flush().ok(),
             "subcompaction fixture L0 file 5");
@@ -337,9 +337,13 @@ void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
         std::string before;
         Check(db.Get("z", &before).ok() && before == "base1new",
             "before subcompaction only operand newer than Put(base1) is applied");
+        std::string before_first_segment_delete;
+        Check(db.Get("b2", &before_first_segment_delete).ok() &&
+            before_first_segment_delete == "bnew",
+            "before subcompaction only operand newer than first-segment Delete is applied");
         std::string before_delete;
         Check(db.Get("y", &before_delete).ok() && before_delete == "ynew",
-            "before subcompaction only operand newer than Delete is applied");
+            "before subcompaction only operand newer than later-segment Delete is applied");
 
         const lsm::Status compacted = db.Compact();
         Check(compacted.ok(), "six-file L0 subcompaction completes");
@@ -359,7 +363,16 @@ void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
             std::printf("[DIAG] after Delete barrier status=%s value='%s' expected='ynew'\\n",
                 after_delete_status.ToString().c_str(), after_delete.c_str());
         Check(after_delete_status.ok() && after_delete == "ynew",
-            "subcompaction must not PartialMerge an operand older than a later-segment Delete");
+            "subcompaction preserves a later-segment Delete barrier");
+        std::string after_first_segment_delete;
+        const lsm::Status first_segment_delete_status =
+            db.Get("b2", &after_first_segment_delete);
+        if (!first_segment_delete_status.ok() || after_first_segment_delete != "bnew")
+            std::printf("[DIAG] after first-segment Delete barrier status=%s value='%s' expected='bnew'\\n",
+                first_segment_delete_status.ToString().c_str(),
+                after_first_segment_delete.c_str());
+        Check(first_segment_delete_status.ok() && after_first_segment_delete == "bnew",
+            "subcompaction preserves a first-segment Delete barrier");
 
         std::string levels;
         const lsm::Status level_status = db.GetProperty("lsm.level-files", &levels);
@@ -383,7 +396,13 @@ void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
             std::printf("[DIAG] after Delete barrier reopen status=%s value='%s' expected='ynew'\\n",
                 delete_reopen_status.ToString().c_str(), after_delete_reopen.c_str());
         Check(delete_reopen_status.ok() && after_delete_reopen == "ynew",
-            "subcompaction Delete barrier result survives reopen");
+            "subcompaction later-segment Delete barrier survives reopen");
+        std::string first_segment_delete_reopen;
+        const lsm::Status first_segment_delete_reopen_status =
+            reopened.Get("b2", &first_segment_delete_reopen);
+        Check(first_segment_delete_reopen_status.ok() &&
+            first_segment_delete_reopen == "bnew",
+            "subcompaction first-segment Delete barrier survives reopen");
     }
     fs::remove_all(db_path);
 }
@@ -399,7 +418,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 4) TestInterleavedOperations();
     if (only == 0 || only == 5) TestRecovery();
     if (only == 0 || only == 6) TestCompactionSortInvariant();
-    if (only == 0 || only == 7) TestSubcompactionMergeOperandsRespectLaterSegmentPut();
+    if (only == 0 || only == 7) TestSubcompactionMergeOperandsRespectPutAndDeleteBarriers();
 
     if (g_failures == 0) {
         std::printf("\n[PASS] all ValueType semantics tests\n");

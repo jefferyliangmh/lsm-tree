@@ -1072,10 +1072,22 @@ namespace lsm {
                         ++total_written;
                     }
                     else {
-                        // 最底层 + 无快照丢弃墓碑：记录 key→seq，meta 传递时丢弃旧 operand。
-                        std::string uk_str(uk.data(), uk.size());
-                        auto& v = dropped_tombstone_keys[uk_str];
-                        if (cur_seq > v) v = cur_seq;
+                        // Subcompaction centralizes all input merge operands in the
+                        // first key-range segment, while this segment sees only its
+                        // own data keys. Dropping a bottommost Delete here would
+                        // leave older operands in the metadata owner segment with no
+                        // sequence barrier; a later FullMerge would resurrect them.
+                        // Keep every Delete in subcompaction output. A subsequent
+                        // serial compaction can safely prune both the tombstone and
+                        // operands after evaluating the complete key history.
+                        if (!out_has_entry) {
+                            out_smallest.assign(c.Key().data(), c.Key().size());
+                            out_has_entry = true;
+                        }
+                        out_largest.assign(c.Key().data(), c.Key().size());
+                        if (cur_seq > out_max_seq) out_max_seq = cur_seq;
+                        builder->Add(c.Key(), c.Value());
+                        ++total_written;
                     }
                 }
             }
