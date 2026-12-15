@@ -529,8 +529,9 @@ namespace {
         uint64_t first_mismatch_snapshot = 0;
         uint64_t prev_seq = 0;
         std::vector<decltype(db.GetSnapshot())> snapshots;
-        // 写者运行期间反复取快照: 每个快照两遍全键扫描必须逐键一致。
-        for (int round = 0; round < 10; ++round) {
+        // 写者运行期间反复取快照: 增加到 32 轮以提高低概率读视图/发布
+        // 交错的命中率；每个快照两遍全键扫描必须逐键一致。
+        for (int round = 0; round < 32; ++round) {
             auto s = db.GetSnapshot();
             if (s->Sequence() < prev_seq) monotonic_ok = false;
             prev_seq = s->Sequence();
