@@ -2199,6 +2199,7 @@ namespace lsm {
             std::shared_ptr<MemTable> next_mutable;
             std::vector<std::shared_ptr<MemTable>> next_immutables;
             decltype(impl_->wal_->GetWriteStats()) old_wal_stats{};
+            bool old_wal_sync_stopped = false;
             try {
                 next_mutable = std::make_shared<MemTable>(impl_->opt_.memtable_type,
                     MemTable::ComputeOptimalShards(impl_->opt_));
@@ -2210,12 +2211,33 @@ namespace lsm {
                 if (impl_->opt_.collect_write_path_stats && impl_->wal_)
                     old_wal_stats = impl_->wal_->GetWriteStats();
 
+                // Stop the old budget-sync worker and obtain its final Sync status
+                // before publishing the new view or retiring the old WAL object.
+                // A destructor cannot propagate a failed final Sync to the DB.
+                if (impl_->wal_) {
+                    old_wal_sync_stopped = true;
+                    st = impl_->wal_->StopAndSync();
+                    if (!st.ok()) {
+                        impl_->superversion_publish_failed_.store(
+                            true, std::memory_order_release);
+                        impl_->memtable_cv_.notify_all();
+                        impl_->background_cv_.notify_all();
+                        new_wal.reset();
+                        return st;
+                    }
+                }
+
                 // Publish the complete future read view first. Readers may observe
                 // it immediately; writers and maintenance are excluded by the
                 // write_mu_/memtable_mu_ locks until the no-throw state commit below.
                 InstallSuperVersionLocked(next_mutable, next_immutables);
             }
             catch (const std::exception& e) {
+                if (old_wal_sync_stopped) {
+                    impl_->superversion_publish_failed_.store(true, std::memory_order_release);
+                    impl_->memtable_cv_.notify_all();
+                    impl_->background_cv_.notify_all();
+                }
                 // Stage 失败时同样保留整个空 WAL 代际；仅删除基础文件会让
                 // 后台预建的段 1..N 变成缺段代际，导致下次 DB::Open 拒绝恢复。
                 new_wal.reset();
@@ -2223,6 +2245,11 @@ namespace lsm {
                 return Status(Code::kIOError);
             }
             catch (...) {
+                if (old_wal_sync_stopped) {
+                    impl_->superversion_publish_failed_.store(true, std::memory_order_release);
+                    impl_->memtable_cv_.notify_all();
+                    impl_->background_cv_.notify_all();
+                }
                 new_wal.reset();
                 return Status(Code::kIOError);
             }
