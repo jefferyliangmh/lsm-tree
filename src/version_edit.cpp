@@ -124,9 +124,17 @@ std::string VersionEdit::Encode() const {
 // 注意: tag 编号是磁盘格式（来源见文件头），禁止改动；未知 tag 不做
 //   前向兼容跳过，直接判损坏——本引擎无版本协商机制。
 bool VersionEdit::Decode(const char* data, size_t size) {
+    if (!data && size != 0) return false;
+    static const char kEmpty = 0;
+    if (!data) data = &kEmpty;   // Avoid null-pointer arithmetic for an empty payload.
     const char* p = data;        // 解码游标（记录内当前字节位置）
     const char* lim = data + size;  // 记录末尾（不含），所有读取的上界
     *this = VersionEdit{};       // 清空旧内容，保证解码结果只来自本条记录
+    bool seen_last_sequence = false;
+    bool seen_log_number = false;
+    bool seen_next_file_number = false;
+    bool seen_deleted_files = false;
+    bool seen_added_files = false;
 
     // 循环: 逐个消费 tag+载荷；终止条件：剩余不足 4 字节（tag 头）即停，
     // 每轮按 tag 分派解析一个字段。
@@ -135,15 +143,22 @@ bool VersionEdit::Decode(const char* data, size_t size) {
         std::memcpy(&tag, p, 4); p += 4;
         // 分支: tag 1/2/5 为定长 u64 元数据字段；读到即置 has_* 标志。
         if (tag == 1) {
-            if (!GetU64(p, lim, last_sequence_)) return false;
+            if (seen_last_sequence || !GetU64(p, lim, last_sequence_)) return false;
+            seen_last_sequence = true;
             has_last_sequence_ = true;
         } else if (tag == 2) {
-            if (!GetU64(p, lim, log_number_)) return false;
+            if (seen_log_number || !GetU64(p, lim, log_number_)) return false;
+            seen_log_number = true;
             has_log_number_ = true;
         } else if (tag == 5) {
-            if (!GetU64(p, lim, next_file_number_)) return false;
+            if (seen_next_file_number || !GetU64(p, lim, next_file_number_)) return false;
+            seen_next_file_number = true;
             has_next_file_number_ = true;
         } else if (tag == 3) {
+            // Each list tag is emitted once; duplicates are malformed rather than
+            // an implicit append operation with ambiguous canonical encoding.
+            if (seen_deleted_files) return false;
+            seen_deleted_files = true;
             // 分支: tag 3 删除文件列表——u32 条数 + 逐条 (level, number)。
             uint32_t n;
             if (!GetU32(p, lim, n)) return false;
@@ -156,6 +171,8 @@ bool VersionEdit::Decode(const char* data, size_t size) {
                 deleted_files_.push_back({static_cast<int>(lvl), num});
             }
         } else if (tag == 4) {
+            if (seen_added_files) return false;
+            seen_added_files = true;
             // 分支: tag 4 新增文件列表——逐条恢复完整 SST 元数据。
             uint32_t n;
             if (!GetU32(p, lim, n)) return false;
@@ -174,6 +191,8 @@ bool VersionEdit::Decode(const char* data, size_t size) {
                 added_files_.push_back(std::move(f));
             }
         } else if (tag == 6) {
+            // C3 tag6 is only meaningful after the single tag4 file list.
+            if (!seen_added_files) return false;
             // C3 tag6：每文件末序号，位于 tag4 列表之后；每条携带文件
             // 下标（u32）+ 末序号（u64），按下标精确回填。下标越界或
             // 重复登记 → 判损坏（格式自洽守护）。
