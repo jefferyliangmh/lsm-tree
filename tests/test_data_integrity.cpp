@@ -14,7 +14,7 @@
 //   #3 CompactionFilter 丢弃最新值 + 下层旧值 → 旧值复活
 //   #4 DeleteRange 多轮 compaction → 删除持久不复活
 //   #5 迭代器 seq 过滤正向验证（取号后未插入的精确空洞窗口留待二期）
-//   #6 SST Footer / Meta payload / DataBlock 损坏注入 → 响亮 Corruption 而非静默
+//   #6 SST Footer / Meta / DataBlock / Index 结构损坏注入 → 拒绝损坏而非静默漏读
 // ============================================================================
 #include <atomic>
 #include <chrono>
@@ -1490,6 +1490,185 @@ static void TestSstMetadataCorruption() {
     }
 }
 
+
+struct SstIndexFixture {
+    fs::path path;
+    std::string bytes;
+    uint64_t index_off = 0;
+    uint64_t index_size = 0;
+    std::vector<size_t> entry_offsets;
+    std::vector<uint32_t> key_lengths;
+};
+
+static bool LoadSstIndexFixture(const fs::path& dir, SstIndexFixture* out) {
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.path().extension() != ".sst") continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        if (!in) return false;
+        std::string bytes((std::istreambuf_iterator<char>(in)),
+            std::istreambuf_iterator<char>());
+        if (bytes.size() < 44) return false;
+
+        const size_t footer = bytes.size() - 44;
+        uint64_t index_off = 0, index_size = 0;
+        std::memcpy(&index_off, bytes.data() + footer, sizeof(index_off));
+        std::memcpy(&index_size, bytes.data() + footer + 8, sizeof(index_size));
+        if (index_off > footer || index_size != footer - index_off ||
+            index_size > bytes.size() - static_cast<size_t>(index_off))
+            return false;
+
+        std::vector<size_t> offsets;
+        std::vector<uint32_t> key_lengths;
+        size_t pos = static_cast<size_t>(index_off);
+        const size_t end = pos + static_cast<size_t>(index_size);
+        while (pos < end) {
+            if (end - pos < 20) return false;
+            uint32_t klen = 0;
+            std::memcpy(&klen, bytes.data() + pos, sizeof(klen));
+            if (static_cast<uint64_t>(klen) > end - pos - 20) return false;
+            offsets.push_back(pos);
+            key_lengths.push_back(klen);
+            pos += 20 + static_cast<size_t>(klen);
+        }
+        if (pos != end || offsets.size() < 2) return false;
+
+        out->path = entry.path();
+        out->bytes = std::move(bytes);
+        out->index_off = index_off;
+        out->index_size = index_size;
+        out->entry_offsets = std::move(offsets);
+        out->key_lengths = std::move(key_lengths);
+        return true;
+    }
+    return false;
+}
+
+static bool WriteWholeFile(const fs::path& path, const std::string& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    return out.good();
+}
+
+static bool CreateMultiBlockIndexFixture(const TmpDir& dir, lsm::Options* opt) {
+    opt->db_path = dir.Str();
+    opt->memtable_entries = 100000;
+    opt->memtable_bytes = 64ull * 1024 * 1024;
+    opt->block_size = 256;
+    opt->level0_trigger = 1000;
+    opt->bg_interval_ms = 60000;
+    {
+        lsm::DB db(*opt);
+        const std::string value(1024, 'v');
+        for (int i = 0; i < 48; ++i) {
+            char key[32];
+            std::snprintf(key, sizeof(key), "index-key-%04d", i);
+            const lsm::Status status = db.Put(key, value);
+            if (!status.ok()) return false;
+        }
+        if (!db.Flush().ok()) return false;
+    }
+    return true;
+}
+
+// The footer and block-handle array are not checksummed. They must be
+// structurally self-consistent before point-read binary search can trust them.
+static void TestSstIndexLayoutCorruption() {
+    std::printf("=== SST Index structural integrity ===\n");
+
+    {
+        TmpDir dir("lsm_integrity_index_gap");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt),
+            "Index-gap fixture creates and flushes multi-block SST");
+        SstIndexFixture fixture;
+        const bool loaded = LoadSstIndexFixture(dir.p, &fixture);
+        CHECK(loaded && fixture.entry_offsets.size() >= 2,
+            "Index-gap fixture exposes at least two complete index entries");
+        if (loaded && fixture.entry_offsets.size() >= 2) {
+            const uint32_t last_klen = fixture.key_lengths.back();
+            const uint64_t last_record_size = 20ull + last_klen;
+            const size_t footer = fixture.bytes.size() - 44;
+            const uint64_t shortened = fixture.index_size - last_record_size;
+            std::memcpy(fixture.bytes.data() + footer + 8,
+                &shortened, sizeof(shortened));
+            CHECK(WriteWholeFile(fixture.path, fixture.bytes),
+                "Index-gap corruption writes a whole-entry-short Index size");
+
+            bool rejected = false;
+            try {
+                lsm::DB reopened(opt);  // Startup uses the OpenBatch reader path.
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            CHECK(rejected,
+                "OpenBatch rejects an Index region that leaves unowned bytes before Footer");
+        }
+    }
+
+    {
+        TmpDir dir("lsm_integrity_index_duplicate_separator");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt),
+            "Index-separator fixture creates and flushes multi-block SST");
+        SstIndexFixture fixture;
+        const bool loaded = LoadSstIndexFixture(dir.p, &fixture);
+        CHECK(loaded && fixture.entry_offsets.size() >= 2 &&
+              fixture.key_lengths[0] == fixture.key_lengths[1],
+            "Index-separator fixture has two same-length separator keys");
+        if (loaded && fixture.entry_offsets.size() >= 2 &&
+            fixture.key_lengths[0] == fixture.key_lengths[1]) {
+            const size_t first_key = fixture.entry_offsets[0] + 20;
+            const size_t second_key = fixture.entry_offsets[1] + 20;
+            const size_t key_size = fixture.key_lengths[0];
+            std::memcpy(fixture.bytes.data() + second_key,
+                fixture.bytes.data() + first_key, key_size);
+            CHECK(WriteWholeFile(fixture.path, fixture.bytes),
+                "Index-separator corruption duplicates a later separator key");
+
+            bool rejected = false;
+            try {
+                lsm::DB reopened(opt);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            CHECK(rejected,
+                "OpenBatch rejects duplicate/non-increasing internal-key separators");
+        }
+    }
+
+    {
+        TmpDir dir("lsm_integrity_index_duplicate_handle");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt),
+            "Index-handle fixture creates and flushes multi-block SST");
+        SstIndexFixture fixture;
+        const bool loaded = LoadSstIndexFixture(dir.p, &fixture);
+        CHECK(loaded && fixture.entry_offsets.size() >= 2,
+            "Index-handle fixture exposes at least two block handles");
+        if (loaded && fixture.entry_offsets.size() >= 2) {
+            uint64_t first_block_offset = 0;
+            std::memcpy(&first_block_offset,
+                fixture.bytes.data() + fixture.entry_offsets[0] + 4,
+                sizeof(first_block_offset));
+            std::memcpy(fixture.bytes.data() + fixture.entry_offsets[1] + 4,
+                &first_block_offset, sizeof(first_block_offset));
+            CHECK(WriteWholeFile(fixture.path, fixture.bytes),
+                "Index-handle corruption aliases the second handle to the first block");
+
+            bool rejected = false;
+            try {
+                lsm::DB reopened(opt);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            CHECK(rejected,
+                "OpenBatch rejects overlapping/non-contiguous data block handles");
+        }
+    }
+}
+
 // ---------------- 补充: 旧版无 trailer Meta SST 向后兼容 ----------------
 static void TestLegacyMetaWithoutTrailerCompatibility() {
     std::printf("=== Legacy SST Meta without CRC trailer compatibility ===\n");
@@ -1955,6 +2134,7 @@ int main() {
     TestDeleteRangePersistent();
     TestIteratorFrozenView();
     TestSstMetadataCorruption();
+    TestSstIndexLayoutCorruption();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
     TestIteratorOwnsMergeOperator();
