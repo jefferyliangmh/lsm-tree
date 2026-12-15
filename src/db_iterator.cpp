@@ -320,7 +320,7 @@ namespace lsm {
             hit.seq = found_seq;
             hit.value = value_;
             const auto resolved = detail::ResolveWithMeta(
-                sv_, merge_op_, min_uk, snapshot_seq_, hit, rt_seq);
+                sv_, merge_op_.get(), min_uk, snapshot_seq_, hit, rt_seq);
             if (!resolved.status.ok()) {
                 status_ = resolved.status;
                 valid_ = false;
