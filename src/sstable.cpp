@@ -740,6 +740,16 @@ private:
             if (!InRange(meta_off_, stored_size, file_size_)) return false;
         }
 
+        // Footer 是文件最后 44 字节；Bloom 与 Index 必须按写入布局无缝
+        // 相接，Index 必须紧贴 Footer。只检查各自 InRange 不够：一个合法
+        // 的短 Index 前面/后面可能留出无主字节，导致恢复静默少读索引项。
+        const uint64_t footer_offset = file_size_ - 44;
+        if (index_off > footer_offset ||
+            index_size != footer_offset - index_off ||
+            bloom_off > index_off ||
+            bloom_size != index_off - bloom_off)
+            return false;
+
         // 分支: 元数据区间必须完整落在文件内（防损坏偏移导致越界读）。
         if (!InRange(index_off, index_size, file_size_)) return false;
         if (!InRange(bloom_off, bloom_size, file_size_)) return false;
@@ -795,7 +805,7 @@ private:
         }
 
         num_entries_ = index_.size();
-        return true;
+        return ValidateIndexLayout();
     }
 
     // 功能: 按块句柄取一个数据块（点查与跨块补查共用）：先查分片 LRU
@@ -1622,8 +1632,13 @@ private:
                 // Meta block 指针（Footer 保留区 [36..43]）
                 std::memcpy(&ctxs[i].meta_off, f + 36, 4);
                 std::memcpy(&ctxs[i].meta_size, f + 40, 4);
+                const uint64_t footer_offset = ctxs[i].file_size - 44;
                 if (magic != kSSTMagic ||
                     (ctxs[i].meta_off == 0) != (ctxs[i].meta_size == 0) ||
+                    ctxs[i].index_off > footer_offset ||
+                    ctxs[i].index_size != footer_offset - ctxs[i].index_off ||
+                    ctxs[i].bloom_off > ctxs[i].index_off ||
+                    ctxs[i].bloom_size != ctxs[i].index_off - ctxs[i].bloom_off ||
                     !InRange(ctxs[i].index_off, ctxs[i].index_size, ctxs[i].file_size) ||
                     !InRange(ctxs[i].bloom_off, ctxs[i].bloom_size, ctxs[i].file_size))
                     return Status::Corruption("invalid SST footer: " + paths[i]);
@@ -1780,7 +1795,47 @@ private:
         }
 
         num_entries_ = index_.size();
-        return true;
+        return ValidateIndexLayout();
+    }
+
+    // Validate the same index invariants after both ParseMeta and OpenBatch parsing.
+    // A sorted separator array and a gap-free handle sequence are prerequisites for
+    // binary-search point reads and sequential iteration to cover every data block.
+    bool TableReader::ValidateIndexLayout() const {
+        if (index_.empty()) {
+            // A normal empty SST has no data region. A metadata-only SST reserves
+            // exactly one prefix byte because Footer uses meta_off==0 as "no meta".
+            return meta_off_ == 0 ? data_end_ == 0 : data_end_ == 1;
+        }
+
+        uint64_t expected_offset = 0;
+        std::string previous_key;
+        bool have_previous = false;
+        for (const auto& entry : index_) {
+            const Slice key(entry.ikey.data(), entry.ikey.size());
+            if (key.size() < 8) return false;
+            const uint64_t sequence = SeqOf(key);
+            if (sequence == 0 || sequence > kMaxAssignableSequenceNumber)
+                return false;
+            const ValueType type = TypeOf(key);
+            if (type != ValueType::kDeletion && type != ValueType::kValue)
+                return false;
+            if (have_previous &&
+                CompareInternal(Slice(previous_key), key) >= 0)
+                return false;
+
+            const BlockHandle& handle = entry.handle;
+            if (handle.offset != expected_offset || handle.size == 0 ||
+                handle.size > (std::numeric_limits<uint64_t>::max)() - kBlockTrailerSize)
+                return false;
+            const uint64_t stored_size = handle.size + kBlockTrailerSize;
+            if (!InRange(handle.offset, stored_size, data_end_))
+                return false;
+            expected_offset += stored_size;
+            previous_key = entry.ikey;
+            have_previous = true;
+        }
+        return expected_offset == data_end_;
     }
 
     // Meta block 懒加载: 首次查询时读取并解析
