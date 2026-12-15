@@ -745,9 +745,18 @@ private:
         // 的短 Index 前面/后面可能留出无主字节，导致恢复静默少读索引项。
         const uint64_t footer_offset = file_size_ - 44;
         if (index_off > footer_offset ||
-            index_size != footer_offset - index_off ||
+            index_size > footer_offset - index_off ||
             bloom_off > index_off ||
             bloom_size != index_off - bloom_off)
+            return false;
+        // A legacy Meta block has no 5-byte CRC trailer. Preserve the existing
+        // compatibility layout that may retain up to that removed trailer's
+        // bytes as padding immediately before Footer; all other layouts require
+        // Index to end exactly at Footer.
+        const uint64_t index_padding = footer_offset - index_off - index_size;
+        if (index_padding != 0 &&
+            (meta_off_ == 0 || meta_crc_present_ ||
+                index_padding > kBlockTrailerSize))
             return false;
 
         // 分支: 元数据区间必须完整落在文件内（防损坏偏移导致越界读）。
@@ -1636,7 +1645,7 @@ private:
                 if (magic != kSSTMagic ||
                     (ctxs[i].meta_off == 0) != (ctxs[i].meta_size == 0) ||
                     ctxs[i].index_off > footer_offset ||
-                    ctxs[i].index_size != footer_offset - ctxs[i].index_off ||
+                    ctxs[i].index_size > footer_offset - ctxs[i].index_off ||
                     ctxs[i].bloom_off > ctxs[i].index_off ||
                     ctxs[i].bloom_size != ctxs[i].index_off - ctxs[i].bloom_off ||
                     !InRange(ctxs[i].index_off, ctxs[i].index_size, ctxs[i].file_size) ||
@@ -1662,7 +1671,15 @@ private:
                     if (!InRange(ctxs[i].meta_off, stored_size, ctxs[i].file_size))
                         return Status::Corruption("SST meta trailer out of bounds: " + paths[i]);
                 }
+                const uint64_t index_padding = footer_offset -
+                    ctxs[i].index_off - ctxs[i].index_size;
+                if (index_padding != 0 &&
+                    (ctxs[i].meta_off == 0 || ctxs[i].meta_crc_present ||
+                        index_padding > kBlockTrailerSize))
+                    return Status::Corruption("unexpected bytes between SST Index and Footer: " +
+                        paths[i]);
             }
+
         }
 
         // -------------------------------------------------------------------
