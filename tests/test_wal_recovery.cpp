@@ -1280,7 +1280,7 @@ namespace {
         lsm::Options opt;
         opt.db_path = dir.generic_string();
         opt.memtable_bytes = 64ull * 1024 * 1024;
-        opt.bg_interval_ms = 60000;
+        opt.bg_interval_ms = 50;
 
         // Create a real manifest so its minimum_log_number and CURRENT format are
         // valid, then replace the WAL set with two validly encoded generations.
@@ -1989,7 +1989,7 @@ namespace {
         opt.memtable_entries = 100000;
         opt.memtable_bytes = 64ull * 1024 * 1024;
         opt.immutable_stop_threshold = 8;
-        opt.bg_interval_ms = 60000;
+        opt.bg_interval_ms = 50;
 
         // Establish a valid empty MANIFEST whose replay floor remains zero.
         {
