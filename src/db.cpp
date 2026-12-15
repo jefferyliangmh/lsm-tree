@@ -715,7 +715,13 @@ namespace lsm {
                         uncommitted = entry.segment > tracked->second.highest_segment;
                     }
                     else {
-                        uncommitted = entry.generation > legacy_max_generation;
+                        // A generation above the legacy cutoff is suspicious only
+                        // while it remains in the replay range. After the durable
+                        // replay floor advances, snapshot compaction may omit its
+                        // obsolete event while delayed file reclamation leaves the
+                        // old WAL files on disk.
+                        uncommitted = entry.generation > legacy_max_generation &&
+                            entry.generation >= minimum_log;
                     }
                     if (!uncommitted) return false;
                     if (probe_size(entry) != 0)

@@ -1328,6 +1328,7 @@ namespace {
     void TestDbRejectsCrossGenerationSequenceRegression() {
         const fs::path dir = Root() / "db_cross_generation_sequence_regression";
         fs::remove_all(dir);
+        fs::create_directories(dir);
         lsm::Options opt;
         opt.db_path = dir.generic_string();
         opt.memtable_bytes = 64ull * 1024 * 1024;
@@ -2123,9 +2124,15 @@ namespace {
         opt.immutable_stop_threshold = 8;
         opt.bg_interval_ms = 50;
 
-        // Establish a valid empty MANIFEST whose replay floor remains zero.
+        // Establish a legacy MANIFEST with replay floor zero and no R-13
+        // tracking marker. This fixture tests the historical wal.log dependency,
+        // not rejection of an untracked new-format generation.
         {
-            lsm::DB empty(opt);
+            lsm::VersionSet legacy_versions(dir.generic_string(), opt, nullptr);
+            Check(legacy_versions.Recover().ok(),
+                "case30 initialize legacy MANIFEST without WAL tracking");
+            Check(!legacy_versions.WalTrackingEnabled(),
+                "case30 fixture retains legacy replay-floor semantics");
         }
 
         const std::string legacy_path = (dir / "wal.log").generic_string();

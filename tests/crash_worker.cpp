@@ -382,6 +382,25 @@ int main(int argc, char** argv) {
         if (mode == "seq_compact") RunSeqCompact(db_dir, side);
         if (mode == "seq_rotate") RunSeqRotate(db_dir, side);
 
+        if (mode == "manifest_partial" || mode == "manifest_after") {
+            // MANIFEST Append is a handle-level operation: VersionSet keeps its
+            // appendable handle from construction onward. Install the wrapper
+            // before DB construction, but arm only after the three confirmed
+            // writes so bootstrap and their durable-boundary edits are not hit.
+            auto plan = std::make_shared<test::FaultPlan>();
+            test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+            lsm::DB db(opt);
+            for (int i = 0; i < 3; ++i)
+                if (!PutConfirmed(db, side, i).ok()) return 1;
+            plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 3,
+                mode == "manifest_partial" ? test::FaultAction::kKillPartial
+                                           : test::FaultAction::kKillAfter);
+            (void)db.Flush();
+            std::fprintf(stderr, "[crash-worker] manifest injection missed\\n");
+            return 0;
+        }
+
         // 其余三组时点：先正常开库（WAL 句柄无需注入），确认若干键后再装填。
         // SST 句柄在 Flush 建表时新建、MANIFEST/CURRENT 的文件级操作每次
         // 动态取默认文件系统——装填晚于开库也能命中（与 WAL 的本质差异）。
@@ -400,22 +419,6 @@ int main(int argc, char** argv) {
                 new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
             (void)db.Flush();             // 预期在建表中途被杀
             std::fprintf(stderr, "[crash-worker] sst injection missed\n");
-            return 0;
-        }
-
-        if (mode == "manifest_partial" || mode == "manifest_after") {
-            // 时点③: MANIFEST 追加中途。确认 3 键后 Flush——flush edit 的
-            // Append 命中崩溃动作；edit 未提交，数据仍在 WAL（重开重放可见）。
-            for (int i = 0; i < 3; ++i)
-                if (!PutConfirmed(db, side, i).ok()) return 1;
-            auto plan = std::make_shared<test::FaultPlan>();
-            plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 3,
-                mode == "manifest_partial" ? test::FaultAction::kKillPartial
-                                           : test::FaultAction::kKillAfter);
-            test::ScopedFileSystemOverride override_fs(
-                new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
-            (void)db.Flush();             // 预期在元数据追加中途被杀
-            std::fprintf(stderr, "[crash-worker] manifest injection missed\n");
             return 0;
         }
 
