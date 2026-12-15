@@ -265,6 +265,7 @@ namespace lsm {
         // Checkpoint gate: writers take the atomic fast path after acquiring
         // write_mu_; checkpoint activation first drains that shared-lock cohort.
         std::atomic<bool> checkpoint_active_{ false };
+        std::mutex checkpoint_serial_mu_;
         std::mutex checkpoint_gate_mu_;
         std::condition_variable checkpoint_gate_cv_;
         std::mutex rotate_mu_;
@@ -4103,21 +4104,25 @@ namespace lsm {
         // pre-existing non-empty directory that must remain untouched.
         owns_output_directory = true;
 
+        // Serialize checkpoint creation separately: a second checkpoint must
+        // not hold write_mu_ while waiting for the first gate, because the first
+        // checkpoint's Flush may itself need the exclusive write lock to rotate.
+        std::unique_lock checkpoint_serial_lock(impl_->checkpoint_serial_mu_);
         // Close write admission at a shared-mutex boundary. Existing writers drain
         // before checkpoint_active_ is published; later writers release their
         // shared lock and wait until the checkpoint has a complete durable image.
         {
             std::unique_lock write_lock(impl_->write_mu_);
-            std::unique_lock gate_lock(impl_->checkpoint_gate_mu_);
-            impl_->checkpoint_gate_cv_.wait(gate_lock, [&] {
-                return !impl_->checkpoint_active_.load(std::memory_order_acquire);
-            });
+            std::lock_guard gate_lock(impl_->checkpoint_gate_mu_);
             impl_->checkpoint_active_.store(true, std::memory_order_release);
         }
         struct CheckpointGateRelease {
             Impl* impl;
             ~CheckpointGateRelease() {
-                impl->checkpoint_active_.store(false, std::memory_order_release);
+                {
+                    std::lock_guard gate_lock(impl->checkpoint_gate_mu_);
+                    impl->checkpoint_active_.store(false, std::memory_order_release);
+                }
                 impl->checkpoint_gate_cv_.notify_all();
             }
         } checkpoint_gate_release{ impl_.get() };
