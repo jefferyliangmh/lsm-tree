@@ -1274,7 +1274,17 @@ namespace lsm {
             const int have = (next_ ? 1 : 0) + static_cast<int>(segment_pool_.size());
             if (have >= kPool) return Status::OK();
             need = kPool - have;
-            begin = segment_index_ + static_cast<uint32_t>(have) + 1;
+            const uint64_t first = static_cast<uint64_t>(segment_index_) +
+                static_cast<uint64_t>(have) + 1;
+            const uint64_t max_index = (std::numeric_limits<uint32_t>::max)();
+            if (first > max_index)
+                return Status::IOError("WAL segment index space exhausted");
+            // Use the remaining representable indices rather than wrapping the
+            // uint32 segment counter back to zero (the base WAL filename).
+            const uint64_t available = max_index - first + 1;
+            if (available < static_cast<uint64_t>(need))
+                need = static_cast<int>(available);
+            begin = static_cast<uint32_t>(first);
         }
         std::vector<ReadySegment> made;
         made.reserve(static_cast<size_t>(need));
@@ -1316,7 +1326,8 @@ namespace lsm {
         segment_dirs_.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> io(io_mu_);
         const int have = (next_ ? 1 : 0) + static_cast<int>(segment_pool_.size());
-        if (segment_index_ + static_cast<uint32_t>(have) + 1 != begin) {
+        if (static_cast<uint64_t>(segment_index_) +
+            static_cast<uint64_t>(have) + 1 != static_cast<uint64_t>(begin)) {
             for (auto& item : made) {
                 item.file.reset();
                 FileSystem::Default()->DeleteFile(item.path);
@@ -1627,15 +1638,30 @@ namespace lsm {
         file_.reset();
         DiscardReadySegments();
         if (segment_switch_) {
-            const uint32_t last = std::max(segment_index_, opened_index_);
-            for (uint32_t i = 0; i <= last; ++i) {
-                const std::string segment = SegmentPath(i);
-                if (segment == path_) continue;
+            // Enumerate the directory instead of iterating [0, segment_index_].
+            // Segment indices are uint32_t and may be sparse or near UINT32_MAX;
+            // a numeric loop can overflow and/or take billions of iterations.
+            const std::string directory = ParentDir(segment_stem_);
+            std::vector<std::string> children;
+            Status listed = FileSystem::Default()->GetChildren(directory, &children);
+            if (!listed.ok()) {
+                last_error_ = listed;
+                return listed;
+            }
+            const auto slash = segment_stem_.find_last_of("/\\");
+            const std::string stem_name = slash == std::string::npos
+                ? segment_stem_ : segment_stem_.substr(slash + 1);
+            for (const auto& child : children) {
+                std::string candidate_stem;
+                uint32_t candidate_index = 0;
+                bool switchable = false;
+                DescribeWalPath(child, &candidate_stem, &candidate_index, &switchable);
+                if (!switchable || candidate_stem != stem_name) continue;
+                const std::string segment = directory == "."
+                    ? child : directory + "/" + child;
                 const Status removed = FileSystem::Default()->DeleteFile(segment);
-                // A missing older segment is harmless, but any other deletion
-                // failure means Reset has not removed the previous generation.
-                // Do not report success or reopen the active WAL while stale
-                // records may still be discovered during generation recovery.
+                // A missing segment is harmless, but any other deletion failure
+                // means Reset has not removed the generation's replayable records.
                 if (!removed.ok() && !removed.IsNotFound()) {
                     last_error_ = removed;
                     return removed;
