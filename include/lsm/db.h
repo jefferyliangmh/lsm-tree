@@ -264,19 +264,19 @@ namespace lsm {
         // 生命周期: 迭代器必须先于所属 DB 析构；关闭 DB 前销毁所有迭代器。
         // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
         std::unique_ptr<DBIterator> NewPrefixIterator(const std::string& prefix);
-        // ★ B.4 功能: 创建一致性检查点——把当前全部已确认写入固化后的库状态
-        //   （SST + MANIFEST + CURRENT + 空 WAL 占位）落进独立目录 dir，
-        //   检查点可被 DB/OpenReadOnly 独立打开，与主库此后的一切写删/归并/
-        //   重启清理互不影响。
-        // 原理: Flush 排空 → 持 compaction_mu_+flush_mu_ 冻结布局 → 元数据
-        //   一致性复制 → SST 逐个硬链接（跨卷/不支持时回退全量复制）。
+        // ★ B.4 功能: 创建一致性检查点——把一致性点的库状态
+        //   （SST + MANIFEST + CURRENT + 全部 MANIFEST-published WAL 段）落进独立目录，
+        //   检查点可被 DB/OpenReadOnly 独立打开，与主库后续写删/归并/重启互不影响。
+        // 原理: 关闭写入准入并排空在途写者 → Flush 固化所有先前写入 →
+        //   持 compaction_mu_+flush_mu_ 冻结布局 → 同一 MANIFEST 快照捕获 WAL
+        //   high-water → SST 逐个硬链接（不支持时回退全量复制）并创建全部空 WAL 段。
         //   硬链接共享底层数据：主库删文件只删目录项，检查点链接仍可读。
         // 参数: dir 检查点目录（不存在则逐层创建；已存在必须为空；不得等于
         //   主库目录，规范化比较）。
         // 返回: OK / IOError（只读实例、commit 不确定、I/O 失败）/
         //   InvalidArgument（空路径、目标非空、与主库同目录）。
-        // 线程安全: 可并发；创建期间正常写入不阻塞（flush 与布局冻结段除外），
-        //   检查点内容 = Flush 完成瞬间的一致性点，其后的写入不进检查点。
+        // 线程安全: 可并发；创建期间写入会短暂等待，确保检查点不混入 Flush 后的新 WAL
+        //   metadata，也不丢失已发布 segment。检查点内容为写入准入关闭后完成 Flush 的一致性点。
         // 注意: 失败时 best-effort 清理已建文件，目录本身保留；磁盘格式零变化。
         Status CreateCheckpoint(const std::string& dir);
         // live-SST 物理完整性扫描：固定一个不可变 Version 快照，逐个读取该快照

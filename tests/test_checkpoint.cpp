@@ -589,7 +589,7 @@ namespace {
                 if (published_segments.empty())
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
-            Check(published_segments.size() >= 2,
+            Check(published_segments.size() >= 9,
                 "case10 background prebuild published segment zero and all eight higher segments");
             Check(db.CreateCheckpoint(ckpt.generic_string()).ok(),
                 "case10 checkpoint creation succeeds with tracked WAL generation");

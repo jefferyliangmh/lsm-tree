@@ -27,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <utility>
 #include "lsm/block_cache.h"
 #include "lsm/env.h"
 #include "lsm/options.h"
