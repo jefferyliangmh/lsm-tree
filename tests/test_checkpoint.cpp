@@ -717,29 +717,31 @@ namespace {
         MakeFlushedDb(db_dir, 4);
 
         auto plan = std::make_shared<test::FaultPlan>();
-        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
-        test::ScopedFileSystemOverride override_fs(&injected);
-        lsm::DB db(OptFor(db_dir));
+        {
+            test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+            {
+                lsm::DB db(OptFor(db_dir));
+                plan->Arm(test::FaultPoint::kSyncDir, parent.generic_string());
+                const lsm::Status failed = db.CreateCheckpoint(checkpoint.generic_string());
+                Check(!failed.ok(),
+                    "case13 parent SyncDir failure prevents successful checkpoint return");
+                Check(!plan->IsArmed(),
+                    "case13 parent SyncDir failure injection was actually reached");
+                Check(fs::exists(checkpoint) && fs::is_empty(checkpoint),
+                    "case13 failed parent SyncDir leaves only an empty target directory");
 
-        plan->Arm(test::FaultPoint::kSyncDir, parent.generic_string());
-        const lsm::Status failed = db.CreateCheckpoint(checkpoint.generic_string());
-        Check(!failed.ok(),
-            "case13 parent SyncDir failure prevents successful checkpoint return");
-        Check(!plan->IsArmed(),
-            "case13 parent SyncDir failure injection was actually reached");
-        Check(fs::exists(checkpoint) && fs::is_empty(checkpoint),
-            "case13 failed parent SyncDir leaves only an empty target directory");
-
-        const lsm::Status retried = db.CreateCheckpoint(checkpoint.generic_string());
-        Check(retried.ok(),
-            "case13 checkpoint succeeds after parent SyncDir fault is consumed");
-        auto opened = lsm::DB::OpenReadOnly(OptFor(checkpoint));
-        Check(opened != nullptr,
-            "case13 checkpoint is independently readable after successful retry");
-        if (opened)
-            CheckKeys(*opened, 4, "case13 retried checkpoint retains all source keys");
-        opened.reset();
-
+                const lsm::Status retried = db.CreateCheckpoint(checkpoint.generic_string());
+                Check(retried.ok(),
+                    "case13 checkpoint succeeds after parent SyncDir fault is consumed");
+                auto opened = lsm::DB::OpenReadOnly(OptFor(checkpoint));
+                Check(opened != nullptr,
+                    "case13 checkpoint is independently readable after successful retry");
+                if (opened)
+                    CheckKeys(*opened, 4, "case13 retried checkpoint retains all source keys");
+                opened.reset();
+            }
+        }
         fs::remove_all(db_dir);
         fs::remove_all(Root() / "case13_parent_sync");
     }
