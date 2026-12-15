@@ -46,7 +46,7 @@
 //   case31: MANIFEST boundary type tags and same-user internal-key ordering are validated;
 //           an empty SST cannot be registered as a live file.
 //   case32: Empty user key, single-entry SST and metadata-only SST ranges remain valid.
-// 注意事项: 可传 argv[1]=1..35 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..36 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1948,6 +1948,33 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case36: orphaned numbered WAL files still occupy the global file-number
+    // namespace; reopening must not reuse their generation identity.
+    // ------------------------------------------------------------------------
+    void TestOrphanWalGenerationAdvancesFileNumber() {
+        const fs::path dir = Root() / "orphan_wal_advances_file_number";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case36 initialize empty MANIFEST before orphan WAL fixture");
+        }
+        { std::ofstream orphan(dir / "WAL-900_3.log", std::ios::binary); }
+        {
+            lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
+            Check(reopened.Recover().ok(),
+                "case36 reopen scans orphan WAL generation filename");
+            uint64_t allocated = 0;
+            Check(reopened.NewFileNumber(&allocated).ok() && allocated > 900,
+                "case36 allocator never reuses orphan WAL generation number");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1990,6 +2017,7 @@ int main(int argc, char** argv) {
         { 33, "case33 WAL MANIFEST 元数据标签编解码与损坏拒绝", TestWalManifestEditTagsRoundTripAndRejectMalformed },
         { 34, "case34 WAL MANIFEST 状态机、快照与恢复", TestWalMetadataStateMachineAndSnapshotRecovery },
         { 35, "case35 DB 拒绝缺失 MANIFEST 高水位 WAL 段", TestDbRejectsMissingManifestTrackedHighestWalSegment },
+        { 36, "case36 WAL 孤儿编号推进全局文件号", TestOrphanWalGenerationAdvancesFileNumber },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

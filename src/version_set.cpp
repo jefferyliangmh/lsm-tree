@@ -218,12 +218,33 @@ namespace lsm {
     static Status UpdateNextFileNumber(const std::vector<std::string>& children,
         uint64_t* next_file_number) {
         uint64_t highest = 0;  // 目录中已见的最大文件号
-        // 循环: 遍历全部目录项，只统计 SST/MANIFEST 两类编号文件的最大号。
+        // 循环: SST、MANIFEST 与 WAL generation 共用全局文件号空间。
+        // WAL 孤儿也必须推进号游标，避免失败创建留下的 WAL 文件被后续
+        // generation 重用并覆盖。段号只影响文件身份，不影响 generation 高水位。
         for (const auto& name : children) {
             uint64_t number = 0;
             if (ParseNumberedFile(name, "", ".sst", &number) ||
-                ParseNumberedFile(name, "MANIFEST-", "", &number))
+                ParseNumberedFile(name, "MANIFEST-", "", &number)) {
                 highest = std::max(highest, number);
+                continue;
+            }
+            if (name.rfind("WAL-", 0) == 0 &&
+                name.size() > 8 &&
+                name.compare(name.size() - 4, 4, ".log") == 0) {
+                const std::string body = name.substr(4, name.size() - 8);
+                const size_t separator = body.find('_');
+                const std::string generation_text =
+                    body.substr(0, separator);
+                const auto parsed = std::from_chars(
+                    generation_text.data(),
+                    generation_text.data() + generation_text.size(), number);
+                if (generation_text.empty() || parsed.ec != std::errc{} ||
+                    parsed.ptr != generation_text.data() + generation_text.size() ||
+                    number == 0)
+                    return Status::Corruption(
+                        "malformed WAL generation filename while allocating file numbers");
+                highest = std::max(highest, number);
+            }
         }
         // 分支: 最大号已是 uint64 上限 → 无法再分配，报损坏。
         if (highest == (std::numeric_limits<uint64_t>::max)())
