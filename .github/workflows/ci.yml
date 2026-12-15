@@ -93,6 +93,7 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 23
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 31
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 32
+          TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 33
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 28
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 29
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 30
