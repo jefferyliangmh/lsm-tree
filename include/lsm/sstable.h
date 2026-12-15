@@ -313,6 +313,10 @@ namespace lsm {
         uint64_t FileSize() const noexcept { return file_size_; }      // 文件字节数
         uint64_t FileNumber() const noexcept { return file_number_; }  // 文件号（缓存键成分）
         const std::string& Path() const noexcept { return path_; }     // 文件路径
+        // Expensive offline verifier: read every data block, verify its CRC, and
+        // confirm that each on-disk index separator is the block's actual first key.
+        // Intended for test_data_integrity / diagnostics, not the normal open path.
+        Status ValidateFullIntegrity() const;
 
         // Meta block 快路径: true = SST 含 range tombstone 或 Merge operand。
         bool HasMeta() const noexcept { return meta_off_ != 0; }
