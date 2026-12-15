@@ -70,14 +70,18 @@ namespace lsm {
             const char* end = name.data() + name.size() - suffix_size;
             uint64_t generation = 0;
             const auto parsed = std::from_chars(begin, end, generation);
-            if (parsed.ec != std::errc{}) return false;
+            if (parsed.ec != std::errc{} || parsed.ptr == begin ||
+                std::to_string(generation) != std::string(begin, parsed.ptr))
+                return false;  // Reject aliases such as WAL-01.log.
             uint32_t segment = 0;
             if (parsed.ptr != end) {
                 if (*parsed.ptr != '_') return false;
-                const auto segment_parsed = std::from_chars(parsed.ptr + 1, end, segment);
+                const char* segment_begin = parsed.ptr + 1;
+                const auto segment_parsed = std::from_chars(segment_begin, end, segment);
                 if (segment_parsed.ec != std::errc{} || segment_parsed.ptr != end ||
-                    segment == 0)
-                    return false;
+                    segment == 0 ||
+                    std::to_string(segment) != std::string(segment_begin, end))
+                    return false;  // Reject aliases such as WAL-1_01.log.
             }
             out->generation = generation;
             out->segment = segment;
@@ -423,15 +427,27 @@ namespace lsm {
         // 循环意图: 挑出所有合法 WAL 文件名；非法名字直接忽略。
         for (const auto& child : children) {
             WalFileName parsed;
-            if (ParseWalName(child, &parsed))
+            if (ParseWalName(child, &parsed)) {
                 wal_generations.push_back(
                     { parsed.generation, parsed.segment, child });
+            }
+            else if (child.rfind("WAL-", 0) == 0 && child.size() >= 8 &&
+                child.compare(child.size() - 4, 4, ".log") == 0) {
+                // A malformed file using the reserved WAL namespace must not be
+                // silently ignored: it may contain the only copy of acknowledged data.
+                throw std::runtime_error("malformed WAL segment filename: " + child);
+            }
         }
         std::sort(wal_generations.begin(), wal_generations.end(),
             [](const WalRef& a, const WalRef& b) {
                 if (a.generation != b.generation) return a.generation < b.generation;
                 return a.segment < b.segment;
             });
+        for (size_t i = 1; i < wal_generations.size(); ++i) {
+            if (wal_generations[i - 1].generation == wal_generations[i].generation &&
+                wal_generations[i - 1].segment == wal_generations[i].segment)
+                throw std::runtime_error("duplicate WAL generation/segment identity");
+        }
 
         // minimum_log: MANIFEST 记录的"仍需重放的最小 WAL 代际"。
         // 一致性校验（错误分支）：MANIFEST 引用了不存在的 WAL 代际，或库有
