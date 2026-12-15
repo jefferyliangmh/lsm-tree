@@ -1836,7 +1836,7 @@ namespace {
 
         // Disable the threshold in this phase so the obsolete state can be
         // observed before a later explicit snapshot-compaction check.
-        opt.manifest_compaction_records = 0;
+        opt.manifest_compaction_records = 100000;
         {
             lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
             Check(reopened.Recover().ok(),
@@ -1862,11 +1862,21 @@ namespace {
             Check(reopened.LogAndApply(&rotate, {}).ok(),
                 "case34 replay floor advance and old generation obsoletion commit together");
             const auto rotated = reopened.WalGenerations();
-            Check(rotated.find(first_generation) != rotated.end() &&
-                rotated.at(first_generation).obsolete &&
-                rotated.find(next_generation) != rotated.end() &&
-                !rotated.at(next_generation).obsolete,
-                "case34 obsolete generation remains explicit until snapshot rewrite");
+            const auto old_generation = rotated.find(first_generation);
+            const auto active_generation = rotated.find(next_generation);
+            std::fprintf(stderr,
+                "[case34] tracked generations=%zu old=%llu old_present=%d old_obsolete=%d new=%llu new_present=%d\n",
+                rotated.size(), static_cast<unsigned long long>(first_generation),
+                old_generation != rotated.end(),
+                old_generation != rotated.end() && old_generation->second.obsolete,
+                static_cast<unsigned long long>(next_generation),
+                active_generation != rotated.end());
+            Check(old_generation != rotated.end(),
+                "case34 obsolete generation remains in state until snapshot rewrite");
+            Check(old_generation != rotated.end() && old_generation->second.obsolete,
+                "case34 old generation is explicitly marked obsolete");
+            Check(active_generation != rotated.end() && !active_generation->second.obsolete,
+                "case34 new generation remains active");
         }
         {
             lsm::Options compact_opt = opt;
