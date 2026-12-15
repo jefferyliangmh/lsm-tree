@@ -1524,8 +1524,8 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
-    // case20: Reset must not report success if an older WAL segment cannot be
-    // deleted. Otherwise recovery may replay records that Reset promised to erase.
+    // case20: the legacy no-argument Reset has no transaction anchor and must
+    // reject before deleting any old or active WAL segment.
     // ------------------------------------------------------------------------
     void TestResetPropagatesSegmentDeleteFailure() {
         const fs::path dir = Root() / "reset_segment_delete_failure";
@@ -1538,7 +1538,6 @@ namespace {
         test::FaultInjectingFileSystem injected(
             lsm::FileSystem::Default(), plan);
         test::ScopedFileSystemOverride fs_override(&injected);
-
         {
             lsm::WAL base(base_path, false, 1);
             Check(base.Append("old-segment", "must-not-be-resurrected",
@@ -1554,40 +1553,36 @@ namespace {
             plan->Arm(test::FaultPoint::kDeleteFile, base_path,
                 test::FaultAction::kError);
             const lsm::Status reset = active.Reset();
-            Check(!reset.ok(),
-                "case20 Reset propagates failure deleting an older WAL segment");
-            Check(!plan->IsArmed(),
-                "case20 injected segment deletion failure was consumed");
-            Check(lsm::FileSystem::Default()->FileExists(base_path).ok(),
-                "case20 failed deletion leaves the old WAL segment present");
-            Check(!active.Append("after-reset", "must-not-append",
+            Check(!reset.ok() && reset.code() == lsm::Code::kInvalidArgument,
+                "case20 no-argument Reset fails closed without a generation commit anchor");
+            Check(plan->IsArmed(),
+                "case20 delete fault remains armed because Reset performs no destructive I/O");
+            Check(lsm::FileSystem::Default()->FileExists(base_path).ok() &&
+                lsm::FileSystem::Default()->FileExists(active_path).ok(),
+                "case20 rejected Reset preserves both old and active WAL segments");
+            Check(active.Append("after-reset", "still-accepted",
                 lsm::RecordType::kValue).ok(),
-                "case20 failed Reset does not reopen the active WAL for new writes");
+                "case20 rejected Reset leaves the active WAL writable");
+
             {
                 lsm::WAL old_reader(base_path, false, 1);
                 std::vector<lsm::WAL::Record> records;
                 const lsm::Status recovered = old_reader.Recover(0, &records);
                 Check(recovered.ok() && records.size() == 1 &&
-                      records[0].key == "old-segment" &&
-                      records[0].value == "must-not-be-resurrected",
-                    "case20 retained old segment remains readable after Reset failure");
+                    records[0].key == "old-segment" &&
+                    records[0].value == "must-not-be-resurrected",
+                    "case20 old segment remains readable after rejected Reset");
             }
-            Check(active.Reset().ok(),
-                "case20 Reset can be retried after the delete fault is removed");
-            Check(lsm::FileSystem::Default()->FileExists(base_path).ok(),
-                "case20 successful Reset recreates canonical segment zero");
-            Check(lsm::FileSystem::Default()->FileExists(active_path).IsNotFound(),
-                "case20 successful Reset removes the old nonzero active segment");
-            Check(!active.Append("after-reset", "must-remain-rejected",
-                lsm::RecordType::kValue).ok(),
-                "case20 prior sticky failure remains fail-closed after Reset retry");
-            std::vector<lsm::WAL::Record> records;
-            const lsm::Status recovered = active.Recover(0, &records);
-            Check(recovered.ok() && records.empty(),
-                "case20 successful retry leaves an empty WAL after removing old segments");
+            std::vector<lsm::WAL::Record> active_records;
+            const lsm::Status active_recovered = active.Recover(0, &active_records);
+            Check(active_recovered.ok() && active_records.size() == 2 &&
+                active_records[0].key == "active-segment" &&
+                active_records[1].key == "after-reset",
+                "case20 active segment retains records across rejected Reset");
         }
         fs::remove_all(dir);
     }
+
 
     // ------------------------------------------------------------------------
     // case19: A DB must accept the last assignable 56-bit sequence, persist it
@@ -1662,7 +1657,7 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
-    // case24: Reset must propagate directory-sync failure after replacing WAL files.
+    // case24: the disabled no-argument Reset must not attempt directory mutation.
     // ------------------------------------------------------------------------
     void TestResetPropagatesDirectorySyncFailure() {
         const fs::path dir = Root() / "reset_directory_sync_failure";
@@ -1687,21 +1682,24 @@ namespace {
             plan->Arm(test::FaultPoint::kSyncDir, dir.generic_string(),
                 test::FaultAction::kError);
             const lsm::Status reset = active.Reset();
-            Check(!reset.ok(),
-                "case24 Reset propagates directory sync failure");
-            Check(!plan->IsArmed(),
-                "case24 injected directory sync failure was consumed");
-            Check(!active.Append("after", "must-not-write",
+            Check(!reset.ok() && reset.code() == lsm::Code::kInvalidArgument,
+                "case24 no-argument Reset fails closed before directory operations");
+            Check(plan->IsArmed(),
+                "case24 directory-sync fault remains armed because Reset is a no-op");
+            Check(lsm::FileSystem::Default()->FileExists(base_path).ok() &&
+                lsm::FileSystem::Default()->FileExists(active_path).ok(),
+                "case24 rejected Reset preserves all existing segment paths");
+            Check(active.Append("after", "still-writable",
                 lsm::RecordType::kValue).ok(),
-                "case24 failed directory durability leaves WAL fail-closed");
+                "case24 rejected Reset does not poison the active WAL");
         }
         fs::remove_all(dir);
     }
 
+
     // ------------------------------------------------------------------------
-    // case23: Reset must serialize with background segment precreation. Stress
-    // repeated reset/append overlap, then prove a post-reset synced record is
-    // the only record left in the base WAL and remains recoverable.
+    // case23: while background segment preparation and writes run, the legacy
+    // no-argument Reset must reject without deleting any published segment.
     // ------------------------------------------------------------------------
     void TestResetSerializesWithSegmentPreparation() {
         const fs::path dir = Root() / "reset_segment_preparation_race";
@@ -1713,11 +1711,10 @@ namespace {
         tuning.bytes_per_sync = 1;
         std::atomic<int> appended{ 0 };
         std::atomic<int> write_errors{ 0 };
-        std::atomic<int> reset_errors{ 0 };
+        std::atomic<int> reset_rejections{ 0 };
         {
             lsm::WAL wal(wal_path, false, 1, true, tuning);
             Check(wal.OpenStatus().ok(), "case23 open segmented WAL");
-
             const auto prepare_deadline = std::chrono::steady_clock::now() +
                 std::chrono::seconds(2);
             while (wal.GetWriteStats().segment_dirs == 0 &&
@@ -1746,8 +1743,9 @@ namespace {
                     while (appended.load(std::memory_order_acquire) < target &&
                         !writer_done.load(std::memory_order_acquire))
                         std::this_thread::yield();
-                    if (!wal.Reset().ok())
-                        reset_errors.fetch_add(1, std::memory_order_relaxed);
+                    const lsm::Status status = wal.Reset();
+                    if (!status.ok() && status.code() == lsm::Code::kInvalidArgument)
+                        reset_rejections.fetch_add(1, std::memory_order_relaxed);
                 }
             });
 
@@ -1755,25 +1753,47 @@ namespace {
             resetter.join();
             Check(write_errors.load(std::memory_order_relaxed) == 0,
                 "case23 concurrent appends complete without WAL errors");
-            Check(reset_errors.load(std::memory_order_relaxed) == 0,
-                "case23 repeated Reset calls succeed during segment switching");
-
-            Check(wal.Reset().ok(), "case23 final quiescent Reset succeeds");
+            Check(reset_rejections.load(std::memory_order_relaxed) == 8,
+                "case23 all concurrent Reset attempts reject without changing WAL state");
+            Check(wal.BytesWritten() > 0,
+                "case23 rejected Reset attempts do not clear the WAL byte counter");
             Check(wal.Append("after-reset", "stable",
                 lsm::RecordType::kValue, nullptr, true).ok(),
-                "case23 synced post-reset record is accepted");
-        }
+                "case23 WAL remains writable after rejected Reset attempts");
+            Check(wal.StopAndSync().ok(),
+                "case23 background sync drains before recovery verification");
 
-        {
-            lsm::WAL recovered(wal_path, false, 1);
-            std::vector<lsm::WAL::Record> records;
-            const lsm::Status status = recovered.Recover(0, &records);
-            Check(status.ok() && records.size() == 1 &&
-                records[0].key == "after-reset" && records[0].value == "stable",
-                "case23 post-reset WAL is intact and contains no stale records");
+            std::vector<lsm::WAL::Record> all_records;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                const std::string name = entry.path().filename().string();
+                if (name.rfind("WAL-779", 0) != 0 || entry.path().extension() != ".log")
+                    continue;
+                lsm::WAL reader(entry.path().generic_string(), false, 1,
+                    false, lsm::WAL::Tuning{}, true);
+                std::vector<lsm::WAL::Record> segment_records;
+                const lsm::Status status = reader.Recover(0, &segment_records,
+                    lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true);
+                Check(status.ok(), "case23 every retained WAL segment remains readable");
+                all_records.insert(all_records.end(),
+                    segment_records.begin(), segment_records.end());
+            }
+            std::sort(all_records.begin(), all_records.end(),
+                [](const lsm::WAL::Record& a, const lsm::WAL::Record& b) {
+                    return a.sequence < b.sequence;
+                });
+            Check(all_records.size() == 1201,
+                "case23 rejected Reset preserves all 1200 writes and the final synced write");
+            for (size_t i = 0; i < all_records.size(); ++i)
+                Check(all_records[i].sequence == i + 1,
+                    "case23 retained segment sequence history has no gaps or duplicates");
+            if (!all_records.empty())
+                Check(all_records.back().key == "after-reset" &&
+                    all_records.back().value == "stable",
+                    "case23 final record remains the last recoverable write");
         }
         fs::remove_all(dir);
     }
+
 
     // ------------------------------------------------------------------------
     // case25: A missing middle segment can hide acknowledged records while
@@ -2003,16 +2023,13 @@ namespace {
         const fs::path standalone = dir / "standalone";
         fs::create_directories(standalone);
 
-        // A DB-owned WAL generation is protected by its MANIFEST high-water
-        // anchor and cannot be reset through the standalone WAL API. Exercise
-        // the legacy standalone Reset contract in an isolated directory.
         const std::string stem = (standalone / "WAL-900").generic_string();
         const std::string base_path = stem + ".log";
         const std::string active_path = stem + "_1.log";
         {
             lsm::WAL base(base_path, false, 2);
             Check(base.OpenStatus().ok(), "case27 create standalone segment zero");
-            Check(base.Append("old-base", "must-be-cleared",
+            Check(base.Append("old-base", "must-be-preserved",
                 lsm::RecordType::kValue).ok(),
                 "case27 create segment-zero record");
         }
@@ -2020,26 +2037,36 @@ namespace {
             lsm::WAL active(active_path, false, 3);
             Check(active.OpenStatus().ok(),
                 "case27 reopen standalone WAL directly from nonzero active segment");
-            Check(active.Append("old-active", "must-be-cleared",
+            Check(active.Append("old-active", "must-be-preserved",
                 lsm::RecordType::kValue).ok(),
                 "case27 create nonzero-segment record");
-            Check(active.Reset().ok(),
-                "case27 standalone Reset succeeds from nonzero active segment");
-            Check(lsm::FileSystem::Default()->FileExists(base_path).ok(),
-                "case27 Reset recreates canonical segment zero");
-            Check(lsm::FileSystem::Default()->FileExists(active_path).IsNotFound(),
-                "case27 Reset removes the old nonzero active segment");
-            Check(active.Append("after-reset", "fresh-value",
+            const lsm::Status reset = active.Reset();
+            Check(!reset.ok() && reset.code() == lsm::Code::kInvalidArgument,
+                "case27 nonzero-segment Reset rejects without an external generation anchor");
+            Check(lsm::FileSystem::Default()->FileExists(base_path).ok() &&
+                lsm::FileSystem::Default()->FileExists(active_path).ok(),
+                "case27 rejected Reset preserves both canonical and active segment files");
+            Check(active.Append("after-reset", "still-same-generation",
                 lsm::RecordType::kValue, nullptr, true).ok(),
-                "case27 post-reset append succeeds on canonical base path");
-            std::vector<lsm::WAL::Record> records;
-            const lsm::Status recovered = active.Recover(0, &records);
-            Check(recovered.ok() && records.size() == 1 &&
-                records[0].key == "after-reset" && records[0].value == "fresh-value",
-                "case27 post-reset WAL contains only the new record");
+                "case27 append continues on the existing nonzero segment");
+            std::vector<lsm::WAL::Record> active_records;
+            const lsm::Status recovered = active.Recover(0, &active_records);
+            Check(recovered.ok() && active_records.size() == 2 &&
+                active_records[0].key == "old-active" &&
+                active_records[1].key == "after-reset",
+                "case27 active segment records remain intact after rejected Reset");
+            {
+                lsm::WAL base_reader(base_path, false, 1);
+                std::vector<lsm::WAL::Record> base_records;
+                const lsm::Status base_status = base_reader.Recover(0, &base_records);
+                Check(base_status.ok() && base_records.size() == 1 &&
+                    base_records[0].key == "old-base",
+                    "case27 canonical segment-zero record remains intact");
+            }
         }
         fs::remove_all(dir);
     }
+
 
     // ------------------------------------------------------------------------
     // case28: A failed active WAL open must not start background segment creation.

@@ -157,8 +157,9 @@ namespace lsm {
         void SetNextSequence(uint64_t sequence);
         // 打开文件时的错误（构造不抛异常，调用方须检查）。
         const Status& OpenStatus() const noexcept { return open_status_; }
-        // 轮转：等组提交与 CAS 快速路径全部排空后 Flush 残留缓冲，再截断重建
-        // WAL 文件（test_lsm Reset 并发用例守护：写者交错 Reset 后旧内容清空）。
+        // 无参数 Reset 缺少独立 generation 身份与持久化提交锚点，必须 fail-closed；
+        // 返回 InvalidArgument 且不改变 WAL。DB 轮转走 MANIFEST generation 事务。
+        // 在提供外部提交锚点的事务化接口前，不允许任何 standalone WAL 原地删除。
         Status Reset();
         // Stop the background budget-sync worker, wait for its final Sync, and
         // return the sticky I/O status. DB rotation must check this before it

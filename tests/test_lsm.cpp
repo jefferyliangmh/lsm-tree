@@ -395,19 +395,19 @@ static void TestWritePathDiagnostics() {
     SafeRemoveAll(path);
 }
 
-// 验证意图: 写者并发 Append 期间主线程连续 Reset（对应 memtable 轮转
-// 换 WAL 的场景）——所有 Append 必须成功（无失败/挂死），Reset 后
-// 新写入从空日志重新计数。守护轮转与组提交并发交错的正确性。
+// 验证意图: 无参数 Reset 缺少代际提交锚点，必须 fail-closed 且不改 WAL。
+// 写者并发 Append 时反复尝试 Reset，所有写入都必须保留，序列号连续；
+// DB 生产轮转由 MANIFEST 代际事务完成，不调用该 standalone 入口。
 static void TestWalResetDuringWrites() {
     std::string path = FreshPath("wal_reset.log");
     {
         lsm::WAL wal(path, false);
-        constexpr int T = 4, N = 1000;   // 4 写者×1000 条，与 20 次 Reset 交错
+        constexpr int T = 4, N = 1000;
         std::atomic<int> append_failures{ 0 };
+        std::atomic<int> reset_rejections{ 0 };
         std::atomic<int> ready{ 0 };
         std::atomic<bool> start{ false };
         std::vector<std::thread> writers;
-        // 循环: 创建写线程；ready/start 双闸门保证全部就绪后同时开写。
         for (int t = 0; t < T; ++t) {
             writers.emplace_back([&, t] {
                 ready.fetch_add(1, std::memory_order_release);
@@ -420,31 +420,33 @@ static void TestWalResetDuringWrites() {
                 }
             });
         }
-
-        // 等全部写者就绪再放行，最大化 Reset 与 Append 的交错窗口。
         while (ready.load(std::memory_order_acquire) != T)
             std::this_thread::yield();
         start.store(true, std::memory_order_release);
-        // 循环: 写入进行中连续 20 次 Reset，模拟高频轮转。
-        for (int i = 0; i < 20; ++i)
-            CHECK(wal.Reset().ok());
+        for (int i = 0; i < 20; ++i) {
+            const lsm::Status status = wal.Reset();
+            if (!status.ok() && status.code() == lsm::Code::kInvalidArgument)
+                reset_rejections.fetch_add(1, std::memory_order_relaxed);
+        }
         for (auto& writer : writers) writer.join();
 
         CHECK(append_failures.load(std::memory_order_relaxed) == 0);
-        // 最终 Reset 后只写 1 条 → Recover 应恰好 1 条（旧内容已清空）。
-        CHECK(wal.Reset().ok());
+        CHECK(reset_rejections.load(std::memory_order_relaxed) == 20);
+        CHECK(wal.Reset().code() == lsm::Code::kInvalidArgument);
         CHECK(wal.Append("after", "reset", lsm::RecordType::kValue).ok());
         auto recs = wal.Recover();
-        CHECK(recs.size() == 1);
-        if (recs.size() == 1) {
-            CHECK(recs[0].key == "after");
-            CHECK(recs[0].value == "reset");
+        CHECK(recs.size() == static_cast<size_t>(T * N + 1));
+        for (size_t i = 0; i < recs.size(); ++i)
+            CHECK(recs[i].sequence == i + 1);
+        if (!recs.empty()) {
+            CHECK(recs.back().key == "after");
+            CHECK(recs.back().value == "reset");
         }
     }
     SafeRemoveAll(path);
 }
 
-// CAS/MPSC writers racing Reset must be drained before the WAL file is replaced.
+// CAS/MPSC writers racing the unsupported no-argument Reset must retain every acknowledged record.
 static void TestWalResetDuringCasWrites() {
     std::string path = FreshPath("wal_reset_cas.log");
     {
@@ -453,6 +455,7 @@ static void TestWalResetDuringCasWrites() {
         lsm::WAL wal(path, false, 1, false, tuning);
         constexpr int T = 4, N = 600;
         std::atomic<int> append_failures{ 0 };
+        std::atomic<int> reset_rejections{ 0 };
         std::atomic<int> ready{ 0 };
         std::atomic<bool> start{ false };
         std::vector<std::thread> writers;
@@ -471,16 +474,23 @@ static void TestWalResetDuringCasWrites() {
         while (ready.load(std::memory_order_acquire) != T)
             std::this_thread::yield();
         start.store(true, std::memory_order_release);
-        for (int i = 0; i < 12; ++i) CHECK(wal.Reset().ok());
+        for (int i = 0; i < 12; ++i) {
+            const lsm::Status status = wal.Reset();
+            if (!status.ok() && status.code() == lsm::Code::kInvalidArgument)
+                reset_rejections.fetch_add(1, std::memory_order_relaxed);
+        }
         for (auto& writer : writers) writer.join();
         CHECK(append_failures.load(std::memory_order_relaxed) == 0);
-        CHECK(wal.Reset().ok());
+        CHECK(reset_rejections.load(std::memory_order_relaxed) == 12);
+        CHECK(wal.Reset().code() == lsm::Code::kInvalidArgument);
         CHECK(wal.Append("after", "reset", lsm::RecordType::kValue).ok());
         auto recs = wal.Recover();
-        CHECK(recs.size() == 1);
-        if (recs.size() == 1) {
-            CHECK(recs[0].key == "after");
-            CHECK(recs[0].value == "reset");
+        CHECK(recs.size() == static_cast<size_t>(T * N + 1));
+        for (size_t i = 0; i < recs.size(); ++i)
+            CHECK(recs[i].sequence == i + 1);
+        if (!recs.empty()) {
+            CHECK(recs.back().key == "after");
+            CHECK(recs.back().value == "reset");
         }
     }
     SafeRemoveAll(path);
