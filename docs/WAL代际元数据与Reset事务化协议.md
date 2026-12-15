@@ -151,3 +151,58 @@ Reset 不再对当前 generation 做“先删旧段、再创建空段”的原�
 - WAL v2 记录格式逐字节守护保持通过。
 - Linux GCC、Linux TSan、Windows MSVC 全量清理后重建并通过相关回归。
 - 审查台账逐项记录代码、测试、运行结果和未关闭限制；未完成或无法证明的项目不得标记为已修复。
+
+
+## 10. 已批准的 MANIFEST WAL 元数据扩展（2026-12-15）
+
+用户已明确批准扩展 VersionEdit/MANIFEST，新增 WAL generation 与 durable-boundary 元数据，以及 WAL→VersionSet 的受控提交边界。实现必须以 MANIFEST 为 DB 模式的权威锚点；不得退回 sidecar-only 设计。
+
+### 10.1 当前编码草案（已进入代码，尚未形成完整 DB 协议）
+
+MANIFEST v2 外层长度/CRC/版本封装保持不变，VersionEdit 新增：
+
+| Tag | 载荷 | 语义 |
+|---:|---|---|
+| 7 | `u64 generation + u8 action + u32 segment` | generation 生命周期与 segment 高水位事件 |
+| 8 | `u64 generation + u32 segment + u64 durable_size + u64 last_sequence` | 某 segment 最后一次强同步确认的文件长度与末序号 |
+| 9 | `u32 schema_version=1` | 声明 MANIFEST 已启用 WAL tracking，即使快照中不含历史事件也保留模式信息 |
+
+Tag 7 action：
+- `kCreate=1`：新 generation 的 segment 0 已完成文件 Sync 和目录项持久化；只有对应 MANIFEST 提交成功后才可发布给写路径。
+- `kPublishSegment=2`：发布下一个连续 segment，禁止跳号。
+- `kObsolete=3`：仅在 replay floor 已推进到更大 generation 后标记旧 generation obsolete。
+- `kSnapshot=4`：仅供 MANIFEST 全量快照使用，一次性恢复 generation 的最高 segment；增量提交不得使用。
+
+Tag 8 只接受已发布 segment 的正 durable_size；长度和末序号必须单调推进。恢复必须校验 boundary 位于完整 WAL record 边界，且 boundary 内每条记录完整、CRC 正确。Tag 9 版本未知或重复必须拒绝。
+
+### 10.2 已实现范围
+
+以下代码已提交到指定分支：
+- `434a4356d9d18caecf71f65c908235f53d2dc1e6`：VersionEdit tag 7/8 编码、解码及初始独立测试。
+- `7348aeef2c8e7eff81dfe6ab2bdfae7893837fd1`：修正零 generation 测试夹具，确保真实清零字节。
+- `c2db3a6fb3405d6db8f4f1d910b2236118e0b687`：增加 tag 9 schema marker 和 snapshot action。
+- `90a52189debfe1fb0d0ad93b0803341b01a45bb1`：修正 schema 版本测试夹具的零字节常量。
+- `e89eb317300fb22c22f7cfbafb0cfd32d6447785`：同步 MANIFEST tag 注释。
+- `3a739cdc723ad237039b0a6b6d33ab6b4ca4e4e3`：VersionSet WAL generation 状态机、增量事件验证、Recover 回放、全量快照重写及状态查询 API；增加 case34。
+- `a63f99e030cfe9fda4f4bceb7a37267358928dba`：补充 obsolete generation 在快照前保留、快照后剔除的专项断言。
+
+VersionSet 状态机目前验证 generation 身份和文件号预留范围、generation 单调创建、segment 连续发布、replay floor 推进后 obsolete、durable boundary 单调推进、boundary sequence 域及快照重建。运行期状态先在私有候选 map 中完整构建，MANIFEST Append+Sync 成功后再 move 发布，避免持久化后再分配。
+
+### 10.3 尚未实现，不能宣称 R-13/R-15 已关闭
+
+1. DB Open 尚未用 MANIFEST WAL 集合对照磁盘文件，最高段缺失、sidecar 缺失、未跟踪新式 WAL 孤儿等验证尚未接入。
+2. WAL 尚未提供 segment-published / durable-boundary 回调；segment 创建、后台预建、sealed segment sync、显式 sync、预算后台 sync 仍未全部提交 MANIFEST。
+3. `WAL::Recover` 尚未接收 durable_size/last_sequence 边界，也尚未区分“boundary 内损坏必须拒绝”与“boundary 外未确认尾部可按策略处理”。
+4. DB 新库创建与 legacy 数据库升级尚未迁移到受 MANIFEST 跟踪的新 generation；legacy WAL 必须保留到 replay floor 持久化推进。
+5. Flush/Compaction 的 MANIFEST edit 尚未同时推进 replay floor 并标记对应 tracked generation obsolete；Checkpoint 与只读 Open 的 tracked WAL 语义也未接入。
+6. R-15 的 transactional Reset 尚未实现；不得在当前 generation 原地删除段文件。
+
+### 10.4 兼容性边界
+
+新代码继续读取旧 MANIFEST tag 1–6；旧数据库没有 tag 7–9 时保持 legacy/unverified，不得通过目录扫描补造历史高水位。第一次提交 WAL tracking 元数据后，旧版本因不认识 tag 7–9 将无法读取该 MANIFEST；因此新格式提交后不承诺向旧二进制降级打开。该约束必须在版本兼容矩阵和发布说明中明确。
+
+### 10.5 当前验证状态
+
+- GitHub Actions 对初始 tag7/8 提交 `434a4356` 的 run `49474155436` 中，Linux GCC 全量构建成功，但 `manifest_recovery` 因测试夹具未真正清零 generation 字节而失败；Linux TSan job 成功。该失败保留，不删除、不弱化断言。
+- 测试夹具修正及 tag9/VersionSet 状态机提交对应的后续 Actions runs 在本次台账更新时仍未全部完成；必须以各自精确 HEAD 的最终 job 结果更新，不得用旧 run 替代。
+- 当前无法从本地容器访问 GitHub 网络，未运行本地全量清理构建。CI 是本轮唯一构建/测试证据来源。

@@ -31,12 +31,12 @@
 | 格式 | 当前版本 | 布局要点 | 兼容承诺 |
 |---|---|---|---|
 | WAL | v2 | 外层头 8B（u32 len 最高位=v2 标志 \| u32 crc32c(payload)）；payload=marker(0xFF)+version(2)+type+u64 seq+u32 klen+u32 vlen+key+value（头 19B） | 读端兼容 legacy（无 v2 标志）；v2 字节序列逐字节不变（direct_encode 守护） |
-| MANIFEST | tag1-6 | VersionEdit 追加日志；tag6=每文件末序号（C3）；记录数/字节达阈值重写快照 | 旧编码（无 tag6）逐字节不变；孤立 tag6 判损坏 |
+| MANIFEST | tag1-9（外层记录封装仍为 v2） | tag6=每文件末序号；tag7=WAL generation 事件（create/publish/obsolete/snapshot）；tag8=每段 durable size/last sequence；tag9=WAL tracking schema version=1 | 新代码读取旧 tag1-6；旧二进制不识别 tag7-9，新元数据提交后不支持降级打开；未知 tag/action/schema 或非法状态转移 fail-closed |
 | SST | footer 44B | DataBlock+5B trailer(1B 类型+4B crc32c)；可选 Meta payload+5B trailer(type=0+CRC32C)；Bloom；Index；Footer 前 36B 有效+8B 保留区；kSSTMagic=0x4c534d53 | Footer 仍为 44B；无 Meta 文件与旧 DataBlock 字节不变；旧 Meta payload 紧邻 Bloom（无 trailer）仍可读；新 Meta 以 meta_end 与 bloom_off 相差 5B 识别并校验 CRC |
 | CURRENT | 文本 | "MANIFEST-<号>"，tmp+Sync+Rename+SyncDir 原子切换 | 不变 |
 
 ### 2.1 格式演进规则
-- 任何磁盘格式变更必须：① 读端兼容旧版本；② 有专项损坏注入/回归测试；
+- 任何磁盘格式变更必须：① 新读端兼容旧版本；② 明确旧二进制是否能读取新格式（未知 tag 时不得假称可降级）；③ 有专项损坏注入/回归测试；
   ③ 本文档矩阵同步更新；固定 Footer 与既有 DataBlock 字节的逐字节守护继续保留。
 - C.5 数据块压缩按 trailer 类型分派 LZ4/Zstd；类型 0 的未压缩块仍逐字节兼容。
 - Meta block 载荷编码不变；新文件在载荷后增加既有 5B trailer（type=0 + CRC32C），
@@ -49,3 +49,7 @@
 库本体注释全中文（平台分支仅 port/port.h 与 CMakeLists.txt）；新增接口
 （logger/GetProperty/background_error_handler）注释含契约与线程安全说明。
 零改动校验流程沿用（注释变更不影响磁盘字节，test_p1 守护）。
+
+### 2.2 MANIFEST WAL tracking 扩展（2026-12-15，已批准）
+
+VersionEdit 新增 tag 7/8/9，细节见《WAL代际元数据与Reset事务化协议.md》第 10 节。tag 7/8/9 一旦写入，旧版本因不识别新 tag 无法读取该 MANIFEST；因此本项目承诺新代码读取旧 MANIFEST，不承诺新格式向旧二进制降级。legacy 数据库在首次升级时仍标记为 untracked/unverified，不能扫描当前 WAL 目录后伪造历史元数据。
