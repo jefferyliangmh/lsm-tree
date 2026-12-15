@@ -1855,7 +1855,13 @@ private:
         return expected_offset == data_end_;
     }
 
-    Status TableReader::ValidateFullIntegrity() {
+    Status TableReader::ValidateFullIntegrity(std::string* smallest_ikey,
+        std::string* largest_ikey, uint64_t* max_sequence,
+        uint64_t* blocks_checked) {
+        if (smallest_ikey) smallest_ikey->clear();
+        if (largest_ikey) largest_ikey->clear();
+        if (max_sequence) *max_sequence = 0;
+        if (blocks_checked) *blocks_checked = 0;
         EnsureMetaLoaded();
         if (!meta_status_.ok()) return meta_status_;
         if (!ValidateIndexLayout())
@@ -1863,7 +1869,9 @@ private:
 
         // Validate each block's first/last key in the same scan used for
         // structural verification, then prove the complete SST is globally ordered.
-        std::string previous_block_last;
+        std::string actual_smallest, previous_block_last;
+        uint64_t actual_max_sequence = 0;
+        uint64_t actual_blocks = 0;
         bool have_previous_block = false;
         for (const auto& entry : index_) {
             std::shared_ptr<Block> block;
@@ -1872,7 +1880,8 @@ private:
             if (!block) return Status::Corruption("SST data block is unavailable: " + path_);
 
             std::string first_key, last_key;
-            if (!block->ValidateStructure(&first_key, &last_key))
+            uint64_t block_max_sequence = 0;
+            if (!block->ValidateStructure(&first_key, &last_key, &block_max_sequence))
                 return Status::Corruption("invalid SST data block entry/restart structure: " + path_);
             if (CompareInternal(Slice(first_key), Slice(entry.ikey)) != 0) {
                 return Status::Corruption(
@@ -1886,9 +1895,51 @@ private:
                 return Status::Corruption(
                     "SST data blocks overlap or regress in internal-key order: " + path_);
             }
+            if (!have_previous_block) actual_smallest = first_key;
             previous_block_last = std::move(last_key);
+            if (block_max_sequence > actual_max_sequence)
+                actual_max_sequence = block_max_sequence;
+            ++actual_blocks;
             have_previous_block = true;
         }
+        std::string actual_largest = previous_block_last;
+
+        // Meta-only SSTs and tombstones/operands outside the point-key range
+        // participate in Version file overlap bounds just like data records.
+        auto include_meta_key = [&](const std::string& key) {
+            const std::string low = MakeInternalKey(
+                key, kMaxSequenceNumber, ValueType::kValue);
+            const std::string high = MakeInternalKey(
+                key, 0, ValueType::kDeletion);
+            if (actual_smallest.empty()) {
+                actual_smallest = low;
+                actual_largest = high;
+            }
+            else {
+                if (CompareUserKeys(UserKeyOf(Slice(actual_smallest)), Slice(key)) > 0)
+                    actual_smallest = low;
+                if (CompareUserKeys(UserKeyOf(Slice(actual_largest)), Slice(key)) < 0)
+                    actual_largest = high;
+            }
+        };
+        if (const auto* rts = MetaRangeTombstones()) {
+            for (const auto& rt : *rts) {
+                include_meta_key(rt.begin_key);
+                include_meta_key(rt.end_key);
+                if (rt.seq > actual_max_sequence) actual_max_sequence = rt.seq;
+            }
+        }
+        if (const auto* mos = MetaMergeOperands()) {
+            for (const auto& mo : *mos) {
+                include_meta_key(mo.user_key);
+                if (mo.seq > actual_max_sequence) actual_max_sequence = mo.seq;
+            }
+        }
+
+        if (smallest_ikey) *smallest_ikey = std::move(actual_smallest);
+        if (largest_ikey) *largest_ikey = std::move(actual_largest);
+        if (max_sequence) *max_sequence = actual_max_sequence;
+        if (blocks_checked) *blocks_checked = actual_blocks;
         return Status::OK();
     }
 
