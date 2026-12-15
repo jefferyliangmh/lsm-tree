@@ -46,6 +46,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace lsm {
 
@@ -3972,6 +3973,110 @@ namespace lsm {
     // 线程安全: const 可并发；impl_->stats_ 与 EngineCounters 均为 atomic。
     // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
     //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
+    // Explicit offline scan of one immutable Version snapshot. Normal Open checks
+    // MANIFEST/WAL and SST footer/index metadata; this method reads every live data
+    // block and cross-checks the physical SST contents against the MANIFEST.
+    Status DB::VerifyIntegrity(IntegrityReport* report) {
+        if (impl_->versions_.CommitStateUncertain() ||
+            impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            return Status::IOError("database commit state is uncertain; reopen before verification");
+
+        const auto version = impl_->versions_.Current();
+        if (!version) return Status::Corruption("database has no current Version");
+        if (version->level_disjoint.size() < version->levels.size())
+            return Status::Corruption("Version level-layout metadata is incomplete");
+
+        IntegrityReport result;
+        const uint64_t manifest_last_sequence = impl_->versions_.LastSequence();
+        std::unordered_set<uint64_t> seen_files;
+        for (size_t level = 0; level < version->levels.size(); ++level) {
+            const auto& files = version->levels[level];
+            for (size_t i = 0; i < files.size(); ++i) {
+                const auto& meta = files[i];
+                if (!seen_files.insert(meta.number).second)
+                    return Status::Corruption("duplicate SST file number in Version: " +
+                        std::to_string(meta.number));
+                if (!meta.reader)
+                    return Status::Corruption("live SST has no TableReader: " +
+                        std::to_string(meta.number));
+                if (meta.reader->FileNumber() != meta.number ||
+                    meta.reader->FileSize() != meta.file_size)
+                    return Status::Corruption("SST identity/size differs from MANIFEST: " +
+                        std::to_string(meta.number));
+
+                std::string actual_smallest, actual_largest;
+                uint64_t actual_max_sequence = 0;
+                uint64_t blocks = 0;
+                Status st = meta.reader->ValidateFullIntegrity(
+                    &actual_smallest, &actual_largest, &actual_max_sequence, &blocks);
+                if (!st.ok()) return st;
+                if (actual_smallest.empty() || actual_largest.empty() ||
+                    meta.smallest_ikey.size() < 8 || meta.largest_ikey.size() < 8)
+                    return Status::Corruption("empty or invalid live SST key bounds: " +
+                        std::to_string(meta.number));
+
+                // MANIFEST bounds may conservatively include a wider range, but
+                // must never exclude a point key, range-tombstone endpoint or merge key.
+                if (CompareUserKeys(UserKeyOf(Slice(meta.smallest_ikey)),
+                        UserKeyOf(Slice(actual_smallest))) > 0 ||
+                    CompareUserKeys(UserKeyOf(Slice(meta.largest_ikey)),
+                        UserKeyOf(Slice(actual_largest))) < 0)
+                    return Status::Corruption("SST contents escape MANIFEST key bounds: " +
+                        std::to_string(meta.number));
+
+                if (meta.has_meta != meta.reader->HasMeta())
+                    return Status::Corruption("SST Meta presence differs from Version metadata: " +
+                        std::to_string(meta.number));
+                if (meta.last_sequence != 0 && meta.last_sequence < actual_max_sequence)
+                    return Status::Corruption("SST last_sequence is below an on-disk record: " +
+                        std::to_string(meta.number));
+                if (manifest_last_sequence != 0 &&
+                    actual_max_sequence > manifest_last_sequence)
+                    return Status::Corruption("SST record sequence exceeds MANIFEST LastSequence: " +
+                        std::to_string(meta.number));
+
+                ++result.sst_files_checked;
+                result.data_blocks_checked += blocks;
+                if (meta.has_meta) ++result.meta_sst_files;
+
+                if (level == 0 && i > 0 &&
+                    files[i - 1].number <= meta.number)
+                    return Status::Corruption("L0 files are not ordered newest-to-oldest");
+                if (level > 0 && i > 0 &&
+                    CompareInternal(Slice(files[i - 1].smallest_ikey),
+                        Slice(meta.smallest_ikey)) > 0)
+                    return Status::Corruption("non-L0 files are not ordered by smallest key");
+            }
+
+            // Recompute the exact disjointness bit from verified MANIFEST ranges.
+            // L0 storage order is by file number, so sort a pointer view by key first.
+            std::vector<const Version::FileMeta*> by_key;
+            by_key.reserve(files.size());
+            for (const auto& file : files) by_key.push_back(&file);
+            if (level == 0) {
+                std::sort(by_key.begin(), by_key.end(),
+                    [](const auto* a, const auto* b) {
+                        return CompareInternal(Slice(a->smallest_ikey),
+                            Slice(b->smallest_ikey)) < 0;
+                    });
+            }
+            bool disjoint = true;
+            for (size_t i = 1; i < by_key.size(); ++i) {
+                if (CompareUserKeys(
+                        UserKeyOf(Slice(by_key[i - 1]->largest_ikey)),
+                        UserKeyOf(Slice(by_key[i]->smallest_ikey))) >= 0) {
+                    disjoint = false;
+                    break;
+                }
+            }
+            if (version->IsLevelDisjoint(static_cast<int>(level)) != disjoint)
+                return Status::Corruption("Version level-disjoint cache disagrees with file ranges");
+        }
+
+        if (report) *report = result;
+        return Status::OK();
+    }
+
     // D.2: 属性字符串接口。纯格式化层，数据全部来自 GetStats 同一快照口径，
     // 保证 dump 与 GetStats 数值一致。未知属性名返回 InvalidArgument。
     Status DB::GetProperty(const std::string& name, std::string* value) const {
