@@ -1320,28 +1320,37 @@ namespace lsm {
             // 残留完整记录会在重开时按序重放；尾部半写由 tolerate 恢复截断。
             Status st = FileSystem::Default()->NewAppendableFile(seg.path, &raw);
             if (!st.ok()) {
-                for (auto& item : made) {
-                    item.file.reset();
-                    FileSystem::Default()->DeleteFile(item.path);
+                // Remove a failed precreation suffix from highest index down.
+                // Stop at the first deletion error so any leftovers remain a
+                // contiguous prefix after the active segment and can be reused.
+                for (auto& item : made) item.file.reset();
+                for (auto it = made.rbegin(); it != made.rend(); ++it) {
+                    const Status removed = FileSystem::Default()->DeleteFile(it->path);
+                    if (!removed.ok() && !removed.IsNotFound()) break;
                 }
                 return st;
             }
             st = AdoptWritable(&seg.file, std::move(raw));
             if (!st.ok()) {
-                for (auto& item : made) {
-                    item.file.reset();
-                    FileSystem::Default()->DeleteFile(item.path);
+                seg.file.reset();
+                const Status current_removed = FileSystem::Default()->DeleteFile(seg.path);
+                for (auto& item : made) item.file.reset();
+                if (current_removed.ok() || current_removed.IsNotFound()) {
+                    for (auto it = made.rbegin(); it != made.rend(); ++it) {
+                        const Status removed = FileSystem::Default()->DeleteFile(it->path);
+                        if (!removed.ok() && !removed.IsNotFound()) break;
+                    }
                 }
-                FileSystem::Default()->DeleteFile(seg.path);
                 return st;
             }
             made.push_back(std::move(seg));
         }
         const Status dir = FileSystem::Default()->SyncDir(ParentDir(segment_stem_));
         if (!dir.ok()) {
-            for (auto& item : made) {
-                item.file.reset();
-                FileSystem::Default()->DeleteFile(item.path);
+            for (auto& item : made) item.file.reset();
+            for (auto it = made.rbegin(); it != made.rend(); ++it) {
+                const Status removed = FileSystem::Default()->DeleteFile(it->path);
+                if (!removed.ok() && !removed.IsNotFound()) break;
             }
             return dir;
         }
@@ -1350,9 +1359,10 @@ namespace lsm {
         const int have = (next_ ? 1 : 0) + static_cast<int>(segment_pool_.size());
         if (static_cast<uint64_t>(segment_index_) +
             static_cast<uint64_t>(have) + 1 != static_cast<uint64_t>(begin)) {
-            for (auto& item : made) {
-                item.file.reset();
-                FileSystem::Default()->DeleteFile(item.path);
+            for (auto& item : made) item.file.reset();
+            for (auto it = made.rbegin(); it != made.rend(); ++it) {
+                const Status removed = FileSystem::Default()->DeleteFile(it->path);
+                if (!removed.ok() && !removed.IsNotFound()) break;
             }
             return Status::OK();
         }
