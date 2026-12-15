@@ -673,6 +673,13 @@ namespace lsm {
                     readers[i]->FileSize() != pending_metas[i].file_size)
                     return Status::Corruption(
                         "MANIFEST SST number/size metadata does not match the actual file");
+                Status range_st = readers[i]->ValidateKeyRange(
+                    pending_metas[i].smallest_ikey, pending_metas[i].largest_ikey);
+                if (!range_st.ok()) {
+                    if (range_st.IsCorruption()) return range_st;
+                    return Status::IOError(
+                        "cannot validate MANIFEST SST key range: " + range_st.ToString());
+                }
                 readers[i]->SetFilterTelemetry(filter_telemetry_);
                 const int lv = pending_metas[i].level;
                 current_->AddFileDeferred(lv, pending_metas[i],
