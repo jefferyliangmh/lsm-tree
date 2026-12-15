@@ -168,6 +168,65 @@ namespace lsm {
             data_.size() - 4 - num_restarts_ * 4);
     }
 
+    // Expensive verifier used by TableReader::ValidateFullIntegrity(). The normal
+    // read path keeps Block construction O(1); this scan proves the restart array
+    // points to real entry boundaries and that all prefix-compressed keys are ordered.
+    bool Block::ValidateStructure() const {
+        if (num_restarts_ == 0 ||
+            static_cast<uint64_t>(restarts_offset_) +
+                static_cast<uint64_t>(num_restarts_) * 4 + 4 != data_.size())
+            return false;
+
+        uint32_t previous_restart = 0;
+        for (uint32_t i = 0; i < num_restarts_; ++i) {
+            uint32_t restart = 0;
+            std::memcpy(&restart, data_.data() + restarts_offset_ +
+                static_cast<size_t>(i) * 4, sizeof(restart));
+            if (restart >= restarts_offset_ ||
+                (i == 0 ? restart != 0 : restart <= previous_restart))
+                return false;
+            previous_restart = restart;
+        }
+
+        uint32_t offset = 0;
+        uint32_t restart_index = 0;
+        std::string previous_key;
+        while (offset < restarts_offset_) {
+            uint32_t restart = 0;
+            std::memcpy(&restart, data_.data() + restarts_offset_ +
+                static_cast<size_t>(restart_index) * 4, sizeof(restart));
+            if (restart < offset) return false;
+            const bool is_restart = restart == offset;
+
+            uint32_t shared = 0, non_shared = 0, value_len = 0;
+            uint32_t key_offset = 0, next_offset = 0;
+            if (!DecodeEntry(offset, &shared, &non_shared, &value_len,
+                &key_offset, &next_offset))
+                return false;
+            if ((is_restart && shared != 0) || shared > previous_key.size())
+                return false;
+
+            std::string current_key(previous_key.data(), shared);
+            current_key.append(data_.data() + key_offset, non_shared);
+            const Slice key(current_key.data(), current_key.size());
+            if (key.size() < 8) return false;
+            const uint64_t sequence = SeqOf(key);
+            if (sequence == 0 || sequence > kMaxAssignableSequenceNumber)
+                return false;
+            const ValueType type = TypeOf(key);
+            if (type != ValueType::kDeletion && type != ValueType::kValue)
+                return false;
+            if (!previous_key.empty() &&
+                CompareInternal(Slice(previous_key), key) >= 0)
+                return false;
+
+            previous_key.swap(current_key);
+            offset = next_offset;
+            if (is_restart) ++restart_index;
+        }
+        return offset == restarts_offset_ && restart_index == num_restarts_;
+    }
+
     // 功能: 解码 offset 处 entry 的三个 varint 头（shared/non_shared/value_len），
     //       并算出 key 后缀起始位置与下一条 entry 偏移，全程带边界校验。
     // 参数: offset 块内字节偏移；输出 shared 前缀复用长度、non_shared 后缀长、
