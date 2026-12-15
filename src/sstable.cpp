@@ -1855,7 +1855,9 @@ private:
         return expected_offset == data_end_;
     }
 
-    Status TableReader::ValidateFullIntegrity() const {
+    Status TableReader::ValidateFullIntegrity() {
+        EnsureMetaLoaded();
+        if (!meta_status_.ok()) return meta_status_;
         if (!ValidateIndexLayout())
             return Status::Corruption("invalid SST index layout: " + path_);
 
