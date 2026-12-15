@@ -40,7 +40,7 @@
 //   case26: SST file number zero is rejected in both AddFile and DeleteFile.
 //   case27: backup directory entry must be synced before truncating the original MANIFEST.
 //   case28: MANIFEST tail truncation must be synced before recovery succeeds.
-// 注意事项: 可传 argv[1]=1..28 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..29 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1089,6 +1089,94 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case29: A CRC-valid MANIFEST range narrower than the actual SST must be
+    // rejected. Wider bounds are conservative and remain backward-compatible.
+    // ------------------------------------------------------------------------
+    void TestManifestSstRangeMustCoverActualKeys() {
+        const fs::path dir = Root() / "manifest_sst_range_mismatch";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 5);
+
+        uint64_t file_number = 0;
+        uint64_t file_size = 0;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().extension() != ".sst") continue;
+            file_number = std::stoull(entry.path().stem().string());
+            file_size = fs::file_size(entry.path());
+            break;
+        }
+        Check(file_number != 0 && file_size != 0,
+            "case29 locate live SST for key-range validation");
+        if (file_number == 0 || file_size == 0) {
+            fs::remove_all(dir);
+            return;
+        }
+
+        const std::string narrow_smallest = lsm::MakeInternalKey(
+            Key(1), lsm::kMaxAssignableSequenceNumber, lsm::ValueType::kValue);
+        const std::string narrow_largest = lsm::MakeInternalKey(
+            Key(3), 0, lsm::ValueType::kDeletion);
+        lsm::VersionEdit replace;
+        replace.DeleteFile(0, file_number);
+        replace.AddFile(0, file_number, narrow_smallest, narrow_largest, file_size);
+        const fs::path manifest = ManifestPath(dir);
+        const std::string before = ReadBytes(manifest);
+        const std::string record = EncodeRecord(replace);
+        AppendBytes(manifest, record);
+        const std::string after = ReadBytes(manifest);
+        Check(after.size() == before.size() + record.size(),
+            "case29 CRC-valid replacement metadata appended");
+
+        bool rejected_for_range = false;
+        try {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::DB db(opt);
+        }
+        catch (const std::exception& e) {
+            const std::string message = e.what();
+            rejected_for_range =
+                message.find("MANIFEST SST smallest key excludes") != std::string::npos ||
+                message.find("MANIFEST SST largest key excludes") != std::string::npos;
+        }
+        Check(rejected_for_range,
+            "case29 recovery rejects CRC-valid MANIFEST range that hides real SST keys");
+        Check(ReadBytes(manifest) == after,
+            "case29 rejecting false range metadata leaves MANIFEST unchanged");
+        Check(fs::exists(dir / (std::to_string(file_number) + ".sst")),
+            "case29 rejecting false range metadata preserves the SST");
+        fs::remove_all(dir);
+
+        // A wider bound cannot hide data; it is conservative and remains valid.
+        const fs::path wide_dir = Root() / "manifest_sst_range_wide";
+        fs::remove_all(wide_dir);
+        MakeFlushedDb(wide_dir, 5);
+        file_number = 0;
+        file_size = 0;
+        for (const auto& entry : fs::directory_iterator(wide_dir)) {
+            if (entry.path().extension() != ".sst") continue;
+            file_number = std::stoull(entry.path().stem().string());
+            file_size = fs::file_size(entry.path());
+            break;
+        }
+        if (file_number != 0 && file_size != 0) {
+            lsm::VersionEdit wide;
+            wide.DeleteFile(0, file_number);
+            wide.AddFile(0, file_number,
+                lsm::MakeInternalKey(Key(0), lsm::kMaxAssignableSequenceNumber,
+                    lsm::ValueType::kValue),
+                lsm::MakeInternalKey(Key(99), 0, lsm::ValueType::kDeletion),
+                file_size);
+            AppendBytes(ManifestPath(wide_dir), EncodeRecord(wide));
+            Check(TryOpen(wide_dir, lsm::ManifestRecoveryMode::kStrict),
+                "case29 wider MANIFEST range remains backward-compatible");
+        } else {
+            Check(false, "case29 wider-range fixture has a live SST");
+        }
+        fs::remove_all(wide_dir);
+    }
+
+    // ------------------------------------------------------------------------
     // cases20/21: MANIFEST is an ordered commit log. The durable sequence and
     // minimum WAL generation are monotone high-water marks; a later CRC-valid
     // record must not move either one backwards.
@@ -1418,6 +1506,7 @@ int main(int argc, char** argv) {
         { 26, "case26 拒绝 SST file number zero", TestManifestRejectsSstFileNumberZero },
         { 27, "case27 备份目录项未持久化时拒绝截断", TestBackupDirectorySyncFailure },
         { 28, "case28 MANIFEST 截断未 Sync 时拒绝恢复", TestManifestTailTruncateSyncFailure },
+        { 29, "case29 MANIFEST SST 范围必须覆盖真实键", TestManifestSstRangeMustCoverActualKeys },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
