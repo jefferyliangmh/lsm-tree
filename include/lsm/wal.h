@@ -309,6 +309,10 @@ namespace lsm {
         // 编号 WAL（WAL-<代际>.log）在预算模式下换段：写者继续往新文件追加，
         // FlushFileBuffers 只作用在已经封口的旧文件上，两者不再抢同一把文件锁。
         // wal.log / 其它名字保持原文件内刷盘（旧行为）。严格模式不换段。
+        // Serializes lock-free file creation with Reset's directory cleanup.
+        // Lock order: Reset holds mu_ -> segment_prepare_mu_ -> io_mu_;
+        // preparation holds segment_prepare_mu_ -> io_mu_ and never takes mu_.
+        std::mutex              segment_prepare_mu_;
         std::mutex              io_mu_;
         std::mutex              sync_mu_;
         std::condition_variable sync_cv_;
