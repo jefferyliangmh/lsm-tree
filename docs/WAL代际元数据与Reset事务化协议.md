@@ -46,6 +46,23 @@
 
 这一设计使高水位更新只发生在 segment 预建批次发布时，而每次 Sync 只追加一个固定长度边界记录，避免 O(segment_count) 元数据重写。
 
+## 2.2 独立锚定约束：sidecar 不能成为唯一事实来源（本轮新增的阻断项）
+
+上一版协议存在一个完整性缺口：如果 .meta 或 .sync 本身被删除/回退，而恢复只根据当前目录判断是否属于 legacy，那么恢复仍可能把“元数据丢失”误判为“旧格式从未有元数据”。给 sidecar 加 CRC 只能检测内容损坏，不能检测整个 sidecar 消失；在同一目录中增加第二个 sidecar 也不能形成独立证明。
+
+因此，**独立 sidecar 不能作为 DB 模式下最高 segment 和已确认 Sync 边界的唯一权威记录**。数据库必须有一个独立于 WAL generation 文件的提交锚点。首选锚点是 MANIFEST：
+
+1. MANIFEST 必须记录每个仍在 replay 范围内的 WAL generation 的身份、创建/obsolete 生命周期和最高已发布 segment；segment 文件与目录项完成持久化后，先提交对应 MANIFEST 记录，之后才允许发布给写路径。
+2. 每个必须提供强持久性保证的 WAL Sync，顺序为：WAL 数据文件 Sync → MANIFEST 追加并 Sync 对应 generation/segment/durable length（必要时含最后 sequence/checksum）→ 才向显式强同步调用方返回成功。MANIFEST 提交失败必须让 WAL/DB 进入 sticky fail-closed 状态。
+3. 恢复以 MANIFEST 中的 WAL 集合和高水位为准，对照磁盘检查缺失 generation、缺失最高/中间 segment、文件长度小于最后已确认 durable length。不得通过扫描现存文件重建缺失的 MANIFEST 事实。
+4. .meta / .sync 可作为本地缓存、诊断副本或降低恢复成本的校验材料，但不能取代 MANIFEST 的权威记录。若 sidecar 与 MANIFEST 不一致，拒绝打开。
+5. 只有 MANIFEST replay floor 已推进且 generation 被标记 obsolete 后，才可回收其 WAL 和 sidecar；回收失败仅允许留下可识别的 obsolete 文件。
+
+该方案意味着需要扩展 VersionEdit/MANIFEST（例如新增 WAL generation 与 durable boundary 记录 tag），并让 WAL 在 segment 发布/强 Sync 时通过受控回调提交 VersionSet 元数据。必须先完成锁序、提交状态不确定、MANIFEST snapshot 重写、只读打开、Checkpoint 和旧格式迁移的设计，不能把回调直接放进现有 io_mu_ 临界区。
+
+**Standalone WAL 的限制也必须显式定义**：不受 DB VersionSet/MANIFEST 管理的独立 WAL，不能声称具有 DB 级“最高 segment 丢失可检测”证明。要么为 standalone WAL 提供调用方持有的独立 durable metadata sink/anchor，要么将它限定为 legacy/unverified 模式并拒绝在缺少锚点时承诺强完整性。不得悄悄复用一个可被一起删除的 sidecar 来宣称已解决 R-13。
+
+此项是实现前置条件。由于它涉及 MANIFEST 磁盘格式扩展和 WAL/VersionSet API/回调边界，按仓库事务规则属于重大变更；在获得明确批准前，只做审计、协议完善和不依赖该格式变更的工作，不提交生产实现。
 ## 3. Segment 发布顺序
 
 发布一个或一批新 segment 时必须遵循以下顺序：
