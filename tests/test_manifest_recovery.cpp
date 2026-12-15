@@ -34,7 +34,8 @@
 //   case19: MANIFEST 记录的 SST file number/size 必须与磁盘实际文件一致。
 //   case20: LastSequence 在合法 CRC 记录中回退——恢复必须拒绝，不得重新分配旧序列号。
 //   case21: LogNumber 在合法 CRC 记录中回退——恢复必须拒绝，不得重新扫描过期 WAL。
-// 注意事项: 可传 argv[1]=1..22 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case23: DeleteFile 的 level 必须与 live SST 元数据一致，错误层号不能静默删文件。
+// 注意事项: 可传 argv[1]=1..23 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1124,6 +1125,54 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case23: Runtime deletion is keyed by (level, file_number). Recovery must
+    // enforce the same identity instead of erasing by file_number alone.
+    // ------------------------------------------------------------------------
+    void TestManifestDeleteLevelMustMatchLiveSst() {
+        const fs::path dir = Root() / "delete_level_mismatch";
+        fs::remove_all(dir);
+        MakeFlushedDb(dir, 5);
+
+        fs::path sst_path;
+        uint64_t file_number = 0;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().extension() != ".sst") continue;
+            sst_path = entry.path();
+            file_number = std::stoull(sst_path.stem().string());
+            break;
+        }
+        Check(file_number != 0 && !sst_path.empty(),
+            "case23 locate the live L0 SST");
+
+        const fs::path manifest = ManifestPath(dir);
+        const std::string original_manifest = ReadBytes(manifest);
+        lsm::VersionEdit wrong_delete;
+        wrong_delete.DeleteFile(1, file_number);  // Actual file is in L0.
+        AppendBytes(manifest, EncodeRecord(wrong_delete));
+
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case23 recovery rejects DeleteFile with a mismatched level");
+        Check(fs::exists(sst_path),
+            "case23 rejecting the malformed edit leaves the SST file untouched");
+
+        // Restore the valid MANIFEST bytes and prove the underlying data remains
+        // readable; the failed open must not have changed the live database files.
+        {
+            std::ofstream out(manifest, std::ios::binary | std::ios::trunc);
+            out.write(original_manifest.data(),
+                static_cast<std::streamsize>(original_manifest.size()));
+        }
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            lsm::DB db(opt);
+            CheckKeys(db, 5, "case23 original SST data remains readable after restoring MANIFEST");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1153,6 +1202,7 @@ int main(int argc, char** argv) {
         { 20, "case20 MANIFEST LastSequence 回退拒绝恢复", TestManifestHighWaterMarksCannotRegress },
         { 21, "case21 MANIFEST LogNumber 回退拒绝恢复", TestManifestHighWaterMarksCannotRegress },
         { 22, "case22 compaction 发布失败后旧读视图仍可用", TestCompactionSuperVersionInstallFailureKeepsOldReadersUsable },
+        { 23, "case23 DeleteFile level 与 live SST 不匹配时拒绝恢复", TestManifestDeleteLevelMustMatchLiveSst },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
