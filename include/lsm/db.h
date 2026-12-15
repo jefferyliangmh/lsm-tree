@@ -270,6 +270,9 @@ namespace lsm {
         // 原理: 关闭写入准入并排空在途写者 → Flush 固化所有先前写入 →
         //   持 compaction_mu_+flush_mu_ 冻结布局 → 同一 MANIFEST 快照捕获 WAL
         //   high-water → SST 逐个硬链接（不支持时回退全量复制）并创建全部空 WAL 段。
+        //   逐层 SyncDir 新建目录项的父目录，最后 SyncDir 检查点目录本身；
+        //   POSIX 下分别持久化路径组件与内部文件项，Windows unsupported 目录
+        //   flush 仍按 env_win.cpp 的 best-effort 能力处理，不承诺等价 POSIX fsync。
         //   硬链接共享底层数据：主库删文件只删目录项，检查点链接仍可读。
         // 参数: dir 检查点目录（不存在则逐层创建；已存在必须为空；不得等于
         //   主库目录，规范化比较）。
