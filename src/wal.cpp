@@ -1293,6 +1293,7 @@ namespace lsm {
         constexpr int kPool = 8;
         uint32_t begin = 0;
         int need = 0;
+        std::vector<ReadySegment> made;
         {
             std::lock_guard<std::mutex> io(io_mu_);
             const int have = (next_ ? 1 : 0) + static_cast<int>(segment_pool_.size());
@@ -1309,9 +1310,32 @@ namespace lsm {
             if (available < static_cast<uint64_t>(need))
                 need = static_cast<int>(available);
             begin = static_cast<uint32_t>(first);
+
+            // Reserve publication capacity before creating any files. The
+            // final segment_pool_.push_back() calls must not allocate after
+            // next_ or any segment handle has begun publication.
+            try {
+                segment_pool_.reserve(segment_pool_.size() +
+                    static_cast<size_t>(need));
+            }
+            catch (const std::exception& e) {
+                return Status::IOError(
+                    std::string("cannot reserve WAL segment pool: ") + e.what());
+            }
+            catch (...) {
+                return Status::IOError("cannot reserve WAL segment pool");
+            }
         }
-        std::vector<ReadySegment> made;
-        made.reserve(static_cast<size_t>(need));
+        try {
+            made.reserve(static_cast<size_t>(need));
+        }
+        catch (const std::exception& e) {
+            return Status::IOError(
+                std::string("cannot reserve prepared WAL segments: ") + e.what());
+        }
+        catch (...) {
+            return Status::IOError("cannot reserve prepared WAL segments");
+        }
         for (int i = 0; i < need; ++i) {
             ReadySegment seg;
             seg.index = begin + static_cast<uint32_t>(i);
