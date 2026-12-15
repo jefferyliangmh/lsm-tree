@@ -533,6 +533,25 @@ namespace lsm {
         if (!impl_->read_only_ && wal_inputs.empty() && minimum_log == 0 && manifest_sequence == 0)
             wal_inputs.push_back({ 0, 0, impl_->opt_.db_path + "/wal.log" });
 
+        // Probe logical WAL sizes once. Precreated future segments are legitimate
+        // zero-length files; only a nonempty later file proves that an earlier
+        // segment was sealed and followed by acknowledged data. If such a later
+        // file exists, a torn tail in the current file is not a recoverable
+        // end-of-log condition and must be treated as corruption.
+        std::vector<size_t> later_nonempty_wal_count(wal_inputs.size() + 1, 0);
+        for (size_t i = 0; i < wal_inputs.size(); ++i) {
+            std::unique_ptr<RandomAccessFile> probe;
+            const Status probe_status =
+                FileSystem::Default()->NewRandomAccessFile(wal_inputs[i].path, &probe);
+            if (probe_status.IsNotFound()) continue; // Synthetic empty wal.log on a new DB.
+            if (!probe_status.ok())
+                throw std::runtime_error("probe WAL size " + wal_inputs[i].path +
+                    ": " + probe_status.ToString());
+            if (probe->Size() != 0) later_nonempty_wal_count[i] = 1;
+        }
+        for (size_t i = wal_inputs.size(); i > 0; --i)
+            later_nonempty_wal_count[i - 1] += later_nonempty_wal_count[i];
+
         // 恢复第二步——WAL 重放：所有未固化记录进同一个新建 memtable
         //（恢复期单线程，无并发写）。recovered_sequence 单调推进，
         // 既是重放游标也是跨代际的乱序/重复检测基准。
@@ -562,8 +581,17 @@ namespace lsm {
                     recovery.OpenStatus().ToString());
             std::vector<WAL::Record> records;
             bool stopped_early = false;
+            WalRecoveryMode recovery_mode = impl_->opt_.wal_recovery_mode;
+            if (recovery_mode == WalRecoveryMode::kTolerateCorruptedTail &&
+                later_nonempty_wal_count[wi + 1] != 0) {
+                // A torn tail is tolerable only at the end of the nonempty WAL
+                // stream. An earlier segment was sealed before later data could
+                // be appended; truncating it and replaying a later segment would
+                // silently skip acknowledged records.
+                recovery_mode = WalRecoveryMode::kAbsoluteConsistency;
+            }
             st = recovery.Recover(recovered_sequence, &records,
-                impl_->opt_.wal_recovery_mode, &stopped_early, impl_->read_only_);
+                recovery_mode, &stopped_early, impl_->read_only_);
             if (!st.ok()) throw std::runtime_error("WAL recover: " + st.ToString());
             // 循环意图: 逐条重放本代 WAL 记录。
             for (const auto& record : records) {
