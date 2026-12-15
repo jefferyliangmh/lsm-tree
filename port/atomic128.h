@@ -55,24 +55,29 @@ inline bool HasCx16() noexcept {
     return has;
 }
 
-// Intel's SDM guarantees atomic aligned 16-byte MOVDQA accesses when AVX
-// is enumerated. AMD's APM only guarantees naturally aligned single loads/stores
-// up to a quadword, so AVX+CX16 alone is not sufficient on non-Intel vendors.
-inline bool SupportsIntelAvxAtomic128LoadStore(
+// Intel SDM and AMD APM both guarantee aligned 16-byte load/store atomicity
+// when AVX is enumerated. Restrict the fast path to those documented vendors;
+// unknown x86 vendors use the mutex fallback even if they expose AVX+CX16.
+inline bool SupportsKnownVendorAvxAtomic128LoadStore(
     uint32_t vendor_ebx, uint32_t vendor_edx, uint32_t vendor_ecx,
     uint32_t feature_ecx) noexcept {
     constexpr uint32_t kGenuineIntelEbx = 0x756e6547u; // "Genu"
     constexpr uint32_t kGenuineIntelEdx = 0x49656e69u; // "ineI"
     constexpr uint32_t kGenuineIntelEcx = 0x6c65746eu; // "ntel"
+    constexpr uint32_t kAuthenticAmdEbx = 0x68747541u; // "Auth"
+    constexpr uint32_t kAuthenticAmdEdx = 0x69746e65u; // "enti"
+    constexpr uint32_t kAuthenticAmdEcx = 0x444d4163u; // "cAMD"
     constexpr uint32_t kCx16 = 1u << 13;
     constexpr uint32_t kAvx = 1u << 28;
     const bool genuine_intel = vendor_ebx == kGenuineIntelEbx &&
         vendor_edx == kGenuineIntelEdx && vendor_ecx == kGenuineIntelEcx;
-    return genuine_intel &&
+    const bool authentic_amd = vendor_ebx == kAuthenticAmdEbx &&
+        vendor_edx == kAuthenticAmdEdx && vendor_ecx == kAuthenticAmdEcx;
+    return (genuine_intel || authentic_amd) &&
         (feature_ecx & (kCx16 | kAvx)) == (kCx16 | kAvx);
 }
 
-// The fast path is x86-64 Intel only; AMD, other vendors, 32-bit and non-x86
+// The fast path is x86-64 Intel/AMD only; unknown vendors, 32-bit and non-x86
 // targets always use the mutex-backed implementation.
 inline bool HasAtomic128LoadStore() noexcept {
 #if defined(_M_X64) || defined(__x86_64__)
@@ -100,7 +105,7 @@ inline bool HasAtomic128LoadStore() noexcept {
 #else
         return false;
 #endif
-        return SupportsIntelAvxAtomic128LoadStore(
+        return SupportsKnownVendorAvxAtomic128LoadStore(
             vendor_ebx, vendor_edx, vendor_ecx, feature_ecx);
     }();
     return has;
@@ -180,7 +185,7 @@ inline void Store128(Uint128* p, const Uint128& v) noexcept {
 #endif
 }
 
-// 128 位原子的统一封装：特化可用（Intel x86-64 + CX16 + AVX）走 lock-free 路径，
+// 128 位原子的统一封装：特化可用（Intel/AMD x86-64 + CX16 + AVX）走 lock-free 路径，
 // 否则回退 mutex + 普通 16 字节读写（不依赖 std::atomic<16B>/libatomic）。
 // 与 std::atomic 兼容的常用接口。
 class Atomic128 {
