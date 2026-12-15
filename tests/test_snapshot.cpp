@@ -471,6 +471,10 @@ namespace {
             auto s = db.GetSnapshot();
             if (s->Sequence() < prev_seq) monotonic_ok = false;
             prev_seq = s->Sequence();
+            // Pin one iterator view immediately after snapshot creation. On a
+            // point-read mismatch this helps distinguish point lookup failure
+            // from a missing key in the captured SuperVersion.
+            auto pinned_view_it = db.NewIterator(s.get());
             for (int i = 0; i < kTotal; ++i) {
                 auto st1 = db.Get(Key(i), &v1, s.get());
                 auto st2 = db.Get(Key(i), &v2, s.get());
@@ -478,12 +482,33 @@ namespace {
                     if (immutable_ok) {
                         first_mismatch_key = i;
                         first_mismatch_snapshot = s->Sequence();
+                        bool pinned_found = false;
+                        std::string pinned_value;
+                        if (pinned_view_it) {
+                            pinned_view_it->Seek(Key(i));
+                            pinned_found = pinned_view_it->Valid() &&
+                                pinned_view_it->Key().ToString() == Key(i);
+                            if (pinned_found) pinned_value = pinned_view_it->Value().ToString();
+                        }
+                        auto current_it = db.NewIterator(s.get());
+                        bool current_found = false;
+                        std::string current_value;
+                        if (current_it) {
+                            current_it->Seek(Key(i));
+                            current_found = current_it->Valid() &&
+                                current_it->Key().ToString() == Key(i);
+                            if (current_found) current_value = current_it->Value().ToString();
+                        }
                         std::printf("[ DIAG ] case9 snapshot_seq=%llu key=%s "
                             "first={%s, value_size=%zu, value='%s'} "
-                            "second={%s, value_size=%zu, value='%s'}\n",
+                            "second={%s, value_size=%zu, value='%s'} "
+                            "pinned_iter={found=%d, value='%s'} "
+                            "current_iter={found=%d, value='%s'}\n",
                             static_cast<unsigned long long>(s->Sequence()), Key(i).c_str(),
                             st1.ToString().c_str(), v1.size(), v1.c_str(),
-                            st2.ToString().c_str(), v2.size(), v2.c_str());
+                            st2.ToString().c_str(), v2.size(), v2.c_str(),
+                            pinned_found ? 1 : 0, pinned_value.c_str(),
+                            current_found ? 1 : 0, current_value.c_str());
                         std::fflush(stdout);
                     }
                     immutable_ok = false;
