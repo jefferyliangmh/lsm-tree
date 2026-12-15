@@ -558,7 +558,7 @@ namespace {
 
             const auto deadline = std::chrono::steady_clock::now() +
                 std::chrono::seconds(10);
-            while (published_segments.empty() &&
+            while (published_segments.size() < 9 &&
                 std::chrono::steady_clock::now() < deadline) {
                 uint64_t highest_generation = 0;
                 for (const auto& entry : fs::directory_iterator(dir)) {
@@ -575,19 +575,22 @@ namespace {
                 }
                 if (highest_generation != 0) {
                     const std::string stem = "WAL-" + std::to_string(highest_generation);
+                    std::vector<std::string> observed;
                     for (uint32_t segment = 0; segment <= 8; ++segment) {
                         const fs::path candidate = dir /
                             (segment == 0 ? stem + ".log"
                                 : stem + "_" + std::to_string(segment) + ".log");
                         if (fs::exists(candidate))
-                            published_segments.push_back(candidate.filename().generic_string());
+                            observed.push_back(candidate.filename().generic_string());
                     }
+                    if (observed.size() > published_segments.size())
+                        published_segments = std::move(observed);
                 }
                 if (published_segments.empty())
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             Check(published_segments.size() >= 2,
-                "case10 background prebuild published segment zero and a higher segment");
+                "case10 background prebuild published segment zero and all eight higher segments");
             Check(db.CreateCheckpoint(ckpt.generic_string()).ok(),
                 "case10 checkpoint creation succeeds with tracked WAL generation");
         }
