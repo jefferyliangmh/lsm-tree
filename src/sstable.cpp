@@ -1998,6 +1998,25 @@ private:
         if (!ValidateIndexLayout())
             return Status::Corruption("invalid SST index layout while validating MANIFEST range: " + path_);
 
+        // MANIFEST stores internal-key bounds, not arbitrary byte strings. The
+        // sequence field is 56 bits by construction; endpoint sentinels (seq=0
+        // and kMaxSequenceNumber) are intentionally allowed for conservative
+        // metadata-only ranges, but the type byte and total ordering must remain
+        // in the internal-key domain.
+        const Slice manifest_smallest(manifest_smallest_ikey);
+        const Slice manifest_largest(manifest_largest_ikey);
+        const auto valid_boundary = [](const Slice& key) noexcept {
+            if (key.size() < 8) return false;
+            const ValueType type = TypeOf(key);
+            return type == ValueType::kDeletion || type == ValueType::kValue;
+        };
+        if (!valid_boundary(manifest_smallest) || !valid_boundary(manifest_largest))
+            return Status::Corruption(
+                "MANIFEST SST range contains an invalid internal-key boundary: " + path_);
+        if (CompareInternal(manifest_smallest, manifest_largest) > 0)
+            return Status::Corruption(
+                "MANIFEST SST smallest internal key exceeds largest internal key: " + path_);
+
         std::string actual_smallest_user;
         std::string actual_largest_user;
         bool have_actual_key = false;
@@ -2069,12 +2088,12 @@ private:
                 include_meta_key(operand.user_key);
         }
 
-        if (!have_actual_key) return Status::OK();
-        if (manifest_smallest_ikey.size() < 8 || manifest_largest_ikey.size() < 8)
-            return Status::Corruption("MANIFEST SST range is missing a valid internal-key boundary: " + path_);
+        if (!have_actual_key)
+            return Status::Corruption(
+                "MANIFEST references an empty SST with no data or metadata keys: " + path_);
 
-        const Slice manifest_smallest_user = UserKeyOf(Slice(manifest_smallest_ikey));
-        const Slice manifest_largest_user = UserKeyOf(Slice(manifest_largest_ikey));
+        const Slice manifest_smallest_user = UserKeyOf(manifest_smallest);
+        const Slice manifest_largest_user = UserKeyOf(manifest_largest);
         if (CompareUserKeys(manifest_smallest_user, Slice(actual_smallest_user)) > 0)
             return Status::Corruption("MANIFEST SST smallest key excludes on-disk data/meta: " + path_);
         if (CompareUserKeys(manifest_largest_user, Slice(actual_largest_user)) < 0)
