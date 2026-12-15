@@ -1142,7 +1142,7 @@ static void TestInjectedWalAppendFailurePropagates() {
     opt.write_buffer_bytes = 0;
     {
         lsm::DB db(opt);
-        plan->Arm(test::FaultPoint::kAppend, "wal.log");
+        plan->Arm(test::FaultPoint::kAppend, ".log");
         CHECK(!db.Put("must_not_ack", "value").ok());
     }
     SafeRemoveAll(path);

@@ -335,7 +335,7 @@ int main(int argc, char** argv) {
     opt.wal_sync_interval_us = 0;              // 普通崩溃矩阵使用严格每批 fsync
     opt.memtable_bytes = 64ull * 1024 * 1024;  // 不自动轮转
     opt.file_number_reservation_size = 1;      // 取号即追加预留记录（确定性）
-    opt.manifest_compaction_records = 3;       // 第三条记录后触发快照重写
+    opt.manifest_compaction_records = 27;      // tracked bootstrap + 12 durable boundaries + 3×(WAL/SST reservations, creates and flush edits)
     opt.manifest_compaction_bytes = 0;         // 关闭字节维度（只用条数）
     // 关写缓冲：崩溃注入点（SST AppendAt / WAL Append）需精确命中底层
     // 系统调用；库默认 64KiB 缓冲会聚合小写、偏移注入时点，子进程不被杀。
@@ -409,7 +409,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < 3; ++i)
                 if (!PutConfirmed(db, side, i).ok()) return 1;
             auto plan = std::make_shared<test::FaultPlan>();
-            plan->Arm(test::FaultPoint::kAppend, "MANIFEST-",
+            plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 3,
                 mode == "manifest_partial" ? test::FaultAction::kKillPartial
                                            : test::FaultAction::kKillAfter);
             test::ScopedFileSystemOverride override_fs(
@@ -420,10 +420,10 @@ int main(int argc, char** argv) {
         }
 
         if (mode == "current_before" || mode == "current_after") {
-            // 时点④: CURRENT 原子切换前/后。两次预热 Flush 把 MANIFEST 记录数
-            // 推到 2（各一条 flush edit；reservation=1 的取号已在建库/首次
-            // Flush 时消耗，此处不再触发预留追加）。装填重命名崩溃计划后，
-            // 第三次 Flush 的 edit 使记录数达 3 → 快照重写 → CURRENT 切换。
+            // 时点④: CURRENT 原子切换前/后。MANIFEST 阈值 27 按 tracked WAL
+            // 协议计数：空库 bootstrap 3 条、12 条 Put durable-boundary、
+            // 每次 Flush 4 条（新 WAL 取号/创建、SST 取号/flush edit）。
+            // 两次预热后第三次 Flush 的 SST edit 达阈值并触发 CURRENT 切换。
             for (int i = 0; i < 6; ++i)
                 if (!PutConfirmed(db, side, i).ok()) return 1;
             if (!db.Flush().ok()) return 1;   // 预热①（edit → 记录数 1）

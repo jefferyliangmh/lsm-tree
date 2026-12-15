@@ -96,6 +96,17 @@ namespace {
         return true;
     }
 
+    std::string BaseWalFilter(const fs::path& dir) {
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            const std::string name = entry.path().filename().generic_string();
+            if (name.rfind("WAL-", 0) == 0 &&
+                entry.path().extension() == ".log" &&
+                name.find('_') == std::string::npos)
+                return name;
+        }
+        return "wal.log";
+    }
+
     // ------------------------------------------------------------------------
     // case1: 全局异步档下 wo.sync=true 必须真实 fsync——用一次性 Sync 故障
     //        证明 fsync 被调用；失败批不得进 memtable。WAL 写失败的既有契约
@@ -111,7 +122,7 @@ namespace {
             test::ScopedFileSystemOverride guard(&injected);
             lsm::DB db(BaseOptions(dir));
             // 只匹配 WAL 文件（WAL-*.log / wal.log），不误伤 MANIFEST/SST。
-            plan->Arm(test::FaultPoint::kSync, ".log");
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
             lsm::WriteOptions wo;
             wo.sync = true;
             auto st = db.Put(Key(0), Val(0), wo);
@@ -152,7 +163,7 @@ namespace {
         {
             test::ScopedFileSystemOverride guard(&injected);
             lsm::DB db(BaseOptions(dir));
-            plan->Arm(test::FaultPoint::kSync, ".log");
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
             bool ok = true;
             for (int i = 0; i < 16; ++i) {
                 // 旧签名与显式默认 WriteOptions 交替，二者语义必须一致。
