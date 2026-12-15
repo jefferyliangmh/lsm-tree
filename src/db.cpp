@@ -2063,7 +2063,7 @@ namespace lsm {
     // 功能: memtable 轮转：旧表封存进 immutable 队列（连同其 WAL 代际与
     //       last_sequence），创建新 WAL + 新空 memtable 并原子切换。
     // 参数: 无。返回: OK；空表无事可做也返回 OK；kBusy 表示期间已有别的
-    //       线程完成轮转（本线程建的新 WAL 由析构清理）；IO 错误则回滚。
+    //       线程完成轮转（本线程建的空 WAL 代际保留供恢复续写）；IO 错误则回滚。
     // 线程安全: 见下方 P1-6 锁协议；可由写者或后台 flush 线程并发调用，
     //       impl_->rotate_mu_（异步模式）或 impl_->write_mu_ 独占（同步模式）保证串行。
     Status DB::RotateMemtable() {
@@ -2167,7 +2167,7 @@ namespace lsm {
             // 防御性复核: 快照到替换之间旧表指针若已变化则放弃本次返回
             // kBusy（正常协议下 impl_->rotate_mu_/独占锁已排除并发轮转，此分支
             // 是不变量守护）。新建的空 WAL 文件留在目录中，下次打开会被
-            // 当作空代际重放，无害。
+            // 当作完整空代际重放，无害；预算模式下可能还包含连续的预建空段。
             if (impl_->mutable_mem_ != old)
                 return Status(Code::kBusy, "memtable changed during rotation");
             // 关键: 以下替换段必须在 impl_->write_mu_ 独占 + impl_->memtable_mu_ 内完成：
