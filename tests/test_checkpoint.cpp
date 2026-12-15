@@ -23,7 +23,8 @@
 //          返回 IOError，清理本次创建的半成品文件；注入解除后同目录可重试成功。
 //   case10: 预算模式预建段 1..8 后创建检查点，所有 MANIFEST-published 段均须存在并可重开。
 //   case11: 两个线程同时 CreateCheckpoint，验证 gate 串行化且两份快照均可独立打开。
-// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。注入文件系统用 RAII
+//   case12: 两个线程争用同一目标目录，恰有一个成功，另一个拒绝已完成的非空目录。
+// 注意事项: 可传 argv[1]=1..12 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
 #include "lsm/db.h"
@@ -658,6 +659,47 @@ namespace {
         fs::remove_all(ckpt_b);
     }
 
+
+    // ------------------------------------------------------------------------
+    // case12: same-target concurrent calls are serialized before directory
+    // validation; exactly one may create the checkpoint, the other must reject
+    // the now-nonempty target without modifying the completed image.
+    // ------------------------------------------------------------------------
+    void Case12() {
+        Step("case12: same-target checkpoint race");
+        const fs::path dir = Root() / "case12";
+        const fs::path ckpt = Root() / "case12_ckpt";
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+        {
+            lsm::DB db(OptFor(dir));
+            bool seed_ok = true;
+            for (int i = 0; i < 16; ++i)
+                seed_ok = db.Put(Key(i), Val(i)).ok() && seed_ok;
+            Check(seed_ok, "case12 seed writes succeed");
+
+            lsm::Status status_a;
+            lsm::Status status_b;
+            std::thread first([&] { status_a = db.CreateCheckpoint(ckpt.generic_string()); });
+            std::thread second([&] { status_b = db.CreateCheckpoint(ckpt.generic_string()); });
+            first.join();
+            second.join();
+            const bool exactly_one_created =
+                (status_a.ok() && status_b.code() == lsm::Code::kInvalidArgument) ||
+                (status_b.ok() && status_a.code() == lsm::Code::kInvalidArgument);
+            Check(exactly_one_created,
+                "case12 exactly one same-target call succeeds and the other rejects nonempty dir");
+        }
+        auto checkpoint = lsm::DB::OpenReadOnly(OptFor(ckpt));
+        Check(checkpoint != nullptr,
+            "case12 completed same-target checkpoint remains independently openable");
+        if (checkpoint)
+            CheckKeys(*checkpoint, 16, "case12 checkpoint retains all seed data");
+        checkpoint.reset();
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -665,7 +707,7 @@ int main(int argc, char** argv) {
     struct CaseEntry { int id; void (*fn)(); };
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
-        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11},
+        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11}, {12, Case12},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();
