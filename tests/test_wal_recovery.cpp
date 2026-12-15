@@ -1836,7 +1836,9 @@ namespace {
                 rejected = true;
                 message = e.what();
             }
-            Check(rejected && message.find("missing segment") != std::string::npos,
+            Check(rejected &&
+                (message.find("WAL generation has a missing segment") != std::string::npos ||
+                 message.find("MANIFEST-tracked WAL generation is missing a published segment") != std::string::npos),
                 "case25 recovery rejects a WAL generation with a missing middle segment");
         }
         fs::remove_all(dir);
