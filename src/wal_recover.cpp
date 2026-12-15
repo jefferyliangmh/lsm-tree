@@ -183,7 +183,7 @@ namespace lsm {
             const uint64_t record_sequence = record.sequence;
             records->push_back(std::move(record));
             p += length;
-            if (durable_size != 0) {
+            if (durable_size != 0 && record_start < durable_size) {
                 if (p > durable_size)
                     return Status::Corruption("MANIFEST durable boundary splits a WAL record");
                 if (p == durable_size) {
