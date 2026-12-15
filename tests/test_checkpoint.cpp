@@ -21,7 +21,7 @@
 //   case8: 复制回退（替身 LinkFile 恒失败）+ 检查点上取快照读旧值。
 //   case9: SnapshotForCheckpoint 写 MANIFEST 时 Append 抛异常——CreateCheckpoint
 //          返回 IOError，清理本次创建的半成品文件；注入解除后同目录可重试成功。
-// 注意事项: 可传 argv[1]=1..9 单跑某个 case；默认全跑。注入文件系统用 RAII
+// 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
 #include "lsm/db.h"
@@ -31,6 +31,7 @@
 #include "test_support.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -527,6 +528,86 @@ namespace {
         fs::remove_all(ckpt);
     }
 
+
+    // ------------------------------------------------------------------------
+    // case10: tracked WAL checkpoints must materialize every MANIFEST-published
+    // empty segment, not only the active generation's segment zero placeholder.
+    // ------------------------------------------------------------------------
+    void Case10() {
+        Step("case10: tracked WAL published segments in checkpoint");
+        const fs::path dir = Root() / "case10";
+        const fs::path ckpt = Root() / "case10_ckpt";
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+
+        lsm::Options opt = OptFor(dir);
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 60'000'000;
+        opt.wal_bytes_per_sync = 0;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+
+        std::vector<std::string> published_segments;
+        {
+            lsm::DB db(opt);
+            Check(db.Put("checkpoint-key", "checkpoint-value").ok(),
+                "case10 seed write succeeds");
+            Check(db.Flush().ok(),
+                "case10 flush creates a fresh active tracked generation");
+
+            const auto deadline = std::chrono::steady_clock::now() +
+                std::chrono::seconds(10);
+            while (published_segments.empty() &&
+                std::chrono::steady_clock::now() < deadline) {
+                uint64_t highest_generation = 0;
+                for (const auto& entry : fs::directory_iterator(dir)) {
+                    const std::string name = entry.path().filename().generic_string();
+                    if (name.rfind("WAL-", 0) != 0 ||
+                        name.find("_1.log") == std::string::npos)
+                        continue;
+                    const size_t suffix = name.find('_');
+                    if (suffix == std::string::npos) continue;
+                    uint64_t generation = 0;
+                    try { generation = std::stoull(name.substr(4, suffix - 4)); }
+                    catch (...) { continue; }
+                    highest_generation = (std::max)(highest_generation, generation);
+                }
+                if (highest_generation != 0) {
+                    const std::string stem = "WAL-" + std::to_string(highest_generation);
+                    for (uint32_t segment = 0; segment <= 8; ++segment) {
+                        const fs::path candidate = dir /
+                            (segment == 0 ? stem + ".log"
+                                : stem + "_" + std::to_string(segment) + ".log");
+                        if (fs::exists(candidate))
+                            published_segments.push_back(candidate.filename().generic_string());
+                    }
+                }
+                if (published_segments.empty())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            Check(published_segments.size() >= 2,
+                "case10 background prebuild published segment zero and a higher segment");
+            Check(db.CreateCheckpoint(ckpt.generic_string()).ok(),
+                "case10 checkpoint creation succeeds with tracked WAL generation");
+        }
+
+        bool all_segments_present = !published_segments.empty();
+        for (const auto& name : published_segments)
+            all_segments_present = all_segments_present && fs::exists(ckpt / name);
+        Check(all_segments_present,
+            "case10 checkpoint contains every published segment referenced by MANIFEST");
+
+        auto checkpoint = lsm::DB::OpenReadOnly(OptFor(ckpt));
+        Check(checkpoint != nullptr,
+            "case10 checkpoint with tracked WAL high-water opens read-only");
+        if (checkpoint) {
+            CheckKeyVal(*checkpoint, "checkpoint-key", "checkpoint-value",
+                "case10 checkpoint preserves flushed data");
+        }
+        checkpoint.reset();
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -534,7 +615,7 @@ int main(int argc, char** argv) {
     struct CaseEntry { int id; void (*fn)(); };
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
-        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9},
+        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();
