@@ -1924,15 +1924,21 @@ private:
                     actual_largest = high;
             }
         };
-        if (const auto* rts = MetaRangeTombstones()) {
-            for (const auto& rt : *rts) {
+        // Do not reuse EnsureMetaLoaded's call_once cache here. An ordinary read
+        // may have parsed MetaBlock before an external disk fault; an integrity
+        // scan must checksum and parse the current on-disk bytes independently.
+        std::string verified_meta_payload;
+        std::unique_ptr<MetaBlockReader> verified_meta_reader;
+        Status meta_st = ReadMetaBlockFromDisk(
+            &verified_meta_payload, &verified_meta_reader);
+        if (!meta_st.ok()) return meta_st;
+        if (verified_meta_reader) {
+            for (const auto& rt : verified_meta_reader->RangeTombstones()) {
                 include_meta_key(rt.begin_key);
                 include_meta_key(rt.end_key);
                 if (rt.seq > actual_max_sequence) actual_max_sequence = rt.seq;
             }
-        }
-        if (const auto* mos = MetaMergeOperands()) {
-            for (const auto& mo : *mos) {
+            for (const auto& mo : verified_meta_reader->MergeOperands()) {
                 include_meta_key(mo.user_key);
                 if (mo.seq > actual_max_sequence) actual_max_sequence = mo.seq;
             }
@@ -1945,52 +1951,61 @@ private:
         return Status::OK();
     }
 
-    // Meta block 懒加载: 首次查询时读取并解析
+    // Read and validate a fresh on-disk MetaBlock. The returned reader stores
+    // parsed strings independently; payload remains alive for its Slice view.
+    Status TableReader::ReadMetaBlockFromDisk(std::string* payload,
+        std::unique_ptr<MetaBlockReader>* reader) const {
+        if (!payload || !reader)
+            return Status::InvalidArgument("null MetaBlock verification output");
+        payload->clear();
+        reader->reset();
+        if (meta_off_ == 0) return Status::OK();
+
+        const uint64_t read_size = static_cast<uint64_t>(meta_size_) +
+            (meta_crc_present_ ? kBlockTrailerSize : 0);
+        if (read_size > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()))
+            return Status::Corruption("SST meta block size overflow");
+
+        std::string stored(static_cast<size_t>(read_size), '\0');
+        Slice result;
+        Status st = file_->Read(meta_off_, static_cast<size_t>(read_size),
+            &result, stored.data());
+        if (!st.ok()) return st;
+        if (result.size() != read_size)
+            return Status::Corruption("short SST meta block read");
+
+        if (result.data() != stored.data())
+            std::memcpy(stored.data(), result.data(), static_cast<size_t>(read_size));
+        payload->assign(stored.data(), meta_size_);
+        if (meta_crc_present_) {
+            const char* trailer = stored.data() + meta_size_;
+            if (static_cast<uint8_t>(trailer[0]) !=
+                static_cast<uint8_t>(CompressionType::kNone))
+                return Status::Corruption("unsupported SST meta compression type");
+            uint32_t expected_crc = 0;
+            std::memcpy(&expected_crc, trailer + 1, sizeof(expected_crc));
+            if (CRC32C::Compute(payload->data(), payload->size()) != expected_crc)
+                return Status::Corruption("SST meta block CRC32C mismatch");
+        }
+
+        *reader = std::make_unique<MetaBlockReader>(
+            Slice(payload->data(), payload->size()));
+        if (!(*reader)->Valid()) {
+            reader->reset();
+            payload->clear();
+            return Status::Corruption("invalid SST meta block payload");
+        }
+        return Status::OK();
+    }
+
+    // Meta block 懒加载: 普通读路径只解析一次，避免重复 I/O。
     void TableReader::EnsureMetaLoaded() {
         std::call_once(meta_load_once_, [this] {
-            if (meta_off_ == 0) return;
-            const uint64_t read_size = static_cast<uint64_t>(meta_size_) +
-                (meta_crc_present_ ? kBlockTrailerSize : 0);
-            if (read_size > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
-                meta_status_ = Status::Corruption("SST meta block size overflow");
-                return;
-            }
-            std::string stored(static_cast<size_t>(read_size), '\0');
-            Slice result;
-            Status st = file_->Read(meta_off_, read_size, &result, stored.data());
+            Status st = ReadMetaBlockFromDisk(&meta_buf_, &meta_reader_);
             if (!st.ok()) {
-                meta_status_ = st;
-                return;
-            }
-            if (result.size() != read_size) {
-                meta_status_ = Status::Corruption("short SST meta block read");
-                return;
-            }
-            if (result.data() != stored.data())
-                std::memcpy(stored.data(), result.data(), static_cast<size_t>(read_size));
-
-            meta_buf_.assign(stored.data(), meta_size_);
-            if (meta_crc_present_) {
-                const char* trailer = stored.data() + meta_size_;
-                if (static_cast<uint8_t>(trailer[0]) !=
-                    static_cast<uint8_t>(CompressionType::kNone)) {
-                    meta_status_ = Status::Corruption("unsupported SST meta compression type");
-                    return;
-                }
-                uint32_t expected_crc = 0;
-                std::memcpy(&expected_crc, trailer + 1, sizeof(expected_crc));
-                if (CRC32C::Compute(meta_buf_.data(), meta_buf_.size()) != expected_crc) {
-                    meta_status_ = Status::Corruption("SST meta block CRC32C mismatch");
-                    return;
-                }
-            }
-
-            meta_reader_ = std::make_unique<MetaBlockReader>(
-                Slice(meta_buf_.data(), meta_buf_.size()));
-            if (!meta_reader_->Valid()) {
                 meta_reader_.reset();
                 meta_buf_.clear();
-                meta_status_ = Status::Corruption("invalid SST meta block payload");
+                meta_status_ = st;
             }
         });
     }
