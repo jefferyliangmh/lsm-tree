@@ -1408,7 +1408,8 @@ namespace lsm {
     // SnapshotForCheckpoint：B.4 检查点元数据一致性复制
     // ============================================================================
     // 功能: 把 MANIFEST 整文件字节复制进检查点目录（保持同名），原子写入
-    //   CURRENT，并输出存活 SST 文件号清单与 WAL 代际号。
+    //   CURRENT，并在同一 mu_ 临界区输出存活 SST、tracking 状态及非 obsolete
+    //   generation/high-water 清单，供 DB 创建完整的空 WAL 段集合。
     // 原理: 全程持 mu_——与 LogAndApply 的追加、MaybeCompactManifest 的
     //   截断切换（WriteSnapshotLocked 删旧 MANIFEST）串行，复制窗口内
     //   manifest_number_ 与文件内容恒定，不会拷到半写记录或已回收文件。

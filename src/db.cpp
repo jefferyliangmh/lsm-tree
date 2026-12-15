@@ -4046,11 +4046,13 @@ namespace lsm {
     // ============================================================================
 
     // 功能: 创建一致性检查点（契约与原理见 db.h 声明处注释）。
-    // 流程: 前置校验 → 逐层建目录/验空 → Flush 排空 → 持 impl_->compaction_mu_ +
-    //   impl_->flush_mu_ 冻结布局 → SnapshotForCheckpoint 复制元数据 → SST 逐个
-    //   硬链接（失败回退复制）→ 空 WAL 占位 → SyncDir。
-    // 锁序: impl_->compaction_mu_ → impl_->flush_mu_（两锁在既有代码中从不嵌套持有，
-    //   此顺序无死锁环）；impl_->versions_.mu_ 由 SnapshotForCheckpoint 内部短暂获取。
+    // 流程: 前置校验 → 逐层建目录/验空 → checkpoint_serial_mu_ 串行化 →
+    //   write_mu_ 独占排空在途写者并关闭写准入 → Flush → compaction_mu_ +
+    //   flush_mu_ 冻结布局 → 原子捕获 MANIFEST/WAL high-water → 复制 SST 并创建
+    //   所有已发布的空 WAL 段 → SyncDir → RAII 恢复写准入。
+    // 锁序: checkpoint_serial_mu_ → write_mu_ → checkpoint_gate_mu_；
+    //   随后释放 write_mu_ 执行 Flush；布局锁顺序 compaction_mu_ → flush_mu_；
+    //   SnapshotForCheckpoint 内部短暂持 versions_.mu_。
     // 失败语义: 任一步失败 best-effort 删除已建文件（NotFound 容忍），
     //   目录保留，错误如实上抛；主库状态全程不受影响。
     Status DB::CreateCheckpoint(const std::string& dir) {

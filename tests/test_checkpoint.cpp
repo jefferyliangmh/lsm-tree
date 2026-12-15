@@ -3,9 +3,9 @@
 // 模块: 检查点专项验证（lsm_checkpoint_test，生产化 B.4）
 //
 // 契约（DB::CreateCheckpoint）:
-//   ① 一致性点 = Flush 完成瞬间——全部已确认写入固化进检查点，其后的写入
-//      不进检查点；② 检查点是自足的完整库目录（SST+MANIFEST+CURRENT+空 WAL
-//      占位），可被 DB/OpenReadOnly 独立打开；③ SST 优先硬链接（共享底层
+//   ① 一致性点 = 关闭写入准入、排空在途写者后完成 Flush——先前已确认写入
+//      固化进检查点；创建期间新写入等待，完成后恢复；② 检查点是自足的完整库目录
+//      （SST+MANIFEST+CURRENT+全部 MANIFEST-published 空 WAL 段），可独立打开；③ SST 优先硬链接（共享底层
 //      数据），主库删除/归并/重启孤儿清理不影响检查点可读；硬链接不可用
 //      时回退全量复制；④ 目标目录必须为空且不得等于主库目录；⑤ 只读实例
 //      与 commit 不确定态拒绝创建；⑥ 失败 best-effort 清理已建文件。
@@ -20,6 +20,7 @@
 //   case7: 空库检查点可创建可打开；只读实例创建返回 IOError。
 //   case8: 复制回退（替身 LinkFile 恒失败）+ 检查点上取快照读旧值。
 //   case9: SnapshotForCheckpoint 写 MANIFEST 时 Append 抛异常——CreateCheckpoint
+//   case10: 预算模式预建段 1..8 后创建检查点，所有 MANIFEST-published 段均须存在并可重开。
 //          返回 IOError，清理本次创建的半成品文件；注入解除后同目录可重试成功。
 // 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
