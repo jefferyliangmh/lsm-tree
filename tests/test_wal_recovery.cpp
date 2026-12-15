@@ -158,6 +158,10 @@ namespace {
         std::fflush(stdout);
     }
 
+    void Check(bool ok, const std::string& what) {
+        Check(ok, what.c_str());
+    }
+
     // 功能: 打印阶段进度标记。
     void Step(const char* what) {
         std::printf("[ .... ] %s\n", what);
