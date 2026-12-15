@@ -2263,6 +2263,38 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case34: A fresh empty DB has no WAL bytes to replay. Recovery must not
+    // probe a fabricated wal.log before the active WAL is created below.
+    // ------------------------------------------------------------------------
+    void TestFreshEmptyDatabaseSkipsSyntheticWalProbe() {
+        const fs::path dir = Root() / "fresh_empty_skips_synthetic_wal";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_entries = 100000;
+        opt.bg_interval_ms = 60000;
+        {
+            lsm::DB db(opt);
+            Check(fs::exists(dir / "wal.log"),
+                "case34 active legacy WAL is created after empty recovery");
+            Check(db.Put("fresh-key", "fresh-value").ok(),
+                "case34 first write succeeds on a new empty database");
+            Check(db.Flush().ok(),
+                "case34 first write flushes and advances the WAL replay floor");
+        }
+        {
+            lsm::DB reopened(opt);
+            std::string value;
+            const lsm::Status status = reopened.Get("fresh-key", &value);
+            Check(status.ok() && value == "fresh-value",
+                "case34 first write survives reopen after initial WAL generation rotation");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2300,6 +2332,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 28) { Step("case28 failed active WAL open does not precreate segments"); TestFailedActiveWalOpenDoesNotPrecreateSegments(); }
     if (only == 0 || only == 29) { Step("case29 WAL tail truncation is synced"); TestWalTailTruncateSyncFailure(); }
     if (only == 0 || only == 30) { Step("case30 reject missing legacy WAL with later generation present"); TestDbRejectsMissingLegacyWalWithLaterGenerationPresent(); }
+    if (only == 0 || only == 34) { Step("case34 fresh empty database skips synthetic WAL probe"); TestFreshEmptyDatabaseSkipsSyntheticWalProbe(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
