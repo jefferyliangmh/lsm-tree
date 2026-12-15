@@ -2075,6 +2075,12 @@ namespace {
                 std::this_thread::yield();
             Check(wal.GetWriteStats().sync_calls > 0,
                 "case31 exception exit executes final file Sync");
+            const lsm::Status stop_status = wal.StopAndSync();
+            Check(!stop_status.ok(),
+                "case31 StopAndSync exposes the sticky sync-loop failure");
+            Check(!wal.Append("after-stop", "must-fail",
+                lsm::RecordType::kValue).ok(),
+                "case31 appends fail after the background durability worker exits");
         }
 
         {
@@ -2085,6 +2091,48 @@ namespace {
                 records[0].key == "exception-final-sync" &&
                 records[0].value == "preserved",
                 "case31 final-synced record survives WAL reopen and recovery");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case32: DB rotation must observe the old WAL's final background Sync
+    // status instead of silently destroying the only object that owns it.
+    // ------------------------------------------------------------------------
+    void TestDbRotationChecksOldWalFinalSync() {
+        const fs::path dir = Root() / "db_rotation_old_wal_sync_status";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 1000000;
+        opt.wal_bytes_per_sync = 0;
+        opt.memtable_entries = 100000;
+        opt.bg_interval_ms = 60000;
+
+        {
+            lsm::DB db(opt);
+            Check(db.Put("before-rotation", "durable-value").ok(),
+                "case32 write value to old budget-mode WAL");
+            db.FailActiveWalSyncLoopForTesting();
+
+            const lsm::Status flush_status = db.Flush();
+            Check(!flush_status.ok(),
+                "case32 rotation fails closed when old WAL final Sync status is an error");
+            Check(!db.Put("after-rotation-failure", "must-not-acknowledge").ok(),
+                "case32 DB rejects later writes after failed old-WAL shutdown");
+        }
+
+        {
+            lsm::DB reopened(opt);
+            std::string value;
+            const lsm::Status status = reopened.Get("before-rotation", &value);
+            Check(status.ok() && value == "durable-value",
+                "case32 old WAL record remains recoverable after failed rotation");
+            Check(reopened.Get("after-rotation-failure", &value).IsNotFound(),
+                "case32 rejected post-failure write is absent after reopen");
         }
         fs::remove_all(dir);
     }
@@ -2117,6 +2165,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 22) { Step("case22 WAL segment index exhaustion does not wrap"); TestWalSegmentIndexExhaustionDoesNotWrap(); }
     if (only == 0 || only == 23) { Step("case23 Reset serializes with segment preparation"); TestResetSerializesWithSegmentPreparation(); }
     if (only == 0 || only == 31) { Step("case31 SyncLoop exception still final-syncs WAL"); TestSyncLoopExceptionStillFinalSyncs(); }
+    if (only == 0 || only == 32) { Step("case32 DB rotation checks old WAL final Sync status"); TestDbRotationChecksOldWalFinalSync(); }
     if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
