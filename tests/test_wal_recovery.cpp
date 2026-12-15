@@ -50,6 +50,7 @@
 #include "lsm/crc32c.h"
 #include "lsm/internal_key.h"
 #include "lsm/version_edit.h"
+#include "lsm/version_set.h"
 #include "lsm/options.h"
 #include "test_support.h"
 
@@ -1285,10 +1286,16 @@ namespace {
         opt.memtable_bytes = 64ull * 1024 * 1024;
         opt.bg_interval_ms = 50;
 
-        // Create a real manifest so its minimum_log_number and CURRENT format are
-        // valid, then replace the WAL set with two validly encoded generations.
+        // Create a legacy MANIFEST (without the WAL tracking marker) so this
+        // test reaches cross-generation sequence validation rather than the
+        // newer tracked-generation inventory gate. The fixture intentionally
+        // models a pre-R-13 database with numbered legacy WAL files.
         {
-            lsm::DB db(opt);
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case17 initialize legacy MANIFEST without WAL tracking");
+            Check(!versions.WalTrackingEnabled(),
+                "case17 fixture remains in legacy WAL compatibility mode");
         }
 
         uint64_t base_generation = 0;
@@ -1878,13 +1885,23 @@ namespace {
                     static_cast<uint64_t>(std::stoull(body.substr(0, separator))));
             } catch (...) {}
         }
-        const uint64_t generation = highest_generation + 1;
+        // Reuse the current MANIFEST-tracked active generation. A fresh
+        // nonempty generation without a VersionEdit must be rejected as an
+        // orphan before the recovery parser can exercise non-final tail rules.
+        const uint64_t generation = highest_generation;
         const fs::path base_path = dir / ("WAL-" + std::to_string(generation) + ".log");
         const std::string value(64 * 1024, 'w');
         lsm::WAL::Tuning tuning;
         tuning.bytes_per_sync = 1;
+        lsm::WAL::MetadataCallbacks already_published;
+        // DB bootstrap has already committed the contiguous prebuild high-water
+        // for this active generation; the test writer reuses that exact set.
+        already_published.publish_segments = [](uint32_t, uint32_t) {
+            return lsm::Status::OK();
+        };
         {
-            lsm::WAL writer(base_path.generic_string(), true, 2, true, tuning);
+            lsm::WAL writer(base_path.generic_string(), true, 2, true, tuning,
+                false, already_published);
             Check(writer.OpenStatus().ok(),
                 "case33 standalone numbered WAL generation opens");
             for (int i = 0; i < 3; ++i) {
