@@ -8,8 +8,13 @@
 name: ci
 
 on:
+  # Feature branches with an open PR are validated by pull_request synchronize;
+  # avoid running the same full matrix again for the matching push event.
   push:
+    branches: [master]
   pull_request:
+    branches: [master]
+  workflow_dispatch:
 
 jobs:
   windows-msvc:
