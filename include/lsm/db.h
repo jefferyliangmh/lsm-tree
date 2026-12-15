@@ -520,6 +520,9 @@ namespace lsm {
         static void FailNextCompletionRangeAfterSlotReleaseForTesting() noexcept;
         // 测试钩子：让下一次点查路径抛出 bad_alloc，验证 Get/MultiGet 错误边界与 RAII。
         static void FailNextPointReadForTesting() noexcept;
+        // Test-only: make the currently active WAL's background sync loop exit
+        // with an error so RotateMemtable must observe the old WAL final status.
+        void FailActiveWalSyncLoopForTesting() noexcept;
 
         // 功能: immutable 已达 slowdown 阈值时，是否还要短睡。
         // 原理: 只看队列会在 flush 正常（队列常停在 2）时给每个 Put 加 1ms。
