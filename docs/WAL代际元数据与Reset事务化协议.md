@@ -31,6 +31,21 @@
 
 该高水位表示“该 generation 中，已经完成数据文件和目录项持久化、且允许 WAL 写者使用的最高 segment 编号”，不是目录扫描推测值，也不是单纯的最大文件名。元数据还必须记录每个已 Sync segment 的持久化长度（或等价的最后 Sync 边界）；恢复不得把小于已记录持久化长度的文件当作可容忍尾部半写。活动 segment 的 Sync 成功只有在对应持久化边界元数据也成功提交后，才能作为强持久化成功向调用方确认。
 
+## 2.1 每段持久化边界日志（避免把长度表塞进代际元数据）
+
+单个 generation 的高水位文件只负责证明“哪些 segment 名称已发布”，不应在每次写入 Sync 时重写一个随 segment 数量增长的整表。每个已发布 segment 另有一个固定格式的追加式边界日志：
+
+- `WAL-<generation>_<segment>.sync`；segment 0 对应 `WAL-<generation>.sync`。
+- 固定长度记录至少包含 magic、sidecar 格式版本、segment index、WAL durable length、CRC32C；保留字段必须为零。
+- 初始化时必须先创建 sidecar 并写入、Sync 一条 durable length=0 的基准记录。sidecar 与 WAL segment 都完成文件 Sync 和目录持久化后，才允许 generation 高水位覆盖该 segment。
+- 每次 WAL 文件 Sync 成功后，才向对应 sidecar 追加一条新的 durable length 记录并 Sync sidecar。只有 sidecar Sync 成功，调用方才可把这次 WAL Sync 视为完整的强持久化确认。
+- 边界长度必须单调不减，且不得超过 WAL 文件的逻辑长度。sidecar 更新必须串行化；如果并发 Sync 结果乱序到达，较小边界不得覆盖较大边界。
+- sidecar 末尾不足一个完整记录的字节，只能作为最后一次未完成追加的残留忽略；完整长度记录 CRC 错误、字段非法、index 不匹配、长度回退或越过 WAL 文件长度都必须 fail-closed。基准记录缺失或损坏不得忽略。
+- 恢复必须确保 WAL 解析游标至少完整走到最后一个已确认 durable length；在 durable length 之前遇到半条记录、CRC 错误或非法记录必须拒绝打开。durable length 之后的字节属于未确认窗口，可按现有尾部策略处理；不能把该窗口中的半写当作已确认数据。
+- WAL 记录 v2 字节格式不变；`.sync` 是独立 sidecar 格式，必须有独立的字节级守护和故障注入。
+
+这一设计使高水位更新只发生在 segment 预建批次发布时，而每次 Sync 只追加一个固定长度边界记录，避免 O(segment_count) 元数据重写。
+
 ## 3. Segment 发布顺序
 
 发布一个或一批新 segment 时必须遵循以下顺序：
