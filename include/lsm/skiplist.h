@@ -197,8 +197,16 @@ namespace lsm {
                     x = nx;
                     nx = x->Next(i).load(std::memory_order_acquire);
                 }
+                if (i == 0) {
+                    // Return the successor that was actually compared with target.
+                    // Reloading x->Next(0) here is incorrect: a concurrent writer can
+                    // insert a new predecessor after the comparison and before the
+                    // reload, causing FindGE to return a key < target and MemTable::Get
+                    // to report a false NotFound for an already-published key.
+                    return nx;
+                }
             }
-            return x->Next(0).load(std::memory_order_acquire);
+            return nullptr;
         }
 
         // 条目数（条），relaxed 读，瞬时近似值。

@@ -26,12 +26,14 @@
 //   case9: C0.1 完成水位——并发批写下同一快照两遍扫描逐键一致（旧实现
 //          seq_ 取最大完成者，快照覆盖在途较小号段 → 先 NotFound 后可见）。
 //   case10: C0.1 水位不回退——并发单条写下快照序号单调、静止后全可见。
-// 注意事项: 可传 argv[1]=1..10 单跑某个 case；默认全跑。大 memtable 避免自动
+//   case11: skiplist FindGE 在并发插入目标键之前的新节点时，不能返回小于目标的后继。
+// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。大 memtable 避免自动
 //           轮转干扰；level0_trigger=1 保证单次 Flush 后 Compact 必触发
 //           L0→L1 归并（默认 4 时单文件 Flush 选不出任务，测不到 SST 路径）。
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/internal_key.h"
+#include "lsm/memtable.h"
 #include "lsm/options.h"
 #include "lsm/snapshot.h"
 #include "lsm/sstable.h"
@@ -747,6 +749,69 @@ namespace {
         Check(all_visible, "case10 静止后终快照 4000 键全可见（水位追平）");
     }
 
+
+    // ------------------------------------------------------------------------
+    // case11: SkipList::FindGE must return the successor it compared, not reload
+    // x->Next(0) after the comparison. A writer inserting keys immediately before
+    // the fixed target can otherwise make a second load return a predecessor.
+    // ------------------------------------------------------------------------
+    void Case11() {
+        Step("case11: concurrent MemTable inserts never hide an already-published key");
+        lsm::MemTable table(lsm::MemTableType::kSkipList, 1);
+        table.Add(1, "m-target", "stable-value", lsm::ValueType::kValue);
+
+        std::atomic<bool> start{ false };
+        std::atomic<bool> done{ false };
+        std::atomic<bool> lookup_failed{ false };
+        std::atomic<bool> writer_failed{ false };
+        constexpr uint32_t kInsertions = 100000;
+
+        std::thread writer([&] {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            try {
+                char key[16];
+                for (uint32_t i = 0; i < kInsertions; ++i) {
+                    std::snprintf(key, sizeof(key), "a%08u", i);
+                    table.Add(static_cast<uint64_t>(i) + 2, key, "x",
+                        lsm::ValueType::kValue);
+                }
+            }
+            catch (...) {
+                writer_failed.store(true, std::memory_order_release);
+            }
+            done.store(true, std::memory_order_release);
+        });
+
+        std::vector<std::thread> readers;
+        for (int n = 0; n < 4; ++n) {
+            readers.emplace_back([&] {
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                constexpr uint64_t kMaxSeq = (1ULL << 56) - 1;
+                while (!done.load(std::memory_order_acquire)) {
+                    const auto result = table.Get("m-target", kMaxSeq);
+                    if (!result.found || result.value != "stable-value") {
+                        lookup_failed.store(true, std::memory_order_release);
+                        break;
+                    }
+                }
+            });
+        }
+        start.store(true, std::memory_order_release);
+        writer.join();
+        for (auto& reader : readers) reader.join();
+
+        constexpr uint64_t kMaxSeq = (1ULL << 56) - 1;
+        const auto final = table.Get("m-target", kMaxSeq);
+        Check(!writer_failed.load(std::memory_order_acquire),
+            "case11 concurrent predecessor insertion completes");
+        Check(!lookup_failed.load(std::memory_order_acquire),
+            "case11 point lookup never returns a transient false NotFound");
+        Check(final.found && final.value == "stable-value",
+            "case11 target remains visible after all concurrent inserts");
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -755,7 +820,7 @@ int main(int argc, char** argv) {
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
         {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8},
-        {9, Case9}, {10, Case10},
+        {9, Case9}, {10, Case10}, {11, Case11},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();
