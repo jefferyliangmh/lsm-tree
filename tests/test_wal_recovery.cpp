@@ -2065,6 +2065,11 @@ namespace {
 
             const auto deadline = std::chrono::steady_clock::now() +
                 std::chrono::seconds(2);
+            while (!wal.SyncThreadFailedForTesting() &&
+                std::chrono::steady_clock::now() < deadline)
+                std::this_thread::yield();
+            Check(wal.SyncThreadFailedForTesting(),
+                "case31 injected exception is caught by the sync thread wrapper");
             while (wal.GetWriteStats().sync_calls == 0 &&
                 std::chrono::steady_clock::now() < deadline)
                 std::this_thread::yield();
