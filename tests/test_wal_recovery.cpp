@@ -30,7 +30,8 @@
 //   case18: WAL v2 的保留 56 位查询哨兵序列号即使 CRC 正确也必须拒绝。
 //   case19: 最后一个可分配序列号经过 WAL→SST→重开保持原值；哨兵之后的写入被拒绝。
 //   case20: Reset 删除旧 WAL segment 失败必须返回错误，不能静默遗留可恢复旧记录。
-// 注意事项: 可传 argv[1]=1..20 单跑某个 case；默认全跑。磁盘格式常量与
+//   case21: WAL generation/segment 文件名数字别名必须拒绝，避免重复标识与不确定重放顺序。
+// 注意事项: 可传 argv[1]=1..21 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1321,6 +1322,45 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case21: WAL filenames are canonical identifiers. Numeric aliases (leading
+    // zeroes) must be rejected rather than producing duplicate generation/segment
+    // identities whose replay order and active append target are ambiguous.
+    // ------------------------------------------------------------------------
+    void TestNonCanonicalWalNamesRejected() {
+        auto create_empty = [](const std::string& path) {
+            std::unique_ptr<lsm::WritableFile> file;
+            const lsm::Status status =
+                lsm::FileSystem::Default()->NewWritableFile(path, &file);
+            Check(status.ok(), "case21 create WAL filename fixture " + path);
+        };
+        auto expect_rejected = [&](const char* name, const char* alias) {
+            const fs::path dir = Root() / name;
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            create_empty((dir / "WAL-1.log").generic_string());
+            create_empty((dir / alias).generic_string());
+
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.sync_wal = true;
+            bool rejected = false;
+            std::string message;
+            try {
+                lsm::DB db(opt);
+            }
+            catch (const std::exception& e) {
+                rejected = true;
+                message = e.what();
+            }
+            Check(rejected && message.find("malformed WAL segment filename") != std::string::npos,
+                std::string("case21 reject ambiguous WAL alias ") + alias);
+            fs::remove_all(dir);
+        };
+        expect_rejected("wal_generation_alias", "WAL-01.log");
+        expect_rejected("wal_segment_alias", "WAL-1_01.log");
+    }
+
+    // ------------------------------------------------------------------------
     // case20: Reset must not report success if an older WAL segment cannot be
     // deleted. Otherwise recovery may replay records that Reset promised to erase.
     // ------------------------------------------------------------------------
@@ -1469,6 +1509,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 18) { Step("case18 56-bit sequence sentinel rejected"); TestInternalKeySequenceSentinelRejected(); }
     if (only == 0 || only == 19) { Step("case19 last assignable sequence persists through SST"); TestLastAssignableSequenceSurvivesFlushAndReopen(); }
     if (only == 0 || only == 20) { Step("case20 Reset propagates old WAL segment deletion failure"); TestResetPropagatesSegmentDeleteFailure(); }
+    if (only == 0 || only == 21) { Step("case21 reject non-canonical WAL filenames"); TestNonCanonicalWalNamesRejected(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
