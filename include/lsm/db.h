@@ -188,8 +188,9 @@ namespace lsm {
         // 前提: 已调用 SetMergeOperator 设置 merge 操作符，否则返回 InvalidArgument。
         Status Merge(const std::string& key, const std::string& value);
         // 设置 merge 操作符（影响后续 Merge 调用和读路径合并行为）。
-        // 必须在首次 Merge、任何并发读写/迭代器创建及后台 compaction 前完成配置；
-        // 配置后不得再修改。此接口是打开阶段配置，不支持与其它 DB API 并发调用。
+        // 必须在首次 Merge 前配置；本接口不支持与其它 DB API 并发调用。
+        // 首次 Merge 之前可重新配置；已创建的迭代器持有创建时捕获的算子。
+        // 首次 Merge 成功后算子必须保持不变，禁止再次设置。
         void SetMergeOperator(std::shared_ptr<MergeOperator> op);
         // 整批一次 WAL 组提交：N 条记录只付一次锁/排队/批 I/O 开销。
         // 批内序列号连续递增，磁盘上的 WAL 与逐条 Put/Delete 完全一致。
