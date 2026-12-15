@@ -1880,6 +1880,62 @@ static void TestMergeOperatorFailurePropagation() {
         "DBIterator propagates FullMerge failure for a meta-only Merge key");
 }
 
+// ---------------- 专项: DBIterator owns the MergeOperator it captured ----------------
+struct TaggedMergeOperator : lsm::MergeOperator {
+    explicit TaggedMergeOperator(std::string tag) : tag_(std::move(tag)) {}
+    bool FullMerge(const MergeInput& in, std::string* out) const override {
+        if (in.has_base) *out = in.base_value;
+        else out->clear();
+        out->append(tag_);
+        for (const auto& operand : in.operands) out->append(operand);
+        return true;
+    }
+    const char* Name() const override { return "TaggedMergeOperator"; }
+    std::string tag_;
+};
+
+static void TestIteratorOwnsMergeOperator() {
+    std::printf("=== DBIterator retains captured MergeOperator lifetime ===\\n");
+    TmpDir dir("lsm_integrity_iterator_merge_operator_lifetime");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.memtable_entries = 100000;
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        CHECK(db.Merge("a", "1").ok(), "iterator operator fixture key a");
+        CHECK(db.Merge("b", "2").ok(), "iterator operator fixture key b");
+        CHECK(db.Flush().ok(), "iterator operator fixture Flush");
+    }
+    {
+        lsm::DB db(opt);
+        auto captured = std::make_shared<TaggedMergeOperator>("captured:");
+        std::weak_ptr<const TaggedMergeOperator> captured_weak = captured;
+        db.SetMergeOperator(captured);
+        auto it = db.NewIterator();
+        CHECK(it && it->Valid() && it->Key() == lsm::Slice("a") &&
+              it->Value() == lsm::Slice("captured:1"),
+            "iterator initially resolves first key with captured operator");
+
+        // Reconfiguration is permitted before this DB instance performs a Merge.
+        // The iterator must retain the exact operator object used at construction,
+        // rather than keeping a raw pointer into DB::Impl::merge_op_.
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        captured.reset();
+        CHECK(!captured_weak.expired(),
+            "iterator keeps its captured MergeOperator alive after DB replacement");
+        if (!captured_weak.expired()) {
+            it->Next();
+            CHECK(it->Valid() && it->Key() == lsm::Slice("b") &&
+                  it->Value() == lsm::Slice("captured:2"),
+                "iterator continues using its captured operator for later keys");
+        }
+        it.reset();
+        CHECK(captured_weak.expired(),
+            "captured MergeOperator is released after iterator destruction");
+    }
+}
+
 // ---------------- main ----------------
 int main() {
     TestWalSyncFailureThreeFacts();
@@ -1901,6 +1957,7 @@ int main() {
     TestSstMetadataCorruption();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
+    TestIteratorOwnsMergeOperator();
     TestConfigDifferential();
     TestMultiRestart();
     TestSnapshotCombo();
