@@ -46,7 +46,7 @@
 //   case31: MANIFEST boundary type tags and same-user internal-key ordering are validated;
 //           an empty SST cannot be registered as a live file.
 //   case32: Empty user key, single-entry SST and metadata-only SST ranges remain valid.
-// 注意事项: 可传 argv[1]=1..34 单跑某个 case；默认全跑。MANIFEST v2 常量与
+// 注意事项: 可传 argv[1]=1..35 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -1886,6 +1886,42 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case35: MANIFEST is authoritative for a tracked generation high-water mark.
+    // Removing the highest published segment must fail Open even when segment 0
+    // remains and the legacy wal.log placeholder is present.
+    // ------------------------------------------------------------------------
+    void TestDbRejectsMissingManifestTrackedHighestWalSegment() {
+        const fs::path dir = Root() / "missing_manifest_tracked_wal_highest";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        { std::ofstream legacy(dir / "wal.log", std::ios::binary); }
+        uint64_t generation = 0;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case35 initialize MANIFEST for tracked WAL fixture");
+            Check(versions.NewFileNumber(&generation).ok() && generation != 0,
+                "case35 reserve tracked WAL generation number");
+            { std::ofstream segment0(dir / ("WAL-" +
+                std::to_string(generation) + ".log"), std::ios::binary); }
+            lsm::VersionEdit edit;
+            edit.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, generation);
+            edit.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kPublishSegment, generation, 1);
+            Check(versions.LogAndApply(&edit, {}).ok(),
+                "case35 MANIFEST commits segment 1 as published");
+        }
+        lsm::Options open_opt;
+        open_opt.db_path = dir.generic_string();
+        Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+            "case35 DB Open rejects missing highest MANIFEST-published segment");
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1927,6 +1963,7 @@ int main(int argc, char** argv) {
         { 32, "case32 空 key 与 Meta-only SST 范围兼容", TestManifestRangeValidEdgeCases },
         { 33, "case33 WAL MANIFEST 元数据标签编解码与损坏拒绝", TestWalManifestEditTagsRoundTripAndRejectMalformed },
         { 34, "case34 WAL MANIFEST 状态机、快照与恢复", TestWalMetadataStateMachineAndSnapshotRecovery },
+        { 35, "case35 DB 拒绝缺失 MANIFEST 高水位 WAL 段", TestDbRejectsMissingManifestTrackedHighestWalSegment },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

@@ -475,6 +475,96 @@ namespace lsm {
         // 必须拒绝打开而不是静默丢数据。同一代际的任意一段都算该代际还在。
         const uint64_t minimum_log = impl_->versions_.LogNumber();
 
+        // If MANIFEST tracking is enabled, it is authoritative for every new-format
+        // generation still in the replay range. Directory enumeration may find
+        // empty prebuild orphans, but it must never reconstruct a missing high-water
+        // mark or silently accept a missing published segment.
+        const bool wal_tracking_enabled = impl_->versions_.WalTrackingEnabled();
+        const auto tracked_wal_generations = impl_->versions_.WalGenerations();
+        if (wal_tracking_enabled) {
+            uint64_t first_tracked_generation =
+                (std::numeric_limits<uint64_t>::max)();
+            bool has_active_tracked_generation = false;
+            const auto find_wal = [&wal_generations](uint64_t generation,
+                uint32_t segment) {
+                return std::lower_bound(wal_generations.begin(), wal_generations.end(),
+                    std::make_pair(generation, segment),
+                    [](const WalRef& entry, const std::pair<uint64_t, uint32_t>& key) {
+                        if (entry.generation != key.first)
+                            return entry.generation < key.first;
+                        return entry.segment < key.second;
+                    });
+            };
+            const auto probe_size = [this](const WalRef& entry) -> uint64_t {
+                std::unique_ptr<RandomAccessFile> file;
+                const std::string path = impl_->opt_.db_path + "/" + entry.name;
+                const Status st = FileSystem::Default()->NewRandomAccessFile(path, &file);
+                if (!st.ok())
+                    throw std::runtime_error("cannot inspect MANIFEST-tracked WAL " +
+                        path + ": " + st.ToString());
+                return file->Size();
+            };
+
+            for (const auto& [generation, state] : tracked_wal_generations) {
+                if (state.obsolete) {
+                    if (generation >= minimum_log)
+                        throw std::runtime_error(
+                            "MANIFEST marks a WAL generation obsolete before replay floor");
+                    continue;
+                }
+                has_active_tracked_generation = true;
+                first_tracked_generation =
+                    std::min(first_tracked_generation, generation);
+                if (generation < minimum_log)
+                    throw std::runtime_error(
+                        "MANIFEST retains an active WAL generation below replay floor");
+
+                for (uint64_t segment = 0;
+                    segment <= static_cast<uint64_t>(state.highest_segment); ++segment) {
+                    const auto found = find_wal(generation,
+                        static_cast<uint32_t>(segment));
+                    if (found == wal_generations.end() ||
+                        found->generation != generation ||
+                        found->segment != segment)
+                        throw std::runtime_error(
+                            "MANIFEST-tracked WAL generation is missing a published segment");
+                    const uint64_t actual_size = probe_size(*found);
+                    const auto boundary = state.durable_segments.find(
+                        static_cast<uint32_t>(segment));
+                    if (boundary != state.durable_segments.end() &&
+                        boundary->second.has_durable_boundary &&
+                        actual_size < boundary->second.durable_size)
+                        throw std::runtime_error(
+                            "MANIFEST-tracked WAL is shorter than its durable boundary");
+                }
+            }
+            if (!has_active_tracked_generation)
+                throw std::runtime_error(
+                    "MANIFEST enables WAL tracking but has no active replay generation");
+
+            // A segment above the MANIFEST high-water mark or a newer generation
+            // absent from MANIFEST may be an empty prebuild/aborted-create orphan.
+            // A nonempty such file could contain data that was never committed to
+            // the authoritative WAL set, so refuse to guess.
+            wal_generations.erase(std::remove_if(wal_generations.begin(),
+                wal_generations.end(), [&](const WalRef& entry) {
+                    const auto tracked = tracked_wal_generations.find(entry.generation);
+                    bool uncommitted = false;
+                    if (tracked != tracked_wal_generations.end()) {
+                        if (tracked->second.obsolete) return false;
+                        uncommitted = entry.segment > tracked->second.highest_segment;
+                    }
+                    else {
+                        uncommitted = entry.generation >= first_tracked_generation;
+                    }
+                    if (!uncommitted) return false;
+                    if (probe_size(entry) != 0)
+                        throw std::runtime_error(
+                            "nonempty WAL file is not declared by MANIFEST tracking metadata");
+                    return true;
+                }), wal_generations.end());
+        }
+
         // Segment indices are allocated consecutively within a WAL generation.
         // A missing middle segment must not be silently skipped: later segments
         // can still have increasing sequence numbers, so sequence validation
