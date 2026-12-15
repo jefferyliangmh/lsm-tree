@@ -229,3 +229,17 @@ tag9 schema v2 在 schema version 后增加 `legacy_max_generation`。该 cutoff
 - 文件号分配器必须扫描 WAL 文件名，包括孤儿 WAL，防止重用 generation identity。
 
 当前 DB Open 已实现上述磁盘集合核验的首版；WAL Sync/segment publish 尚未通过回调自动更新 MANIFEST，因此不能将当前实现理解为完整的运行期 R-13 协议。
+
+
+## 10.7 当前代码接线状态更新（2026-12-15，覆盖 10.3 的早期阶段描述）
+
+第 10.3 节记录的是回调接线前的状态。按当前分支 HEAD `ef4d1fd0d2f9eeb9540b500589ac9546a0c98d5b` 的代码复核，以下部分已进入生产代码：
+
+1. **DB Open 核验**：读取 MANIFEST tracked-generation 状态，逐段检查已发布的 0..high-water 文件存在性和 durable_size 下限；将 MANIFEST durable_size/last_sequence 传入 WAL Recover。boundary 内要求完整记录、CRC、记录边界和末序号一致。
+2. **WAL 事件回调**：segment 预建文件 Sync 与目录操作完成后提交 MANIFEST high-water；显式 Sync、后台 in-place Sync、sealed segment Sync 在 WAL 文件 Sync 后提交 durable byte size 与 last sequence。元数据提交失败进入 sticky error，不向强同步调用方报告成功。
+3. **DB 代际轮转/回收**：新 tracked generation 创建和 MANIFEST 事件先于新写路径发布；旧 WAL StopAndSync 必须成功；Flush 在 MANIFEST edit 中推进 replay floor 并标记低于 floor 的 generation obsolete，随后执行旧代际回收。
+4. **无参 Reset**：`WAL::Reset()` 当前 fail-closed 返回 InvalidArgument，避免缺少新 generation 身份与提交锚点时原地删除旧段。它不是 transactional Reset 的实现。
+
+以上接线仍未达到第 9 节完整验收条件。未完成项继续包括：旧格式数据库显式迁移与 legacy replay 保留；metadata commit uncertain/崩溃重开矩阵；所有 active/background/budget/sealed Sync 交错；Checkpoint 与只读打开；MANIFEST snapshot/replay-floor/obsolete 二次崩溃；standalone transactional Reset API 及每个提交点 kill/reopen；Windows unsupported directory flush 的平台保证边界。
+
+**CI 记录**：HEAD `ef4d1fd0d2f9eeb9540b500589ac9546a0c98d5b` 对应 run `49499062910`：Linux TSan success；Linux GCC 全量构建、Regressions、tune quick、soak profile smoke success，RocksDB A/B 尚在运行；Windows MSVC Release 全量构建、Regressions、tune quick success，soak 尚在运行。workflow 尚未整体结束，不记为最终全绿。本地 clean build 未执行。
