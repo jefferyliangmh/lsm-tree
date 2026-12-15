@@ -75,11 +75,12 @@ int main() {
             if (n->value != count) { std::printf("[ FAIL ] 顺序错误\n"); ++g_failures; break; }
             ++count;
             auto* next = n->next.load();
-            if (n == last) break;   // 保留 last（head_），由队列析构释放
+            if (n == last) break;   // 保留 last 作为新 head，由测试在 drain 完成后释放
             delete n;
             n = next;
         }
         CHECK(count == kN, "单生产者 drain 顺序 + 总数正确");
+        delete last;
     }
 
     // 测试 2：多生产者并发入队（8 线程 × 5 万），无丢失无重复。
@@ -101,23 +102,27 @@ int main() {
 
         std::vector<char> seen(static_cast<size_t>(kThreads) * kPerThread, 0);
         int total = 0;
+        lsm::MpscQueue<int>::Node* retained_head = nullptr;
         for (;;) {
             auto [first, last] = q.DrainAll();
             if (first == nullptr) break;
+            if (retained_head) delete retained_head; // head 已前移，旧哨兵可释放
             for (auto* n = first; ; ) {
                 if (n->value >= 0 && n->value < kThreads * kPerThread)
                     seen[static_cast<size_t>(n->value)] = 1;
                 ++total;
                 auto* next = n->next.load();
-                if (n == last) break;   // 保留 last（head_），由队列析构释放
+                if (n == last) break;   // last 成为新 head，由测试在下一次 drain 后释放
                 delete n;
                 n = next;
             }
+            retained_head = last;
         }
         CHECK(total == kThreads * kPerThread, "多生产者并发总数正确");
         bool all_seen = true;
         for (char s : seen) if (!s) { all_seen = false; break; }
         CHECK(all_seen, "多生产者并发无丢失");
+        delete retained_head;
     }
 
     // 测试 3：生产者持续入队 + 消费者持续 drain（压力）。
@@ -140,6 +145,7 @@ int main() {
         start.store(true, std::memory_order_release);
 
         long consumed = 0;
+        lsm::MpscQueue<int>::Node* retained_head = nullptr;
         // 消费者边生产边消费，直到所有节点被取走。
         while (consumed < static_cast<long>(kProducers) * kPerProducer) {
             auto [first, last] = q.DrainAll();
@@ -155,17 +161,20 @@ int main() {
                     continue;
                 }
             }
+            if (retained_head) delete retained_head;
             for (auto* n = first; ; ) {
                 auto* saved = n;
                 ++consumed;
-                if (n == last) break;   // 保留 last（head_），由队列析构释放
+                if (n == last) break;   // last 成为新 head，由测试在下一次 drain 后释放
                 n = n->next.load();
                 delete saved;
             }
+            retained_head = last;
         }
         for (auto& th : producers) th.join();
         CHECK(consumed == static_cast<long>(kProducers) * kPerProducer,
             "边生产边消费无丢失");
+        delete retained_head;
     }
 
     if (g_failures) {
