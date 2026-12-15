@@ -371,7 +371,7 @@ namespace {
         test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
         {
             test::ScopedFileSystemOverride override_fs(&injected);
-            plan->Arm(test::FaultPoint::kSync, manifest.filename().generic_string());
+            plan->ArmAfter(test::FaultPoint::kSync, manifest.filename().generic_string(), 1);
             Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kTruncateTail),
                 "case28 manifest truncate Sync failure rejects recovery");
             Check(!plan->IsArmed(), "case28 truncate Sync failure was consumed");
