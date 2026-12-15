@@ -165,7 +165,7 @@ MANIFEST v2 外层长度/CRC/版本封装保持不变，VersionEdit 新增：
 |---:|---|---|
 | 7 | `u64 generation + u8 action + u32 segment` | generation 生命周期与 segment 高水位事件 |
 | 8 | `u64 generation + u32 segment + u64 durable_size + u64 last_sequence` | 某 segment 最后一次强同步确认的文件长度与末序号 |
-| 9 | `u32 schema_version=1` | 声明 MANIFEST 已启用 WAL tracking，即使快照中不含历史事件也保留模式信息 |
+| 9 | `u32 schema_version + u64 legacy_max_generation` | schema v2 显式声明仍属 legacy/untracked 的最大 WAL generation；v1 兼容读取并按 cutoff=0 解释 |
 
 Tag 7 action：
 - `kCreate=1`：新 generation 的 segment 0 已完成文件 Sync 和目录项持久化；只有对应 MANIFEST 提交成功后才可发布给写路径。
@@ -173,7 +173,7 @@ Tag 7 action：
 - `kObsolete=3`：仅在 replay floor 已推进到更大 generation 后标记旧 generation obsolete。
 - `kSnapshot=4`：仅供 MANIFEST 全量快照使用，一次性恢复 generation 的最高 segment；增量提交不得使用。
 
-Tag 8 只接受已发布 segment 的正 durable_size；长度和末序号必须单调推进。恢复必须校验 boundary 位于完整 WAL record 边界，且 boundary 内每条记录完整、CRC 正确。Tag 9 版本未知或重复必须拒绝。
+Tag 8 只接受已发布 segment 的正 durable_size；长度和末序号必须单调推进。恢复必须校验 boundary 位于完整 WAL record 边界，且 boundary 内每条记录完整、CRC 正确。Tag 9 当前写入 schema v2；读取兼容早期 schema v1（cutoff=0）。版本未知或重复必须拒绝。cutoff 在首次启用后不可改变，所有 tracked generation 必须严格大于 cutoff。
 
 ### 10.2 已实现范围
 
@@ -185,16 +185,28 @@ Tag 8 只接受已发布 segment 的正 durable_size；长度和末序号必须�
 - `e89eb317300fb22c22f7cfbafb0cfd32d6447785`：同步 MANIFEST tag 注释。
 - `3a739cdc723ad237039b0a6b6d33ab6b4ca4e4e3`：VersionSet WAL generation 状态机、增量事件验证、Recover 回放、全量快照重写及状态查询 API；增加 case34。
 - `a63f99e030cfe9fda4f4bceb7a37267358928dba`：补充 obsolete generation 在快照前保留、快照后剔除的专项断言。
+- `950ae8508cef14417621e555843d3f29e0b72ac9`：DB Open 首轮 MANIFEST 高水位与 durable_size 磁盘核验；新增缺失最高段测试（case35）。
+- `f250c2a4e2b24c70ee0eee379448aecfd9b70dfc`：修复 case34 测试变量作用域。
+- `1eff13cf5853fc5f9375b978956ee4cee26c6496`：Recover parser 引入 durable boundary；DB 重放透传 MANIFEST boundary；新增 WAL case35。
+- `7b99c833bead6ebb19298837393bac8ad03cbb23`：修正 boundary 后完整未确认记录仍可解析的边界条件。
+- `a31f590aa9f2a5aa05577af2345f1428bd06f532`：tag9 扩展为 schema v2，显式持久化 legacy_max_generation。
+- `61b2c2972ea8d097a8f642eb63fab9752765fd98`：增加 schema v1 兼容读取与 cutoff 往返/拒绝测试。
+- `98a9ee098fdf4b91f4909e7ccc6c799755ed8900`：UpdateNextFileNumber 纳入 WAL orphan generation，防止复用孤儿文件号；新增 case36。
+- `7fbcade53dd7d5b4e774a683d8c86abe2f9e4d3f`：为 durable-boundary 测试失败增加临时诊断（后续已移除）。
+- `00ba58381a839da884a2b8e35252cd5741d0b29d`：移除 case34 临时诊断输出。
+- `e2871598b92980824e608c164336fd72b9932307`：修正缺失高水位测试夹具，显式包含 tracking marker。
+- `62880a76301c8fa02216fb1d782c45f98ee7dbbd`：新增 case37，验证 legacy cutoff 之后的非空未跟踪 WAL 必须拒绝。
+- `f2d780e1522c9eeb2e3faef821eda9e558dbfb93`：限制 case37 文件号分配重试次数，避免测试夹具在分配失败时无限循环。
 
 VersionSet 状态机目前验证 generation 身份和文件号预留范围、generation 单调创建、segment 连续发布、replay floor 推进后 obsolete、durable boundary 单调推进、boundary sequence 域及快照重建。运行期状态先在私有候选 map 中完整构建，MANIFEST Append+Sync 成功后再 move 发布，避免持久化后再分配。
 
 ### 10.3 尚未实现，不能宣称 R-13/R-15 已关闭
 
-1. DB Open 尚未用 MANIFEST WAL 集合对照磁盘文件，最高段缺失、sidecar 缺失、未跟踪新式 WAL 孤儿等验证尚未接入。
+1. DB Open 已开始消费 MANIFEST WAL 集合：要求活动 tracked generation 的 0..high-water 段全部存在；实际文件长度不得小于 durable_size；高水位之外的空预建孤儿可忽略，非空未跟踪新式 generation（高于显式 legacy cutoff）拒绝打开。该验证尚未覆盖所有平台持久性语义和 sidecar 删除故障注入。
 2. WAL 尚未提供 segment-published / durable-boundary 回调；segment 创建、后台预建、sealed segment sync、显式 sync、预算后台 sync 仍未全部提交 MANIFEST。
-3. `WAL::Recover` 尚未接收 durable_size/last_sequence 边界，也尚未区分“boundary 内损坏必须拒绝”与“boundary 外未确认尾部可按策略处理”。
-4. DB 新库创建与 legacy 数据库升级尚未迁移到受 MANIFEST 跟踪的新 generation；legacy WAL 必须保留到 replay floor 持久化推进。
-5. Flush/Compaction 的 MANIFEST edit 尚未同时推进 replay floor 并标记对应 tracked generation obsolete；Checkpoint 与只读 Open 的 tracked WAL 语义也未接入。
+3. `WAL::Recover` 已接收 durable_size/last_sequence：要求文件长度不小于 durable_size、boundary 落在完整 record 边界、boundary 内损坏拒绝；boundary 外完整记录仍可恢复，尾部残缺继续按既有 recovery mode 处理。尚需将该边界与真实 WAL Sync 的 MANIFEST 提交回调接通。
+4. DB 新库创建与 legacy 数据库升级尚未迁移到受 MANIFEST 跟踪的新 generation；tag9 v2 的 cutoff 由迁移过程显式确定，legacy WAL 必须保留到 replay floor 持久化推进。
+5. Flush/Compaction 的 MANIFEST edit 尚未同时推进 replay floor 并标记对应 tracked generation obsolete；Checkpoint 与只读 Open 的 tracked WAL 语义仍需专项验证。
 6. R-15 的 transactional Reset 尚未实现；不得在当前 generation 原地删除段文件。
 
 ### 10.4 兼容性边界
@@ -206,3 +218,14 @@ VersionSet 状态机目前验证 generation 身份和文件号预留范围、gen
 - GitHub Actions 对初始 tag7/8 提交 `434a4356` 的 run `49474155436` 中，Linux GCC 全量构建成功，但 `manifest_recovery` 因测试夹具未真正清零 generation 字节而失败；Linux TSan job 成功。该失败保留，不删除、不弱化断言。
 - 测试夹具修正及 tag9/VersionSet 状态机提交对应的后续 Actions runs 在本次台账更新时仍未全部完成；必须以各自精确 HEAD 的最终 job 结果更新，不得用旧 run 替代。
 - 当前无法从本地容器访问 GitHub 网络，未运行本地全量清理构建。CI 是本轮唯一构建/测试证据来源。
+
+
+### 10.6 DB 侧核验与 legacy cutoff（阶段性实现）
+
+tag9 schema v2 在 schema version 后增加 `legacy_max_generation`。该 cutoff 必须由显式迁移过程确定，不能在每次 Open 时根据当前目录重算。cutoff 不可变；所有 tracked generation 编号必须严格大于 cutoff。恢复时：
+- 未跟踪 generation `<= legacy_max_generation` 属于旧库遗留集合，只能按 legacy/unverified 语义重放；
+- 未跟踪 generation `> legacy_max_generation` 是缺少 MANIFEST 提交记录的新式 WAL；空文件可视为未发布孤儿，非空文件必须 fail closed；
+- 新式 generation 的所有已发布段 `0..highest_segment` 必须存在；文件长度不得小于 MANIFEST durable_size；
+- 文件号分配器必须扫描 WAL 文件名，包括孤儿 WAL，防止重用 generation identity。
+
+当前 DB Open 已实现上述磁盘集合核验的首版；WAL Sync/segment publish 尚未通过回调自动更新 MANIFEST，因此不能将当前实现理解为完整的运行期 R-13 协议。
