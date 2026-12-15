@@ -1235,29 +1235,6 @@ namespace {
     // by file number into a different state than the runtime Version operations.
     // ------------------------------------------------------------------------
     void TestManifestRejectsDuplicateSstIdentityOperations() {
-        auto run_case = [&](const std::string& name, const lsm::VersionEdit& edit) {
-            const fs::path dir = Root() / name;
-            fs::remove_all(dir);
-            MakeFlushedDb(dir, 5);
-            uint64_t file_number = 0;
-            uint64_t file_size = 0;
-            for (const auto& entry : fs::directory_iterator(dir)) {
-                if (entry.path().extension() != ".sst") continue;
-                file_number = std::stoull(entry.path().stem().string());
-                file_size = fs::file_size(entry.path());
-                break;
-            }
-            Check(file_number != 0 && file_size != 0,
-                name + ": locate live SST identity");
-            if (file_number != 0) {
-                AppendBytes(ManifestPath(dir), EncodeRecord(edit));
-                Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
-                    name + ": malformed duplicate SST identity operation rejected");
-            }
-            fs::remove_all(dir);
-            return std::make_pair(file_number, file_size);
-        };
-
         {
             const fs::path dir = Root() / "duplicate_sst_delete";
             fs::remove_all(dir);
