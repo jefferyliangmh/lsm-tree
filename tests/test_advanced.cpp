@@ -1667,6 +1667,10 @@ static void TestD1LoggerAndD3ErrorCallback() {
 // ============================================================================
 static void TestD2GetProperty() {
     auto opt = BaseOptions("d2_prop");
+    // GetStats 与 GetProperty 是两个独立快照；暂停自动后台轮转/归并，
+    // 避免 L0 文件数在两次采样之间合法变化而造成测试夹具误报。
+    opt.bg_interval_ms = 60000;
+    opt.level0_trigger = 64;
     {
         lsm::DB db(opt);
         for (int i = 0; i < 200; ++i)

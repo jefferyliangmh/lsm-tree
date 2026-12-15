@@ -279,7 +279,7 @@ namespace {
             lsm::DB db(BaseOptions(dir));
             Check(db.Put(Key(0), Val(0)).ok(), "case5 预置键值成功");
             // sync Delete：注入 Sync 故障证明墓碑批也走 fsync。
-            plan->Arm(test::FaultPoint::kSync, ".log");
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
             lsm::WriteOptions wo;
             wo.sync = true;
             auto st = db.Delete(Key(0), wo);
@@ -345,7 +345,8 @@ namespace {
     // ------------------------------------------------------------------------
     // case7: 预算刷盘模式（sync_wal=true + wal_sync_interval_us）下，
     //        WriteOptions.sync=true 的显式要求不得被静默降级——注入 Sync
-    //        故障必须被本批消耗（返回前真的 fsync）；失败批不进 memtable。
+    //        故障只匹配当前 segment 0（BaseWalFilter），不允许后台预建的
+    //        WAL-N_1.log 等其它段抢先消耗注入，确保故障命中本批 Sync。
     //        守护 B.2 契约在预算模式下依然成立。
     // ------------------------------------------------------------------------
     void TestBudgetExplicitSyncHonored() {
