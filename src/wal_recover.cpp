@@ -201,6 +201,14 @@ namespace lsm {
                         last_error_ = open_status_;
                         return open_status_;
                     }
+                    // POSIX ftruncate changes file length in cache but does not
+                    // make that metadata durable. Sync the reopened WAL before
+                    // accepting new appends, or a crash can resurrect the corrupt tail.
+                    st = file_->Sync();
+                    if (!st.ok()) {
+                        last_error_ = st;
+                        return st;
+                    }
                     if (file_ && tuning_.preallocate_bytes > 0)
                         file_->SetPreallocation(tuning_.preallocate_bytes);
                 }
