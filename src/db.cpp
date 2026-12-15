@@ -265,6 +265,9 @@ namespace lsm {
         std::mutex rotate_mu_;
         std::mutex flush_mu_;
         std::mutex file_number_mu_;
+        // Serializes WAL MANIFEST metadata callbacks with flush replay-floor edits.
+        // Lock order when combined with memtable_mu_ is memtable_mu_ -> wal_metadata_mu_.
+        std::mutex wal_metadata_mu_;
         std::condition_variable memtable_cv_;
         std::unique_ptr<WAL> wal_;
         std::shared_ptr<ShardedLRUCache> block_cache_;
@@ -297,6 +300,163 @@ namespace lsm {
         void* lock_handle_ = nullptr;
         bool lock_registered_ = false;
         std::string lock_key_;
+
+        // 构造函数：保持成员声明顺序（block_cache_ 必须先于 versions_）。
+        Status CommitWalSegmentRange(uint64_t generation,
+            uint32_t first_segment, uint32_t last_segment) {
+            if (first_segment == 0 || last_segment < first_segment)
+                return Status::InvalidArgument("invalid WAL segment publication range");
+            std::lock_guard<std::mutex> metadata_lock(wal_metadata_mu_);
+            try {
+                const auto states = versions_.WalGenerations();
+                const auto found = states.find(generation);
+                if (found == states.end() || found->second.obsolete)
+                    return Status::Corruption(
+                        "WAL segment publication references an absent/obsolete generation");
+                const uint64_t current = found->second.highest_segment;
+                if (last_segment <= current) return Status::OK();
+                if (current == (std::numeric_limits<uint32_t>::max)() ||
+                    first_segment > current + 1)
+                    return Status::Corruption("WAL segment publication would create a gap");
+                const uint64_t first_to_commit =
+                    std::max<uint64_t>(first_segment, current + 1);
+                VersionEdit edit;
+                for (uint64_t segment = first_to_commit;
+                    segment <= static_cast<uint64_t>(last_segment); ++segment) {
+                    edit.AddWalGeneration(
+                        VersionEdit::WalGenerationAction::kPublishSegment,
+                        generation, static_cast<uint32_t>(segment));
+                }
+                return versions_.LogAndApply(&edit, {});
+            }
+            catch (const std::exception& e) {
+                return Status::IOError(std::string("WAL segment metadata commit failed: ") + e.what());
+            }
+            catch (...) {
+                return Status::IOError("WAL segment metadata commit failed");
+            }
+        }
+
+        Status CommitWalDurableBoundary(uint64_t generation,
+            uint32_t segment, uint64_t durable_size) {
+            if (durable_size == 0) return Status::OK();
+            std::lock_guard<std::mutex> metadata_lock(wal_metadata_mu_);
+            try {
+                const auto states = versions_.WalGenerations();
+                const auto found = states.find(generation);
+                if (found == states.end() || found->second.obsolete ||
+                    segment > found->second.highest_segment)
+                    return Status::Corruption(
+                        "WAL durable boundary references an absent/obsolete/unpublished segment");
+                const auto old = found->second.durable_segments.find(segment);
+                if (old != found->second.durable_segments.end() &&
+                    old->second.has_durable_boundary &&
+                    durable_size <= old->second.durable_size)
+                    return Status::OK(); // a later concurrent Sync may have committed first
+                VersionEdit edit;
+                edit.AddWalDurableBoundary(generation, segment, durable_size, 0);
+                return versions_.LogAndApply(&edit, {});
+            }
+            catch (const std::exception& e) {
+                return Status::IOError(std::string("WAL durable-boundary commit failed: ") + e.what());
+            }
+            catch (...) {
+                return Status::IOError("WAL durable-boundary commit failed");
+            }
+        }
+
+        WAL::MetadataCallbacks MakeWalMetadataCallbacks(uint64_t generation) {
+            WAL::MetadataCallbacks callbacks;
+            callbacks.publish_segments = [this, generation](
+                uint32_t first_segment, uint32_t last_segment) {
+                return CommitWalSegmentRange(generation, first_segment, last_segment);
+            };
+            callbacks.durable_boundary = [this, generation](
+                uint32_t segment, uint64_t durable_size) {
+                return CommitWalDurableBoundary(generation, segment, durable_size);
+            };
+            return callbacks;
+        }
+
+        Status CreateTrackedWalGeneration(uint64_t generation,
+            uint64_t initial_sequence, uint64_t legacy_max_generation,
+            bool fresh_database, std::unique_ptr<WAL>* wal_out) {
+            if (!wal_out || generation == 0)
+                return Status::InvalidArgument("invalid tracked WAL generation creation");
+            wal_out->reset();
+            const std::string path = opt_.db_path + "/WAL-" +
+                std::to_string(generation) + ".log";
+            std::unique_ptr<WritableFile> initial_file;
+            Status st = FileSystem::Default()->NewAppendableFile(path, &initial_file);
+            if (!st.ok()) return st;
+            if (initial_file->Size() != 0)
+                return Status::Corruption("new WAL generation path already contains data");
+            st = initial_file->Sync();
+            if (!st.ok()) return st;
+            initial_file.reset();
+            st = FileSystem::Default()->SyncDir(opt_.db_path);
+            if (!st.ok()) return st;
+
+            VersionEdit edit;
+            if (!versions_.WalTrackingEnabled())
+                edit.EnableWalTracking(legacy_max_generation);
+            else if (versions_.WalLegacyMaxGeneration() != legacy_max_generation)
+                return Status::Corruption("WAL legacy cutoff changed during generation creation");
+            edit.AddWalGeneration(VersionEdit::WalGenerationAction::kCreate,
+                generation, 0);
+            if (fresh_database) edit.SetLogNumber(generation);
+            {
+                std::lock_guard<std::mutex> metadata_lock(wal_metadata_mu_);
+                st = versions_.LogAndApply(&edit, {});
+            }
+            if (!st.ok()) {
+                if (versions_.CommitStateUncertain())
+                    superversion_publish_failed_.store(true, std::memory_order_release);
+                return st;
+            }
+
+            try {
+                auto created = std::make_unique<WAL>(path, opt_.sync_wal,
+                    initial_sequence, opt_.collect_write_path_stats,
+                    MakeWalTuning(opt_), false, MakeWalMetadataCallbacks(generation));
+                if (!created->OpenStatus().ok()) {
+                    st = created->OpenStatus();
+                    created.reset();
+                    superversion_publish_failed_.store(true, std::memory_order_release);
+                    return st;
+                }
+                *wal_out = std::move(created);
+                return Status::OK();
+            }
+            catch (const std::exception& e) {
+                superversion_publish_failed_.store(true, std::memory_order_release);
+                return Status::IOError(std::string("construct tracked WAL: ") + e.what());
+            }
+            catch (...) {
+                superversion_publish_failed_.store(true, std::memory_order_release);
+                return Status::IOError("construct tracked WAL");
+            }
+        }
+
+        Status AddWalObsoleteGenerations(VersionEdit* edit, uint64_t replay_floor) {
+            if (!edit || replay_floor == 0 || !versions_.WalTrackingEnabled())
+                return Status::OK();
+            try {
+                const auto states = versions_.WalGenerations();
+                for (const auto& [generation, state] : states) {
+                    if (!state.obsolete && generation < replay_floor)
+                        edit->AddWalGeneration(
+                            VersionEdit::WalGenerationAction::kObsolete, generation, 0);
+                }
+                return Status::OK();
+            }
+            catch (const std::exception& e) {
+                return Status::IOError(std::string("prepare obsolete WAL metadata: ") + e.what());
+            }
+            catch (...) {
+                return Status::IOError("prepare obsolete WAL metadata");
+            }
+        }
 
         // 构造函数：保持成员声明顺序（block_cache_ 必须先于 versions_）。
         Impl(Options opt, bool read_only)
