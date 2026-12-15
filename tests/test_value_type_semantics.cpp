@@ -9,6 +9,7 @@
 //   4. 交织操作（Put→Delete→DeleteRange→Merge→Get）结果正确
 //   5. CompareInternal 排序规则不变（user_key↑ → seq↓ → type↓）
 //   6. 重启恢复后 range_tombstones_ 和 merge_operands_ 正确重建
+//   7. Subcompaction 跨分段 Merge Operand 不得跨越后续分段中的 Put 被 PartialMerge
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/merge_operator.h"
@@ -293,6 +294,72 @@ void TestCompactionSortInvariant() {
     fs::remove_all(FreshPath("lsm_vtype_compaction"));
 }
 
+
+// 测试 7: Subcompaction 的 Merge Operand PartialMerge 不得跨越后续分段中的 Put。
+// 输入至少 6 个 L0 SST，z 的旧/new operand 分别位于 Put(base1) 前后；
+// z 被分配到后续 subcompaction 段，而全部 operand 元数据由首段承载。
+void TestSubcompactionMergeOperandsRespectLaterSegmentPut() {
+    std::printf("\n--- Test 7: subcompaction merge operands respect later-segment Put ---\n");
+    const std::string db_path = FreshPath("lsm_vtype_subcompaction_merge_barrier");
+    fs::remove_all(db_path);
+
+    lsm::Options opt;
+    opt.db_path = db_path;
+    opt.sync_wal = false;
+    opt.memtable_bytes = 64ull * 1024 * 1024;
+    opt.level0_trigger = 6;
+    opt.subcompaction_threads = 2;
+    opt.l0_compaction_oldest_n = 0;
+    opt.max_file_size = 64ull * 1024;
+
+    {
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+
+        Check(db.Put("a", "marker-a").ok() &&
+            db.Put("z", "base0").ok() && db.Flush().ok(),
+            "subcompaction fixture L0 file 1");
+        Check(db.Put("b", "marker-b").ok() &&
+            db.Merge("z", "old").ok() && db.Flush().ok(),
+            "subcompaction fixture L0 file 2");
+        Check(db.Put("c", "marker-c").ok() &&
+            db.Put("z", "base1").ok() && db.Flush().ok(),
+            "subcompaction fixture L0 file 3");
+        Check(db.Put("d", "marker-d").ok() &&
+            db.Merge("z", "new").ok() && db.Flush().ok(),
+            "subcompaction fixture L0 file 4");
+        Check(db.Put("e", "marker-e").ok() && db.Flush().ok(),
+            "subcompaction fixture L0 file 5");
+        Check(db.Put("f", "marker-f").ok() && db.Flush().ok(),
+            "subcompaction fixture L0 file 6");
+
+        std::string before;
+        Check(db.Get("z", &before).ok() && before == "base1new",
+            "before subcompaction only operand newer than Put(base1) is applied");
+
+        const lsm::Status compacted = db.Compact();
+        Check(compacted.ok(), "six-file L0 subcompaction completes");
+
+        std::string after;
+        Check(db.Get("z", &after).ok() && after == "base1new",
+            "subcompaction must not PartialMerge an operand older than a later-segment Put");
+
+        std::string levels;
+        const lsm::Status level_status = db.GetProperty("lsm.level-files", &levels);
+        Check(level_status.ok() && levels.find("L1=") != std::string::npos,
+            "subcompaction output is published into L1");
+    }
+
+    {
+        lsm::DB reopened(opt);
+        reopened.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        std::string after_reopen;
+        Check(reopened.Get("z", &after_reopen).ok() && after_reopen == "base1new",
+            "subcompaction merge barrier result survives reopen");
+    }
+    fs::remove_all(db_path);
+}
+
 int main(int argc, char** argv) {
     std::printf("=== ValueType semantics tests ===\n");
 
@@ -304,6 +371,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 4) TestInterleavedOperations();
     if (only == 0 || only == 5) TestRecovery();
     if (only == 0 || only == 6) TestCompactionSortInvariant();
+    if (only == 0 || only == 7) TestSubcompactionMergeOperandsRespectLaterSegmentPut();
 
     if (g_failures == 0) {
         std::printf("\n[PASS] all ValueType semantics tests\n");
