@@ -1861,10 +1861,8 @@ private:
         if (!ValidateIndexLayout())
             return Status::Corruption("invalid SST index layout: " + path_);
 
-        // This lower-bound probe sorts before every persistable internal key:
-        // empty user key, the reserved maximum sequence, and the maximum type.
-        const std::string first_probe = MakeInternalKey(
-            std::string(), kMaxSequenceNumber, ValueType::kMaxValueType);
+        // Validate each block's first/last key in the same scan used for
+        // structural verification, then prove the complete SST is globally ordered.
         std::string previous_block_last;
         bool have_previous_block = false;
         for (const auto& entry : index_) {
