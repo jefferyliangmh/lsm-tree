@@ -1432,15 +1432,28 @@ namespace {
             Check(!active.Append("after-reset", "must-not-append",
                 lsm::RecordType::kValue).ok(),
                 "case20 failed Reset does not reopen the active WAL for new writes");
-        }
-        {
-            lsm::WAL old_reader(base_path, false, 1);
+            {
+                lsm::WAL old_reader(base_path, false, 1);
+                std::vector<lsm::WAL::Record> records;
+                const lsm::Status recovered = old_reader.Recover(0, &records);
+                Check(recovered.ok() && records.size() == 1 &&
+                      records[0].key == "old-segment" &&
+                      records[0].value == "must-not-be-resurrected",
+                    "case20 retained old segment remains readable after Reset failure");
+            }
+            Check(active.Reset().ok(),
+                "case20 Reset can be retried after the delete fault is removed");
+            Check(lsm::FileSystem::Default()->FileExists(base_path).IsNotFound(),
+                "case20 successful retry removes the stale older segment");
+            Check(active.Append("after-reset", "new-generation-value",
+                lsm::RecordType::kValue).ok(),
+                "case20 successful Reset retry clears sticky error and accepts writes");
             std::vector<lsm::WAL::Record> records;
-            const lsm::Status recovered = old_reader.Recover(0, &records);
+            const lsm::Status recovered = active.Recover(0, &records);
             Check(recovered.ok() && records.size() == 1 &&
-                  records[0].key == "old-segment" &&
-                  records[0].value == "must-not-be-resurrected",
-                "case20 retained old segment remains readable after Reset failure");
+                  records[0].key == "after-reset" &&
+                  records[0].value == "new-generation-value",
+                "case20 successful retry leaves only post-reset records");
         }
         fs::remove_all(dir);
     }
