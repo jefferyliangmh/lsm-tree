@@ -2424,7 +2424,7 @@ namespace {
             Check(wal.OpenStatus().ok(), "case36 callback WAL opens");
             const lsm::Status tracked_reset = wal.Reset();
             Check(!tracked_reset.ok() &&
-                tracked_reset.ToString().find("InvalidArgument") != std::string::npos,
+                tracked_reset.code() == lsm::Code::kInvalidArgument,
                 "case36 MANIFEST-tracked WAL rejects non-transactional Reset");
             {
                 std::unique_lock<std::mutex> lock(callback_mu);
