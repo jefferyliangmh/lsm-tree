@@ -269,9 +269,11 @@ namespace lsm {
         // Lock order when combined with memtable_mu_ is memtable_mu_ -> wal_metadata_mu_.
         std::mutex wal_metadata_mu_;
         std::condition_variable memtable_cv_;
-        std::unique_ptr<WAL> wal_;
         std::shared_ptr<ShardedLRUCache> block_cache_;
         VersionSet versions_;
+        // VersionSet must outlive WAL: WAL::~WAL may commit a final durable boundary
+        // through MetadataCallbacks while stopping its background Sync thread.
+        std::unique_ptr<WAL> wal_;
         VersionManager version_mgr_;
         std::unique_ptr<CompactionPolicy> policy_;
         std::unique_ptr<CompactionIO> compaction_io_;
