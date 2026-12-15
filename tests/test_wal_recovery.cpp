@@ -2319,6 +2319,12 @@ namespace {
             const auto status = wal.Recover(0, &records,
                 lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true,
                 durable_size, 1);
+            if (!status.ok() || records.size() != 2) {
+                std::fprintf(stderr,
+                    "[case35 diagnostic] status=%s records=%zu durable_size=%llu file_size=%zu\\n",
+                    status.ToString().c_str(), records.size(),
+                    static_cast<unsigned long long>(durable_size), complete.size());
+            }
             Check(status.ok() && records.size() == 2,
                 "case35 valid confirmed prefix and complete unconfirmed record replay");
         }
