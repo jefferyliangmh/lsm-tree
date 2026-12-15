@@ -1865,21 +1865,31 @@ private:
         // empty user key, the reserved maximum sequence, and the maximum type.
         const std::string first_probe = MakeInternalKey(
             std::string(), kMaxSequenceNumber, ValueType::kMaxValueType);
+        std::string previous_block_last;
+        bool have_previous_block = false;
         for (const auto& entry : index_) {
             std::shared_ptr<Block> block;
             Status st = ReadBlock(entry.handle, &block);
             if (!st.ok()) return st;
             if (!block) return Status::Corruption("SST data block is unavailable: " + path_);
-            if (!block->ValidateStructure())
-                return Status::Corruption("invalid SST data block entry/restart structure: " + path_);
 
-            Block::SeekScratch scratch;
-            Slice first_key, first_value;
-            if (!block->Seek(Slice(first_probe), &scratch, &first_key, &first_value) ||
-                CompareInternal(first_key, Slice(entry.ikey)) != 0) {
+            std::string first_key, last_key;
+            if (!block->ValidateStructure(&first_key, &last_key))
+                return Status::Corruption("invalid SST data block entry/restart structure: " + path_);
+            if (CompareInternal(Slice(first_key), Slice(entry.ikey)) != 0) {
                 return Status::Corruption(
                     "SST index separator does not match its data block: " + path_);
             }
+            // Per-block ordering is not sufficient: if a previous block ends
+            // after the next block begins, index binary search can route a key
+            // into the later block and silently hide the copy in the earlier one.
+            if (have_previous_block &&
+                CompareInternal(Slice(previous_block_last), Slice(first_key)) >= 0) {
+                return Status::Corruption(
+                    "SST data blocks overlap or regress in internal-key order: " + path_);
+            }
+            previous_block_last = std::move(last_key);
+            have_previous_block = true;
         }
         return Status::OK();
     }
