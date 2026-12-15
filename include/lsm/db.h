@@ -154,6 +154,9 @@ namespace lsm {
         static std::unique_ptr<DB> OpenReadOnly(Options opt);
         // 功能: 置 shutdown → join 后台线程 → 关线程池 → 尽力 final flush +
         // compact → RAII 释放目录锁与进程内登记。
+        // 生命周期契约: 调用方必须先结束所有前台读写，并销毁由 NewIterator /
+        // NewPrefixIterator 创建的全部迭代器，再销毁 DB。迭代器持有 SuperVersion；
+        // VersionManager 析构要求不存在在途读者，不能让迭代器跨越 DB 生命周期。
         // 注意: 析构 noexcept，一切异常吞掉只打日志；db_path 被外部删除或
         // commit 状态不确定时跳过 final flush（避免制造 IOError 噪声）。
         ~DB();
@@ -185,7 +188,8 @@ namespace lsm {
         // 前提: 已调用 SetMergeOperator 设置 merge 操作符，否则返回 InvalidArgument。
         Status Merge(const std::string& key, const std::string& value);
         // 设置 merge 操作符（影响后续 Merge 调用和读路径合并行为）。
-        // 必须在打开后、首次 Merge 前调用。
+        // 必须在首次 Merge、任何并发读写/迭代器创建及后台 compaction 前完成配置；
+        // 配置后不得再修改。此接口是打开阶段配置，不支持与其它 DB API 并发调用。
         void SetMergeOperator(std::shared_ptr<MergeOperator> op);
         // 整批一次 WAL 组提交：N 条记录只付一次锁/排队/批 I/O 开销。
         // 批内序列号连续递增，磁盘上的 WAL 与逐条 Put/Delete 完全一致。
@@ -243,11 +247,13 @@ namespace lsm {
         // snap 非空时按快照序列号读（一致性扫描）；nullptr 取当前连续完成
         // 水位（创建瞬间的已提交视图）。迭代器持有读视图引用，遍历期间
         // flush/compaction 不阻塞。返回 RAII 句柄（unique_ptr），析构自动释放。
+        // 生命周期: 迭代器必须先于所属 DB 析构；关闭 DB 前销毁所有迭代器。
         // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
         std::unique_ptr<DBIterator> NewIterator(const Snapshot* snap = nullptr);
         // 前缀迭代器：只遍历以 prefix 开头的 user key（前缀扫描），并固定创建
         // 时的连续完成水位（与 NewIterator(nullptr) 一致）；并发写入中不会
         // 越过尚未完成的序列号空洞。Seek 定位后 Next 直到 Valid()=false。
+        // 生命周期: 迭代器必须先于所属 DB 析构；关闭 DB 前销毁所有迭代器。
         // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
         std::unique_ptr<DBIterator> NewPrefixIterator(const std::string& prefix);
         // ★ B.4 功能: 创建一致性检查点——把当前全部已确认写入固化后的库状态
