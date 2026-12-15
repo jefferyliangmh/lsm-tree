@@ -530,10 +530,14 @@ namespace lsm {
             for (const auto& deleted : edit.DeletedFiles()) {
                 if (!valid_manifest_level(deleted.first))
                     return Status::Corruption("MANIFEST delete references an invalid SST level");
+                if (deleted.second == 0)
+                    return Status::Corruption("MANIFEST delete references SST file number zero");
             }
             for (const auto& added : edit.AddedFiles()) {
                 if (!valid_manifest_level(added.level))
                     return Status::Corruption("MANIFEST add references an invalid SST level");
+                if (added.file_number == 0)
+                    return Status::Corruption("MANIFEST add references SST file number zero");
             }
             p += len;
             ++decoded;
