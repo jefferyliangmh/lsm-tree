@@ -39,6 +39,7 @@
 #include "lsm/compaction_filter.h"
 #include "lsm/merge_operator.h"
 #include "lsm/options.h"
+#include "lsm/sstable.h"
 #include "test_support.h"
 
 namespace fs = std::filesystem;
@@ -1635,6 +1636,58 @@ static void TestSstIndexLayoutCorruption() {
             }
             CHECK(rejected,
                 "OpenBatch rejects duplicate/non-increasing internal-key separators");
+        }
+    }
+
+    {
+        TmpDir dir("lsm_integrity_index_separator_semantics");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt),
+            "Index-separator semantic fixture creates and flushes multi-block SST");
+        SstIndexFixture fixture;
+        const bool loaded = LoadSstIndexFixture(dir.p, &fixture);
+        CHECK(loaded && fixture.entry_offsets.size() >= 2,
+            "Index-separator semantic fixture exposes multiple blocks");
+        if (loaded && fixture.entry_offsets.size() >= 2) {
+            auto original = lsm::TableReader::Open(fixture.path.string(), nullptr);
+            CHECK(original && original->ValidateFullIntegrity().ok(),
+                "full SST verifier accepts matching index separators and data blocks");
+            original.reset();
+
+            const size_t first_key_offset = fixture.entry_offsets[0] + 20;
+            const size_t second_key_offset = fixture.entry_offsets[1] + 20;
+            const uint32_t first_key_length = fixture.key_lengths[0];
+            if (first_key_length == fixture.key_lengths[1] &&
+                first_key_length >= 8) {
+                const std::string first_key(
+                    fixture.bytes.data() + first_key_offset, first_key_length);
+                const lsm::Slice first_ikey(first_key);
+                const std::string wrong_separator = lsm::MakeInternalKey(
+                    std::string(first_ikey.data(), first_ikey.size() - 8),
+                    lsm::SeqOf(first_ikey), lsm::ValueType::kDeletion);
+                CHECK(wrong_separator.size() == fixture.key_lengths[1],
+                    "semantic corruption preserves separator key length");
+                if (wrong_separator.size() == fixture.key_lengths[1]) {
+                    std::memcpy(fixture.bytes.data() + second_key_offset,
+                        wrong_separator.data(), wrong_separator.size());
+                    CHECK(WriteWholeFile(fixture.path, fixture.bytes),
+                        "semantic corruption writes an ordered but incorrect separator");
+
+                    auto structurally_opened =
+                        lsm::TableReader::Open(fixture.path.string(), nullptr);
+                    CHECK(static_cast<bool>(structurally_opened),
+                        "normal SST open accepts structurally valid separator metadata");
+                    if (structurally_opened) {
+                        const lsm::Status full_check =
+                            structurally_opened->ValidateFullIntegrity();
+                        CHECK(full_check.IsCorruption(),
+                            "full verifier detects a separator that is not the block's first key");
+                    }
+                }
+            } else {
+                CHECK(false,
+                    "semantic corruption fixture requires equal-length index separators");
+            }
         }
     }
 
