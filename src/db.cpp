@@ -883,6 +883,13 @@ namespace lsm {
                 break;
             }
         }
+        // MANIFEST-tracked WAL files cannot be deleted by point-in-time recovery
+        // without a matching durable VersionEdit that lowers the tracked high-water
+        // mark. Until that transaction exists, fail closed and leave every file intact.
+        if (pit_stopped && wal_tracking_enabled)
+            throw std::runtime_error(
+                "point-in-time recovery cannot discard MANIFEST-tracked WAL without metadata transaction");
+
         // kPointInTime 停点善后：删除更晚代际的 WAL 文件并收缩活动代际清单，
         // 保证下次打开不会重放一致点之后的不可信数据。删除失败则拒绝打开
         //（宁可报错，不能留下"半恢复"状态）。此为该模式的显式语义，非默认行为。
@@ -910,27 +917,70 @@ namespace lsm {
         // 传递——历史上轮转/重开路径漏传导致缓冲失效，已修复；三处 WAL 构造
         // （此处两分支 + RotateMemtable）必须保持一致。sync_wal=true 时缓冲
         // 置 0：每批都要 fsync，缓冲无意义且徒增复杂度。
+        auto latest_tracked_generation = [&]() {
+            auto active = tracked_wal_generations.end();
+            for (auto it = tracked_wal_generations.begin();
+                it != tracked_wal_generations.end(); ++it) {
+                if (!it->second.obsolete) active = it;
+            }
+            return active;
+        };
         if (impl_->read_only_) {
-            // B.6: 只读打开不创建/续写活动 WAL（impl_->wal_ 保持 nullptr，写接口已拒）；
-            // 代际号仅记录内存值供观测，不触碰磁盘。
-            impl_->current_wal_number_ = wal_generations.empty() ? 0 : wal_generations.back().generation;
-        }
-        else {
-            if (!wal_generations.empty()) {
-                impl_->current_wal_number_ = wal_generations.back().generation;
-                impl_->wal_ = std::make_unique<WAL>(impl_->opt_.db_path + "/" +
-                    wal_generations.back().name, impl_->opt_.sync_wal, recovered_sequence + 1,
-                    impl_->opt_.collect_write_path_stats,
-                    MakeWalTuning(impl_->opt_));
+            // B.6: 只读打开不创建/续写活动 WAL；只记录当前活动代际供观测。
+            if (wal_tracking_enabled) {
+                const auto active = latest_tracked_generation();
+                if (active == tracked_wal_generations.end())
+                    throw std::runtime_error("MANIFEST tracking has no active WAL generation");
+                impl_->current_wal_number_ = active->first;
             }
             else {
-                impl_->current_wal_number_ = 0;
-                impl_->wal_ = std::make_unique<WAL>(impl_->opt_.db_path + "/wal.log", impl_->opt_.sync_wal,
-                    recovered_sequence + 1, impl_->opt_.collect_write_path_stats,
-                    MakeWalTuning(impl_->opt_));
+                impl_->current_wal_number_ =
+                    wal_generations.empty() ? 0 : wal_generations.back().generation;
             }
+        }
+        else if (wal_tracking_enabled) {
+            const auto active = latest_tracked_generation();
+            if (active == tracked_wal_generations.end())
+                throw std::runtime_error("MANIFEST tracking has no active WAL generation");
+            const auto active_file = std::find_if(wal_generations.begin(),
+                wal_generations.end(), [&](const WalRef& entry) {
+                    return entry.generation == active->first &&
+                        entry.segment == active->second.highest_segment;
+                });
+            if (active_file == wal_generations.end())
+                throw std::runtime_error("MANIFEST active WAL segment is missing");
+            impl_->current_wal_number_ = active->first;
+            impl_->wal_ = std::make_unique<WAL>(impl_->opt_.db_path + "/" +
+                active_file->name, impl_->opt_.sync_wal, recovered_sequence + 1,
+                impl_->opt_.collect_write_path_stats, MakeWalTuning(impl_->opt_),
+                false, impl_->MakeWalMetadataCallbacks(active->first));
             if (!impl_->wal_->OpenStatus().ok())
-                throw std::runtime_error("open active WAL: " + impl_->wal_->OpenStatus().ToString());
+                throw std::runtime_error("open tracked WAL: " + impl_->wal_->OpenStatus().ToString());
+            impl_->wal_->SetNextSequence(recovered_sequence + 1);
+        }
+        else {
+            // Legacy WALs are replayed above and retained. A fresh tracked
+            // generation is committed only after its empty segment 0 and directory
+            // entry are durable; future segment/Sync metadata uses the callbacks.
+            const uint64_t legacy_max_generation = wal_generations.empty()
+                ? 0 : wal_generations.back().generation;
+            const bool fresh_database = wal_inputs.empty() &&
+                manifest_sequence == 0 && minimum_log == 0 &&
+                !legacy_wal_exists && wal_generations.empty();
+            uint64_t new_generation = 0;
+            {
+                std::lock_guard number_lock(impl_->file_number_mu_);
+                st = impl_->versions_.NewFileNumber(&new_generation);
+            }
+            if (!st.ok())
+                throw std::runtime_error("allocate tracked WAL generation: " + st.ToString());
+            st = impl_->CreateTrackedWalGeneration(new_generation,
+                recovered_sequence + 1, legacy_max_generation,
+                fresh_database, &impl_->wal_);
+            if (!st.ok())
+                throw std::runtime_error("create tracked WAL generation: " + st.ToString());
+            impl_->current_wal_number_ = new_generation;
+            if (fresh_database) replay_minimum_log = new_generation;
             impl_->wal_->SetNextSequence(recovered_sequence + 1);
         }
         impl_->mutable_log_number_ = replay_minimum_log;
@@ -2429,31 +2479,12 @@ namespace lsm {
         }
         if (!st.ok()) return st;
 
-        // 关键: 创建新 WAL 是纯 I/O。调优与打开时同一份（含预算刷盘与预分配）。
-        // 严格每批 fsync 仍关闭用户态缓冲；预算模式保留缓冲。
-        const std::string new_wal_path = impl_->opt_.db_path + "/WAL-" +
-            std::to_string(new_log_number) + ".log";
-        auto new_wal = std::make_unique<WAL>(new_wal_path, impl_->opt_.sync_wal,
-            last_sequence + 1, impl_->opt_.collect_write_path_stats,
-            MakeWalTuning(impl_->opt_));
-        // 错误分支: WAL 打开失败时保留旧表/旧 WAL。不要只删除基础段：
-        // 对预算模式，构造期后台线程可能已预建后续空段；只删段 0 会留下
-        // 从段 1 开始的孤儿代际，恢复时会被正确地判定为缺段。
-        if (!new_wal->OpenStatus().ok()) {
-            st = new_wal->OpenStatus();
-            new_wal.reset();
-            return st;
-        }
-        // 关键: SyncDir 把"新 WAL 目录项"固化，防止掉电后 MANIFEST 引用的
-        // WAL 文件名丢失。这是轮转里最贵的 I/O，P1-6 正是把它移出独占区。
-        st = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
-        if (!st.ok()) {
-            // 构造期预算同步线程可能已经创建并同步了段 1..N。回滚时保留
-            // 整个未提交的空代际；析构先 join 后关闭所有句柄。它是连续的、
-            // 无用户记录的 WAL，恢复时可安全作为活动代际续写。绝不能只删段 0。
-            new_wal.reset();
-            return st;
-        }
+        // 先持久化空 segment 0 与目录项，再提交 generation 创建事件；
+        // 只有 MANIFEST 提交后才启动 WAL 的预建/Sync 回调，保证回调能验证代际。
+        std::unique_ptr<WAL> new_wal;
+        st = impl_->CreateTrackedWalGeneration(new_log_number, last_sequence + 1,
+            impl_->versions_.WalLegacyMaxGeneration(), false, &new_wal);
+        if (!st.ok()) return st;
 
         {
             // 异步路径在此刻才取独占锁：I/O 已经做完，临界区只剩指针替换。
