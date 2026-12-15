@@ -12,8 +12,9 @@
 //     tag 3 = DeletedFiles: u32 条数 + 每条 (u32 level, u64 file_number)
 //     tag 4 = AddedFiles:   u32 条数 + 每条 (u32 level, u64 file_number,
 //             u64 file_size, 长度前缀串 smallest_ikey, 长度前缀串 largest_ikey)
-//     tag 7 = WAL generation 事件：(u64 generation, u8 action, u32 segment)；\n//     tag 8 = WAL durable boundary：(u64 generation, u32 segment, u64 size, u64 seq)。
-//     tag 9 = WAL tracking schema marker (u32 version=1)。
+//     tag 7 = WAL generation 事件：(u64 generation, u8 action, u32 segment)；
+//     tag 8 = WAL durable boundary：(u64 generation, u32 segment, u64 size, u64 seq)。
+//     tag 9 = WAL tracking schema marker (u32 version + v2 u64 legacy_max_generation；v1 兼容按 0)。
 //     tag 6 = FileLastSequence：C3 新增，可选，位于 tag4 列表之后，
 //             每条 = u32 文件下标 + u64 末序号，按下标回填对应文件；
 //             旧记录无此 tag（has=false）。

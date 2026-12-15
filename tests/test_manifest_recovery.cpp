@@ -1762,9 +1762,10 @@ namespace {
         Check(!truncated.Decode(invalid_schema.data(), invalid_schema.size()),
             "case33 unsupported WAL tracking schema version is rejected");
 
-        std::string legacy_schema = std::string(4, '\\0');
+        std::string legacy_schema(4, '\0');
+        for (char& byte : legacy_schema) byte = 0;
         legacy_schema[0] = 9;
-        legacy_schema.append(std::string(4, '\\0'));
+        legacy_schema.append(4, '\0');
         legacy_schema[4] = 1;
         lsm::VersionEdit legacy_decoded;
         Check(legacy_decoded.Decode(legacy_schema.data(), legacy_schema.size()) &&
