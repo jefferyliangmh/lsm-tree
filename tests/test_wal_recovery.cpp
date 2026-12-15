@@ -37,7 +37,7 @@
 //   case25: 活动 WAL generation 中间 segment 缺失时必须拒绝不完整恢复。
 //   case26: POSIX NewAppendableFile 的 AppendAt 必须尊重显式偏移，不得被 O_APPEND 覆盖。
 //   case27: 从非零活动 segment 重置后必须回到 segment 0，且 DB 可重新打开。
-// 注意事项: 可传 argv[1]=1..26 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..27 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -48,6 +48,7 @@
 #include "lsm/options.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -1917,7 +1918,6 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 24) { Step("case24 Reset propagates directory sync failure"); TestResetPropagatesDirectorySyncFailure(); }
     if (only == 0 || only == 25) { Step("case25 reject missing middle WAL segment"); TestDbRejectsMissingMiddleWalSegment(); }
     if (only == 0 || only == 26) { Step("case26 NewAppendableFile AppendAt offset semantics"); TestAppendAtOnAppendableFileHonorsOffset(); }
-    if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
     if (only == 0 || only == 27) { Step("case27 Reset from nonzero segment restarts at zero"); TestResetFromNonzeroSegmentRestartsAtZero(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
