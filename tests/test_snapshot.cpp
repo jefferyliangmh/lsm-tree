@@ -38,6 +38,7 @@
 #include "lsm/wal.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -95,6 +96,64 @@ namespace {
         opt.memtable_bytes = 64ull * 1024 * 1024;
         opt.level0_trigger = 1;
         return opt;
+    }
+
+    // Read every WAL file in generation/segment order. New databases use
+    // numbered WAL generations; looking only at the legacy wal.log silently
+    // produces an empty oracle and invalidates snapshot-boundary diagnostics.
+    lsm::Status ReadAllWalRecords(const fs::path& dir,
+        std::vector<lsm::WAL::Record>* records) {
+        struct WalPath {
+            uint64_t generation;
+            uint32_t segment;
+            fs::path path;
+        };
+        std::vector<WalPath> paths;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (!entry.is_regular_file()) continue;
+            const std::string name = entry.path().filename().string();
+            if (name == "wal.log") {
+                paths.push_back({ 0, 0, entry.path() });
+                continue;
+            }
+            if (name.rfind("WAL-", 0) != 0 ||
+                name.size() <= 8 || name.compare(name.size() - 4, 4, ".log") != 0)
+                continue;
+            const std::string body = name.substr(4, name.size() - 8);
+            const size_t separator = body.find('_');
+            try {
+                const uint64_t generation = std::stoull(body.substr(0, separator));
+                const uint32_t segment = separator == std::string::npos
+                    ? 0 : static_cast<uint32_t>(std::stoul(body.substr(separator + 1)));
+                paths.push_back({ generation, segment, entry.path() });
+            } catch (...) {
+                return lsm::Status::Corruption("invalid WAL filename in snapshot test");
+            }
+        }
+        std::sort(paths.begin(), paths.end(),
+            [](const WalPath& a, const WalPath& b) {
+                if (a.generation != b.generation) return a.generation < b.generation;
+                return a.segment < b.segment;
+            });
+        records->clear();
+        for (const auto& path : paths) {
+            lsm::WAL wal(path.path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> part;
+            const lsm::Status status = wal.Recover(0, &part,
+                lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true);
+            if (!status.ok()) return status;
+            records->insert(records->end(),
+                std::make_move_iterator(part.begin()),
+                std::make_move_iterator(part.end()));
+        }
+        std::sort(records->begin(), records->end(),
+            [](const lsm::WAL::Record& a, const lsm::WAL::Record& b) {
+                return a.sequence < b.sequence;
+            });
+        return paths.empty()
+            ? lsm::Status::NotFound("no WAL files found")
+            : lsm::Status::OK();
     }
 
     // 功能: 断言点查命中且值等于期望。
@@ -525,11 +584,8 @@ namespace {
         if (first_mismatch_key >= 0) {
             // Read the finished WAL without modifying it to distinguish a bad
             // snapshot boundary from a transient MemTable lookup miss.
-            lsm::WAL wal((dir / "wal.log").generic_string(), false, 1,
-                false, lsm::WAL::Tuning{}, true);
             std::vector<lsm::WAL::Record> records;
-            const auto wal_status = wal.Recover(0, &records,
-                lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true);
+            const auto wal_status = ReadAllWalRecords(dir, &records);
             if (wal_status.ok()) {
                 for (const auto& record : records) {
                     if (record.key == Key(first_mismatch_key)) {
@@ -554,11 +610,8 @@ namespace {
         // Every snapshot must expose exactly the writes whose WAL sequence is
         // <= that snapshot's fixed sequence, not merely return stable results.
         {
-            lsm::WAL wal((dir / "wal.log").generic_string(), false, 1,
-                false, lsm::WAL::Tuning{}, true);
             std::vector<lsm::WAL::Record> records;
-            const auto wal_status = wal.Recover(0, &records,
-                lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true);
+            const auto wal_status = ReadAllWalRecords(dir, &records);
             std::vector<uint64_t> key_sequences(kTotal, 0);
             std::vector<std::string> key_values(kTotal);
             std::vector<bool> key_seen(kTotal, false);
