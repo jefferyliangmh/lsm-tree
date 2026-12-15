@@ -95,6 +95,8 @@ inline bool HasAtomic128LoadStore() noexcept {
         __asm__ __volatile__("cpuid"
             : "+a"(leaf1_eax), "=b"(leaf1_ebx),
               "=c"(feature_ecx), "=d"(leaf1_edx));
+        (void)leaf1_ebx;
+        (void)leaf1_edx;
 #else
         return false;
 #endif
@@ -178,7 +180,7 @@ inline void Store128(Uint128* p, const Uint128& v) noexcept {
 #endif
 }
 
-// 128 位原子的统一封装：特化可用（x86-64 + CX16 + AVX）走 lock-free 路径，
+// 128 位原子的统一封装：特化可用（Intel x86-64 + CX16 + AVX）走 lock-free 路径，
 // 否则回退 mutex + 普通 16 字节读写（不依赖 std::atomic<16B>/libatomic）。
 // 与 std::atomic 兼容的常用接口。
 class Atomic128 {
