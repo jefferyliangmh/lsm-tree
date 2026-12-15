@@ -645,15 +645,13 @@ namespace lsm {
                     OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS,
                     nullptr);
-                if (h == INVALID_HANDLE_VALUE) {
-                    // 部分文件系统拒绝以 GENERIC_WRITE 打开目录，退回只读句柄再试。
-                    h = ::CreateFileW(wdir.c_str(), GENERIC_READ,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-                        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-                }
-                // ★ 不能在这里静默 return OK：目录打不开意味着路径不存在、
-                // 权限不足或被占用，此时上层以为元数据已持久化，掉电后会丢
-                // CURRENT / MANIFEST。与 env_posix.cpp 的 SyncDir 语义对齐。
+                // FlushFileBuffers requires a handle granted GENERIC_WRITE.
+                // A read-only fallback can never prove a successful directory flush;
+                // treating its expected ERROR_ACCESS_DENIED as "unsupported" would
+                // silently turn an access failure into a durability success.
+                // Fail closed if a writable directory handle cannot be obtained.
+                if (h == INVALID_HANDLE_VALUE)
+                    return Status::IOError(WinErrorMsg("CreateFile(dir, write): " + dir));
                 if (h == INVALID_HANDLE_VALUE)
                     return Status::IOError(WinErrorMsg("CreateFile(dir): " + dir));
 
@@ -662,11 +660,12 @@ namespace lsm {
                 ::CloseHandle(h);
                 if (ok) return Status::OK();
 
-                // NTFS 不支持对目录句柄做 FlushFileBuffers，这是平台能力限制
-                // 而非目录本身出错；目录项的持久化由 RenameFile 的
-                // MOVEFILE_WRITE_THROUGH 承担。其余错误必须如实上报。
-                if (err == ERROR_ACCESS_DENIED || err == ERROR_INVALID_FUNCTION ||
-                    err == ERROR_NOT_SUPPORTED)
+                // Only explicit unsupported-operation errors are best-effort.
+                // ERROR_ACCESS_DENIED is not equivalent: it may indicate an ACL or
+                // access-rights failure and must never be reported as durable success.
+                // MOVEFILE_WRITE_THROUGH remains an additional rename guarantee,
+                // not a substitute for a successful SyncDir call in every operation.
+                if (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED)
                     return Status::OK();
                 ::SetLastError(err);
                 return Status::IOError(WinErrorMsg("FlushFileBuffers(dir): " + dir));
