@@ -1719,8 +1719,9 @@ namespace lsm {
         if (tuning_.preallocate_bytes > 0)
             replacement->SetPreallocation(tuning_.preallocate_bytes);
 
-        // Reset is successful only after the empty active file and the directory
-        // entries (all removed old segments plus the replacement) are durable.
+        // Persist the empty active file and request directory-entry durability
+        // before publishing it. POSIX SyncDir fsyncs the directory; the Windows
+        // backend is best-effort when directory FlushFileBuffers is unsupported.
         st = replacement->Sync();
         if (!st.ok()) {
             last_error_ = st;
