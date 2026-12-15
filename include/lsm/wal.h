@@ -142,7 +142,8 @@ namespace lsm {
         //   point_in_time 停在一致点），不执行 TruncateFile/重开追加句柄。
         Status Recover(uint64_t last_sequence, std::vector<Record>* records,
             WalRecoveryMode mode = WalRecoveryMode::kTolerateCorruptedTail,
-            bool* stopped_early = nullptr, bool read_only = false);
+            bool* stopped_early = nullptr, bool read_only = false,
+            uint64_t durable_size = 0, uint64_t durable_last_sequence = 0);
         // 便捷重载：忽略错误、从 0 续号，仅供测试/工具使用。
         std::vector<Record> Recover();
         // 抬高下一序列号（只增不减），恢复后由 DB 对齐 SST 与 WAL 的号段。

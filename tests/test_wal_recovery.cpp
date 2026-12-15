@@ -42,7 +42,7 @@
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
 //   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
 //   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
-// 注意事项: 可传 argv[1]=1..29 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..35 单跑某个 case；默认全跑。磁盘格式常量与
 // 注意事项: 可传 argv[1]=1..29 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -2295,6 +2295,89 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case35: MANIFEST durable boundary is an exact complete-record prefix.
+    // Damage/truncation inside the confirmed prefix is fatal; an incomplete
+    // unconfirmed tail after the boundary remains tolerable under the default mode.
+    // ------------------------------------------------------------------------
+    void TestManifestDurableBoundaryConstrainsWalRecovery() {
+        const fs::path dir = Root() / "manifest_durable_boundary";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const fs::path wal_path = dir / "WAL-901.log";
+        std::string first;
+        EncodeV2(&first, 1, lsm::ValueType::kValue, Key(0), Val(0));
+        std::string complete = first;
+        EncodeV2(&complete, 2, lsm::ValueType::kValue, Key(1), Val(1));
+        const uint64_t durable_size = first.size();
+        WriteBytes(wal_path, complete);
+
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true,
+                durable_size, 1);
+            Check(status.ok() && records.size() == 2,
+                "case35 valid confirmed prefix and complete unconfirmed record replay");
+        }
+
+        std::string corrupted = complete;
+        corrupted[8] = static_cast<char>(corrupted[8] ^ 0x80);
+        WriteBytes(wal_path, corrupted);
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true,
+                durable_size, 1);
+            Check(status.IsCorruption(),
+                "case35 CRC damage inside confirmed durable prefix is fatal");
+        }
+
+        WriteBytes(wal_path, first.substr(0, first.size() - 1));
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true,
+                durable_size, 1);
+            Check(status.IsCorruption(),
+                "case35 file shorter than confirmed durable prefix is fatal");
+        }
+
+        WriteBytes(wal_path, first + std::string("\\x01\\x02\\x03", 3));
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            bool stopped = false;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, &stopped, true,
+                durable_size, 1);
+            Check(status.ok() && stopped && records.size() == 1 &&
+                records[0].sequence == 1,
+                "case35 incomplete tail beyond durable boundary is tolerated read-only");
+            Check(ReadBytes(wal_path) == first + std::string("\\x01\\x02\\x03", 3),
+                "case35 read-only recovery leaves unconfirmed tail bytes unchanged");
+        }
+
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true,
+                durable_size - 1, 1);
+            Check(status.IsCorruption(),
+                "case35 durable boundary splitting a WAL record is rejected");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2333,6 +2416,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 29) { Step("case29 WAL tail truncation is synced"); TestWalTailTruncateSyncFailure(); }
     if (only == 0 || only == 30) { Step("case30 reject missing legacy WAL with later generation present"); TestDbRejectsMissingLegacyWalWithLaterGenerationPresent(); }
     if (only == 0 || only == 34) { Step("case34 fresh empty database skips synthetic WAL probe"); TestFreshEmptyDatabaseSkipsSyntheticWalProbe(); }
+    if (only == 0 || only == 35) { Step("case35 MANIFEST durable boundary constrains WAL recovery"); TestManifestDurableBoundaryConstrainsWalRecovery(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

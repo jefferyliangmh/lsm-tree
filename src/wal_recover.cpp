@@ -21,19 +21,24 @@ namespace lsm {
     // B.6 read_only=true：只解析不改文件——need_truncate 情形仅置 stopped_early
     //   并打审计日志，跳过 TruncateFile 与重开追加句柄（完整记录已收进 records）。
     Status WAL::Recover(uint64_t last_sequence, std::vector<Record>* records,
-        WalRecoveryMode mode, bool* stopped_early, bool read_only) {
+        WalRecoveryMode mode, bool* stopped_early, bool read_only,
+        uint64_t durable_size, uint64_t durable_last_sequence) {
         if (!records) return Status::InvalidArgument("null WAL recovery output");
         std::lock_guard lk(mu_);
         records->clear();
         if (stopped_early) *stopped_early = false;
-        if (last_sequence > kMaxAssignableSequenceNumber)
-            return Status::Corruption("WAL recovery baseline exceeds the 56-bit sequence domain");
+        if (last_sequence > kMaxAssignableSequenceNumber ||
+            durable_last_sequence > kMaxAssignableSequenceNumber ||
+            (durable_size == 0 && durable_last_sequence != 0))
+            return Status::Corruption("WAL recovery sequence or durable boundary is outside its domain");
 
         std::unique_ptr<RandomAccessFile> rf;
         Status st = FileSystem::Default()->NewRandomAccessFile(path_, &rf);
         if (!st.ok()) return st;
 
         const uint64_t file_size = rf->Size();
+        if (durable_size > file_size)
+            return Status::Corruption("WAL file is shorter than its MANIFEST durable boundary");
         // 恢复上限 1GiB：防止异常巨大的 WAL 撑爆内存（正常轮转远小于此）。
         if (file_size > 1024ull * 1024 * 1024)
             return Status::Corruption("WAL file exceeds recovery limit");
@@ -47,6 +52,8 @@ namespace lsm {
         }
 
         size_t p = 0;                              // 解析游标（字节偏移）
+        bool durable_boundary_reached = (durable_size == 0);
+        uint64_t durable_boundary_sequence = 0;
         uint64_t sequence_cursor = last_sequence;  // legacy 续号游标
         uint64_t last_record_sequence = 0;         // v2 递增性校验用
         Status parse_error;                        // 解析期遇到的首个损坏/错误
@@ -54,10 +61,13 @@ namespace lsm {
         // 出错时按 mode 分派：tolerate/absolute 记错待循环后统一处理；
         // point_in_time 立即跳出，停在最后一个完整记录处。
         while (p < buf.size()) {
+            const size_t record_start = p;
             const size_t remaining = buf.size() - p;
             if (remaining < 8) {
                 // 不足一个外层头：尾部半写。tolerate 留待截断；absolute 报错；
                 // point_in_time 停在已恢复的一致点。
+                if (durable_size != 0 && record_start < durable_size)
+                    return Status::Corruption("WAL is incomplete inside its MANIFEST durable boundary");
                 if (mode == WalRecoveryMode::kAbsoluteConsistency)
                     parse_error = Status::Corruption("WAL tail is incomplete (absolute consistency)");
                 else if (mode == WalRecoveryMode::kPointInTime)
@@ -70,9 +80,16 @@ namespace lsm {
             p += 8;
             const bool versioned = (header & kWalV2Flag) != 0;
             const uint32_t length = versioned ? (header & ~kWalV2Flag) : header;
-            if (length == 0) { parse_error = Status::Corruption("empty WAL record"); break; }
+            if (length == 0) {
+                if (durable_size != 0 && record_start < durable_size)
+                    return Status::Corruption("empty WAL record inside MANIFEST durable boundary");
+                parse_error = Status::Corruption("empty WAL record");
+                break;
+            }
             // payload 不完整：回退游标到本条头之前，按尾部半写处理。
             if (length > buf.size() - p) {
+                if (durable_size != 0 && record_start < durable_size)
+                    return Status::Corruption("truncated WAL record inside MANIFEST durable boundary");
                 p -= 8;
                 if (mode == WalRecoveryMode::kAbsoluteConsistency)
                     parse_error = Status::Corruption("WAL tail is incomplete (absolute consistency)");
@@ -84,6 +101,8 @@ namespace lsm {
             // CRC 不符=文件中部损坏（非尾部半写）。tolerate/absolute 报错拒绝打开；
             // point_in_time 回退到本条头之前，停在最后一个完整记录处。
             if (CRC32C::Compute(payload, length) != crc) {
+                if (durable_size != 0 && record_start < durable_size)
+                    return Status::Corruption("WAL checksum mismatch inside MANIFEST durable boundary");
                 parse_error = Status::Corruption("WAL checksum mismatch");
                 if (mode == WalRecoveryMode::kPointInTime) p -= 8;
                 break;
@@ -155,13 +174,30 @@ namespace lsm {
                 }
             }
             if (!record_ok) {
+                if (durable_size != 0 && record_start < durable_size)
+                    return Status::Corruption("invalid WAL record inside MANIFEST durable boundary");
                 // point_in_time：本条格式损坏，回退到本条头之前作为一致点。
                 if (mode == WalRecoveryMode::kPointInTime) p -= 8;
                 break;
             }
+            const uint64_t record_sequence = record.sequence;
             records->push_back(std::move(record));
             p += length;
+            if (durable_size != 0) {
+                if (p > durable_size)
+                    return Status::Corruption("MANIFEST durable boundary splits a WAL record");
+                if (p == durable_size) {
+                    durable_boundary_reached = true;
+                    durable_boundary_sequence = record_sequence;
+                    if (durable_last_sequence != 0 &&
+                        durable_boundary_sequence != durable_last_sequence)
+                        return Status::Corruption(
+                            "WAL sequence at MANIFEST durable boundary does not match metadata");
+                }
+            }
         }
+        if (durable_size != 0 && !durable_boundary_reached)
+            return Status::Corruption("MANIFEST durable boundary is not a WAL record boundary");
 
         // 解析期出错的分派：
         //   point_in_time：不报错，落到下方截断路径，停在一致点并标记 stopped_early。

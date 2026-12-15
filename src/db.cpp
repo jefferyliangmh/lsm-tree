@@ -680,8 +680,22 @@ namespace lsm {
                 // silently skip acknowledged records.
                 recovery_mode = WalRecoveryMode::kAbsoluteConsistency;
             }
+            uint64_t durable_size = 0;
+            uint64_t durable_last_sequence = 0;
+            if (wal_tracking_enabled) {
+                const auto tracked = tracked_wal_generations.find(input.generation);
+                if (tracked != tracked_wal_generations.end() && !tracked->second.obsolete) {
+                    const auto boundary = tracked->second.durable_segments.find(input.segment);
+                    if (boundary != tracked->second.durable_segments.end() &&
+                        boundary->second.has_durable_boundary) {
+                        durable_size = boundary->second.durable_size;
+                        durable_last_sequence = boundary->second.last_sequence;
+                    }
+                }
+            }
             st = recovery.Recover(recovered_sequence, &records,
-                recovery_mode, &stopped_early, impl_->read_only_);
+                recovery_mode, &stopped_early, impl_->read_only_,
+                durable_size, durable_last_sequence);
             if (!st.ok()) throw std::runtime_error("WAL recover: " + st.ToString());
             // 循环意图: 逐条重放本代 WAL 记录。
             for (const auto& record : records) {
