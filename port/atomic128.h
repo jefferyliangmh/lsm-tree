@@ -4,7 +4,7 @@
 // 模块: 平台层（128 位原子 lock-free 特化）
 // 职责: 提供 16 字节原子的 lock-free load/store/CAS。x86-64 上 MSVC 用
 //   _InterlockedCompareExchange128、GCC/Clang 用 lock cmpxchg16b 内联汇编，
-//   配合 SSE 对齐 16 字节读写（仅在 CPUID 报告 CX16 + AVX 时使用），摆脱
+//   配合 SSE 对齐 16 字节读写（仅在 GenuineIntel 且 CPUID 报告 CX16 + AVX 时使用），摆脱
 //   std::atomic 对 16 字节结构的 libatomic/内部锁回退。
 //
 // CPU 兼容性:
@@ -91,9 +91,10 @@ inline bool HasAtomic128LoadStore() noexcept {
         uint32_t eax = 0;
         __asm__ __volatile__("cpuid"
             : "+a"(eax), "=b"(vendor_ebx), "=c"(vendor_ecx), "=d"(vendor_edx));
-        eax = 1;
+        uint32_t leaf1_eax = 1, leaf1_ebx = 0, leaf1_edx = 0;
         __asm__ __volatile__("cpuid"
-            : "+a"(eax), "=b"(vendor_ebx), "=c"(feature_ecx), "=d"(vendor_edx));
+            : "+a"(leaf1_eax), "=b"(leaf1_ebx),
+              "=c"(feature_ecx), "=d"(leaf1_edx));
 #else
         return false;
 #endif
