@@ -33,7 +33,8 @@
 //   case21: WAL generation/segment 文件名数字别名必须拒绝，避免重复标识与不确定重放顺序。
 //   case22: uint32 segment index 耗尽时不得回绕为 base WAL 或 segment 0。
 //   case23: Reset 与后台 WAL segment 预建/轮转并发时不得遗留或删除活动段。
-//   case31: 后台同步线程异常退出仍必须执行最终 Sync。
+//   case31: 后台同步线程异常退出仍必须执行最终 Sync，并公开返回 sticky 错误。
+//   case32: DB 轮转必须检查旧 WAL 的最终 Sync 状态，失败时 fail-closed。
 //   case24: Reset 替换 WAL 后必须同步文件与目录；目录同步失败不能报告成功。
 //   case25: 活动 WAL generation 中间 segment 缺失时必须拒绝不完整恢复。
 //   case26: POSIX NewAppendableFile 的 AppendAt 必须尊重显式偏移，不得被 O_APPEND 覆盖。
