@@ -103,7 +103,15 @@ Reset 不再对当前 generation 做“先删旧段、再创建空段”的原�
 
 每个恢复测试都必须验证全部已确认记录的 key/value/type/sequence，不只验证 Open 是否成功；恢复不确定、元数据不完整或无法证明持久化的情况不得判定为 PASS。
 
-## 8. 实施验收门槛
+## 8. 外部技术实践核查
+
+- RocksDB 的 `track_and_verify_wals_in_manifest` 将 WAL 的创建、关闭、obsolete 生命周期以及 log number、size、checksum 等信息纳入 MANIFEST，并在恢复时将 MANIFEST 中的预期 WAL 集合与磁盘文件对照。其文档明确指出，仅扫描当前 WAL 目录可能无法发现缺失或损坏的 WAL；对于尚未完成 Sync 的 WAL，也不能错误地把文件存在性或长度当成已持久化事实。参考：[RocksDB Track WAL in MANIFEST](https://github.com/facebook/rocksdb/wiki/Track-WAL-in-MANIFEST)。
+- 因此，本协议后续实现不能只记录最高 segment 编号。还必须明确每个已确认持久化边界：至少记录已 Sync 的文件长度（必要时包括对应 sequence/checksum），并在恢复时拒绝将小于已确认长度的 WAL 当作可容忍尾部半写。否则“最高 segment 仍存在但文件尾部被截短”仍可能造成已确认数据丢失。
+- SQLite WAL checkpoint 的顺序是先 Sync WAL，再把内容回写数据库，最后 Sync 数据库；只有完整 checkpoint 且没有旧读事务依赖 WAL 后，才允许 reset/reuse WAL。参考：[SQLite Write-Ahead Logging](https://www.sqlite.org/wal.html)。本项目的对应约束是：旧 WAL 只有在 SST 已持久化、MANIFEST replay floor 已持久化推进后才能回收；Reset 必须先发布独立的新 generation，不能先破坏旧日志。
+
+特别注意：RocksDB 文档也指出，升级前已经存在、但从未被 MANIFEST 跟踪的旧 WAL 不会因启用跟踪选项而自动获得历史完整性证明。因此本项目不得在 Open 时仅根据当前目录扫描结果自动补写可信高水位或已 Sync 长度。
+
+## 9. 实施验收门槛
 
 - 新式 generation 的最高 segment 被删除时，Open 必须 fail-closed。
 - Reset 的任意删除故障不得使此前已确认记录不可恢复。
