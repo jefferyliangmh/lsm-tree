@@ -1989,6 +1989,99 @@ private:
         return Status::OK();
     }
 
+    // Recovery only needs to prove that the MANIFEST interval covers every
+    // user key represented by this SST. A wider interval is conservative and
+    // remains compatible with older writers; a narrower one can make Version
+    // candidate selection skip real records.
+    Status TableReader::ValidateKeyRange(const std::string& manifest_smallest_ikey,
+        const std::string& manifest_largest_ikey) const {
+        if (!ValidateIndexLayout())
+            return Status::Corruption("invalid SST index layout while validating MANIFEST range: " + path_);
+
+        std::string actual_smallest_user;
+        std::string actual_largest_user;
+        bool have_actual_key = false;
+
+        if (!index_.empty()) {
+            std::shared_ptr<Block> first_block;
+            Status st = ReadBlock(index_.front().handle, &first_block,
+                /*bypass_cache=*/true);
+            if (!st.ok()) return st;
+            if (!first_block)
+                return Status::Corruption("SST first data block is unavailable: " + path_);
+
+            std::string first_internal, first_last;
+            if (!first_block->ValidateStructure(&first_internal, &first_last) ||
+                CompareInternal(Slice(first_internal), Slice(index_.front().ikey)) != 0)
+                return Status::Corruption("SST first block disagrees with its index: " + path_);
+
+            const Slice first_user = UserKeyOf(Slice(first_internal));
+            actual_smallest_user.assign(first_user.data(), first_user.size());
+            have_actual_key = true;
+
+            if (index_.size() == 1) {
+                const Slice last_user = UserKeyOf(Slice(first_last));
+                actual_largest_user.assign(last_user.data(), last_user.size());
+            }
+            else {
+                std::shared_ptr<Block> last_block;
+                st = ReadBlock(index_.back().handle, &last_block,
+                    /*bypass_cache=*/true);
+                if (!st.ok()) return st;
+                if (!last_block)
+                    return Status::Corruption("SST last data block is unavailable: " + path_);
+
+                std::string last_first, last_internal;
+                if (!last_block->ValidateStructure(&last_first, &last_internal) ||
+                    CompareInternal(Slice(last_first), Slice(index_.back().ikey)) != 0)
+                    return Status::Corruption("SST last block disagrees with its index: " + path_);
+                const Slice last_user = UserKeyOf(Slice(last_internal));
+                actual_largest_user.assign(last_user.data(), last_user.size());
+            }
+        }
+
+        // Verify the current on-disk MetaBlock rather than trusting a possibly
+        // previously cached parse. Range endpoints and merge-only keys enlarge
+        // the Version interval even when they have no point record in data blocks.
+        std::string meta_payload;
+        std::unique_ptr<MetaBlockReader> meta_reader;
+        Status meta_st = ReadMetaBlockFromDisk(&meta_payload, &meta_reader);
+        if (!meta_st.ok()) return meta_st;
+
+        const auto include_meta_key = [&](const std::string& key) {
+            if (!have_actual_key) {
+                actual_smallest_user = key;
+                actual_largest_user = key;
+                have_actual_key = true;
+                return;
+            }
+            if (CompareUserKeys(Slice(actual_smallest_user), Slice(key)) > 0)
+                actual_smallest_user = key;
+            if (CompareUserKeys(Slice(actual_largest_user), Slice(key)) < 0)
+                actual_largest_user = key;
+        };
+        if (meta_reader) {
+            for (const auto& tombstone : meta_reader->RangeTombstones()) {
+                include_meta_key(tombstone.begin_key);
+                include_meta_key(tombstone.end_key);
+            }
+            for (const auto& operand : meta_reader->MergeOperands())
+                include_meta_key(operand.user_key);
+        }
+
+        if (!have_actual_key) return Status::OK();
+        if (manifest_smallest_ikey.size() < 8 || manifest_largest_ikey.size() < 8)
+            return Status::Corruption("MANIFEST SST range is missing a valid internal-key boundary: " + path_);
+
+        const Slice manifest_smallest_user = UserKeyOf(Slice(manifest_smallest_ikey));
+        const Slice manifest_largest_user = UserKeyOf(Slice(manifest_largest_ikey));
+        if (CompareUserKeys(manifest_smallest_user, Slice(actual_smallest_user)) > 0)
+            return Status::Corruption("MANIFEST SST smallest key excludes on-disk data/meta: " + path_);
+        if (CompareUserKeys(manifest_largest_user, Slice(actual_largest_user)) < 0)
+            return Status::Corruption("MANIFEST SST largest key excludes on-disk data/meta: " + path_);
+        return Status::OK();
+    }
+
     // Read and validate a fresh on-disk MetaBlock. The returned reader stores
     // parsed strings independently; payload remains alive for its Slice view.
     Status TableReader::ReadMetaBlockFromDisk(std::string* payload,
