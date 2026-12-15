@@ -434,7 +434,11 @@ namespace {
         Step("case9: 并发批写快照不可变性（完成水位）");
         const fs::path dir = Root() / "case9";
         fs::remove_all(dir);
-        lsm::DB db(OptFor(dir));
+        auto options = OptFor(dir);
+        options.memtable_entries = 100000;
+        options.memtable_bytes = 64ull * 1024 * 1024;
+        options.bg_interval_ms = 60000; // no periodic flush/rotation in this watermark test
+        lsm::DB db(options);
         constexpr int kWriters = 4;
         constexpr int kPerWriter = 500;
         constexpr int kTotal = kWriters * kPerWriter;
@@ -466,11 +470,13 @@ namespace {
         int first_mismatch_key = -1;
         uint64_t first_mismatch_snapshot = 0;
         uint64_t prev_seq = 0;
+        std::vector<decltype(db.GetSnapshot())> snapshots;
         // 写者运行期间反复取快照: 每个快照两遍全键扫描必须逐键一致。
         for (int round = 0; round < 10; ++round) {
             auto s = db.GetSnapshot();
             if (s->Sequence() < prev_seq) monotonic_ok = false;
             prev_seq = s->Sequence();
+            snapshots.push_back(s);
             // Pin one iterator view immediately after snapshot creation. On a
             // point-read mismatch this helps distinguish point lookup failure
             // from a missing key in the captured SuperVersion.
@@ -543,6 +549,78 @@ namespace {
         Check(write_errors.load() == 0, "case9 并发写全部成功");
         Check(monotonic_ok, "case9 快照序号单调不回退");
         Check(immutable_ok, "case9 同一快照两遍扫描逐键一致（无空洞）");
+
+        // Build the authoritative per-key sequence map from the finished WAL.
+        // Every snapshot must expose exactly the writes whose WAL sequence is
+        // <= that snapshot's fixed sequence, not merely return stable results.
+        {
+            lsm::WAL wal((dir / "wal.log").generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto wal_status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true);
+            std::vector<uint64_t> key_sequences(kTotal, 0);
+            std::vector<std::string> key_values(kTotal);
+            std::vector<bool> key_seen(kTotal, false);
+            bool wal_records_ok = wal_status.ok();
+            for (const auto& record : records) {
+                if (record.key.rfind("key", 0) != 0) {
+                    wal_records_ok = false;
+                    continue;
+                }
+                int id = -1;
+                try {
+                    id = std::stoi(record.key.substr(3));
+                } catch (...) {
+                    wal_records_ok = false;
+                    continue;
+                }
+                if (id < 0 || id >= kTotal || Key(id) != record.key ||
+                    record.type != lsm::RecordType::kValue || key_seen[id]) {
+                    wal_records_ok = false;
+                    continue;
+                }
+                key_seen[id] = true;
+                key_sequences[id] = record.sequence;
+                key_values[id] = record.value;
+            }
+            for (bool seen : key_seen) if (!seen) wal_records_ok = false;
+
+            size_t snapshot_mismatches = 0;
+            int first_expected_mismatch = -1;
+            uint64_t first_expected_snapshot = 0;
+            for (const auto& snapshot : snapshots) {
+                for (int i = 0; i < kTotal; ++i) {
+                    const bool expected_visible =
+                        key_seen[i] && key_sequences[i] <= snapshot->Sequence();
+                    std::string got;
+                    const lsm::Status status = db.Get(Key(i), &got, snapshot.get());
+                    const bool matches = expected_visible
+                        ? (status.ok() && got == key_values[i])
+                        : status.IsNotFound();
+                    if (!matches) {
+                        ++snapshot_mismatches;
+                        if (first_expected_mismatch < 0) {
+                            first_expected_mismatch = i;
+                            first_expected_snapshot = snapshot->Sequence();
+                        }
+                    }
+                }
+            }
+            if (first_expected_mismatch >= 0) {
+                std::printf("[ DIAG ] case9 expected-boundary mismatch key=%s "
+                    "snapshot_seq=%llu wal_seq=%llu wal_value='%s' mismatches=%zu\n",
+                    Key(first_expected_mismatch).c_str(),
+                    static_cast<unsigned long long>(first_expected_snapshot),
+                    static_cast<unsigned long long>(key_sequences[first_expected_mismatch]),
+                    key_values[first_expected_mismatch].c_str(), snapshot_mismatches);
+            }
+            Check(wal_records_ok,
+                "case9 WAL has exactly one valid Put record for every written key");
+            Check(snapshot_mismatches == 0,
+                "case9 every retained snapshot matches the WAL sequence boundary");
+        }
+
         auto fin = db.GetSnapshot();
         bool all_visible = true;
         for (int i = 0; i < kTotal; ++i) {
