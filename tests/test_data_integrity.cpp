@@ -1891,7 +1891,7 @@ static void TestFullIntegrityBypassesMetaCache() {
 // that is physically present. Full verification must reread Bloom bytes and
 // compare every actual data key against the filter.
 static void TestFullIntegrityDetectsBloomFalseNegative() {
-    std::printf("=== SST full integrity detects Bloom false negatives ===\\n");
+    std::printf("=== SST full integrity detects Bloom false negatives ===\n");
     TmpDir dir("lsm_integrity_bloom_false_negative");
     lsm::Options opt;
     opt.use_bloom = true;
@@ -1902,7 +1902,6 @@ static void TestFullIntegrityDetectsBloomFalseNegative() {
         const std::string ikey = lsm::MakeInternalKey(
             "bloom-key", 7, lsm::ValueType::kValue);
         builder.Add(lsm::Slice(ikey), lsm::Slice("value"));
-        CHECK(true, "Bloom false-negative fixture adds data key");
         CHECK(builder.Finish().ok(), "Bloom false-negative fixture SST built");
     }
 
