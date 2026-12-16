@@ -25,7 +25,7 @@ static int g_failures = 0;
 } while (0)
 
 // 计数器 MergeOperator：value 编码为十进制整数，Merge 累加 operand。
-// 同时实现 PartialMerge（两个 operand 合成一个），并统计调用次数。
+// 同时实现 PartialMerge（两个 operand 合成一个），供直接语义测试与 compaction 使用。
 class CounterMergeOperator : public lsm::MergeOperator {
 public:
 
@@ -82,7 +82,7 @@ int main() {
             CHECK(db.Merge("k", "3").ok(), "Merge 3");
             std::string v;
             CHECK(db.Get("k", &v).ok() && v == "18", "Put+Merge+Merge = 18");
-            // 两个 L0 SST 分别保存 operand；bottommost compaction 必须实际执行 PartialMerge。
+            // 两个 L0 SST 分别保存 operand；bottommost compaction 必须保持合并语义。
             CHECK(db.Flush().ok(), "second Merge operand 刷入独立 SST");
             CHECK(db.Compact().ok(), "显式 Compact 成功");
             std::string levels;
@@ -94,7 +94,6 @@ int main() {
                 "两个 L0 SST 已实际 compact 到 L1");
             CHECK(db.Get("k", &v).ok() && v == "18",
                 "compaction 后 Put+Merge+Merge 结果保持正确");
-            CHECK(db.Get("k", &v).ok() && v == "18", "compaction 后仍 18");
         }
 
         // 测试 2：DeleteRange 边界（begin >= end 拒绝）。
