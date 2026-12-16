@@ -71,7 +71,9 @@ int main() {
             // FullMerge 集成：Put 10 → Merge 5 → Merge 3，最终 18。
             lsm::Options opt;
             opt.db_path = (root / "db1").string();
-            opt.level0_trigger = 100; // 禁止 Flush 后后台抢先 compaction；只验证显式 Compact
+            opt.level0_trigger = 1;      // 一个 L0 文件即可由显式 Compact 选中
+            opt.max_levels = 2;          // L1 即 bottommost，PartialMerge 仅在该路径可安全触发
+            opt.bg_interval_ms = 60000;   // 延迟后台轮询，避免抢先完成断言目标
             opt.max_levels = 2;         // L1 即 bottommost，PartialMerge 仅在该路径可安全触发
             opt.memtable_entries = 100;
             lsm::DB db(opt);
@@ -85,6 +87,7 @@ int main() {
             // flush 把两个 operand（5、3）写进 SST，compact 时 PartialMerge 应合并成 8。
             CHECK(db.Flush().ok(), "Merge operands 刷入 SST");
             const int calls_before = op2->partial_calls.load(std::memory_order_relaxed);
+            CHECK(calls_before == 0, "后台 compaction 未抢先消费 Merge operands");
             CHECK(db.Compact().ok(), "显式 Compact 成功");
             CHECK(op2->partial_calls.load(std::memory_order_relaxed) > calls_before,
                 "显式 compaction 触发 PartialMerge");
