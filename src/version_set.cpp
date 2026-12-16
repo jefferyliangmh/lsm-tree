@@ -205,6 +205,24 @@ namespace lsm {
                 segment.last_sequence = boundary.last_sequence;
             }
 
+            // WAL sequence numbers are global across segments and generations.
+            // Sync callbacks may commit out of order for different sealed segments,
+            // so validate the resulting ordered state rather than MANIFEST event order.
+            // Every recorded non-empty durable prefix must advance strictly as its
+            // (generation, segment) identity advances; otherwise recovery could
+            // replay a later WAL file and silently move the sequence frontier backward.
+            uint64_t previous_durable_sequence = 0;
+            for (const auto& [generation_number, generation_state] : *generations) {
+                (void)generation_number;
+                for (const auto& [segment_number, segment_state] : generation_state.durable_segments) {
+                    (void)segment_number;
+                    if (!segment_state.has_durable_boundary) continue;
+                    if (segment_state.last_sequence <= previous_durable_sequence)
+                        return fail("MANIFEST WAL durable sequence regresses across segment/generation order");
+                    previous_durable_sequence = segment_state.last_sequence;
+                }
+            }
+
             return Status::OK();
         }
     }

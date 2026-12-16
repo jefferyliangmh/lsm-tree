@@ -2255,6 +2255,80 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case44: Durable WAL sequence boundaries must increase in physical replay
+    // order, both across segments of one generation and across generations.
+    // ------------------------------------------------------------------------
+    void TestWalDurableSequenceBoundariesFollowReplayOrder() {
+        const auto run_case = [](const std::string& suffix,
+            bool cross_generation) {
+            const fs::path dir = Root() / suffix;
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            constexpr uint64_t first_generation = 2;
+            constexpr uint64_t second_generation = 3;
+            {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+                Check(versions.Recover().ok(),
+                    "case44 initialize MANIFEST base image");
+                lsm::VersionEdit create;
+                create.SetLogNumber(first_generation);
+                create.SetNextFileNumber(second_generation + 1);
+                create.EnableWalTracking(0);
+                create.AddWalGeneration(
+                    lsm::VersionEdit::WalGenerationAction::kCreate,
+                    first_generation, 0);
+                if (cross_generation) {
+                    create.AddWalGeneration(
+                        lsm::VersionEdit::WalGenerationAction::kCreate,
+                        second_generation, 0);
+                } else {
+                    create.AddWalGeneration(
+                        lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                        first_generation, 1);
+                }
+                Check(versions.LogAndApply(&create, {}).ok(),
+                    "case44 create tracked generations/segments");
+            }
+
+            lsm::VersionEdit invalid;
+            if (cross_generation) {
+                invalid.AddWalDurableBoundary(first_generation, 0, 128, 20);
+                invalid.AddWalDurableBoundary(second_generation, 0, 128, 19);
+            } else {
+                invalid.AddWalDurableBoundary(first_generation, 0, 128, 20);
+                invalid.AddWalDurableBoundary(first_generation, 1, 128, 19);
+            }
+            {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+                Check(versions.Recover().ok(),
+                    "case44 reopen before invalid runtime boundary");
+                const auto before = ReadBytes(ManifestPath(dir));
+                const auto status = versions.LogAndApply(&invalid, {});
+                Check(status.IsInvalidArgument(),
+                    "case44 runtime rejects regressing durable sequence boundary");
+                Check(ReadBytes(ManifestPath(dir)) == before,
+                    "case44 rejected boundary is not appended to MANIFEST");
+            }
+
+            AppendBytes(ManifestPath(dir), EncodeRecord(invalid));
+            {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
+                Check(reopened.Recover().IsCorruption(),
+                    "case44 recovery rejects regressing durable sequence boundary");
+            }
+            fs::remove_all(dir);
+        };
+        run_case("wal_boundary_segment_sequence_regression", false);
+        run_case("wal_boundary_generation_sequence_regression", true);
+    }
+
+    // ------------------------------------------------------------------------
     // case39: A legacy WAL-only directory without CURRENT must be replayed,
     // not mistaken for an empty database and silently abandoned.
     // ------------------------------------------------------------------------
@@ -2296,7 +2370,7 @@ namespace {
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..34 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..44 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
@@ -2343,6 +2417,7 @@ int main(int argc, char** argv) {
         { 41, "case41 MANIFEST 首记录拒绝 WAL kCreate 增量事件", TestWalGenerationInitialRecordRejectsCreateTransition },
         { 42, "case42 WAL kCreate generation 不得低于 replay floor", TestWalGenerationCreateBelowReplayFloorIsRejected },
         { 43, "case43 LogNumber 推进必须同时 obsolete 低代际", TestWalReplayFloorAdvanceRequiresObsoleteTransition },
+        { 44, "case44 WAL durable sequence 边界按重放顺序严格递增", TestWalDurableSequenceBoundariesFollowReplayOrder },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
