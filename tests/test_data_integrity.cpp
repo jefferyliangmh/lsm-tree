@@ -38,6 +38,14 @@
 
 #include "lsm/db.h"
 #include "lsm/crc32c.h"
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include "lsm/meta_block.h"
 #include "lsm/compaction_filter.h"
 #include "lsm/merge_operator.h"
@@ -2399,16 +2407,36 @@ static int RunCrashRecoveryChild(const std::string& path) {
     std::_Exit(0);
 }
 
+static int RunCrashRecoverySubprocess(const fs::path& executable,
+    const fs::path& database_path) {
+#ifdef _WIN32
+    // Avoid cmd.exe quoting rules for drive letters and backslashes.
+    return static_cast<int>(_wspawnl(_P_WAIT,
+        executable.c_str(), executable.c_str(), L"--crash-child",
+        database_path.c_str(), static_cast<const wchar_t*>(nullptr)));
+#else
+    const pid_t child = ::fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        ::execl(executable.c_str(), executable.c_str(),
+            "--crash-child", database_path.c_str(), static_cast<char*>(nullptr));
+        ::_exit(127);
+    }
+    int status = 0;
+    if (::waitpid(child, &status, 0) != child) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+#endif
+}
+
 static void TestProcessCrashRecoveryAgainstModel() {
     std::printf("=== Process crash: WAL replay vs independent logical model ===\n");
     TmpDir dir("lsm_integrity_process_crash_recovery");
     CHECK(!g_executable_path.empty(), "crash recovery test knows its executable path");
     if (g_executable_path.empty()) return;
 
-    const std::string executable = fs::absolute(g_executable_path).string();
-    const std::string command = "\"" + executable +
-        "\" --crash-child \"" + dir.Str() + "\"";
-    const int child_status = std::system(command.c_str());
+    const fs::path executable = fs::absolute(fs::path(g_executable_path));
+    const int child_status = RunCrashRecoverySubprocess(executable, dir.p);
     CHECK(child_status == 0, "child exits without running DB destructor after durable WAL writes");
     if (child_status != 0) return;
 
