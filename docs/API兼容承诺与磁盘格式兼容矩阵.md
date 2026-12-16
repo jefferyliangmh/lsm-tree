@@ -64,6 +64,7 @@ MANIFEST tag9 schema v2 在 version 后追加 u64 `legacy_max_generation`。新�
 
 - WAL v2 与 MANIFEST tag 7–9 磁盘编码未因 transactional Reset 改变。
 - `WAL::Reset()` 无参签名保留，但继续 fail-closed 返回 InvalidArgument；它不再删除旧 segment。
-- 新增 `WAL::Reset(factory, replacement, retired_generation)`，要求外部 GenerationFactory 提供新 generation 的 MANIFEST kCreate 权威提交，并返回新 WAL 对象；调用方必须在外部写路径锁内调用 Reset 并替换 unique_ptr，所有写者取得/调用 WAL 指针也必须遵守同一把锁。内部高位关闭/低位计数 admission gate 排空已准入调用，但不替代 raw pointer 生命周期同步。
+- 新增 `WAL::Reset(factory, replacement, retired_generation)`，要求外部 GenerationFactory 提供新 generation 的 MANIFEST kCreate 权威提交，并返回新 WAL 对象；`replacement` 输出必须为空，失败时保持为空。
+- 调用方必须在外部写路径锁内调用 Reset 并替换 unique_ptr，所有写者取得/调用 WAL 指针也必须遵守同一把锁。内部高位关闭/低位计数 admission gate 排空已准入调用，但不替代 raw pointer 生命周期同步。
 - MetadataCallbacks 增加 generation identity，同时保留旧的双 callback 构造形式；generation=0 仍代表 untracked/legacy，不能使用 transactional Reset。
 - 这是公共 C++ API 扩展，不是磁盘格式变更。使用新重载的调用方必须遵守“先新代际 kCreate、再发布 replacement、旧代际等 replay floor 推进后再 obsolete/reclaim”的顺序。
