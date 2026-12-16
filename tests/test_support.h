@@ -34,6 +34,7 @@ namespace test {
 enum class FaultPoint {
 	kAppend,      // 追加写（WAL/SST/MANIFEST 的 Append）
 	kAppendAt,    // 定位写（AppendAt）
+	kNewAppendableFile, // 打开新的追加写句柄（WAL generation activation）
 	kSync,        // 文件落盘（fsync/FlushFileBuffers）
 	kRead,        // 随机读
 	kDeleteFile,  // 删除文件
@@ -160,9 +161,12 @@ public:
 		return OpenWritable(path, false, result);
 	}
 
-	// 新建可追加文件：同上，append 语义（WAL 恢复续写用）。
+	// 新建可追加文件：可单独注入 WAL generation 激活时的句柄打开失败。
 	lsm::Status NewAppendableFile(const std::string& path,
 		std::unique_ptr<lsm::WritableFile>* result) override {
+		lsm::Status status;
+		if (plan_->Consume(FaultPoint::kNewAppendableFile, path, &status))
+			return status;
 		return OpenWritable(path, true, result);
 	}
 

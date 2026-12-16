@@ -46,8 +46,9 @@
 //           returns a replacement WAL, preserves the old generation, and fail-closes on factory failure.
 //   case40: Old-generation final Sync failure prevents factory invocation and preserves MANIFEST authority.
 //   case41: Transactional Reset from a nonzero active segment retains old files and replayability.
-//   case42: Uncertain MANIFEST kCreate Sync preserves old/new files and reopens from authoritative metadata.
-// 注意事项: 可传 argv[1]=1..42 单跑某个 case；默认全跑。磁盘格式常量与
+//   case42: Uncertain MANIFEST kCreate Append/Sync outcomes preserve old/new files and reopen from authoritative metadata.
+//   case43: Directory Sync before kCreate and new-WAL open after kCreate fail safely.
+// 注意事项: 可传 argv[1]=1..43 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -3268,6 +3269,170 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case43: Factory preparation failures before and after MANIFEST kCreate.
+    // Directory Sync failure leaves an orphan only; WAL handle-open failure
+    // after kCreate leaves the new generation authoritative and its file intact.
+    // ------------------------------------------------------------------------
+    void TestTransactionalWalResetFactoryPreparationFailures() {
+        const auto run_case = [](const std::string& suffix, bool fail_open_after_create) {
+            const fs::path dir = Root() / suffix;
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            auto plan = std::make_shared<test::FaultPlan>();
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+
+            uint64_t old_generation = 0;
+            uint64_t new_generation = 0;
+            std::string old_path;
+            std::string new_path;
+            {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+                Check(versions.Recover().ok(), suffix + " initialize MANIFEST");
+                Check(versions.NewFileNumber(&old_generation).ok(),
+                    suffix + " reserve old generation");
+                old_path = (dir / ("WAL-" + std::to_string(old_generation) + ".log")).generic_string();
+                std::unique_ptr<lsm::WritableFile> old_file;
+                Check(lsm::FileSystem::Default()->NewWritableFile(old_path, &old_file).ok(),
+                    suffix + " create old segment zero");
+                Check(old_file && old_file->Sync().ok(), suffix + " sync old segment zero");
+                old_file.reset();
+                Check(lsm::FileSystem::Default()->SyncDir(dir.generic_string()).ok(),
+                    suffix + " sync old directory entry");
+
+                lsm::VersionEdit create_old;
+                create_old.EnableWalTracking(0);
+                create_old.SetLogNumber(old_generation);
+                create_old.AddWalGeneration(
+                    lsm::VersionEdit::WalGenerationAction::kCreate, old_generation, 0);
+                Check(versions.LogAndApply(&create_old, {}).ok(),
+                    suffix + " commit old generation");
+
+                lsm::WAL::MetadataCallbacks callbacks;
+                callbacks.generation = old_generation;
+                callbacks.publish_segments = [](uint32_t, uint32_t) {
+                    return lsm::Status::OK();
+                };
+                callbacks.durable_boundary = [&](uint32_t segment, uint64_t size,
+                    uint64_t sequence) {
+                    lsm::VersionEdit edit;
+                    edit.AddWalDurableBoundary(old_generation, segment, size, sequence);
+                    return versions.LogAndApply(&edit, {});
+                };
+                lsm::WAL old_wal(old_path, true, 1, false,
+                    lsm::WAL::Tuning{}, false, callbacks);
+                Check(old_wal.OpenStatus().ok(), suffix + " open old WAL");
+                Check(old_wal.Append("old-confirmed", "value",
+                    lsm::RecordType::kValue, nullptr, true).ok(),
+                    suffix + " persist old acknowledged data");
+
+                const auto factory = [&](uint64_t initial_sequence,
+                    std::unique_ptr<lsm::WAL>* out, uint64_t* generation) {
+                    auto st = versions.NewFileNumber(&new_generation);
+                    if (!st.ok()) return st;
+                    new_path = (dir / ("WAL-" + std::to_string(new_generation) + ".log")).generic_string();
+                    std::unique_ptr<lsm::WritableFile> file;
+                    st = lsm::FileSystem::Default()->NewWritableFile(new_path, &file);
+                    if (!st.ok()) return st;
+                    st = file->Sync();
+                    if (!st.ok()) return st;
+                    file.reset();
+
+                    if (!fail_open_after_create) {
+                        plan->Arm(test::FaultPoint::kSyncDir, dir.generic_string(),
+                            test::FaultAction::kError);
+                        return lsm::FileSystem::Default()->SyncDir(dir.generic_string());
+                    }
+
+                    st = lsm::FileSystem::Default()->SyncDir(dir.generic_string());
+                    if (!st.ok()) return st;
+                    lsm::VersionEdit create_new;
+                    create_new.AddWalGeneration(
+                        lsm::VersionEdit::WalGenerationAction::kCreate, new_generation, 0);
+                    st = versions.LogAndApply(&create_new, {});
+                    if (!st.ok()) return st;
+
+                    plan->Arm(test::FaultPoint::kNewAppendableFile, new_path,
+                        test::FaultAction::kError);
+                    lsm::WAL::MetadataCallbacks next_callbacks;
+                    next_callbacks.generation = new_generation;
+                    next_callbacks.publish_segments = [](uint32_t, uint32_t) {
+                        return lsm::Status::OK();
+                    };
+                    next_callbacks.durable_boundary = [&](uint32_t segment,
+                        uint64_t size, uint64_t sequence) {
+                        lsm::VersionEdit edit;
+                        edit.AddWalDurableBoundary(new_generation, segment, size, sequence);
+                        return versions.LogAndApply(&edit, {});
+                    };
+                    auto next = std::make_unique<lsm::WAL>(new_path, true,
+                        initial_sequence, false, lsm::WAL::Tuning{}, false,
+                        next_callbacks);
+                    *generation = new_generation;
+                    if (!next->OpenStatus().ok()) return next->OpenStatus();
+                    *out = std::move(next);
+                    return lsm::Status::OK();
+                };
+
+                std::unique_ptr<lsm::WAL> replacement;
+                uint64_t retired_generation = 0;
+                const auto reset = old_wal.Reset(
+                    factory, &replacement, &retired_generation);
+                Check(!reset.ok() && !replacement && retired_generation == 0,
+                    suffix + " factory preparation failure keeps Reset fail-closed");
+                Check(!plan->IsArmed(), suffix + " injected factory failure was consumed");
+                Check(!old_wal.Append("after-failed-reset", "must-fail",
+                    lsm::RecordType::kValue).ok(),
+                    suffix + " old WAL rejects writes after factory failure");
+            }
+
+            Check(fs::exists(old_path), suffix + " old WAL file is preserved");
+            Check(fs::exists(new_path), suffix + " precreated new WAL file is preserved");
+            {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
+                Check(reopened.Recover().ok(), suffix + " reopen MANIFEST");
+                const auto generations = reopened.WalGenerations();
+                const auto old_state = generations.find(old_generation);
+                Check(old_state != generations.end() && !old_state->second.obsolete,
+                    suffix + " old generation remains replayable");
+                const auto new_state = generations.find(new_generation);
+                if (fail_open_after_create) {
+                    Check(new_state != generations.end() && !new_state->second.obsolete,
+                        suffix + " committed kCreate remains authoritative after WAL open failure");
+                } else {
+                    Check(new_state == generations.end(),
+                        suffix + " directory Sync failure cannot publish kCreate");
+                }
+                if (old_state != generations.end()) {
+                    const auto boundary = old_state->second.durable_segments.find(0);
+                    Check(boundary != old_state->second.durable_segments.end() &&
+                        boundary->second.has_durable_boundary,
+                        suffix + " old acknowledged data retains durable metadata");
+                    if (boundary != old_state->second.durable_segments.end()) {
+                        lsm::WAL reader(old_path, false, 1,
+                            false, lsm::WAL::Tuning{}, true);
+                        std::vector<lsm::WAL::Record> records;
+                        const auto recovered = reader.Recover(0, &records,
+                            lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
+                            boundary->second.durable_size, boundary->second.last_sequence);
+                        Check(recovered.ok() && records.size() == 1 &&
+                            records[0].key == "old-confirmed",
+                            suffix + " old acknowledged record remains recoverable");
+                    }
+                }
+            }
+            fs::remove_all(dir);
+        };
+        run_case("transactional_wal_reset_directory_sync_failure", false);
+        run_case("transactional_wal_reset_new_wal_open_failure", true);
+    }
+
+    // ------------------------------------------------------------------------
     // case38: DB's MANIFEST callback must persist the sequence paired with the
     // exact synced bytes, and recovery must retain that sequence proof.
     // ------------------------------------------------------------------------
@@ -3353,7 +3518,8 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 39) { Step("case39 transactional WAL Reset uses MANIFEST generation anchor"); TestTransactionalWalResetUsesManifestGenerationAnchor(); }
     if (only == 0 || only == 40) { Step("case40 transactional Reset stops on old final Sync failure"); TestTransactionalWalResetStopsOnOldFinalSyncFailure(); }
     if (only == 0 || only == 41) { Step("case41 transactional Reset from nonzero active segment"); TestTransactionalWalResetFromNonzeroSegment(); }
-    if (only == 0 || only == 42) { Step("case42 transactional Reset uncertain MANIFEST kCreate Sync"); TestTransactionalWalResetManifestCreateUncertain(); }
+    if (only == 0 || only == 42) { Step("case42 transactional Reset uncertain MANIFEST kCreate Append/Sync"); TestTransactionalWalResetManifestCreateUncertain(); }
+    if (only == 0 || only == 43) { Step("case43 transactional Reset factory preparation failures"); TestTransactionalWalResetFactoryPreparationFailures(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
