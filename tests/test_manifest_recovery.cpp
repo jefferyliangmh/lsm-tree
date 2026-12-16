@@ -57,6 +57,7 @@
 #include "lsm/crc32c.h"
 #include "lsm/version.h"
 #include "lsm/version_set.h"
+#include "lsm/wal.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -2097,6 +2098,42 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case39: A legacy WAL-only directory without CURRENT must be replayed,
+    // not mistaken for an empty database and silently abandoned.
+    // ------------------------------------------------------------------------
+    void TestLegacyWalOnlyDirectoryWithoutCurrentRecoversData() {
+        const fs::path dir = Root() / "legacy_wal_only_without_current";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const fs::path wal_path = dir / "wal.log";
+        {
+            lsm::WAL wal(wal_path.generic_string(), true, 1);
+            Check(wal.OpenStatus().ok(),
+                "case39 standalone legacy WAL opens before database metadata exists");
+            uint64_t sequence = 0;
+            Check(wal.Append("recovered-key", "recovered-value",
+                lsm::RecordType::kValue, &sequence, true).ok() && sequence == 1,
+                "case39 WAL record is synchronously appended with sequence one");
+            Check(wal.StopAndSync().ok(),
+                "case39 WAL final sync succeeds before simulated metadata absence");
+        }
+        Check(!fs::exists(dir / "CURRENT") &&
+            !fs::exists(dir / "MANIFEST-0"),
+            "case39 fixture contains WAL only and no CURRENT/MANIFEST");
+
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            lsm::DB db(opt);
+            std::string value;
+            const auto st = db.Get("recovered-key", &value);
+            Check(st.ok() && value == "recovered-value",
+                "case39 opening WAL-only directory replays and preserves acknowledged value");
+        }
+        fs::remove_all(dir);
+    }
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2142,6 +2179,7 @@ int main(int argc, char** argv) {
         { 36, "case36 WAL 孤儿编号推进全局文件号", TestOrphanWalGenerationAdvancesFileNumber },
         { 37, "case37 DB 拒绝 legacy cutoff 之后的未跟踪 WAL", TestDbRejectsUntrackedWalAboveLegacyCutoff },
         { 38, "case38 文件号预留触发快照不抢占调用方号码", TestFileNumberReservationSnapshotDoesNotConsumeAllocatedWalNumber },
+        { 39, "case39 无 CURRENT 的 legacy WAL-only 目录仍恢复数据", TestLegacyWalOnlyDirectoryWithoutCurrentRecoversData },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
