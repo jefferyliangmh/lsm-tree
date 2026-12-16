@@ -2216,6 +2216,45 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case43: Advancing LogNumber must obsolete every generation below the
+    // resulting replay floor in the same VersionEdit transaction.
+    // ------------------------------------------------------------------------
+    void TestWalReplayFloorAdvanceRequiresObsoleteTransition() {
+        const fs::path dir = Root() / "wal_floor_requires_obsolete";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case43 initialize a fresh MANIFEST base image");
+        }
+
+        lsm::VersionEdit create;
+        create.SetLogNumber(99);
+        create.SetNextFileNumber(100);
+        create.EnableWalTracking(0);
+        create.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kCreate, 99, 0);
+        AppendBytes(ManifestPath(dir), EncodeRecord(create));
+
+        // This edit advances the floor but omits kObsolete(99). It must be
+        // rejected by the MANIFEST state machine itself, not deferred to DB Open.
+        lsm::VersionEdit advance;
+        advance.SetLogNumber(100);
+        AppendBytes(ManifestPath(dir), EncodeRecord(advance));
+
+        lsm::Options reopen_options;
+        reopen_options.db_path = dir.generic_string();
+        lsm::VersionSet reopened(dir.generic_string(), reopen_options, nullptr);
+        const lsm::Status recovered = reopened.Recover();
+        Check(recovered.IsCorruption(),
+            "case43 replay floor cannot pass an active WAL generation");
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case39: A legacy WAL-only directory without CURRENT must be replayed,
     // not mistaken for an empty database and silently abandoned.
     // ------------------------------------------------------------------------
@@ -2303,6 +2342,7 @@ int main(int argc, char** argv) {
         { 40, "case40 WAL Snapshot 事件仅允许出现在 MANIFEST 首记录", TestWalGenerationSnapshotOnlyAllowedInInitialManifestRecord },
         { 41, "case41 MANIFEST 首记录拒绝 WAL kCreate 增量事件", TestWalGenerationInitialRecordRejectsCreateTransition },
         { 42, "case42 WAL kCreate generation 不得低于 replay floor", TestWalGenerationCreateBelowReplayFloorIsRejected },
+        { 43, "case43 LogNumber 推进必须同时 obsolete 低代际", TestWalReplayFloorAdvanceRequiresObsoleteTransition },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

@@ -170,6 +170,15 @@ namespace lsm {
                 }
             }
 
+            // LogNumber is the replay floor for the entire resulting state,
+            // not just for kObsolete events. Advancing it past a still-active
+            // generation would leave an impossible MANIFEST state that only DB
+            // open-time cross-validation could detect.
+            for (const auto& [generation, state] : *generations) {
+                if (!state.obsolete && generation < log_number)
+                    return fail("MANIFEST retains an active WAL generation below replay floor");
+            }
+
             for (const auto& boundary : edit.WalDurableBoundaries()) {
                 if (boundary.generation == 0 || boundary.last_sequence == 0 ||
                     boundary.last_sequence > kMaxAssignableSequenceNumber)
