@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "lsm/db.h"
+#include "lsm/crc32c.h"
 #include "lsm/meta_block.h"
 #include "lsm/compaction_filter.h"
 #include "lsm/merge_operator.h"
@@ -1899,6 +1900,77 @@ static void TestFullIntegrityBypassesMetaCache() {
     }
 }
 
+// A CRC-valid MetaBlock rewrite after Open must not let VerifyIntegrity
+// validate a different metadata view from the one used by normal reads.
+static void TestFullIntegrityDetectsMetaCacheDivergence() {
+    std::printf("=== SST full integrity detects CRC-valid Meta cache divergence ===\\n");
+    TmpDir dir("lsm_integrity_meta_cache_divergence");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    std::string sst_path;
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put("a", "one").ok(), "Meta divergence fixture point value");
+        CHECK(db.DeleteRange("b", "d").ok(), "Meta divergence fixture range tombstone");
+        CHECK(db.Flush().ok(), "Meta divergence fixture flush");
+    }
+    for (const auto& entry : fs::directory_iterator(dir.p)) {
+        if (entry.path().extension() == ".sst") {
+            sst_path = entry.path().string();
+            break;
+        }
+    }
+    CHECK(!sst_path.empty(), "Meta divergence fixture SST exists");
+    if (sst_path.empty()) return;
+
+    auto reader = lsm::TableReader::Open(sst_path, nullptr);
+    CHECK(static_cast<bool>(reader), "Meta divergence fixture reader opens");
+    if (!reader) return;
+    const auto* tombstones = reader->MetaRangeTombstones();
+    CHECK(tombstones && tombstones->size() == 1,
+        "normal read path caches the original range tombstone");
+    if (!tombstones || tombstones->size() != 1) return;
+
+    lsm::MetaBlockBuilder replacement;
+    replacement.AddRangeTombstone({ "c", "e", tombstones->front().seq });
+    const std::string replacement_payload = replacement.Finish();
+
+    uint32_t meta_off = 0;
+    uint32_t meta_size = 0;
+    bool rewritten = false;
+    {
+        std::fstream file(sst_path, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekg(0, std::ios::end);
+        const auto length = file.tellg();
+        if (length >= std::streamoff(44)) {
+            file.seekg(length - std::streamoff(8));
+            file.read(reinterpret_cast<char*>(&meta_off), sizeof(meta_off));
+            file.read(reinterpret_cast<char*>(&meta_size), sizeof(meta_size));
+            if (file && meta_off != 0 && meta_size == replacement_payload.size() + 4) {
+                const uint32_t crc = lsm::CRC32C::Compute(
+                    replacement_payload.data(), replacement_payload.size());
+                char crc_bytes[4];
+                for (int i = 0; i < 4; ++i)
+                    crc_bytes[i] = static_cast<char>((crc >> (8 * i)) & 0xff);
+                file.seekp(static_cast<std::streamoff>(meta_off));
+                file.write(replacement_payload.data(),
+                    static_cast<std::streamsize>(replacement_payload.size()));
+                file.seekp(static_cast<std::streamoff>(meta_off + meta_size - 4));
+                file.write(crc_bytes, sizeof(crc_bytes));
+                file.flush();
+                rewritten = file.good();
+            }
+        }
+    }
+    CHECK(rewritten, "fixture replaces Meta payload and recomputes a valid CRC32C");
+    if (rewritten) {
+        const lsm::Status status = reader->ValidateFullIntegrity();
+        CHECK(status.IsCorruption() &&
+              status.ToString().find("SST Meta bytes changed since open") != std::string::npos,
+            "full scan detects CRC-valid disk Meta differing from cached read view");
+    }
+}
+
 // Footer bytes are parsed and cached at Open. The offline verifier must reread
 // the current footer instead of trusting cached offsets/magic after external damage.
 static void TestFullIntegrityBypassesFooterCache() {
@@ -2661,6 +2733,7 @@ int main(int argc, char** argv) {
     TestSstFullIntegrityAcrossBlockBoundaries();
     TestFullIntegrityBypassesBlockCache();
     TestFullIntegrityBypassesMetaCache();
+    TestFullIntegrityDetectsMetaCacheDivergence();
     TestFullIntegrityBypassesFooterCache();
     TestFullIntegrityBypassesIndexCache();
     TestFullIntegrityDetectsBloomFalseNegative();
