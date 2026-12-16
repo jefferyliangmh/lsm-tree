@@ -54,7 +54,8 @@
 //   case44: Durable sequence boundaries strictly increase across segments and generations.
 //   case45: Out-of-order Sync callbacks remain valid when the resulting replay order is monotonic.
 //   case46: WAL high-water and durable boundary survive a failed CURRENT rename during snapshot rewrite.
-// 注意事项: 可传 argv[1]=1..46 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case47: WAL metadata survives CURRENT rename followed by an uncertain directory Sync.
+// 注意事项: 可传 argv[1]=1..47 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -2425,6 +2426,93 @@ namespace {
         fs::remove_all(dir);
     }
     // ------------------------------------------------------------------------
+    // case47: CURRENT rename may complete before its directory Sync fails.
+    // The VersionSet must freeze, and reopen must recover a complete snapshot
+    // that retains WAL generation high-water and durable boundary metadata.
+    // ------------------------------------------------------------------------
+    void TestWalMetadataSurvivesSnapshotCurrentSyncDirFailure() {
+        const fs::path dir = Root() / "wal_snapshot_current_syncdir_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.manifest_compaction_records = 100000;
+        opt.manifest_compaction_bytes = 0;
+        uint64_t generation = 0;
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case47 initialize VersionSet");
+            Check(versions.NewFileNumber(&generation).ok(),
+                "case47 reserve WAL generation");
+            lsm::VersionEdit create;
+            create.EnableWalTracking(0);
+            create.SetLogNumber(generation);
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, generation, 0);
+            Check(versions.LogAndApply(&create, {}).ok(),
+                "case47 commit tracked generation");
+            lsm::VersionEdit publish;
+            publish.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                generation, 1);
+            Check(versions.LogAndApply(&publish, {}).ok(),
+                "case47 publish segment one");
+            lsm::VersionEdit boundary;
+            boundary.AddWalDurableBoundary(generation, 1, 384, 1);
+            Check(versions.LogAndApply(&boundary, {}).ok(),
+                "case47 persist durable boundary");
+        }
+
+        opt.manifest_compaction_records = 1;
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case47 reopen before forced snapshot");
+            auto plan = std::make_shared<test::FaultPlan>();
+            // Snapshot creation syncs the new MANIFEST directory entry first;
+            // CURRENT rename then has its own directory Sync as the second call.
+            plan->ArmAfter(test::FaultPoint::kSyncDir, dir.generic_string(), 1);
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+
+            lsm::VersionEdit trigger;
+            trigger.SetLastSequence(1);
+            const auto commit = versions.LogAndApply(&trigger, {});
+            Check(!commit.ok(),
+                "case47 CURRENT post-rename directory Sync failure is reported");
+            Check(!plan->IsArmed(),
+                "case47 second directory Sync fault was consumed");
+            Check(versions.CommitStateUncertain(),
+                "case47 post-rename SyncDir failure freezes commit state");
+            const std::string current = ReadBytes(dir / "CURRENT");
+            Check(current.find("MANIFEST-") == 0,
+                "case47 renamed CURRENT contains a complete MANIFEST identity");
+            Check(fs::exists(dir / current),
+                "case47 renamed CURRENT target is a complete existing snapshot");
+        }
+
+        {
+            lsm::VersionSet recovered(dir.generic_string(), opt, nullptr);
+            Check(recovered.Recover().ok(),
+                "case47 reopen resolves the renamed complete snapshot");
+            const auto states = recovered.WalGenerations();
+            const auto found = states.find(generation);
+            Check(found != states.end() && !found->second.obsolete &&
+                found->second.highest_segment == 1 &&
+                found->second.durable_segments.count(1) == 1 &&
+                found->second.durable_segments.at(1).has_durable_boundary &&
+                found->second.durable_segments.at(1).durable_size == 384 &&
+                found->second.durable_segments.at(1).last_sequence == 1,
+                "case47 snapshot recovery preserves exact WAL metadata");
+            Check(recovered.LastSequence() == 1,
+                "case47 snapshot recovery preserves committed last sequence");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case46: A failed CURRENT rename during post-commit snapshot rewrite must
     // leave the old MANIFEST authoritative, including WAL generation high-water
     // and durable boundaries. Reopen must recover that state from the old log.
@@ -2576,6 +2664,7 @@ int main(int argc, char** argv) {
         { 44, "case44 WAL durable sequence 边界按重放顺序严格递增", TestWalDurableSequenceBoundariesFollowReplayOrder },
         { 45, "case45 不同封口段 durable boundary 回调可乱序提交", TestWalDurableBoundaryCallbacksMayCommitOutOfOrder },
         { 46, "case46 WAL 元数据在快照 CURRENT Rename 失败后保留", TestWalMetadataSurvivesSnapshotCurrentRenameFailure },
+        { 47, "case47 WAL 元数据在快照 CURRENT SyncDir 失败后保留", TestWalMetadataSurvivesSnapshotCurrentSyncDirFailure },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
