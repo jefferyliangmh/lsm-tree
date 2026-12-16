@@ -2716,23 +2716,133 @@ static void TestIteratorOwnsMergeOperator() {
     }
 }
 
+// 执行期验证必须同时给出成功路径和“损坏不能被记成通过”的路径。
+// kFull 不声称外部参考模型、obsolete WAL 或独立 MemTable 已被证明。
+static void TestRuntimeIntegrityModes() {
+    std::printf("=== runtime integrity modes ===\n");
+    const uint32_t full_bits = static_cast<uint32_t>(lsm::IntegrityMode::kFull);
+    {
+        TmpDir dir("lsm_runtime_integrity_positive");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        lsm::WriteOptions synced;
+        synced.sync = true;
+        CHECK(db.Put("a", "A", synced).ok(), "runtime integrity durable put");
+        CHECK(db.Merge("a", "+B", synced).ok(), "runtime integrity durable merge");
+        CHECK(db.Put("c", "C", synced).ok(), "runtime integrity deleted key");
+        CHECK(db.Delete("c", synced).ok(), "runtime integrity point delete");
+        CHECK(db.Put("e", "E", synced).ok(), "runtime integrity ranged key");
+        CHECK(db.DeleteRange("d", "f", synced).ok(), "runtime integrity delete range");
+        CHECK(db.Put("z", "Z", synced).ok(), "runtime integrity survivor");
+
+        lsm::IntegrityReport recovery;
+        const lsm::Status recovery_status =
+            db.VerifyIntegrity(lsm::IntegrityMode::kRecovery, &recovery);
+        CHECK(recovery_status.ok(),
+            "synced WAL recovery dependencies verify: " + recovery_status.ToString());
+        CHECK(recovery_status.ok() && recovery.wal_segments_checked >= 1 &&
+              recovery.wal_durable_records >= 1,
+            "recovery mode parses at least one durable WAL record");
+        CHECK(!recovery.external_reference_model_checked &&
+              !recovery.memtable_isolated_checked &&
+              !recovery.obsolete_wal_checked,
+            "recovery mode does not claim unchecked oracles");
+
+        lsm::IntegrityReport mem_only;
+        const lsm::Status mem_status =
+            db.VerifyIntegrity(lsm::IntegrityMode::kReadPath, &mem_only);
+        CHECK(mem_status.ok() && mem_only.keys_crosschecked == 2,
+            "read-path mode cross-checks the two visible memtable keys");
+
+        CHECK(db.Flush().ok(), "runtime integrity flush");
+        lsm::IntegrityReport full;
+        const lsm::Status full_status = db.VerifyIntegrity(lsm::IntegrityMode::kFull, &full);
+        CHECK(full_status.ok() && full.modes_completed == full_bits &&
+              full.sst_files_checked > 0 && full.keys_crosschecked == 2,
+            "full mode completes SST, recovery and read-path checks together: " +
+                full_status.ToString());
+        std::string visible;
+        CHECK(db.Get("a", &visible).ok() && visible == "A+B",
+            "full mode leaves the merge result readable");
+        CHECK(db.Get("e", &visible).IsNotFound() && db.Get("c", &visible).IsNotFound(),
+            "full mode leaves point and range deletes in effect");
+    }
+    {
+        TmpDir dir("lsm_runtime_integrity_damage");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        {
+            lsm::DB db(opt);
+            lsm::WriteOptions synced;
+            synced.sync = true;
+            CHECK(db.Put("k", "v", synced).ok(), "damage fixture durable put");
+            CHECK(db.Flush().ok(), "damage fixture flush");
+        }
+        auto db = lsm::DB::OpenReadOnly(opt);
+        lsm::IntegrityReport sst;
+        CHECK(db->VerifyIntegrity(&sst).ok() && sst.sst_files_checked > 0,
+            "SST-only verification still passes before WAL damage");
+
+        bool removed_wal = false;
+        for (const auto& entry : fs::directory_iterator(dir.p)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("WAL-", 0) == 0 && name.size() >= 8 &&
+                name.compare(name.size() - 4, 4, ".log") == 0) {
+                fs::remove(entry.path());
+                removed_wal = true;
+            }
+        }
+        CHECK(removed_wal, "damage fixture removed at least one published WAL segment");
+        lsm::IntegrityReport broken;
+        const lsm::Status broken_status =
+            db->VerifyIntegrity(lsm::IntegrityMode::kRecovery, &broken);
+        CHECK(broken_status.IsCorruption() &&
+              broken_status.ToString().find("missing a published segment") != std::string::npos,
+            "recovery mode rejects a missing published WAL segment");
+        CHECK(db->VerifyIntegrity(&sst).ok(),
+            "SST-only mode does not pretend to have checked the missing WAL");
+
+        {
+            std::ofstream current(dir.p / "CURRENT", std::ios::binary | std::ios::trunc);
+            current << "MANIFEST-999999";
+        }
+        const lsm::Status current_status =
+            db->VerifyIntegrity(lsm::IntegrityMode::kRecovery, &broken);
+        CHECK(current_status.IsCorruption() &&
+              current_status.ToString().find("CURRENT does not name the pinned MANIFEST") !=
+                  std::string::npos,
+            "recovery mode rejects a CURRENT pointer that no longer names the pinned MANIFEST");
+    }
+}
+
 // ---------------- main ----------------
-static int VerifyExistingDatabase(const std::string& path) {
+static int VerifyExistingDatabase(const std::string& path, lsm::IntegrityMode mode) {
     try {
         lsm::Options opt;
         opt.db_path = path;
         auto db = lsm::DB::OpenReadOnly(opt);
         lsm::IntegrityReport report;
-        const lsm::Status status = db->VerifyIntegrity(&report);
+        const lsm::Status status = db->VerifyIntegrity(mode, &report);
         if (!status.ok()) {
             std::fprintf(stderr, "[VERIFY FAIL] %s\n", status.ToString().c_str());
             return 1;
         }
-        std::printf("[VERIFY PASS] db=%s sst_files=%llu data_blocks=%llu meta_sst_files=%llu\n",
+        std::printf("[VERIFY PASS] db=%s modes_completed=%u sst_files=%llu data_blocks=%llu "
+            "wal_segments=%llu wal_durable_records=%llu keys_crosschecked=%llu "
+            "not_proven=external_model,isolated_memtable,obsolete_wal\n",
             path.c_str(),
+            report.modes_completed,
             static_cast<unsigned long long>(report.sst_files_checked),
             static_cast<unsigned long long>(report.data_blocks_checked),
-            static_cast<unsigned long long>(report.meta_sst_files));
+            static_cast<unsigned long long>(report.wal_segments_checked),
+            static_cast<unsigned long long>(report.wal_durable_records),
+            static_cast<unsigned long long>(report.keys_crosschecked));
+        if (report.modes_completed != static_cast<uint32_t>(mode)) {
+            std::fprintf(stderr, "[VERIFY FAIL] completed modes do not match the request\n");
+            return 1;
+        }
         return 0;
     }
     catch (const std::exception& e) {
@@ -2741,20 +2851,40 @@ static int VerifyExistingDatabase(const std::string& path) {
     }
 }
 
+static lsm::IntegrityMode ParseIntegrityMode(const std::string& mode) {
+    if (mode == "full") return lsm::IntegrityMode::kFull;
+    if (mode == "sst") return lsm::IntegrityMode::kLiveSst;
+    if (mode == "recovery") return lsm::IntegrityMode::kRecovery;
+    if (mode == "readpath") return lsm::IntegrityMode::kReadPath;
+    std::fprintf(stderr, "unknown --mode %s\n", mode.c_str());
+    std::exit(2);
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--crash-child")
         return RunCrashRecoveryChild(argv[2]);
-    if (argc == 3 && std::string(argv[1]) == "--db")
-        return VerifyExistingDatabase(argv[2]);
+    if (argc >= 3 && std::string(argv[1]) == "--db") {
+        lsm::IntegrityMode mode = lsm::IntegrityMode::kFull;
+        if (argc == 5 && std::string(argv[3]) == "--mode")
+            mode = ParseIntegrityMode(argv[4]);
+        else if (argc != 3) {
+            std::fprintf(stderr,
+                "usage: test_data_integrity [--db PATH [--mode full|sst|recovery|readpath]]\n");
+            return 2;
+        }
+        return VerifyExistingDatabase(argv[2], mode);
+    }
     if (argc == 2 && (std::string(argv[1]) == "--help" ||
         std::string(argv[1]) == "-h")) {
-        std::printf("usage: test_data_integrity [--db PATH]\n"
+        std::printf("usage: test_data_integrity [--db PATH [--mode full|sst|recovery|readpath]]\n"
             "  no arguments: run temporary-database regression suite\n"
-            "  --db PATH: read-only full integrity scan of an existing database\n");
+            "  --db PATH: read-only verification. Default mode is full.\n"
+            "  full does not prove an external reference model, isolated MemTable\n"
+            "  contents, or obsolete WAL bytes below the replay floor.\n");
         return 0;
     }
     if (argc != 1) {
-        std::fprintf(stderr, "usage: test_data_integrity [--db PATH]\n");
+        std::fprintf(stderr, "usage: test_data_integrity [--db PATH [--mode full|sst|recovery|readpath]]\n");
         return 2;
     }
     g_executable_path = argv[0];
@@ -2785,6 +2915,7 @@ int main(int argc, char** argv) {
     TestFullIntegrityBypassesIndexCache();
     TestFullIntegrityDetectsBloomFalseNegative();
     TestDbVerifyIntegrityApi();
+    TestRuntimeIntegrityModes();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
     TestIteratorOwnsMergeOperator();

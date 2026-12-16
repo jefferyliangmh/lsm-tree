@@ -134,11 +134,46 @@ namespace lsm {
         std::vector<uint64_t> compaction_tasks_by_level;
     };
 
-    // 当前 Version 中 live SST 的物理完整性扫描结果；不代表 MemTable/WAL 已扫描。计数仅成功时有效。
+    // 执行期完整性检查的范围。可按位组合。kFull 只表示下面三种检查都跑完，
+    // 不表示外部参考模型、obsolete WAL 或独立 MemTable 实现已被证明。
+    enum class IntegrityMode : uint32_t {
+        kNone = 0,
+        kLiveSst = 1u << 0,   // 固定 Version 的 live SST 物理扫描
+        kRecovery = 1u << 1,  // CURRENT / MANIFEST 锚点 / 仍需重放的 WAL
+        kReadPath = 1u << 2,  // 同一快照上 Iterator、Seek、Get、MultiGet、前缀迭代
+        kFull = (1u << 0) | (1u << 1) | (1u << 2),
+    };
+
+    constexpr IntegrityMode operator|(IntegrityMode a, IntegrityMode b) noexcept {
+        return static_cast<IntegrityMode>(
+            static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+    }
+
+    constexpr bool HasIntegrityMode(IntegrityMode set, IntegrityMode bit) noexcept {
+        return (static_cast<uint32_t>(set) & static_cast<uint32_t>(bit)) != 0;
+    }
+
+    // 完整性扫描结果。计数只在本次请求的全部模式都成功时有效。
+    // external_reference_model_checked / memtable_isolated_checked /
+    // obsolete_wal_checked 为 false 时，对应内容没有被本次调用证明。
     struct IntegrityReport {
         uint64_t sst_files_checked = 0;
         uint64_t data_blocks_checked = 0;
         uint64_t meta_sst_files = 0;
+        uint32_t modes_requested = 0;
+        uint32_t modes_completed = 0;
+        uint64_t wal_segments_checked = 0;
+        uint64_t wal_durable_records = 0;
+        uint64_t wal_unconfirmed_bytes = 0;
+        uint64_t manifest_uncommitted_tail_bytes = 0;
+        uint64_t keys_crosschecked = 0;
+        uint64_t pinned_sequence = 0;
+        uint64_t manifest_last_sequence = 0;
+        uint64_t wal_generation_low = 0;
+        uint64_t wal_generation_high = 0;
+        bool external_reference_model_checked = false;
+        bool memtable_isolated_checked = false;
+        bool obsolete_wal_checked = false;
     };
 
     // LSM-Tree KV 引擎。同一 db_path 进程间（LOCK 文件）+ 进程内（路径登记）
@@ -187,6 +222,10 @@ namespace lsm {
         //   range tombstone 完全覆盖的旧版本会被丢弃。
         // 线程安全: 可并发，同 Put 路径（write_mu_ 共享锁 + WAL 组提交）。
         Status DeleteRange(const std::string& begin_key, const std::string& end_key);
+        // 按批 sync 重载：语义同 Put 的 WriteOptions 重载。旧的两参版本仍传
+        // sync=false，持久化口径只由全局 sync_wal 决定。
+        Status DeleteRange(const std::string& begin_key, const std::string& end_key,
+            const WriteOptions& wo);
         // Merge: 对 key 追加一个 merge operand（累加语义由 MergeOperator 定义）。
         // 实现: WAL 中以 RecordType::kMerge 编码（key=用户键, value=operand），
         //   存入 memtable meta 区（merge operand），flush 时写 SST meta block；
@@ -194,6 +233,9 @@ namespace lsm {
         // 线程安全: 可并发，同 Put 路径。
         // 前提: 已调用 SetMergeOperator 设置 merge 操作符，否则返回 InvalidArgument。
         Status Merge(const std::string& key, const std::string& value);
+        // 按批 sync 重载：语义同 Put 的 WriteOptions 重载。未设置 MergeOperator
+        // 时返回 InvalidArgument，不会写 WAL。旧的两参版本行为不变。
+        Status Merge(const std::string& key, const std::string& value, const WriteOptions& wo);
         // 设置 merge 操作符（影响后续 Merge 调用和读路径合并行为）。
         // 必须在首次 Merge 前配置；本接口不支持与其它 DB API 并发调用。
         // 首次 Merge 之前可重新配置；已创建的迭代器持有创建时捕获的算子。
@@ -258,12 +300,11 @@ namespace lsm {
         // 生命周期: 迭代器必须先于所属 DB 析构；关闭 DB 前销毁所有迭代器。
         // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
         std::unique_ptr<DBIterator> NewIterator(const Snapshot* snap = nullptr);
-        // 前缀迭代器：只遍历以 prefix 开头的 user key（前缀扫描），并固定创建
-        // 时的连续完成水位（与 NewIterator(nullptr) 一致）；并发写入中不会
-        // 越过尚未完成的序列号空洞。Seek 定位后 Next 直到 Valid()=false。
-        // 生命周期: 迭代器必须先于所属 DB 析构；关闭 DB 前销毁所有迭代器。
-        // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
-        std::unique_ptr<DBIterator> NewPrefixIterator(const std::string& prefix);
+        // 前缀迭代器：只遍历以 prefix 开头的 user key。snap 非空时使用该快照的
+        // 序列上界；nullptr 时固定创建瞬间的连续完成水位。Seek 定位后 Next
+        // 直到 Valid()=false。生命周期与线程安全同 NewIterator。
+        std::unique_ptr<DBIterator> NewPrefixIterator(const std::string& prefix,
+            const Snapshot* snap = nullptr);
         // ★ B.4 功能: 创建一致性检查点——把一致性点的库状态
         //   （SST + MANIFEST + CURRENT + 全部 MANIFEST-published WAL 段）落进独立目录，
         //   检查点可被 DB/OpenReadOnly 独立打开，与主库后续写删/归并/重启互不影响。
@@ -286,16 +327,22 @@ namespace lsm {
         //   目标目录可能残留不完整产物，必须视为不可用并清理后再重试；目录本身保留。
         //   磁盘格式零变化。
         Status CreateCheckpoint(const std::string& dir);
-        // live-SST 物理完整性扫描：固定一个不可变 Version 快照，逐个读取该快照
-        // 中所有 live SST 的全部数据块并验证 CRC、块结构、块内/跨块顺序；
-        // 复读无 CRC 的 Index 原始字节并与打开时解析结果逐项比对、验证 separator；
-        // 同时核对 MANIFEST 文件号/大小/键范围/最大序列号/
-        // Meta 标志及层布局。共享 Version/TableReader 所有权保证并发 compaction
-        // 删除路径名后，本次扫描仍可通过已打开的文件句柄/映射完成读取。
-        // 不扫描 mutable/immutable MemTable、WAL 字节或 replay floor 以下的 obsolete
-        // WAL，也不验证业务期望值；正常 DB Open 已单独执行 MANIFEST/WAL 恢复校验。
-        // report 可空；仅成功时填充统计。显式昂贵操作，适用于诊断/离线核查。
+        // 执行期完整性检查。单参数重载只做 kLiveSst，保持既有调用的范围不变。
+        // 传入 IntegrityMode 时只证明被请求且成功完成的模式：
+        //   kLiveSst  — 固定 Version 的 live SST（CRC、顺序、范围、Index/Meta/Bloom）。
+        //   kRecovery — 只读核对 CURRENT 是否仍指向本次打开的 MANIFEST，MANIFEST
+        //               文件不短于已提交长度，以及 replay floor 之上已发布 WAL 段
+        //               的连续性、durable boundary 和记录序列。不截断、不删除。
+        //               未启用 MANIFEST WAL tracking 时无法证明恢复依赖，返回 Corruption。
+        //   kReadPath — 取一个快照，要求正向迭代严格有序且与 Seek/Get/MultiGet/
+        //               前缀迭代一致。这不能发现两条路径共同跳过的键，也不是外部参考模型。
+        // 不扫描 replay floor 以下的 obsolete WAL，不隔离证明 MemTable，不对照业务期望值。
+        // 恢复依赖检查期间若 MANIFEST 锚点发生变化，返回 IOError 表示这次扫描被打断，
+        // 不得把并发提交造成的撕裂读记成 Corruption，也不得记成通过。
+        // 验证期间文件被并发回收或元数据切换导致无法完成时返回 IOError，不得当作通过。
+        // report 可空；仅当本次请求的全部分支都成功时填充。显式昂贵操作。
         Status VerifyIntegrity(IntegrityReport* report = nullptr);
+        Status VerifyIntegrity(IntegrityMode mode, IntegrityReport* report = nullptr);
         // 用当前假阳性窗口调整后续 SSTable 的 bloom bits。后台循环也会调用。
         // 原理: FilterPolicy::Tune 按窗口 fpr ±1 bit（standard 策略为空操作），
         // 结果写 impl_->filter_telemetry_->tuned_bits（relaxed），建表时消费。

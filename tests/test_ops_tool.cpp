@@ -137,6 +137,13 @@ int main(int argc, char** argv) {
         CHECK(v == "value-ops");
     }
 
+    auto verified = Run(ops, { "verify", "--db", db_path.string(), "--json" });
+    CHECK(verified.code == 0);
+    CHECK(verified.text.find("\"command\":\"verify\"") != std::string::npos);
+    CHECK(verified.text.find("\"proven\":\"requested-modes-only\"") != std::string::npos);
+    CHECK(verified.text.find("\"external_reference_model_checked\":\"no\"") != std::string::npos);
+    CHECK(verified.text.find("\"obsolete_wal_checked\":\"no\"") != std::string::npos);
+
     auto dumped = Run(dump, { db_path.string(), "lsm.stats" });
     CHECK(dumped.code == 0);
     CHECK(dumped.text.find("lsm-ops dump") != std::string::npos);

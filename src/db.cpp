@@ -1295,13 +1295,19 @@ namespace lsm {
     // 实现: WAL 中以 kRangeDeletion 类型编码（key=begin_key, value=end_key）。
     //   存入 memtable meta 区域，随 flush 持久化到 SST meta block。
     //   不进入 memtable/SST 的 internal key 序列，排序语义不受影响。
+    // 旧签名不附带显式 sync，与 Put 的两参版本一样只跟随全局 sync_wal。
     Status DB::DeleteRange(const std::string& begin_key, const std::string& end_key) {
+        return DeleteRange(begin_key, end_key, WriteOptions{});
+    }
+
+    Status DB::DeleteRange(const std::string& begin_key, const std::string& end_key,
+        const WriteOptions& wo) {
         if (begin_key >= end_key)
             return Status::InvalidArgument("DeleteRange: begin >= end");
         try {
             WriteBatch batch;
             batch.entries.push_back({ RecordType::kRangeDeletion, begin_key, end_key });
-            return WriteInternal(batch.entries, false);
+            return WriteInternal(batch.entries, wo.sync);
         }
         catch (...) { return Status(Code::kIOError); }
     }
@@ -1309,13 +1315,19 @@ namespace lsm {
     // Merge: 对 key 追加一个 merge operand。
     // WAL 编码: kMerge 类型（key=用户键, value=operand）。
     // 存入 memtable meta 区域，随 flush 持久化到 SST meta block。
+    // 旧签名不附带显式 sync。wo.sync 只表示本批显式要求，不把全局 sync_wal
+    // 折进这个布尔值（预算刷盘要能区分二者）。
     Status DB::Merge(const std::string& key, const std::string& value) {
+        return Merge(key, value, WriteOptions{});
+    }
+
+    Status DB::Merge(const std::string& key, const std::string& value, const WriteOptions& wo) {
         if (!impl_->merge_op_)
             return Status::InvalidArgument("Merge: no merge operator set");
         try {
             WriteBatch batch;
             batch.entries.push_back({ RecordType::kMerge, key, value });
-            return WriteInternal(batch.entries, false);
+            return WriteInternal(batch.entries, wo.sync);
         }
         catch (...) { return Status(Code::kIOError); }
     }
@@ -2305,14 +2317,17 @@ namespace lsm {
         return it;
     }
 
-    std::unique_ptr<DBIterator> DB::NewPrefixIterator(const std::string& prefix) {
-        // Same view-before-watermark ordering as NewIterator(nullptr).
+    std::unique_ptr<DBIterator> DB::NewPrefixIterator(const std::string& prefix,
+        const Snapshot* snap) {
+        // 与 NewIterator 相同：先固定读视图，再取序列上界。显式快照与点查共用
+        // 同一个已完成水位，避免前缀扫描独自观察到更新的写入。
         auto unref_view = [](SuperVersion* view) noexcept {
             if (view) view->Unref();
         };
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
-        const uint64_t seq = impl_->completed_seq_.load(std::memory_order_acquire);
+        const uint64_t seq = snap ? snap->Sequence()
+            : impl_->completed_seq_.load(std::memory_order_acquire);
         auto it = std::unique_ptr<DBIterator>(
             new DBIterator(view_guard.get(), seq, prefix, impl_->merge_op_));
         view_guard.release();  // DBIterator now owns the SuperVersion reference.
@@ -4462,113 +4477,603 @@ namespace lsm {
         impl_->filter_telemetry_->tuned_bits.store(next, std::memory_order_relaxed);
     }
 
-    // 功能: 汇总一份统计快照（计数器、写路径分段耗时、层级布局、缓存/过滤器
-    //       遥测、调度队列深度），供基准与观测使用。
-    // 原理: 各计数器独立 relaxed 读——快照允许字段间瞬时不一致（观测用途，
-    //       不参与正确性判定），换取零锁开销；只有 WAL 统计与 memtable 状态
-    //       需要短暂持锁读一致值。
-    // 线程安全: const 可并发；impl_->stats_ 与 EngineCounters 均为 atomic。
-    // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
-    //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
+    namespace {
+
+    // 只读核对恢复依赖。调用方已经拒绝 commit 状态不确定。本函数不截断、
+    // 不删除、不创建文件。未启用 WAL tracking 时直接失败，避免把“没证明”
+    // 记成通过。obsolete generation 不在本次扫描范围内。
+    Status VerifyRecoveryDependencies(const std::string& db_path,
+        const VersionSet::RecoveryAnchor& anchor, WalRecoveryMode mode,
+        IntegrityReport* report) {
+        if (!report) return Status::InvalidArgument("null integrity report");
+        report->manifest_last_sequence = anchor.last_sequence;
+        report->external_reference_model_checked = false;
+        report->memtable_isolated_checked = false;
+        report->obsolete_wal_checked = false;
+        if (!anchor.wal_tracking_enabled) {
+            return Status::Corruption(
+                "recovery integrity cannot be proven: MANIFEST WAL tracking is disabled");
+        }
+
+        auto fs = FileSystem::Default();
+        const std::string current_path = db_path + "/CURRENT";
+        std::string manifest_name;
+        {
+            std::unique_ptr<RandomAccessFile> current;
+            Status st = fs->NewRandomAccessFile(current_path, &current);
+            if (!st.ok()) return st;
+            const uint64_t size = current->Size();
+            if (size == 0 || size > 256)
+                return Status::Corruption("bad CURRENT size");
+            std::string buf(static_cast<size_t>(size), '\0');
+            Slice result;
+            st = current->Read(0, size, &result, buf.data());
+            if (!st.ok()) return st;
+            if (result.size() != size)
+                return Status::IOError("short read from CURRENT");
+            manifest_name = std::move(buf);
+            while (!manifest_name.empty() &&
+                (manifest_name.back() == '\n' || manifest_name.back() == '\r'))
+                manifest_name.pop_back();
+        }
+        const std::string expected_manifest =
+            "MANIFEST-" + std::to_string(anchor.manifest_number);
+        if (manifest_name != expected_manifest) {
+            return Status::Corruption(
+                "CURRENT does not name the pinned MANIFEST");
+        }
+
+        std::unique_ptr<RandomAccessFile> manifest;
+        Status st = fs->NewRandomAccessFile(db_path + "/" + expected_manifest, &manifest);
+        if (!st.ok())
+            return Status::IOError("cannot open pinned MANIFEST: " + st.ToString());
+        const uint64_t manifest_size = manifest->Size();
+        if (manifest_size < anchor.manifest_bytes) {
+            return Status::Corruption(
+                "MANIFEST is shorter than its committed length");
+        }
+        report->manifest_uncommitted_tail_bytes = manifest_size - anchor.manifest_bytes;
+
+        std::vector<std::string> children;
+        st = fs->GetChildren(db_path, &children);
+        if (!st.ok()) return st;
+
+        struct WalRef {
+            uint64_t generation = 0;
+            uint32_t segment = 0;
+            std::string name;
+        };
+        std::vector<WalRef> wal_files;
+        for (const auto& child : children) {
+            WalFileName parsed;
+            if (ParseWalName(child, &parsed)) {
+                wal_files.push_back({ parsed.generation, parsed.segment, child });
+            } else if (child.rfind("WAL-", 0) == 0 && child.size() >= 8 &&
+                child.compare(child.size() - 4, 4, ".log") == 0) {
+                return Status::Corruption("malformed WAL segment filename: " + child);
+            }
+        }
+        std::sort(wal_files.begin(), wal_files.end(),
+            [](const WalRef& a, const WalRef& b) {
+                if (a.generation != b.generation) return a.generation < b.generation;
+                return a.segment < b.segment;
+            });
+        for (size_t i = 1; i < wal_files.size(); ++i) {
+            if (wal_files[i - 1].generation == wal_files[i].generation &&
+                wal_files[i - 1].segment == wal_files[i].segment)
+                return Status::Corruption("duplicate WAL generation/segment identity");
+        }
+
+        const auto find_wal = [&wal_files](uint64_t generation, uint32_t segment) {
+            return std::lower_bound(wal_files.begin(), wal_files.end(),
+                std::make_pair(generation, segment),
+                [](const WalRef& entry, const std::pair<uint64_t, uint32_t>& key) {
+                    if (entry.generation != key.first) return entry.generation < key.first;
+                    return entry.segment < key.second;
+                });
+        };
+        const auto file_size_of = [&](const std::string& name, uint64_t* size) -> Status {
+            std::unique_ptr<RandomAccessFile> file;
+            const Status opened = fs->NewRandomAccessFile(db_path + "/" + name, &file);
+            if (opened.IsNotFound()) {
+                return Status::IOError(
+                    "verification interrupted; required WAL disappeared during the scan: " + name);
+            }
+            if (!opened.ok()) return opened;
+            *size = file->Size();
+            return Status::OK();
+        };
+
+        bool has_active = false;
+        bool generation_span_set = false;
+        for (const auto& [generation, state] : anchor.wal_generations) {
+            if (state.obsolete) {
+                if (generation >= anchor.log_number) {
+                    return Status::Corruption(
+                        "MANIFEST marks a WAL generation obsolete before replay floor");
+                }
+                continue;
+            }
+            has_active = true;
+            if (generation < anchor.log_number) {
+                return Status::Corruption(
+                    "MANIFEST retains an active WAL generation below replay floor");
+            }
+            if (!generation_span_set) {
+                report->wal_generation_low = generation;
+                generation_span_set = true;
+            }
+            report->wal_generation_high = generation;
+            for (uint64_t segment = 0;
+                segment <= static_cast<uint64_t>(state.highest_segment); ++segment) {
+                const auto found = find_wal(generation, static_cast<uint32_t>(segment));
+                if (found == wal_files.end() || found->generation != generation ||
+                    found->segment != segment) {
+                    return Status::Corruption(
+                        "MANIFEST-tracked WAL generation is missing a published segment");
+                }
+                uint64_t actual_size = 0;
+                st = file_size_of(found->name, &actual_size);
+                if (!st.ok()) return st;
+                const auto boundary = state.durable_segments.find(
+                    static_cast<uint32_t>(segment));
+                if (boundary != state.durable_segments.end() &&
+                    boundary->second.has_durable_boundary &&
+                    boundary->second.durable_size > actual_size) {
+                    return Status::Corruption(
+                        "MANIFEST-tracked WAL is shorter than its durable boundary");
+                }
+            }
+        }
+        if (!has_active) {
+            return Status::Corruption(
+                "MANIFEST enables WAL tracking but has no active replay generation");
+        }
+
+        std::vector<WalRef> replay_files;
+        replay_files.reserve(wal_files.size());
+        for (const auto& entry : wal_files) {
+            const auto tracked = anchor.wal_generations.find(entry.generation);
+            bool uncommitted = false;
+            if (tracked != anchor.wal_generations.end()) {
+                if (tracked->second.obsolete) {
+                    replay_files.push_back(entry);
+                    continue;
+                }
+                uncommitted = entry.segment > tracked->second.highest_segment;
+            } else {
+                uncommitted = entry.generation > anchor.wal_legacy_max_generation &&
+                    entry.generation >= anchor.log_number;
+            }
+            if (!uncommitted) {
+                replay_files.push_back(entry);
+                continue;
+            }
+            uint64_t size = 0;
+            st = file_size_of(entry.name, &size);
+            if (!st.ok()) return st;
+            if (size != 0) {
+                return Status::Corruption(
+                    "nonempty WAL file is not declared by MANIFEST tracking metadata");
+            }
+        }
+
+        for (size_t first = 0; first < replay_files.size();) {
+            size_t last = first + 1;
+            while (last < replay_files.size() &&
+                replay_files[last].generation == replay_files[first].generation)
+                ++last;
+            if (replay_files[first].generation >= anchor.log_number) {
+                uint64_t expected = 0;
+                for (size_t i = first; i < last; ++i) {
+                    if (replay_files[i].segment != expected) {
+                        return Status::Corruption(
+                            "WAL generation has a missing segment; refusing incomplete verification");
+                    }
+                    if (expected == (std::numeric_limits<uint64_t>::max)()) {
+                        return Status::Corruption("WAL segment index space exhausted");
+                    }
+                    expected = static_cast<uint64_t>(replay_files[i].segment) + 1;
+                }
+            }
+            first = last;
+        }
+
+        const bool legacy_wal_exists = std::find(children.begin(), children.end(),
+            "wal.log") != children.end();
+        if (anchor.log_number != 0 && std::none_of(replay_files.begin(), replay_files.end(),
+            [&anchor](const WalRef& entry) { return entry.generation == anchor.log_number; })) {
+            return Status::Corruption("MANIFEST references a missing WAL generation");
+        }
+        if (anchor.log_number == 0 && !legacy_wal_exists &&
+            (!replay_files.empty() || anchor.last_sequence != 0)) {
+            return Status::Corruption(
+                "database is missing its referenced legacy WAL generation");
+        }
+
+        struct Replay {
+            uint64_t generation = 0;
+            uint32_t segment = 0;
+            std::string path;
+            uint64_t file_size = 0;
+            bool has_boundary = false;
+            uint64_t durable_size = 0;
+            uint64_t durable_last_sequence = 0;
+        };
+        std::vector<Replay> inputs;
+        if (legacy_wal_exists && anchor.log_number == 0) {
+            Replay legacy;
+            legacy.path = db_path + "/wal.log";
+            uint64_t size = 0;
+            st = file_size_of("wal.log", &size);
+            if (!st.ok()) return st;
+            legacy.file_size = size;
+            inputs.push_back(std::move(legacy));
+        }
+        for (const auto& entry : replay_files) {
+            if (anchor.log_number != 0 && entry.generation < anchor.log_number) continue;
+            Replay input;
+            input.generation = entry.generation;
+            input.segment = entry.segment;
+            input.path = db_path + "/" + entry.name;
+            st = file_size_of(entry.name, &input.file_size);
+            if (!st.ok()) return st;
+            const auto tracked = anchor.wal_generations.find(entry.generation);
+            if (tracked != anchor.wal_generations.end() && !tracked->second.obsolete) {
+                const auto boundary = tracked->second.durable_segments.find(entry.segment);
+                if (boundary != tracked->second.durable_segments.end() &&
+                    boundary->second.has_durable_boundary &&
+                    boundary->second.durable_size != 0) {
+                    input.has_boundary = true;
+                    input.durable_size = boundary->second.durable_size;
+                    input.durable_last_sequence = boundary->second.last_sequence;
+                }
+            }
+            inputs.push_back(std::move(input));
+        }
+
+        std::vector<size_t> later_nonempty(inputs.size() + 1, 0);
+        for (size_t i = 0; i < inputs.size(); ++i)
+            if (inputs[i].file_size != 0) later_nonempty[i] = 1;
+        for (size_t i = inputs.size(); i > 0; --i)
+            later_nonempty[i - 1] += later_nonempty[i];
+
+        uint64_t recovered = anchor.last_sequence;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const Replay& input = inputs[i];
+            if (recovered > kMaxAssignableSequenceNumber)
+                return Status::Corruption("sequence number space exhausted");
+            WAL reader(input.path, false, 1, false, WAL::Tuning{}, true);
+            std::vector<WAL::Record> records;
+            bool stopped_early = false;
+            WalRecoveryMode segment_mode = mode;
+            if (segment_mode == WalRecoveryMode::kTolerateCorruptedTail &&
+                later_nonempty[i + 1] != 0) {
+                segment_mode = WalRecoveryMode::kAbsoluteConsistency;
+            }
+            st = reader.Recover(recovered, &records, segment_mode, &stopped_early,
+                true, input.durable_size, input.durable_last_sequence, true);
+            if (!st.ok()) return st;
+            if (stopped_early && segment_mode == WalRecoveryMode::kPointInTime &&
+                later_nonempty[i + 1] != 0) {
+                return Status::Corruption(
+                    "point-in-time recovery would stop before later nonempty WAL data");
+            }
+            if (input.has_boundary) {
+                if (input.file_size < input.durable_size)
+                    return Status::Corruption(
+                        "MANIFEST-tracked WAL is shorter than its durable boundary");
+                report->wal_unconfirmed_bytes += input.file_size - input.durable_size;
+            } else {
+                report->wal_unconfirmed_bytes += input.file_size;
+            }
+            for (const auto& record : records) {
+                const bool proven = input.has_boundary &&
+                    record.sequence <= input.durable_last_sequence;
+                if (record.sequence <= anchor.last_sequence) {
+                    if (proven) ++report->wal_durable_records;
+                    continue;
+                }
+                if (recovered >= kMaxAssignableSequenceNumber ||
+                    record.sequence != recovered + 1) {
+                    return Status::Corruption(
+                        "WAL sequence gap, duplicate, or unordered sequence detected during verification");
+                }
+                recovered = record.sequence;
+                if (proven) ++report->wal_durable_records;
+            }
+            ++report->wal_segments_checked;
+        }
+        return Status::OK();
+    }
+
+    bool UserKeyHasPrefix(const std::string& key, const std::string& prefix) {
+        return key.size() >= prefix.size() &&
+            key.compare(0, prefix.size(), prefix) == 0;
+    }
+
+    // 同一快照上的读路径互证。只能发现路径之间的分歧，不能发现它们一起漏键，
+    // 也不等价于独立参考模型。按批核对后丢弃键，避免把整库物化进内存。
+    Status CrossCheckPinnedReadPaths(DB& db, IntegrityReport* report) {
+        if (!report) return Status::InvalidArgument("null integrity report");
+        const auto snapshot = db.GetSnapshot();
+        if (!snapshot) return Status::Corruption("snapshot pin failed");
+        report->pinned_sequence = snapshot->Sequence();
+        auto scan = db.NewIterator(snapshot.get());
+        if (!scan) return Status::Corruption("iterator pin failed");
+        auto seeker = db.NewIterator(snapshot.get());
+        if (!seeker) return Status::Corruption("seek iterator pin failed");
+
+        std::string first_key;
+        std::string previous;
+        bool have_previous = false;
+        uint64_t count = 0;
+        std::vector<std::string> batch_keys;
+        std::vector<std::string> batch_values;
+        batch_keys.reserve(128);
+        batch_values.reserve(128);
+
+        const auto flush_batch = [&]() -> Status {
+            if (batch_keys.empty()) return Status::OK();
+            const auto got = db.MultiGet(batch_keys, snapshot.get());
+            if (got.size() != batch_keys.size())
+                return Status::Corruption("MultiGet returned a different result count");
+            for (size_t i = 0; i < batch_keys.size(); ++i) {
+                if (!got[i].first.ok() || got[i].second != batch_values[i])
+                    return Status::Corruption("MultiGet diverges from the pinned iterator");
+                std::string point;
+                const Status get = db.Get(batch_keys[i], &point, snapshot.get());
+                if (!get.ok() || point != batch_values[i])
+                    return Status::Corruption("Get diverges from the pinned iterator");
+            }
+            batch_keys.clear();
+            batch_values.clear();
+            return Status::OK();
+        };
+
+        scan->SeekToFirst();
+        for (; scan->Valid(); scan->Next()) {
+            if (!scan->status().ok()) return scan->status();
+            const std::string key = scan->Key().ToString();
+            const std::string value = scan->Value().ToString();
+            if (have_previous && CompareUserKeys(Slice(previous), Slice(key)) >= 0)
+                return Status::Corruption("iterator user keys are not strictly increasing");
+            if (!have_previous) first_key = key;
+            previous = key;
+            have_previous = true;
+            seeker->Seek(Slice(key));
+            if (!seeker->status().ok()) return seeker->status();
+            if (!seeker->Valid() || seeker->Key().ToString() != key ||
+                seeker->Value().ToString() != value)
+                return Status::Corruption("iterator seek diverges from the forward scan");
+            batch_keys.push_back(key);
+            batch_values.push_back(value);
+            if (batch_keys.size() == 128) {
+                const Status flushed = flush_batch();
+                if (!flushed.ok()) return flushed;
+            }
+            if (count == std::numeric_limits<uint64_t>::max())
+                return Status::Corruption("read-path key count overflow");
+            ++count;
+        }
+        if (!scan->status().ok()) return scan->status();
+        {
+            const Status flushed = flush_batch();
+            if (!flushed.ok()) return flushed;
+        }
+
+        if (count == 0) {
+            const char* probes[] = { "", "a", "\xff" };
+            for (const char* probe : probes) {
+                std::string ignored;
+                const Status get = db.Get(probe, &ignored, snapshot.get());
+                if (get.ok())
+                    return Status::Corruption("iterator omitted a visible key");
+                if (!get.IsNotFound()) return get;
+            }
+        } else {
+            // 前缀取第一条可见键本身。锁步比较，不保存全库。
+            auto full = db.NewIterator(snapshot.get());
+            if (!full) return Status::Corruption("prefix cross-check iterator pin failed");
+            auto prefixed = db.NewPrefixIterator(first_key, snapshot.get());
+            if (!prefixed) return Status::Corruption("prefix iterator pin failed");
+            full->SeekToFirst();
+            prefixed->SeekToFirst();
+            for (; full->Valid(); full->Next()) {
+                if (!full->status().ok()) return full->status();
+                const std::string key = full->Key().ToString();
+                if (!UserKeyHasPrefix(key, first_key)) continue;
+                const std::string value = full->Value().ToString();
+                if (!prefixed->status().ok()) return prefixed->status();
+                if (!prefixed->Valid() || prefixed->Key().ToString() != key ||
+                    prefixed->Value().ToString() != value)
+                    return Status::Corruption(
+                        "prefix iterator diverges from the pinned full scan");
+                prefixed->Next();
+            }
+            if (!full->status().ok()) return full->status();
+            if (!prefixed->status().ok()) return prefixed->status();
+            if (prefixed->Valid())
+                return Status::Corruption(
+                    "prefix iterator diverges from the pinned full scan");
+        }
+
+        report->keys_crosschecked = count;
+        return Status::OK();
+    }
+
+    bool SameWalGeneration(const VersionSet::WalGenerationState& a,
+        const VersionSet::WalGenerationState& b) {
+        if (a.highest_segment != b.highest_segment || a.obsolete != b.obsolete ||
+            a.durable_segments.size() != b.durable_segments.size())
+            return false;
+        for (const auto& [segment, state] : a.durable_segments) {
+            const auto found = b.durable_segments.find(segment);
+            if (found == b.durable_segments.end() ||
+                found->second.has_durable_boundary != state.has_durable_boundary ||
+                found->second.durable_size != state.durable_size ||
+                found->second.last_sequence != state.last_sequence)
+                return false;
+        }
+        return true;
+    }
+
+    // 两次 mu_ 快照不一致时，中间的目录扫描不能被解释成损坏或通过。
+    bool SameRecoveryAnchor(const VersionSet::RecoveryAnchor& a,
+        const VersionSet::RecoveryAnchor& b) {
+        if (a.manifest_number != b.manifest_number ||
+            a.manifest_bytes != b.manifest_bytes ||
+            a.last_sequence != b.last_sequence ||
+            a.log_number != b.log_number ||
+            a.wal_tracking_enabled != b.wal_tracking_enabled ||
+            a.wal_legacy_max_generation != b.wal_legacy_max_generation ||
+            a.wal_generations.size() != b.wal_generations.size())
+            return false;
+        for (const auto& [generation, state] : a.wal_generations) {
+            const auto found = b.wal_generations.find(generation);
+            if (found == b.wal_generations.end() ||
+                !SameWalGeneration(state, found->second))
+                return false;
+        }
+        return true;
+    }
+
+    }  // namespace
+
     // Explicit live-SST scan of one immutable Version snapshot. Shared TableReader
     // ownership keeps its OS file handle/mapping alive if concurrent compaction
-    // removes the pathname. This scan does not include mutable/immutable MemTables
-    // or WAL bytes; MANIFEST and replay-required WAL validation happens during Open.
+    // removes the pathname. Requested modes that do not complete are not reported
+    // as proven. Obsolete WAL, an isolated MemTable oracle and an external
+    // reference model stay explicitly unchecked.
     Status DB::VerifyIntegrity(IntegrityReport* report) {
+        return VerifyIntegrity(IntegrityMode::kLiveSst, report);
+    }
+
+    Status DB::VerifyIntegrity(IntegrityMode mode, IntegrityReport* report) {
+        if (mode == IntegrityMode::kNone)
+            return Status::InvalidArgument("integrity mode is empty");
         if (impl_->versions_.CommitStateUncertain() ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("database commit state is uncertain; reopen before verification");
 
-        const auto version = impl_->versions_.Current();
-        if (!version) return Status::Corruption("database has no current Version");
-        if (version->level_disjoint.size() < version->levels.size())
-            return Status::Corruption("Version level-layout metadata is incomplete");
-
         IntegrityReport result;
-        const uint64_t manifest_last_sequence = impl_->versions_.LastSequence();
-        std::unordered_set<uint64_t> seen_files;
-        for (size_t level = 0; level < version->levels.size(); ++level) {
-            const auto& files = version->levels[level];
-            for (size_t i = 0; i < files.size(); ++i) {
-                const auto& meta = files[i];
-                if (!seen_files.insert(meta.number).second)
-                    return Status::Corruption("duplicate SST file number in Version: " +
-                        std::to_string(meta.number));
-                if (!meta.reader)
-                    return Status::Corruption("live SST has no TableReader: " +
-                        std::to_string(meta.number));
-                if (meta.reader->FileNumber() != meta.number ||
-                    meta.reader->FileSize() != meta.file_size)
-                    return Status::Corruption("SST identity/size differs from MANIFEST: " +
-                        std::to_string(meta.number));
+        result.modes_requested = static_cast<uint32_t>(mode);
+        result.external_reference_model_checked = false;
+        result.memtable_isolated_checked = false;
+        result.obsolete_wal_checked = false;
 
-                std::string actual_smallest, actual_largest;
-                uint64_t actual_max_sequence = 0;
-                uint64_t blocks = 0;
-                Status st = meta.reader->ValidateFullIntegrity(
-                    &actual_smallest, &actual_largest, &actual_max_sequence, &blocks);
-                if (!st.ok()) return st;
-                if (actual_smallest.empty() || actual_largest.empty() ||
-                    meta.smallest_ikey.size() < 8 || meta.largest_ikey.size() < 8)
-                    return Status::Corruption("empty or invalid live SST key bounds: " +
-                        std::to_string(meta.number));
+        if (HasIntegrityMode(mode, IntegrityMode::kLiveSst)) {
+            const auto version = impl_->versions_.Current();
+            if (!version) return Status::Corruption("database has no current Version");
+            if (version->level_disjoint.size() < version->levels.size())
+                return Status::Corruption("Version level-layout metadata is incomplete");
 
-                // MANIFEST bounds may conservatively include a wider range, but
-                // must never exclude a point key, range-tombstone endpoint or merge key.
-                if (CompareUserKeys(UserKeyOf(Slice(meta.smallest_ikey)),
-                        UserKeyOf(Slice(actual_smallest))) > 0 ||
-                    CompareUserKeys(UserKeyOf(Slice(meta.largest_ikey)),
-                        UserKeyOf(Slice(actual_largest))) < 0)
-                    return Status::Corruption("SST contents escape MANIFEST key bounds: " +
-                        std::to_string(meta.number));
+            const uint64_t manifest_last_sequence = impl_->versions_.LastSequence();
+            result.manifest_last_sequence = manifest_last_sequence;
+            std::unordered_set<uint64_t> seen_files;
+            for (size_t level = 0; level < version->levels.size(); ++level) {
+                const auto& files = version->levels[level];
+                for (size_t i = 0; i < files.size(); ++i) {
+                    const auto& meta = files[i];
+                    if (!seen_files.insert(meta.number).second)
+                        return Status::Corruption("duplicate SST file number in Version: " +
+                            std::to_string(meta.number));
+                    if (!meta.reader)
+                        return Status::Corruption("live SST has no TableReader: " +
+                            std::to_string(meta.number));
+                    if (meta.reader->FileNumber() != meta.number ||
+                        meta.reader->FileSize() != meta.file_size)
+                        return Status::Corruption("SST identity/size differs from MANIFEST: " +
+                            std::to_string(meta.number));
 
-                if (meta.has_meta != meta.reader->HasMeta())
-                    return Status::Corruption("SST Meta presence differs from Version metadata: " +
-                        std::to_string(meta.number));
-                if (meta.last_sequence != 0 && meta.last_sequence < actual_max_sequence)
-                    return Status::Corruption("SST last_sequence is below an on-disk record: " +
-                        std::to_string(meta.number));
-                if (manifest_last_sequence != 0 &&
-                    actual_max_sequence > manifest_last_sequence)
-                    return Status::Corruption("SST record sequence exceeds MANIFEST LastSequence: " +
-                        std::to_string(meta.number));
+                    std::string actual_smallest, actual_largest;
+                    uint64_t actual_max_sequence = 0;
+                    uint64_t blocks = 0;
+                    Status st = meta.reader->ValidateFullIntegrity(
+                        &actual_smallest, &actual_largest, &actual_max_sequence, &blocks);
+                    if (!st.ok()) return st;
+                    if (actual_smallest.empty() || actual_largest.empty() ||
+                        meta.smallest_ikey.size() < 8 || meta.largest_ikey.size() < 8)
+                        return Status::Corruption("empty or invalid live SST key bounds: " +
+                            std::to_string(meta.number));
 
-                ++result.sst_files_checked;
-                result.data_blocks_checked += blocks;
-                if (meta.has_meta) ++result.meta_sst_files;
+                    // MANIFEST bounds may conservatively include a wider range, but
+                    // must never exclude a point key, range-tombstone endpoint or merge key.
+                    if (CompareUserKeys(UserKeyOf(Slice(meta.smallest_ikey)),
+                            UserKeyOf(Slice(actual_smallest))) > 0 ||
+                        CompareUserKeys(UserKeyOf(Slice(meta.largest_ikey)),
+                            UserKeyOf(Slice(actual_largest))) < 0)
+                        return Status::Corruption("SST contents escape MANIFEST key bounds: " +
+                            std::to_string(meta.number));
 
-                if (level == 0 && i > 0 &&
-                    files[i - 1].number <= meta.number)
-                    return Status::Corruption("L0 files are not ordered newest-to-oldest");
-                if (level > 0 && i > 0 &&
-                    CompareInternal(Slice(files[i - 1].smallest_ikey),
-                        Slice(meta.smallest_ikey)) > 0)
-                    return Status::Corruption("non-L0 files are not ordered by smallest key");
-            }
+                    if (meta.has_meta != meta.reader->HasMeta())
+                        return Status::Corruption("SST Meta presence differs from Version metadata: " +
+                            std::to_string(meta.number));
+                    if (meta.last_sequence != 0 && meta.last_sequence < actual_max_sequence)
+                        return Status::Corruption("SST last_sequence is below an on-disk record: " +
+                            std::to_string(meta.number));
+                    if (manifest_last_sequence != 0 &&
+                        actual_max_sequence > manifest_last_sequence)
+                        return Status::Corruption("SST record sequence exceeds MANIFEST LastSequence: " +
+                            std::to_string(meta.number));
 
-            // Recompute the exact disjointness bit from verified MANIFEST ranges.
-            // L0 storage order is by file number, so sort a pointer view by key first.
-            std::vector<const Version::FileMeta*> by_key;
-            by_key.reserve(files.size());
-            for (const auto& file : files) by_key.push_back(&file);
-            if (level == 0) {
-                std::sort(by_key.begin(), by_key.end(),
-                    [](const auto* a, const auto* b) {
-                        return CompareInternal(Slice(a->smallest_ikey),
-                            Slice(b->smallest_ikey)) < 0;
-                    });
-            }
-            bool disjoint = true;
-            for (size_t i = 1; i < by_key.size(); ++i) {
-                if (CompareUserKeys(
-                        UserKeyOf(Slice(by_key[i - 1]->largest_ikey)),
-                        UserKeyOf(Slice(by_key[i]->smallest_ikey))) >= 0) {
-                    disjoint = false;
-                    break;
+                    ++result.sst_files_checked;
+                    result.data_blocks_checked += blocks;
+                    if (meta.has_meta) ++result.meta_sst_files;
+
+                    if (level == 0 && i > 0 &&
+                        files[i - 1].number <= meta.number)
+                        return Status::Corruption("L0 files are not ordered newest-to-oldest");
+                    if (level > 0 && i > 0 &&
+                        CompareInternal(Slice(files[i - 1].smallest_ikey),
+                            Slice(meta.smallest_ikey)) > 0)
+                        return Status::Corruption("non-L0 files are not ordered by smallest key");
                 }
+
+                std::vector<const Version::FileMeta*> by_key;
+                by_key.reserve(files.size());
+                for (const auto& file : files) by_key.push_back(&file);
+                if (level == 0) {
+                    std::sort(by_key.begin(), by_key.end(),
+                        [](const auto* a, const auto* b) {
+                            return CompareInternal(Slice(a->smallest_ikey),
+                                Slice(b->smallest_ikey)) < 0;
+                        });
+                }
+                bool disjoint = true;
+                for (size_t i = 1; i < by_key.size(); ++i) {
+                    if (CompareUserKeys(
+                            UserKeyOf(Slice(by_key[i - 1]->largest_ikey)),
+                            UserKeyOf(Slice(by_key[i]->smallest_ikey))) >= 0) {
+                        disjoint = false;
+                        break;
+                    }
+                }
+                if (version->IsLevelDisjoint(static_cast<int>(level)) != disjoint)
+                    return Status::Corruption("Version level-disjoint cache disagrees with file ranges");
             }
-            if (version->IsLevelDisjoint(static_cast<int>(level)) != disjoint)
-                return Status::Corruption("Version level-disjoint cache disagrees with file ranges");
+            result.modes_completed |= static_cast<uint32_t>(IntegrityMode::kLiveSst);
+        }
+
+        if (HasIntegrityMode(mode, IntegrityMode::kRecovery)) {
+            const auto anchor = impl_->versions_.GetRecoveryAnchor();
+            const Status st = VerifyRecoveryDependencies(impl_->opt_.db_path,
+                anchor, impl_->opt_.wal_recovery_mode, &result);
+            if (st.IsNotFound())
+                return Status::IOError(
+                    "verification interrupted; a recovery file disappeared during the scan");
+            if (st.IsCorruption() &&
+                !SameRecoveryAnchor(anchor, impl_->versions_.GetRecoveryAnchor()))
+                return Status::IOError(
+                    "verification interrupted; recovery metadata changed during the scan");
+            if (!st.ok()) return st;
+            result.modes_completed |= static_cast<uint32_t>(IntegrityMode::kRecovery);
+        }
+
+        if (HasIntegrityMode(mode, IntegrityMode::kReadPath)) {
+            const Status st = CrossCheckPinnedReadPaths(*this, &result);
+            if (!st.ok()) return st;
+            result.modes_completed |= static_cast<uint32_t>(IntegrityMode::kReadPath);
         }
 
         if (report) *report = result;
@@ -4682,6 +5187,14 @@ namespace lsm {
         }
     }
 
+    // 功能: 汇总一份统计快照（计数器、写路径分段耗时、层级布局、缓存/过滤器
+    //       遥测、调度队列深度），供基准与观测使用。
+    // 原理: 各计数器独立 relaxed 读——快照允许字段间瞬时不一致（观测用途，
+    //       不参与正确性判定），换取零锁开销；只有 WAL 统计与 memtable 状态
+    //       需要短暂持锁读一致值。
+    // 线程安全: const 可并发；impl_->stats_ 与 EngineCounters 均为 atomic。
+    // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
+    //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
     Stats DB::GetStats() const {
         Stats s;
         s.puts = impl_->stats_.puts.load(std::memory_order_relaxed);

@@ -1254,10 +1254,11 @@ namespace lsm {
         if (!st.ok()) return st;  // A failed Rename leaves the old CURRENT authoritative.
 
         // 内存状态切到新 MANIFEST；计数复位为 1 条快照记录。
+        // record 已含长度头和 CRC，字节数就是已 Sync 的文件长度。
         manifest_file_ = std::move(mf);
         manifest_number_ = new_manifest_number;
         manifest_records_ = 1;
-        manifest_bytes_ = record.size() + 2 * sizeof(uint32_t);  // +长度头+CRC 头各 4B
+        manifest_bytes_ = record.size();
         reserved_file_number_end_ = next_file_number_;  // 快照已含新预留上界
         for (auto it = wal_generations_.begin(); it != wal_generations_.end();) {
             if (it->second.obsolete) it = wal_generations_.erase(it);
@@ -1373,7 +1374,9 @@ namespace lsm {
         }
 
         ++manifest_records_;
-        manifest_bytes_ += record.size() + 2 * sizeof(uint32_t);
+        // record 已含长度头和 CRC。这里记的是已 Sync 的文件长度，供恢复锚点
+        // 和截断阈值使用；再加 8 会把活库误判成“MANIFEST 短于已提交长度”。
+        manifest_bytes_ += record.size();
         return Status::OK();
     }
 
@@ -1451,6 +1454,19 @@ namespace lsm {
     VersionSet::WalGenerationMap VersionSet::WalGenerations() const {
         std::lock_guard lk(mu_);
         return wal_generations_;
+    }
+
+    VersionSet::RecoveryAnchor VersionSet::GetRecoveryAnchor() const {
+        std::lock_guard lk(mu_);
+        RecoveryAnchor anchor;
+        anchor.manifest_number = manifest_number_;
+        anchor.manifest_bytes = manifest_bytes_;
+        anchor.last_sequence = last_sequence_;
+        anchor.log_number = log_number_;
+        anchor.wal_tracking_enabled = wal_tracking_enabled_;
+        anchor.wal_legacy_max_generation = wal_legacy_max_generation_;
+        anchor.wal_generations = wal_generations_;
+        return anchor;
     }
 
     // ============================================================================

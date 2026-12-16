@@ -151,6 +151,17 @@ namespace lsm {
             std::map<uint32_t, WalSegmentState> durable_segments;
         };
         using WalGenerationMap = std::map<uint64_t, WalGenerationState>;
+        // 一次 mu_ 临界区内复制出的恢复锚点。供只读完整性检查使用，避免
+        // manifest 号、字节长度和 WAL 代际表被拆成互不一致的多次读取。
+        struct RecoveryAnchor {
+            uint64_t manifest_number = 0;
+            uint64_t manifest_bytes = 0;
+            uint64_t last_sequence = 0;
+            uint64_t log_number = 0;
+            bool wal_tracking_enabled = false;
+            uint64_t wal_legacy_max_generation = 0;
+            WalGenerationMap wal_generations;
+        };
         // 功能: 建空 VersionSet（levels 按 max_levels 预置、各层标记 disjoint）。
         // 参数: db_path 库目录；cache 全库共享的 block cache（传给各 TableReader）。
         // 注意: 构造后需调用 Recover 才有真实状态。
@@ -210,6 +221,7 @@ namespace lsm {
         bool WalTrackingEnabled() const;
         uint64_t WalLegacyMaxGeneration() const;
         WalGenerationMap WalGenerations() const;
+        RecoveryAnchor GetRecoveryAnchor() const;
 
         // 功能: 分配下一个全局唯一文件号（写入 *number）。
         // 原理: 批量预留——号池耗尽时一次 MANIFEST 追加预留
@@ -289,9 +301,11 @@ namespace lsm {
         // release 写 / acquire 读：写路径每次 Put 用 Fast 版无锁判定。
         std::atomic<bool> commit_state_uncertain_atomic_{ false };
         std::unique_ptr<WritableFile> manifest_file_;  // 追加中的 MANIFEST 句柄
-        // 当前 MANIFEST 已累积的记录数与字节数，用于触发截断。
-        uint64_t manifest_records_ = 0;  // 记录条数（Recover 后为回放条数）
-        uint64_t manifest_bytes_ = 0;    // 字节数（含每条 2 个 u32 头开销）
+        // 当前 MANIFEST 已 Sync 的文件字节数，以及其中的记录条数，用于触发截断。
+        // EncodeManifestRecord 的输出已经包含 u32 长度头和 u32 CRC，
+        // manifest_bytes_ 必须等于这段已提交字节，不能再把 8 字节头加一次。
+        uint64_t manifest_records_ = 0;
+        uint64_t manifest_bytes_ = 0;
         FilterTelemetry* filter_telemetry_ = nullptr;  // 遥测（裸指针，外部持有生命周期）
         inline static std::atomic<bool> fail_next_candidate_preparation_for_testing_{ false };
     };

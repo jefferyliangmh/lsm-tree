@@ -166,12 +166,14 @@ namespace lsm {
         //     返回 OK（已恢复序列号推进到最大值，供上游据此丢弃更晚代际并续传）。
         // stopped_early 可为 nullptr；非空时在"因损坏提前停止/截断"时置 true。
         // B.6 read_only=true：只解析、绝不改动文件——需要截断的情形只置
-        //   *stopped_early 并打审计日志（tolerate 尾部残留视为可忽略，继续返回 OK；
-        //   point_in_time 停在一致点），不执行 TruncateFile/重开追加句柄。
+        //   *stopped_early；quiet=false 时打审计日志，quiet=true 时不打印。
+        //   静默只影响日志，不改变截断、错误或已解析记录。默认 quiet=false，
+        //   打开路径的日志行为保持不变。
         Status Recover(uint64_t last_sequence, std::vector<Record>* records,
             WalRecoveryMode mode = WalRecoveryMode::kTolerateCorruptedTail,
             bool* stopped_early = nullptr, bool read_only = false,
-            uint64_t durable_size = 0, uint64_t durable_last_sequence = 0);
+            uint64_t durable_size = 0, uint64_t durable_last_sequence = 0,
+            bool quiet = false);
         // 便捷重载：忽略错误、从 0 续号，仅供测试/工具使用。
         std::vector<Record> Recover();
         // 抬高下一序列号（只增不减），恢复后由 DB 对齐 SST 与 WAL 的号段。
