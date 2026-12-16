@@ -66,7 +66,7 @@ namespace lsm {
         void AddRangeTombstone(const RangeTombstone& rt) {
             range_tombstones_.push_back(rt);
         }
-        // 添加 merge operand（调用方须按 user_key 升序 → seq 降序添加）
+        // 添加 merge operand（调用方须按 user_key 升序 → seq 严格降序添加；同 key 不可重复 seq）
         void AddMergeOperand(const MergeOperand& mo) {
             merge_operands_.push_back(mo);
         }
@@ -243,7 +243,9 @@ namespace lsm {
                 if (mo.seq == 0 || mo.seq > kMaxAssignableSequenceNumber)
                     return false;
                 // CollectMergeOperands binary-searches user_key and expects
-                // newest-to-oldest sequence order within each key.
+                // strictly descending sequence order within each key. A global
+                // write sequence identifies one operation, so equal sequences
+                // would duplicate a merge operand and must be rejected.
                 if (!merge_operands_.empty()) {
                     const auto& previous = merge_operands_.back();
                     const int key_order = Slice(previous.user_key).compare(
