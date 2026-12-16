@@ -130,10 +130,11 @@ namespace lsm {
                 auto it = generations->find(event.generation);
                 switch (event.action) {
                 case VersionEdit::WalGenerationAction::kCreate: {
-                    if (event.segment != 0 || it != generations->end() ||
+                    if (event.segment != 0 || event.generation < log_number ||
+                        it != generations->end() ||
                         (!generations->empty() &&
                             event.generation <= generations->rbegin()->first))
-                        return fail("MANIFEST WAL generation creation is duplicate or regressed");
+                        return fail("MANIFEST WAL generation creation is duplicate, below replay floor, or regressed");
                     generations->emplace(event.generation,
                         VersionSet::WalGenerationState{});
                     break;
@@ -154,10 +155,11 @@ namespace lsm {
                     break;
                 }
                 case VersionEdit::WalGenerationAction::kSnapshot: {
-                    if (!recovery || !allow_snapshot || it != generations->end() ||
+                    if (!recovery || !allow_snapshot || event.generation < log_number ||
+                        it != generations->end() ||
                         (!generations->empty() &&
                             event.generation <= generations->rbegin()->first))
-                        return fail("MANIFEST WAL generation snapshot is invalid in this context");
+                        return fail("MANIFEST WAL generation snapshot is invalid in this context or below replay floor");
                     VersionSet::WalGenerationState state;
                     state.highest_segment = event.segment;
                     generations->emplace(event.generation, std::move(state));

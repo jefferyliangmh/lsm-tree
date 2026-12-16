@@ -2181,6 +2181,41 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case42: A newly-created active WAL generation cannot be below the
+    // MANIFEST replay floor, even when its file number is otherwise reserved.
+    // ------------------------------------------------------------------------
+    void TestWalGenerationCreateBelowReplayFloorIsRejected() {
+        const fs::path dir = Root() / "wal_create_below_replay_floor";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case42 initialize a fresh MANIFEST base image");
+        }
+
+        // This is a later incremental record, not the base snapshot. The
+        // generation number is valid and reserved, but lies below LogNumber.
+        lsm::VersionEdit forged;
+        forged.SetLogNumber(100);
+        forged.SetNextFileNumber(101);
+        forged.EnableWalTracking(0);
+        forged.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kCreate, 99, 0);
+        AppendBytes(ManifestPath(dir), EncodeRecord(forged));
+
+        lsm::Options reopen_options;
+        reopen_options.db_path = dir.generic_string();
+        lsm::VersionSet reopened(dir.generic_string(), reopen_options, nullptr);
+        const lsm::Status recovered = reopened.Recover();
+        Check(recovered.IsCorruption(),
+            "case42 active WAL generation below replay floor is rejected");
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case39: A legacy WAL-only directory without CURRENT must be replayed,
     // not mistaken for an empty database and silently abandoned.
     // ------------------------------------------------------------------------
@@ -2267,6 +2302,7 @@ int main(int argc, char** argv) {
         { 39, "case39 无 CURRENT 的 legacy WAL-only 目录仍恢复数据", TestLegacyWalOnlyDirectoryWithoutCurrentRecoversData },
         { 40, "case40 WAL Snapshot 事件仅允许出现在 MANIFEST 首记录", TestWalGenerationSnapshotOnlyAllowedInInitialManifestRecord },
         { 41, "case41 MANIFEST 首记录拒绝 WAL kCreate 增量事件", TestWalGenerationInitialRecordRejectsCreateTransition },
+        { 42, "case42 WAL kCreate generation 不得低于 replay floor", TestWalGenerationCreateBelowReplayFloorIsRejected },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
