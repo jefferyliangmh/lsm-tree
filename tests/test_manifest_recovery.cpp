@@ -46,7 +46,13 @@
 //   case31: MANIFEST boundary type tags and same-user internal-key ordering are validated;
 //           an empty SST cannot be registered as a live file.
 //   case32: Empty user key, single-entry SST and metadata-only SST ranges remain valid.
-// 注意事项: 可传 argv[1]=1..38 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case33: WAL metadata VersionEdit tags round-trip and reject malformed encodings.
+//   case34: WAL generation state machine survives MANIFEST snapshot rewrite/recovery.
+//   case35-38: tracked WAL high-water, orphan numbering, legacy cutoff and file-number snapshot cases.
+//   case39: A legacy WAL-only directory without CURRENT still replays acknowledged data.
+//   case40-43: WAL snapshot/base-image position and replay-floor transition invariants.
+//   case44: Durable sequence boundaries strictly increase across segments and generations.
+// 注意事项: 可传 argv[1]=1..44 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
