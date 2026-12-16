@@ -4232,6 +4232,121 @@ namespace {
         fs::remove_all(dir);
     }
 
+
+    // ------------------------------------------------------------------------
+    // case48: 模拟 transactional Reset 已提交新 generation 的 kCreate，
+    // 但进程在旧 generation kObsolete / replay-floor 提交前崩溃。
+    // 重开必须同时重放旧代际数据，并在新代际继续写入，不能跳过旧 WAL。
+    // ------------------------------------------------------------------------
+    void TestResetCrashBeforeOldGenerationRetirement() {
+        const fs::path dir = Root() / "reset_crash_before_retirement";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        uint64_t old_generation = 0;
+        uint64_t new_generation = 0;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(), "case48 initialize MANIFEST");
+
+            Check(versions.NewFileNumber(&old_generation).ok(),
+                "case48 reserve old generation");
+            const std::string old_path =
+                (dir / ("WAL-" + std::to_string(old_generation) + ".log")).generic_string();
+            std::string old_record;
+            EncodeV2(&old_record, 1, lsm::ValueType::kValue,
+                "before-reset", "durable-old-generation");
+            std::unique_ptr<lsm::WritableFile> old_file;
+            Check(lsm::FileSystem::Default()->NewWritableFile(old_path, &old_file).ok(),
+                "case48 create old generation WAL");
+            Check(old_file && old_file->Append(lsm::Slice(old_record)).ok(),
+                "case48 append acknowledged old-generation record");
+            Check(old_file && old_file->Sync().ok(),
+                "case48 sync old-generation record");
+            const uint64_t old_size = old_file ? old_file->Size() : 0;
+            old_file.reset();
+            Check(lsm::FileSystem::Default()->SyncDir(dir.generic_string()).ok(),
+                "case48 persist old generation directory entry");
+
+            lsm::VersionEdit old_create;
+            old_create.EnableWalTracking(0);
+            old_create.SetLogNumber(old_generation);
+            old_create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, old_generation, 0);
+            Check(versions.LogAndApply(&old_create, {}).ok(),
+                "case48 publish old generation and replay floor");
+            lsm::VersionEdit old_boundary;
+            old_boundary.AddWalDurableBoundary(old_generation, 0, old_size, 1);
+            Check(versions.LogAndApply(&old_boundary, {}).ok(),
+                "case48 publish old generation durable boundary");
+
+            Check(versions.NewFileNumber(&new_generation).ok() &&
+                new_generation > old_generation,
+                "case48 reserve replacement generation");
+            const std::string new_path =
+                (dir / ("WAL-" + std::to_string(new_generation) + ".log")).generic_string();
+            std::unique_ptr<lsm::WritableFile> new_file;
+            Check(lsm::FileSystem::Default()->NewWritableFile(new_path, &new_file).ok(),
+                "case48 create replacement generation WAL");
+            Check(new_file && new_file->Sync().ok(),
+                "case48 sync empty replacement generation");
+            new_file.reset();
+            Check(lsm::FileSystem::Default()->SyncDir(dir.generic_string()).ok(),
+                "case48 persist replacement generation directory entry");
+            lsm::VersionEdit new_create;
+            new_create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, new_generation, 0);
+            Check(versions.LogAndApply(&new_create, {}).ok(),
+                "case48 commit replacement kCreate before retiring old generation");
+
+            const auto states = versions.WalGenerations();
+            const auto old_state = states.find(old_generation);
+            const auto new_state = states.find(new_generation);
+            Check(old_state != states.end() && !old_state->second.obsolete &&
+                new_state != states.end() && !new_state->second.obsolete,
+                "case48 crash image retains both generations as active");
+            Check(versions.LogNumber() == old_generation,
+                "case48 replay floor has not advanced past old generation");
+        }
+
+        // Destroying VersionSet above models process loss immediately after the
+        // replacement generation's durable kCreate, before old-generation
+        // retirement and replay-floor publication can run.
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            std::unique_ptr<lsm::DB> db;
+            bool opened = true;
+            try {
+                db = std::make_unique<lsm::DB>(opt);
+            } catch (const std::exception& e) {
+                opened = false;
+                Check(false, std::string("case48 DB reopen accepts pre-retirement crash image: ") + e.what());
+            }
+            Check(opened && db != nullptr,
+                "case48 DB reopens with both active generations");
+            if (db) {
+                std::string value;
+                const auto old_read = db->Get("before-reset", &value);
+                Check(old_read.ok() && value == "durable-old-generation",
+                    "case48 old generation acknowledged value survives second crash");
+                Check(db->Put("after-reset", "replacement-generation-value").ok(),
+                    "case48 writes resume in replacement generation");
+                value.clear();
+                const auto new_read = db->Get("after-reset", &value);
+                Check(new_read.ok() && value == "replacement-generation-value",
+                    "case48 replacement generation is writable after recovery");
+                value.clear();
+                const auto old_read_again = db->Get("before-reset", &value);
+                Check(old_read_again.ok() && value == "durable-old-generation",
+                    "case48 resumed writes do not hide old-generation data");
+            }
+        }
+        fs::remove_all(dir);
+    }
+
+
 int main(int argc, char** argv) {
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     if (only == 0 || only == 1) { Step("case1 clean all modes"); TestCleanAllModes(); }
@@ -4281,6 +4396,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 45) { Step("case45 reject WAL sequence holes"); TestDbRejectsWalSequenceGap(); }
     if (only == 0 || only == 46) { Step("case46 transactional Reset waits for background segment preparation"); TestTransactionalWalResetWaitsForBackgroundSegmentPreparation(); }
     if (only == 0 || only == 47) { Step("case47 WAL Sync then MANIFEST boundary Sync failure"); TestWalSyncThenManifestBoundarySyncFailure(); }
+    if (only == 0 || only == 48) { Step("case48 Reset crash before old generation retirement"); TestResetCrashBeforeOldGenerationRetirement(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
