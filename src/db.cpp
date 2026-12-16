@@ -4173,6 +4173,12 @@ namespace lsm {
                         std::fprintf(stderr, "[Checkpoint] cleanup failed: %s\n",
                             del.ToString().c_str());
                 }
+                // Persist best-effort cleanup. If this also fails, the caller
+                // must treat the target as unusable and remove/recreate it before retry.
+                Status cleanup_sync = fs->SyncDir(dir);
+                if (!cleanup_sync.ok())
+                    std::fprintf(stderr, "[Checkpoint] cleanup directory sync failed: %s\n",
+                        cleanup_sync.ToString().c_str());
             }
             return err;
         };
@@ -4263,6 +4269,14 @@ namespace lsm {
                             try { (void)cleanup_fs->DeleteFile(dir + "/" + name); }
                             catch (...) {}
                         }
+                        try {
+                            const Status cleanup_sync = cleanup_fs->SyncDir(dir);
+                            if (!cleanup_sync.ok())
+                                std::fprintf(stderr,
+                                    "[Checkpoint] cleanup directory sync failed: %s\n",
+                                    cleanup_sync.ToString().c_str());
+                        }
+                        catch (...) {}
                     }
                 }
                 catch (...) {}
