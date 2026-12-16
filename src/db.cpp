@@ -4181,11 +4181,12 @@ namespace lsm {
         uint64_t log_number = 0;
         bool wal_tracking_enabled = false;
         std::vector<std::pair<uint64_t, uint32_t>> wal_segments;
-        // CURRENT is the logical completion marker: SnapshotForCheckpoint writes
-        // the complete MANIFEST first, then publishes CURRENT via tmp+Sync+Rename+SyncDir.
-        // The directory path itself is visible earlier; a directory without CURRENT is
-        // not a usable checkpoint. Atomic publication of the directory name is a
-        // separate API guarantee and is not implied by this in-place construction.
+        // SnapshotForCheckpoint writes the snapshot MANIFEST and CURRENT before
+        // the SST links/copies and WAL placeholders below are materialized. CURRENT
+        // alone is therefore NOT a readiness marker while CreateCheckpoint is running.
+        // The checkpoint is guaranteed usable only after every artifact is synced,
+        // the final SyncDir succeeds, and this API returns. The target directory is
+        // visible throughout construction; atomic directory publication is not provided.
         st = impl_->versions_.SnapshotForCheckpoint(dir, &live, &log_number,
             &wal_tracking_enabled, &wal_segments);
         if (!st.ok()) return fail(st);
