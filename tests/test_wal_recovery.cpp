@@ -3836,10 +3836,20 @@ namespace {
             callbacks_for(old_generation));
         Check(old_wal->OpenStatus().ok(),
             "case46 open old tracked WAL with background sync");
-        const auto initial_states = versions.WalGenerations();
-        const auto initial_state = initial_states.find(old_generation);
-        Check(initial_state != initial_states.end() &&
-            initial_state->second.highest_segment >= 8,
+        bool initial_pool_published = false;
+        const auto pool_deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < pool_deadline) {
+            const auto initial_states = versions.WalGenerations();
+            const auto initial_state = initial_states.find(old_generation);
+            if (initial_state != initial_states.end() &&
+                initial_state->second.highest_segment >= 8) {
+                initial_pool_published = true;
+                break;
+            }
+            std::this_thread::yield();
+        }
+        Check(initial_pool_published,
             "case46 initial segment pool is published in MANIFEST");
 
         Check(old_wal->Append("before-reset", "durable",
@@ -3988,8 +3998,8 @@ namespace {
                 new_state != states.end() && !new_state->second.obsolete,
                 "case46 both generations remain authoritative until replay-floor commit");
             if (old_state != states.end()) {
-                Check(old_state->second.highest_segment >= 9,
-                    "case46 in-flight precreation publishes the next segment range");
+                Check(old_state->second.highest_segment >= 16,
+                    "case46 in-flight precreation publishes the complete next segment range");
                 for (uint32_t segment = 0;
                     segment <= old_state->second.highest_segment; ++segment) {
                     const std::string segment_suffix = segment == 0
