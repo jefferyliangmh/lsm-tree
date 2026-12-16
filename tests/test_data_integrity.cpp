@@ -1191,6 +1191,14 @@ static void TestMetaRangeTombstoneIndex() {
     lsm::MetaBlockReader invalid_operand_reader{lsm::Slice(invalid_operand_payload)};
     CHECK(!invalid_operand_reader.Valid(),
         "meta index: reject reserved zero sequence on merge operands");
+
+    lsm::MetaBlockBuilder duplicate_operand_sequence;
+    duplicate_operand_sequence.AddMergeOperand({ "k", "first", 7 });
+    duplicate_operand_sequence.AddMergeOperand({ "k", "second", 7 });
+    const std::string duplicate_operand_payload = duplicate_operand_sequence.Finish();
+    lsm::MetaBlockReader duplicate_operand_reader{lsm::Slice(duplicate_operand_payload)};
+    CHECK(!duplicate_operand_reader.Valid(),
+        "meta index: reject duplicate sequence numbers for one merge key");
 }
 
 // ---------------- 专项 4: DeleteRange 多轮 compaction 不复活（#4） ----------------
