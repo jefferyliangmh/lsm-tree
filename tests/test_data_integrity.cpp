@@ -1978,7 +1978,7 @@ static void TestFullIntegrityDetectsMetaCacheDivergence() {
         }
     }
     if (!rewritten) {
-        std::printf("  [Meta fixture] off=%u size=%u replacement=%zu\\n",
+        std::printf("  [Meta fixture] off=%u size=%u replacement=%zu\n",
             meta_off, meta_size, replacement_payload.size());
     }
     CHECK(rewritten, "fixture replaces Meta payload and recomputes a valid CRC32C");
