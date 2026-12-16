@@ -1920,6 +1920,49 @@ static void TestFullIntegrityBypassesFooterCache() {
     }
 }
 
+// The index has no checksum and is cached by TableReader::Open. Full
+// verification must compare its current on-disk bytes with the parsed entries.
+static void TestFullIntegrityBypassesIndexCache() {
+    std::printf("=== SST full integrity rereads the Index block ===\\n");
+    TmpDir dir("lsm_integrity_bypass_index_cache");
+    lsm::Options opt;
+    const fs::path path = dir.p / "904.sst";
+    {
+        lsm::TableBuilder builder(path.string(), opt);
+        const std::string ikey = lsm::MakeInternalKey(
+            "index-key", 11, lsm::ValueType::kValue);
+        builder.Add(lsm::Slice(ikey), lsm::Slice("value"));
+        CHECK(builder.Finish().ok(), "Index cache fixture SST built");
+    }
+
+    auto reader = lsm::TableReader::Open(path.string(), nullptr);
+    CHECK(static_cast<bool>(reader), "Index cache fixture reader opens");
+    if (!reader) return;
+
+    uint64_t index_off = 0;
+    uint64_t index_size = 0;
+    {
+        std::ifstream file(path, std::ios::binary);
+        file.seekg(0, std::ios::end);
+        const auto length = file.tellg();
+        if (length >= std::streamoff(44)) {
+            file.seekg(length - std::streamoff(44));
+            file.read(reinterpret_cast<char*>(&index_off), sizeof(index_off));
+            file.read(reinterpret_cast<char*>(&index_size), sizeof(index_size));
+        }
+    }
+    const bool damaged = index_size > 20 &&
+        index_off <= fs::file_size(path) - 20 &&
+        FlipByte(path.string(), index_off + 20); // First byte of cached separator key.
+    CHECK(damaged, "fixture mutates on-disk Index after TableReader::Open");
+    if (damaged) {
+        const lsm::Status status = reader->ValidateFullIntegrity();
+        CHECK(status.IsCorruption() &&
+              status.ToString().find("SST index bytes changed since open") != std::string::npos,
+            "full integrity scan rereads and detects Index damage despite cached entries");
+    }
+}
+
 // A valid-looking Bloom bitmap with cleared bits can return false for a key
 // that is physically present. Full verification must reread Bloom bytes and
 // compare every actual data key against the filter.
@@ -2518,6 +2561,7 @@ int main(int argc, char** argv) {
     TestFullIntegrityBypassesBlockCache();
     TestFullIntegrityBypassesMetaCache();
     TestFullIntegrityBypassesFooterCache();
+    TestFullIntegrityBypassesIndexCache();
     TestFullIntegrityDetectsBloomFalseNegative();
     TestDbVerifyIntegrityApi();
     TestLegacyMetaWithoutTrailerCompatibility();
