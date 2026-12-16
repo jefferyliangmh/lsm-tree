@@ -283,8 +283,9 @@ namespace lsm {
         // 注意: 失败时 best-effort 清理已建文件，目录本身保留；磁盘格式零变化。
         Status CreateCheckpoint(const std::string& dir);
         // live-SST 物理完整性扫描：固定一个不可变 Version 快照，逐个读取该快照
-        // 中所有 live SST 的全部数据块并验证 CRC、块结构、块内/跨块顺序、
-        // Index separator；同时核对 MANIFEST 文件号/大小/键范围/最大序列号/
+        // 中所有 live SST 的全部数据块并验证 CRC、块结构、块内/跨块顺序；
+        // 复读无 CRC 的 Index 原始字节并与打开时解析结果逐项比对、验证 separator；
+        // 同时核对 MANIFEST 文件号/大小/键范围/最大序列号/
         // Meta 标志及层布局。共享 Version/TableReader 所有权保证并发 compaction
         // 删除路径名后，本次扫描仍可通过已打开的文件句柄/映射完成读取。
         // 不扫描 mutable/immutable MemTable、WAL 字节或 replay floor 以下的 obsolete
