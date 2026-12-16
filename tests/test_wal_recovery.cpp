@@ -3079,7 +3079,19 @@ namespace {
                 Check(replacement->Append("new-generation-key", "new-generation-value",
                     lsm::RecordType::kValue, &sequence, true).ok() && sequence == 2,
                     "case41 new generation continues global sequence");
-                replacement->StopAndSync();
+                Check(replacement->StopAndSync().ok(),
+                    "case41 replacement final Sync succeeds");
+                const auto after_new_sync = versions.WalGenerations();
+                const auto new_state = after_new_sync.find(new_generation);
+                bool new_boundary_ok = false;
+                if (new_state != after_new_sync.end()) {
+                    const auto new_boundary = new_state->second.durable_segments.find(0);
+                    new_boundary_ok = new_boundary != new_state->second.durable_segments.end() &&
+                        new_boundary->second.has_durable_boundary &&
+                        new_boundary->second.last_sequence == 2;
+                }
+                Check(new_boundary_ok,
+                    "case41 replacement durable boundary records sequence two");
                 old_wal.reset();
                 replacement.reset();
 
