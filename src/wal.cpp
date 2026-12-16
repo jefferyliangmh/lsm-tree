@@ -1868,6 +1868,9 @@ namespace lsm {
         std::unique_lock<std::mutex> lk(mu_);
         if (stopped_ || cas_resetting_)
             return Status(Code::kBusy, "WAL generation is already stopping/resetting");
+        if (!open_status_.ok()) return open_status_;
+        if (!file_) return Status::IOError("cannot Reset a WAL without an open file");
+        if (!last_error_.ok()) return last_error_;
         cas_resetting_ = true; // gates both CAS and legacy admission paths
         cv_.wait(lk, [this] {
             return writers_in_.load(std::memory_order_acquire) == 0 &&
@@ -1938,6 +1941,8 @@ namespace lsm {
             !next->metadata_callbacks_.durable_boundary ||
             !next->OpenStatus().ok() || !next->file_ ||
             next->path_ == path_ || next->stopped_ ||
+            next->segment_index_ != 0 || !next->segment_switch_ ||
+            next->file_->Size() != 0 ||
             next->sync_ != sync_ || next->budget_mode_ != budget_mode_ ||
             next->tuning_.cas_leader != tuning_.cas_leader ||
             next->BytesWritten() != 0 ||
