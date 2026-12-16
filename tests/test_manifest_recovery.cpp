@@ -2308,7 +2308,7 @@ namespace {
                     "case44 reopen before invalid runtime boundary");
                 const auto before = ReadBytes(ManifestPath(dir));
                 const auto status = versions.LogAndApply(&invalid, {});
-                Check(status.IsInvalidArgument(),
+                Check(status.code() == lsm::Code::kInvalidArgument,
                     "case44 runtime rejects regressing durable sequence boundary");
                 Check(ReadBytes(ManifestPath(dir)) == before,
                     "case44 rejected boundary is not appended to MANIFEST");
