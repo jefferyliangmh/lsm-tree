@@ -3739,7 +3739,7 @@ namespace {
         const fs::path dir = Root() / "transactional_wal_reset_background_prepare";
         fs::remove_all(dir);
         fs::create_directories(dir);
-
+        {
         auto plan = std::make_shared<test::FaultPlan>();
         lsm::Options opt;
         opt.db_path = dir.generic_string();
@@ -4061,7 +4061,7 @@ namespace {
         old_wal.reset();
         replacement.reset();
         blocking_fs.Release();
-        fs_override.~ScopedFileSystemOverride();
+        }
         fs::remove_all(dir);
     }
 
