@@ -3729,6 +3729,342 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case46: transactional Reset must wait for an in-flight background
+    // PrepareNextSegment. The background sync thread is deliberately blocked
+    // while creating segment 9; Reset must not invoke the new-generation
+    // factory until that committed segment range has been published.
+    // ------------------------------------------------------------------------
+    void TestTransactionalWalResetWaitsForBackgroundSegmentPreparation() {
+        const fs::path dir = Root() / "transactional_wal_reset_background_prepare";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+        Check(versions.Recover().ok(),
+            "case46 initialize MANIFEST");
+
+        uint64_t old_generation = 0;
+        Check(versions.NewFileNumber(&old_generation).ok(),
+            "case46 reserve old generation number");
+        const std::string old_segment9 =
+            "WAL-" + std::to_string(old_generation) + "_9.log";
+        BlockingAppendableFileSystem blocking_fs(
+            lsm::FileSystem::Default(), plan, old_segment9);
+        test::ScopedFileSystemOverride fs_override(&blocking_fs);
+
+        const std::string old_path =
+            (dir / ("WAL-" + std::to_string(old_generation) + ".log")).generic_string();
+        std::unique_ptr<lsm::WritableFile> initial_file;
+        Check(lsm::FileSystem::Default()->NewWritableFile(
+            old_path, &initial_file).ok(),
+            "case46 create old segment zero");
+        Check(initial_file && initial_file->Sync().ok(),
+            "case46 sync old segment zero");
+        initial_file.reset();
+        Check(lsm::FileSystem::Default()->SyncDir(dir.generic_string()).ok(),
+            "case46 sync old generation directory entry");
+
+        lsm::VersionEdit create;
+        create.EnableWalTracking(0);
+        create.SetLogNumber(old_generation);
+        create.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kCreate,
+            old_generation, 0);
+        Check(versions.LogAndApply(&create, {}).ok(),
+            "case46 commit old generation to MANIFEST");
+
+        const auto callbacks_for = [&](uint64_t generation) {
+            lsm::WAL::MetadataCallbacks callbacks;
+            callbacks.generation = generation;
+            callbacks.publish_segments = [&, generation](uint32_t first, uint32_t last) {
+                lsm::VersionEdit edit;
+                for (uint32_t segment = first; segment <= last; ++segment) {
+                    edit.AddWalGeneration(
+                        lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                        generation, segment);
+                    if (segment == (std::numeric_limits<uint32_t>::max)()) break;
+                }
+                return versions.LogAndApply(&edit, {});
+            };
+            callbacks.durable_boundary = [&, generation](uint32_t segment,
+                uint64_t size, uint64_t sequence) {
+                lsm::VersionEdit edit;
+                edit.AddWalDurableBoundary(generation, segment, size, sequence);
+                return versions.LogAndApply(&edit, {});
+            };
+            return callbacks;
+        };
+
+        lsm::WAL::Tuning tuning;
+        tuning.cas_leader = true;
+        tuning.cas_batch_us = 100;
+        tuning.sync_interval_us = 1000;
+        tuning.bytes_per_sync = 16 * 1024;
+        tuning.write_buffer_bytes = 4096;
+        tuning.preallocate_bytes = 0;
+
+        auto old_wal = std::make_unique<lsm::WAL>(
+            old_path, false, 1, false, tuning, false,
+            callbacks_for(old_generation));
+        Check(old_wal->OpenStatus().ok(),
+            "case46 open old tracked WAL with background sync");
+        const auto initial_states = versions.WalGenerations();
+        const auto initial_state = initial_states.find(old_generation);
+        Check(initial_state != initial_states.end() &&
+            initial_state->second.highest_segment >= 8,
+            "case46 initial segment pool is published in MANIFEST");
+
+        Check(old_wal->Append("before-reset", "durable",
+            lsm::RecordType::kValue, nullptr, false).ok(),
+            "case46 append seed record");
+
+        constexpr int kWriterCount = 4;
+        constexpr int kWritesPerWriter = 512;
+        std::vector<uint64_t> old_sequences;
+        std::mutex old_sequences_mu;
+        std::atomic<int> writers_ready{0};
+        std::atomic<bool> release_writers{false};
+        std::vector<std::thread> writers;
+        writers.reserve(kWriterCount);
+        for (int writer = 0; writer < kWriterCount; ++writer) {
+            writers.emplace_back([&, writer] {
+                const std::string value(4096, static_cast<char>('a' + writer));
+                writers_ready.fetch_add(1, std::memory_order_release);
+                while (!release_writers.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int i = 0; i < kWritesPerWriter; ++i) {
+                    uint64_t sequence = 0;
+                    const auto status = old_wal->Append(
+                        "background-reset-" + std::to_string(writer) + "-" +
+                            std::to_string(i),
+                        value, lsm::RecordType::kValue, &sequence, false);
+                    if (!status.ok()) break;
+                    {
+                        std::lock_guard<std::mutex> lock(old_sequences_mu);
+                        old_sequences.push_back(sequence);
+                    }
+                    if ((i % 16) == 15)
+                        std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+            });
+        }
+        const auto writer_deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(20);
+        while (writers_ready.load(std::memory_order_acquire) != kWriterCount &&
+            std::chrono::steady_clock::now() < writer_deadline)
+            std::this_thread::yield();
+        Check(writers_ready.load(std::memory_order_acquire) == kWriterCount,
+            "case46 all writers reach the start barrier");
+        release_writers.store(true, std::memory_order_release);
+
+        const bool preparation_blocked =
+            blocking_fs.WaitUntilBlocked(std::chrono::seconds(20));
+        Check(preparation_blocked,
+            "case46 background sync reaches segment-9 precreation");
+        for (auto& writer : writers) writer.join();
+        {
+            std::lock_guard<std::mutex> lock(old_sequences_mu);
+            Check(old_sequences.size() > 0,
+                "case46 concurrent CAS writers append before Reset");
+            std::sort(old_sequences.begin(), old_sequences.end());
+            Check(std::adjacent_find(old_sequences.begin(), old_sequences.end()) ==
+                old_sequences.end(),
+                "case46 background-sync writers receive unique sequences");
+            for (size_t i = 0; i < old_sequences.size(); ++i)
+                Check(old_sequences[i] == static_cast<uint64_t>(i) + 2,
+                    "case46 old-generation sequences remain contiguous");
+        }
+
+        std::unique_ptr<lsm::WAL> replacement;
+        uint64_t new_generation = 0;
+        uint64_t retired_generation = 0;
+        std::atomic<bool> reset_started{false};
+        std::atomic<bool> reset_done{false};
+        std::atomic<bool> factory_called{false};
+        lsm::Status reset_status = lsm::Status::OK();
+
+        const auto create_generation = [&](uint64_t initial_sequence,
+            std::unique_ptr<lsm::WAL>* out, uint64_t* generation) -> lsm::Status {
+            uint64_t number = 0;
+            lsm::Status st = versions.NewFileNumber(&number);
+            if (!st.ok()) return st;
+            const std::string path =
+                (dir / ("WAL-" + std::to_string(number) + ".log")).generic_string();
+            std::unique_ptr<lsm::WritableFile> file;
+            st = lsm::FileSystem::Default()->NewWritableFile(path, &file);
+            if (!st.ok()) return st;
+            st = file->Sync();
+            if (!st.ok()) return st;
+            file.reset();
+            st = lsm::FileSystem::Default()->SyncDir(dir.generic_string());
+            if (!st.ok()) return st;
+
+            lsm::VersionEdit edit;
+            edit.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, number, 0);
+            st = versions.LogAndApply(&edit, {});
+            if (!st.ok()) return st;
+
+            auto created = std::make_unique<lsm::WAL>(
+                path, false, initial_sequence, false, tuning, false,
+                callbacks_for(number));
+            if (!created->OpenStatus().ok()) return created->OpenStatus();
+            *generation = number;
+            *out = std::move(created);
+            return lsm::Status::OK();
+        };
+
+        const auto factory = [&](uint64_t initial_sequence,
+            std::unique_ptr<lsm::WAL>* out, uint64_t* generation) {
+            factory_called.store(true, std::memory_order_release);
+            return create_generation(initial_sequence, out, generation);
+        };
+
+        std::thread resetter([&] {
+            reset_started.store(true, std::memory_order_release);
+            reset_status = old_wal->Reset(
+                factory, &replacement, &retired_generation);
+            reset_done.store(true, std::memory_order_release);
+        });
+        while (!reset_started.load(std::memory_order_acquire))
+            std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        Check(!factory_called.load(std::memory_order_acquire) &&
+            !reset_done.load(std::memory_order_acquire),
+            "case46 Reset waits for in-flight segment preparation before factory");
+        blocking_fs.Release();
+        resetter.join();
+
+        Check(reset_status.ok() && replacement &&
+            retired_generation == old_generation,
+            "case46 transactional Reset completes after segment preparation");
+        Check(factory_called.load(std::memory_order_acquire),
+            "case46 replacement factory runs after old sync thread joins");
+
+        uint64_t max_old_sequence = 1;
+        {
+            std::lock_guard<std::mutex> lock(old_sequences_mu);
+            if (!old_sequences.empty()) max_old_sequence = old_sequences.back();
+        }
+        if (reset_status.ok() && replacement) {
+            const auto states = versions.WalGenerations();
+            const auto old_state = states.find(old_generation);
+            const auto new_state = states.find(new_generation);
+            Check(old_state != states.end() && !old_state->second.obsolete &&
+                new_state != states.end() && !new_state->second.obsolete,
+                "case46 both generations remain authoritative until replay-floor commit");
+            if (old_state != states.end()) {
+                Check(old_state->second.highest_segment >= 16,
+                    "case46 in-flight precreation publishes the complete next segment range");
+                for (uint32_t segment = 0;
+                    segment <= old_state->second.highest_segment; ++segment) {
+                    const std::string filename = "WAL-" +
+                        std::to_string(old_generation) +
+                        (segment == 0 ? "" : "_" + std::to_string(segment)) + ".log";
+                    Check(fs::exists(dir / filename),
+                        "case46 every MANIFEST-published old segment remains on disk");
+                }
+            }
+
+            Check(!old_wal->Append("stale-writer", "must-fail",
+                lsm::RecordType::kValue).ok(),
+                "case46 stopped old WAL rejects writes after Reset");
+            uint64_t next_sequence = 0;
+            Check(replacement->Append("after-reset", "new-generation",
+                lsm::RecordType::kValue, &next_sequence, true).ok() &&
+                next_sequence == max_old_sequence + 1,
+                "case46 replacement continues after all admitted old records");
+            Check(replacement->StopAndSync().ok(),
+                "case46 replacement final Sync succeeds");
+            old_wal.reset();
+            replacement.reset();
+
+            const auto durable_states = versions.WalGenerations();
+            const auto recover_generation = [&](uint64_t generation,
+                uint64_t starting_sequence, size_t expected_records) {
+                const auto state_it = durable_states.find(generation);
+                Check(state_it != durable_states.end(),
+                    "case46 recovery generation exists in MANIFEST");
+                if (state_it == durable_states.end()) return starting_sequence;
+                const auto& state = state_it->second;
+                uint64_t last_sequence = starting_sequence;
+                size_t recovered_count = 0;
+                for (uint32_t segment = 0;
+                    segment <= state.highest_segment; ++segment) {
+                    const std::string filename = "WAL-" +
+                        std::to_string(generation) +
+                        (segment == 0 ? "" : "_" + std::to_string(segment)) + ".log";
+                    const fs::path segment_path = dir / filename;
+                    Check(fs::exists(segment_path),
+                        "case46 generation high-water segment exists");
+                    if (!fs::exists(segment_path)) continue;
+
+                    const auto boundary = state.durable_segments.find(segment);
+                    const bool has_boundary = boundary != state.durable_segments.end() &&
+                        boundary->second.has_durable_boundary;
+                    const uint64_t durable_size = has_boundary
+                        ? boundary->second.durable_size : 0;
+                    const uint64_t durable_last_sequence = has_boundary
+                        ? boundary->second.last_sequence : 0;
+                    const uint64_t physical_size = fs::file_size(segment_path);
+                    if (durable_size == 0) {
+                        Check(physical_size == 0,
+                            "case46 nonempty segment must have a durable boundary");
+                        continue;
+                    }
+
+                    lsm::WAL reader(segment_path.generic_string(), false,
+                        starting_sequence + 1, false, lsm::WAL::Tuning{}, true);
+                    std::vector<lsm::WAL::Record> records;
+                    const auto recovered = reader.Recover(last_sequence, &records,
+                        lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
+                        durable_size, durable_last_sequence);
+                    Check(recovered.ok(),
+                        "case46 each durable segment recovers in absolute consistency mode");
+                    if (!recovered.ok()) continue;
+                    for (const auto& record : records) {
+                        Check(record.sequence == last_sequence + 1,
+                            "case46 sequence continuity spans segment boundaries");
+                        last_sequence = record.sequence;
+                        ++recovered_count;
+                    }
+                    Check(last_sequence == durable_last_sequence,
+                        "case46 segment durable boundary matches its last recovered sequence");
+                }
+                Check(recovered_count == expected_records,
+                    "case46 all acknowledged records recover across every segment");
+                return last_sequence;
+            };
+
+            const uint64_t recovered_old_last = recover_generation(
+                old_generation, 0, old_sequences.size() + 1);
+            Check(recovered_old_last == max_old_sequence,
+                "case46 old generation recovers through its final acknowledged sequence");
+            const uint64_t recovered_new_last = recover_generation(
+                new_generation, max_old_sequence, 1);
+            Check(recovered_new_last == max_old_sequence + 1,
+                "case46 new generation continues the global sequence without a gap");
+
+            lsm::VersionEdit obsolete;
+            obsolete.SetLogNumber(new_generation);
+            obsolete.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kObsolete,
+                old_generation, 0);
+            Check(versions.LogAndApply(&obsolete, {}).ok(),
+                "case46 old generation becomes obsolete only after replay-floor advance");
+        }
+
+        old_wal.reset();
+        replacement.reset();
+        blocking_fs.Release();
+        fs_override.~ScopedFileSystemOverride();
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3778,6 +4114,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 43) { Step("case43 transactional Reset factory preparation failures"); TestTransactionalWalResetFactoryPreparationFailures(); }
     if (only == 0 || only == 44) { Step("case44 transactional Reset rejects mismatched replacement"); TestTransactionalWalResetRejectsMismatchedReplacement(); }
     if (only == 0 || only == 45) { Step("case45 reject WAL sequence holes"); TestDbRejectsWalSequenceGap(); }
+    if (only == 0 || only == 46) { Step("case46 transactional Reset waits for background segment preparation"); TestTransactionalWalResetWaitsForBackgroundSegmentPreparation(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
