@@ -72,6 +72,7 @@ int main() {
             lsm::Options opt;
             opt.db_path = (root / "db1").string();
             opt.level0_trigger = 100; // 禁止 Flush 后后台抢先 compaction；只验证显式 Compact
+            opt.max_levels = 2;         // L1 即 bottommost，PartialMerge 仅在该路径可安全触发
             opt.memtable_entries = 100;
             lsm::DB db(opt);
             auto op2 = std::make_shared<CounterMergeOperator>();
