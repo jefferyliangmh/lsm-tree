@@ -52,7 +52,7 @@
 //   case45: A CRC-valid WAL sequence hole is rejected within one generation and across generations.
 //   case46: Transactional Reset waits for background SyncLoop segment precreation to finish,
 //           retains every MANIFEST-published segment, and continues the global sequence.
-// 注意事项: 可传 argv[1]=1..47 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..48 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
