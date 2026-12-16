@@ -88,9 +88,12 @@ Reset 不得对当前 generation 原地逐段删除。当前公开 API 分为两
 - 新增 `WAL::Reset(factory, replacement, retired_generation)`。调用方必须提供 GenerationFactory；成功时返回一个全新 WAL 对象和旧 generation identity。当前 WAL 对象在 Reset 成功或失败后都保持 stopped/fail-closed，调用方必须在外部写路径锁内用 replacement 替换旧 unique_ptr。
 - `MetadataCallbacks` 显式携带 generation identity；generation=0 表示 legacy/untracked，不能用于事务化 Reset。原有两个 callback 的构造方式仍保留。
 - GenerationFactory 接收 drain 后的 initial_sequence，负责全局文件号分配与预留、创建新 generation 的 segment 0、文件 Sync、目录 Sync、提交 MANIFEST kCreate，并返回已成功打开且回调绑定到新 generation 的 WAL。MANIFEST kCreate 是 DB 模式的唯一权威提交锚点；没有该锚点的 WAL 不得执行该重载。
-- Reset 先统一关闭 CAS 与 legacy 写入准入，等待在途 writer、leader、编码票号和待刷批次排空；再停止后台 Sync，并显式执行最终 Sync/durable-boundary callback（无后台线程的 strict WAL 同样必须走最终 Sync）。任何最终 Sync 错误都禁止调用 factory。
+- Reset 通过一个 64 位原子 admission 状态统一关闭 CAS 与 legacy 写入准入：最高位为 closed，低位计数覆盖所有已准入调用（包括尚未取得 mu_ 的调用者）。Reset 原子置 closed 后等待低位计数归零，再确认 leader、编码票号和待刷批次排空；不再让新写者睡在 Reset 的 condition_variable 上。
+- 已准入 writer 的 RAII 退出在 CAS leader/inflight 或 legacy 锁路径完成后减少低位计数并唤醒 Reset。这样 Reset 返回时，不存在仍在 admission wait 上等待旧对象的写调用。
+- Reset 再停止后台 Sync，并显式执行最终 Sync/durable-boundary callback（无后台线程的 strict WAL 同样必须走最终 Sync）。任何最终 Sync 错误都禁止调用 factory。
 - 新 generation 的 kCreate 成功且 replacement 校验通过后，Reset 才返回成功。旧 generation 不会在 Reset 中 obsolete 或删除；上层必须先持久化 SST 并推进 MANIFEST replay floor，再通过独立 VersionEdit 标记 obsolete，最后幂等回收文件。
 - generation identity 必须与 WAL 文件名一致。旧 WAL 可以从该代际的非零活动 segment 执行 Reset；新 replacement 必须从新代际 segment 0 开始。
+- **调用方生命周期契约**：Reset 与 replacement unique_ptr 替换必须在 owner 的写路径互斥锁内完成；所有取得/调用 WAL 指针的写者也必须遵守同一把锁。原子 gate 负责排空已准入调用，不替代 owner 对 raw pointer 生命周期的外部同步。
 
 **失败语义**：旧代际排空/最终 Sync 失败时不创建新 generation；新文件创建、文件/目录 Sync 或 MANIFEST kCreate 失败时旧对象 fail-closed、旧文件保留；kCreate 提交结果不确定或提交后 WAL 构造失败时新旧文件全部保留，重开由 MANIFEST 裁决。Reset 从不主动删除可能已被 MANIFEST 引用的文件。
 
