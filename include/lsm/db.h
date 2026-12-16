@@ -273,6 +273,8 @@ namespace lsm {
         //   逐层 SyncDir 新建目录项的父目录，最后 SyncDir 检查点目录本身；
         //   POSIX 下分别持久化路径组件与内部文件项，Windows unsupported 目录
         //   flush 仍按 env_win.cpp 的 best-effort 能力处理，不承诺等价 POSIX fsync。
+        //   注意: SnapshotForCheckpoint 会先写 MANIFEST/CURRENT，再物化 SST/WAL；
+        //   CURRENT 在创建过程中不是 ready 标记，只有本 API 返回 OK 才保证可独立打开。
         //   硬链接共享底层数据：主库删文件只删目录项，检查点链接仍可读。
         // 参数: dir 检查点目录（不存在则逐层创建；已存在必须为空；不得等于
         //   主库目录，规范化比较）。
@@ -280,7 +282,9 @@ namespace lsm {
         //   InvalidArgument（空路径、目标非空、与主库同目录）。
         // 线程安全: 可并发；创建期间写入会短暂等待，确保检查点不混入 Flush 后的新 WAL
         //   metadata，也不丢失已发布 segment。检查点内容为写入准入关闭后完成 Flush 的一致性点。
-        // 注意: 失败时 best-effort 清理已建文件，目录本身保留；磁盘格式零变化。
+        // 注意: 失败时 best-effort 删除已建文件并 SyncDir；若清理同步也失败，
+        //   目标目录可能残留不完整产物，必须视为不可用并清理后再重试；目录本身保留。
+        //   磁盘格式零变化。
         Status CreateCheckpoint(const std::string& dir);
         // live-SST 物理完整性扫描：固定一个不可变 Version 快照，逐个读取该快照
         // 中所有 live SST 的全部数据块并验证 CRC、块结构、块内/跨块顺序；
