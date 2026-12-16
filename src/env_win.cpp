@@ -733,12 +733,26 @@ namespace lsm {
 
             // ★ B.4: 全量复制（硬链接不可用时的回退路径）。CopyFileW 第三参
             //   bFailIfExists=FALSE 即覆盖已存在目标；系统调用内部走缓存 I/O，
-            //   优于基类逐块读写。失败语义与 LinkFile 一致（IOError 上报）。
+            //   优于基类逐块读写。CopyFileW 成功不等于目标文件数据已持久化，
+            //   因此必须再对目标句柄执行 FlushFileBuffers，失败时拒绝报告成功。
             Status CopyFile(const std::string& src, const std::string& dst) override {
                 std::wstring wsrc = port::Utf8ToWide(src);
                 std::wstring wdst = port::Utf8ToWide(dst);
                 if (!::CopyFileW(wsrc.c_str(), wdst.c_str(), FALSE))
                     return Status::IOError(WinErrorMsg("CopyFileW: " + src + " -> " + dst));
+
+                HANDLE copied = CreateHandle(dst, GENERIC_WRITE, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL);
+                if (copied == INVALID_HANDLE_VALUE)
+                    return Status::IOError(WinErrorMsg("CreateFile(checkpoint copy): " + dst));
+                if (!::FlushFileBuffers(copied)) {
+                    const Status flush_error = Status::IOError(
+                        WinErrorMsg("FlushFileBuffers(checkpoint copy): " + dst));
+                    ::CloseHandle(copied);
+                    return flush_error;
+                }
+                if (!::CloseHandle(copied))
+                    return Status::IOError(WinErrorMsg("CloseHandle(checkpoint copy): " + dst));
                 return Status::OK();
             }
 
