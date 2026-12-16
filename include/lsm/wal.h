@@ -70,9 +70,18 @@ namespace lsm {
         };
 
         struct MetadataCallbacks {
+            // Zero denotes a legacy/untracked WAL. Transactional Reset requires a
+            // nonzero identity owned by an authoritative MANIFEST.
+            uint64_t generation = 0;
             std::function<Status(uint32_t first_segment, uint32_t last_segment)> publish_segments;
             std::function<Status(uint32_t segment, uint64_t durable_size, uint64_t last_sequence)> durable_boundary;
         };
+
+        // The factory must durably create segment 0, sync its directory entry,
+        // commit MANIFEST kCreate, then return a fully opened WAL for initial_sequence.
+        // It must preserve any files if its MANIFEST commit outcome is uncertain.
+        using GenerationFactory = std::function<Status(uint64_t initial_sequence,
+            std::unique_ptr<WAL>* replacement, uint64_t* new_generation)>;
 
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
         struct Tuning {
@@ -157,9 +166,15 @@ namespace lsm {
         void SetNextSequence(uint64_t sequence);
         // 打开文件时的错误（构造不抛异常，调用方须检查）。
         const Status& OpenStatus() const noexcept { return open_status_; }
-        // 无参数 Reset 缺少独立 generation 身份与持久化提交锚点，必须 fail-closed；
-        // 返回 InvalidArgument 且不改变 WAL。DB 轮转走 MANIFEST generation 事务。
-        // 在提供外部提交锚点的事务化接口前，不允许任何 standalone WAL 原地删除。
+        uint64_t Generation() const noexcept { return metadata_callbacks_.generation; }
+        // 事务化 Reset：排空并最终同步当前 generation，再通过 factory 创建并
+        // 提交一个全新 generation。成功时返回 replacement 与旧 generation 号；
+        // 旧 generation 不会被 obsolete 或删除，必须等上层推进 replay floor 后回收。
+        // 当前对象在 Reset 成功或失败后均保持 stopped/fail-closed，调用方必须在
+        // 外部写路径锁内用 replacement 替换旧 unique_ptr。
+        Status Reset(const GenerationFactory& factory,
+            std::unique_ptr<WAL>* replacement, uint64_t* retired_generation);
+        // 无参 Reset 缺少 generation 身份与权威提交锚点，永久 fail-closed。
         Status Reset();
         // Stop the background budget-sync worker, wait for its final Sync, and
         // return the sticky I/O status. DB rotation must check this before it
@@ -264,7 +279,8 @@ namespace lsm {
         std::unique_ptr<WritableFile> file_;  // 追加写句柄（可套缓冲装饰器）
         mutable std::mutex mu_;               // 组提交锁：保护队列/票号/水位
         std::condition_variable cv_;          // cv 等待路径 + Reset 排空等待
-        bool        cas_resetting_ = false;    // mu_ 保护：Reset 期间拒绝新 CAS 写者
+        bool        cas_resetting_ = false;    // mu_ 保护：Reset 期间拒绝 CAS 与 legacy 新写者
+        bool        stopped_ = false;           // mu_ 保护：Reset 后旧 WAL 永久 fail-closed
         size_t      cas_writers_inflight_ = 0; // mu_ 保护：已准入且尚未完成的 CAS 写者
         bool        sync_;                    // true=调用方要求持久化（严格或预算）
         bool        budget_mode_ = false;     // true=后台按时间/字节刷盘，写者不等 fsync
@@ -350,6 +366,7 @@ namespace lsm {
         std::atomic<bool>       fail_sync_loop_for_testing_{ false };
         std::atomic<bool>       sync_thread_failed_{ false };
         std::jthread           sync_thread_;
+        std::atomic<bool>       final_sync_done_{ false };
         std::atomic<uint64_t>   unsynced_bytes_{ 0 };
         uint64_t active_segment_last_sequence_ = 0; // io_mu_ 保护：当前 file_ 最后一条已追加记录序号
         std::string             segment_stem_;

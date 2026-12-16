@@ -86,10 +86,15 @@ namespace lsm {
 
         struct WriterCount {
             std::atomic<int>& n;
-            explicit WriterCount(std::atomic<int>& counter) : n(counter) {
+            std::condition_variable& cv;
+            explicit WriterCount(std::atomic<int>& counter, std::condition_variable& condition)
+                : n(counter), cv(condition) {
                 n.fetch_add(1, std::memory_order_acq_rel);
             }
-            ~WriterCount() { n.fetch_sub(1, std::memory_order_acq_rel); }
+            ~WriterCount() {
+                n.fetch_sub(1, std::memory_order_acq_rel);
+                cv.notify_all();
+            }
         };
 
         // 小端序追加 u32（逐字节移位，跨平台字节序一致）。
@@ -320,7 +325,12 @@ namespace lsm {
     // 因此 Reset 关闭准入后，计数归零即意味着没有生产者或 leader 再访问队列。
     bool WAL::BeginCasWrite(Status* error) {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [this] { return !cas_resetting_; });
+        cv_.wait(lk, [this] { return !cas_resetting_ || stopped_; });
+        if (stopped_) {
+            *error = last_error_.ok()
+                ? Status::IOError("WAL generation has been stopped") : last_error_;
+            return false;
+        }
         if (!last_error_.ok()) {
             *error = last_error_;
             return false;
@@ -780,10 +790,14 @@ namespace lsm {
             return err.ok() ? Status::IOError("WAL append failed") : err;
         }
 
-        WriterCount writer_count(writers_in_);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
+        cv_.wait(lk, [this] { return !cas_resetting_ || stopped_; });
+        if (stopped_)
+            return last_error_.ok()
+                ? Status::IOError("WAL generation has been stopped") : last_error_;
+        WriterCount writer_count(writers_in_, cv_);
         if (collect_write_path_stats_)
             mutex_wait_ns_.fetch_add(NanosSince(lock_started), std::memory_order_relaxed);
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
@@ -1031,10 +1045,14 @@ namespace lsm {
             return AppendCasLeader(key, value, type, sequence, sync);
         }
 
-        WriterCount writer_count(writers_in_);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
+        cv_.wait(lk, [this] { return !cas_resetting_ || stopped_; });
+        if (stopped_)
+            return last_error_.ok()
+                ? Status::IOError("WAL generation has been stopped") : last_error_;
+        WriterCount writer_count(writers_in_, cv_);
         if (collect_write_path_stats_)
             mutex_wait_ns_.fetch_add(NanosSince(lock_started), std::memory_order_relaxed);
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
@@ -1554,6 +1572,7 @@ namespace lsm {
     }
 
     void WAL::FinalSync() {
+        if (final_sync_done_.exchange(true, std::memory_order_acq_rel)) return;
         SyncFileInPlace();
         std::lock_guard<std::mutex> io(io_mu_);
         if (metadata_callbacks_.publish_segments) {
@@ -1830,15 +1849,113 @@ namespace lsm {
         }
     }
 
-    // WAL 轮转：先在 mu_ 下关闭 CAS 写者准入，再等待已准入 CAS 写者退出；
-    // 同时等待 legacy 组提交 leader、待刷队列和锁外编码票号全部排空。
-    // 准入计数覆盖 CAS 写者从取号前到完成/释放引用，避免 Reset 与新 leader
-    // 并发访问消费者私有的 head_/CAS hold 链，也避免错过 leader 完成通知。
-    // reset_waiters_ 仍用于通知 legacy 组提交路径上的等待者。
+    // Transactional generation reset. The old object is never reused: this avoids
+    // resetting the MPSC dummy/head/ref chain, ticket watermarks and worker thread in
+    // place. The owner must replace its unique_ptr under the external write-path lock.
+    Status WAL::Reset(const GenerationFactory& factory,
+        std::unique_ptr<WAL>* replacement, uint64_t* retired_generation) {
+        if (!factory || !replacement || !retired_generation)
+            return Status::InvalidArgument("transactional WAL Reset requires factory and outputs");
+        replacement->reset();
+        *retired_generation = 0;
+
+        const uint64_t old_generation = metadata_callbacks_.generation;
+        if (old_generation == 0 || !metadata_callbacks_.publish_segments ||
+            !metadata_callbacks_.durable_boundary)
+            return Status::InvalidArgument(
+                "transactional WAL Reset requires an authoritative tracked generation");
+
+        std::unique_lock<std::mutex> lk(mu_);
+        if (stopped_ || cas_resetting_)
+            return Status(Code::kBusy, "WAL generation is already stopping/resetting");
+        cas_resetting_ = true; // gates both CAS and legacy admission paths
+        cv_.wait(lk, [this] {
+            return writers_in_.load(std::memory_order_acquire) == 0 &&
+                cas_writers_inflight_ == 0 && !leader_active_ && !gathering_ &&
+                pending_.empty() && pending_records_ == 0 &&
+                (tuning_.cas_leader ||
+                    append_ticket_.load(std::memory_order_acquire) == next_ticket_);
+        });
+
+        const uint64_t initial_sequence = tuning_.cas_leader
+            ? cas_queue_.Seq() + 1
+            : next_sequence_.load(std::memory_order_acquire);
+        stopped_ = true;
+        cv_.notify_all();
+        lk.unlock();
+
+        const auto fail_closed = [this](Status error) {
+            std::lock_guard<std::mutex> guard(mu_);
+            stopped_ = true;
+            cas_resetting_ = true;
+            if (last_error_.ok())
+                last_error_ = error.ok()
+                    ? Status::IOError("transactional WAL Reset failed") : error;
+            cv_.notify_all();
+            return last_error_;
+        };
+
+        if (initial_sequence == 0 ||
+            initial_sequence > kMaxAssignableSequenceNumber)
+            return fail_closed(Status::Corruption(
+                "WAL sequence space exhausted before transactional Reset"));
+
+        // StopAndSync performs a final file Sync and commits the old generation's
+        // durable boundary even when no budget-sync worker was configured.
+        Status st = StopAndSync();
+        if (!st.ok()) return fail_closed(st);
+        // Strict/no-background WALs do not have a worker exit hook; explicitly
+        // run the same finalization path. Budget-mode workers already finalized,
+        // and final_sync_done_ makes this second call a no-op.
+        try {
+            FinalSync();
+        }
+        catch (...) {
+            return fail_closed(Status(Code::kIOError));
+        }
+        {
+            std::lock_guard<std::mutex> guard(mu_);
+            st = last_error_;
+        }
+        if (!st.ok()) return fail_closed(st);
+
+        std::unique_ptr<WAL> next;
+        uint64_t new_generation = 0;
+        try {
+            st = factory(initial_sequence, &next, &new_generation);
+        }
+        catch (const std::exception& e) {
+            return fail_closed(Status::IOError(
+                std::string("WAL generation factory threw: ") + e.what()));
+        }
+        catch (...) {
+            return fail_closed(Status::IOError("WAL generation factory threw"));
+        }
+        if (!st.ok()) return fail_closed(st);
+        if (!next || new_generation <= old_generation ||
+            next->metadata_callbacks_.generation != new_generation ||
+            !next->metadata_callbacks_.publish_segments ||
+            !next->metadata_callbacks_.durable_boundary ||
+            !next->OpenStatus().ok() || !next->file_ ||
+            next->path_ == path_ || next->stopped_ ||
+            next->sync_ != sync_ || next->budget_mode_ != budget_mode_ ||
+            next->tuning_.cas_leader != tuning_.cas_leader ||
+            next->BytesWritten() != 0 ||
+            (next->tuning_.cas_leader
+                ? next->cas_queue_.Seq() + 1
+                : next->next_sequence_.load(std::memory_order_acquire)) != initial_sequence)
+            return fail_closed(Status::Corruption(
+                "generation factory returned an invalid replacement WAL"));
+
+        *retired_generation = old_generation;
+        *replacement = std::move(next);
+        return Status::OK();
+    }
+
+    // The legacy no-argument operation remains disabled: it has no authoritative
+    // generation factory and cannot safely publish a new MANIFEST identity.
     Status WAL::Reset() {
         return Status::InvalidArgument(
-            "WAL::Reset requires a new generation and an authoritative commit anchor; "
-            "the legacy no-argument operation is disabled");
-
+            "WAL::Reset requires a new generation and an authoritative commit anchor");
     }
 } // namespace lsm

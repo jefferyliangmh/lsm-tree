@@ -42,7 +42,9 @@
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
 //   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
 //   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
-// 注意事项: 可传 argv[1]=1..38 单跑某个 case；默认全跑。磁盘格式常量与
+//   case39: Transactional Reset uses MANIFEST kCreate, returns a replacement WAL,
+//           preserves the old generation, and fail-closes on factory failure.
+// 注意事项: 可传 argv[1]=1..39 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -2635,6 +2637,164 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case39: Transactional Reset drains and syncs the old tracked generation,
+    // commits a new MANIFEST generation, returns a replacement WAL, and never
+    // obsoletes/deletes the old generation prematurely.
+    // ------------------------------------------------------------------------
+    void TestTransactionalWalResetUsesManifestGenerationAnchor() {
+        const auto run_case = [](const std::string& suffix, bool factory_fails) {
+            const fs::path dir = Root() / suffix;
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                suffix + " initialize MANIFEST");
+
+            const auto callbacks_for = [&](uint64_t generation) {
+                lsm::WAL::MetadataCallbacks callbacks;
+                callbacks.generation = generation;
+                callbacks.publish_segments = [&, generation](uint32_t first, uint32_t last) {
+                    lsm::VersionEdit edit;
+                    for (uint32_t segment = first; segment <= last; ++segment) {
+                        edit.AddWalGeneration(
+                            lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                            generation, segment);
+                        if (segment == (std::numeric_limits<uint32_t>::max)()) break;
+                    }
+                    return versions.LogAndApply(&edit, {});
+                };
+                callbacks.durable_boundary = [&, generation](uint32_t segment,
+                    uint64_t size, uint64_t sequence) {
+                    lsm::VersionEdit edit;
+                    edit.AddWalDurableBoundary(generation, segment, size, sequence);
+                    return versions.LogAndApply(&edit, {});
+                };
+                return callbacks;
+            };
+
+            const auto create_generation = [&](uint64_t initial_sequence,
+                std::unique_ptr<lsm::WAL>* out, uint64_t* generation,
+                bool initial) -> lsm::Status {
+                uint64_t number = 0;
+                lsm::Status st = versions.NewFileNumber(&number);
+                if (!st.ok()) return st;
+                const std::string path =
+                    (dir / ("WAL-" + std::to_string(number) + ".log")).generic_string();
+                std::unique_ptr<lsm::WritableFile> file;
+                st = lsm::FileSystem::Default()->NewWritableFile(path, &file);
+                if (!st.ok()) return st;
+                st = file->Sync();
+                if (!st.ok()) return st;
+                file.reset();
+                st = lsm::FileSystem::Default()->SyncDir(dir.generic_string());
+                if (!st.ok()) return st;
+
+                lsm::VersionEdit edit;
+                if (!versions.WalTrackingEnabled()) edit.EnableWalTracking(0);
+                edit.AddWalGeneration(
+                    lsm::VersionEdit::WalGenerationAction::kCreate, number, 0);
+                if (initial) edit.SetLogNumber(number);
+                st = versions.LogAndApply(&edit, {});
+                if (!st.ok()) return st;
+
+                auto created = std::make_unique<lsm::WAL>(path, true,
+                    initial_sequence, false, lsm::WAL::Tuning{}, false,
+                    callbacks_for(number));
+                if (!created->OpenStatus().ok()) return created->OpenStatus();
+                *generation = number;
+                *out = std::move(created);
+                return lsm::Status::OK();
+            };
+
+            std::unique_ptr<lsm::WAL> old_wal;
+            uint64_t old_generation = 0;
+            Check(create_generation(1, &old_wal, &old_generation, true).ok(),
+                suffix + " create initial tracked generation");
+            Check(old_wal && old_wal->Append("before-reset", "durable",
+                lsm::RecordType::kValue, nullptr, true).ok(),
+                suffix + " append old-generation data");
+
+            std::unique_ptr<lsm::WAL> replacement;
+            uint64_t retired_generation = 0;
+            const auto factory = [&](uint64_t initial_sequence,
+                std::unique_ptr<lsm::WAL>* out, uint64_t* new_generation) {
+                if (factory_fails)
+                    return lsm::Status::IOError("injected generation factory failure");
+                return create_generation(initial_sequence, out, new_generation, false);
+            };
+            const lsm::Status reset = old_wal->Reset(
+                factory, &replacement, &retired_generation);
+            if (factory_fails) {
+                Check(!reset.ok() && !replacement && retired_generation == 0,
+                    suffix + " failed factory does not publish replacement");
+                Check(!old_wal->Append("after-failed-reset", "must-fail",
+                    lsm::RecordType::kValue).ok(),
+                    suffix + " old WAL remains fail-closed after factory failure");
+                const auto states = versions.WalGenerations();
+                Check(states.size() == 1 && !states.at(old_generation).obsolete,
+                    suffix + " old generation remains the sole authoritative generation");
+            } else {
+                Check(reset.ok() && replacement &&
+                    retired_generation == old_generation,
+                    suffix + " Reset returns a new generation and retired identity");
+                if (!reset.ok() || !replacement) {
+                    fs::remove_all(dir);
+                    return;
+                }
+                const uint64_t new_generation = replacement->Generation();
+                const auto states = versions.WalGenerations();
+                Check(states.size() == 2 &&
+                    !states.at(old_generation).obsolete &&
+                    !states.at(new_generation).obsolete,
+                    suffix + " Reset retains both generations without early obsolete");
+                Check(fs::exists(dir / ("WAL-" + std::to_string(old_generation) + ".log")),
+                    suffix + " Reset does not delete the old WAL file");
+                Check(!old_wal->Append("stale-writer", "must-fail",
+                    lsm::RecordType::kValue).ok(),
+                    suffix + " stopped old WAL rejects writes after Reset");
+                uint64_t sequence = 0;
+                Check(replacement->Append("after-reset", "new-generation",
+                    lsm::RecordType::kValue, &sequence, true).ok() && sequence == 2,
+                    suffix + " replacement continues the global sequence");
+                Check(replacement->StopAndSync().ok(),
+                    suffix + " replacement StopAndSync succeeds");
+
+                const auto durable_states = versions.WalGenerations();
+                for (const auto generation : { old_generation, new_generation }) {
+                    const auto& state = durable_states.at(generation);
+                    const auto boundary = state.durable_segments.find(0);
+                    Check(boundary != state.durable_segments.end() &&
+                        boundary->second.has_durable_boundary,
+                        suffix + " both generations have durable sequence metadata");
+                    if (boundary == state.durable_segments.end()) continue;
+                    const std::string path =
+                        (dir / ("WAL-" + std::to_string(generation) + ".log")).generic_string();
+                    lsm::WAL reader(path, false, 1, false, lsm::WAL::Tuning{}, true);
+                    std::vector<lsm::WAL::Record> records;
+                    const auto recovered = reader.Recover(0, &records,
+                        lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
+                        boundary->second.durable_size, boundary->second.last_sequence);
+                    Check(recovered.ok() && records.size() == 1,
+                        suffix + " each generation independently recovers its durable record");
+                }
+
+                lsm::VersionEdit obsolete;
+                obsolete.SetLogNumber(new_generation);
+                obsolete.AddWalGeneration(
+                    lsm::VersionEdit::WalGenerationAction::kObsolete,
+                    old_generation, 0);
+                Check(versions.LogAndApply(&obsolete, {}).ok(),
+                    suffix + " old generation becomes obsolete only after replay-floor advance");
+            }
+            fs::remove_all(dir);
+        };
+        run_case("transactional_wal_reset_success", false);
+        run_case("transactional_wal_reset_factory_failure", true);
+    }
+
+    // ------------------------------------------------------------------------
     // case38: DB's MANIFEST callback must persist the sequence paired with the
     // exact synced bytes, and recovery must retain that sequence proof.
     // ------------------------------------------------------------------------
@@ -2717,6 +2877,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 36) { Step("case36 WAL metadata callbacks and sticky failure"); TestWalMetadataCallbacksAndStickyFailure(); }
     if (only == 0 || only == 37) { Step("case37 WAL durable boundaries track exact sequences"); TestWalDurableBoundaryTracksExactSequence(); }
     if (only == 0 || only == 38) { Step("case38 DB MANIFEST durable boundary stores sequence"); TestDbManifestDurableBoundaryStoresSequence(); }
+    if (only == 0 || only == 39) { Step("case39 transactional WAL Reset uses MANIFEST generation anchor"); TestTransactionalWalResetUsesManifestGenerationAnchor(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

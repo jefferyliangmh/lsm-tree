@@ -386,6 +386,7 @@ namespace lsm {
 
         WAL::MetadataCallbacks MakeWalMetadataCallbacks(uint64_t generation) {
             WAL::MetadataCallbacks callbacks;
+            callbacks.generation = generation;
             callbacks.publish_segments = [this, generation](
                 uint32_t first_segment, uint32_t last_segment) {
                 return CommitWalSegmentRange(generation, first_segment, last_segment);
