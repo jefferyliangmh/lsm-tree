@@ -52,7 +52,10 @@
 //   case45: A CRC-valid WAL sequence hole is rejected within one generation and across generations.
 //   case46: Transactional Reset waits for background SyncLoop segment precreation to finish,
 //           retains every MANIFEST-published segment, and continues the global sequence.
-// 注意事项: 可传 argv[1]=1..48 单跑某个 case；默认全跑。磁盘格式常量与
+//   case47: WAL Sync succeeds but MANIFEST durable-boundary Sync fails; reopen checks the committed prefix.
+//   case48: Crash after replacement kCreate but before old-generation retirement; reopen replays both generations.
+//   case49: Flush commits SST/replay floor/obsolete metadata before old-WAL deletion; failed deletion leaves a harmless orphan.
+// 注意事项: 可传 argv[1]=1..49 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -4347,6 +4350,96 @@ namespace {
     }
 
 
+
+    // ------------------------------------------------------------------------
+    // case49: Flush commits the SST and replay floor, then marks old WAL
+    // generations obsolete before physical deletion. A failed deletion leaves
+    // an orphan that recovery must ignore while preserving the flushed value.
+    // ------------------------------------------------------------------------
+    void TestFlushObsoleteWalDeleteFailureSurvivesReopen() {
+        const fs::path dir = Root() / "flush_obsolete_wal_delete_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride fs_override(&injected);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.memtable_entries = 10000;
+        opt.memtable_bytes = 4 * 1024 * 1024;
+        opt.max_wal_bytes = 0;
+
+        std::string old_wal_path;
+        {
+            lsm::DB db(opt);
+            Check(db.Put("flush-delete-failure-key", "durable-in-sst").ok(),
+                "case49 seed acknowledged value");
+            std::vector<std::string> children;
+            Check(lsm::FileSystem::Default()->GetChildren(dir.generic_string(),
+                &children).ok(), "case49 enumerate active WAL before Flush");
+            for (const auto& child : children) {
+                if (child.rfind("WAL-", 0) == 0 &&
+                    child.find('_') == std::string::npos &&
+                    child.size() > 8 &&
+                    child.compare(child.size() - 4, 4, ".log") == 0) {
+                    old_wal_path = (dir / child).generic_string();
+                    break;
+                }
+            }
+            Check(!old_wal_path.empty(), "case49 locate old active generation");
+            if (!old_wal_path.empty())
+                plan->Arm(test::FaultPoint::kDeleteFile, old_wal_path,
+                    test::FaultAction::kError);
+
+            const lsm::Status flushed = db.Flush();
+            Check(!flushed.ok(),
+                "case49 Flush reports post-commit obsolete-WAL deletion failure");
+            Check(!plan->IsArmed(),
+                "case49 targeted obsolete-WAL deletion fault was consumed");
+            if (!old_wal_path.empty())
+                Check(lsm::FileSystem::Default()->FileExists(old_wal_path).ok(),
+                    "case49 failed deletion leaves old WAL file intact");
+        }
+
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(), "case49 recover MANIFEST after deletion failure");
+            bool found_obsolete = false;
+            for (const auto& [generation, state] : versions.WalGenerations()) {
+                if (!old_wal_path.empty() &&
+                    old_wal_path.find("WAL-" + std::to_string(generation) + ".log") !=
+                        std::string::npos && state.obsolete)
+                    found_obsolete = true;
+            }
+            Check(found_obsolete,
+                "case49 MANIFEST marks retained old generation obsolete before deletion");
+        }
+
+        {
+            std::unique_ptr<lsm::DB> reopened;
+            bool open_ok = true;
+            try {
+                reopened = std::make_unique<lsm::DB>(opt);
+            } catch (const std::exception& e) {
+                open_ok = false;
+                Check(false, std::string("case49 reopen with obsolete WAL orphan: ") + e.what());
+            }
+            Check(open_ok && reopened != nullptr,
+                "case49 database reopens while obsolete WAL orphan remains");
+            if (reopened) {
+                std::string value;
+                const auto read = reopened->Get("flush-delete-failure-key", &value);
+                Check(read.ok() && value == "durable-in-sst",
+                    "case49 flushed value remains readable after obsolete WAL deletion failure");
+            }
+        }
+        fs::remove_all(dir);
+    }
+
+
 int main(int argc, char** argv) {
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     if (only == 0 || only == 1) { Step("case1 clean all modes"); TestCleanAllModes(); }
@@ -4397,6 +4490,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 46) { Step("case46 transactional Reset waits for background segment preparation"); TestTransactionalWalResetWaitsForBackgroundSegmentPreparation(); }
     if (only == 0 || only == 47) { Step("case47 WAL Sync then MANIFEST boundary Sync failure"); TestWalSyncThenManifestBoundarySyncFailure(); }
     if (only == 0 || only == 48) { Step("case48 Reset crash before old generation retirement"); TestResetCrashBeforeOldGenerationRetirement(); }
+    if (only == 0 || only == 49) { Step("case49 Flush obsolete WAL deletion failure survives reopen"); TestFlushObsoleteWalDeleteFailureSurvivesReopen(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
