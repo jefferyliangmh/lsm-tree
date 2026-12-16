@@ -182,8 +182,8 @@ namespace lsm {
         // 事务化 Reset：排空并最终同步当前 generation，再通过 factory 创建并
         // 提交一个全新 generation。成功时返回 replacement 与旧 generation 号；
         // 旧 generation 不会被 obsolete 或删除，必须等上层推进 replay floor 后回收。
-        // 当前对象在 Reset 成功或失败后均保持 stopped/fail-closed，调用方必须在
-        // 外部写路径锁内用 replacement 替换旧 unique_ptr。
+        // replacement 输出必须为空；当前对象在 Reset 成功或失败后均保持 stopped/fail-closed。
+        // Reset、replacement unique_ptr 替换和所有 WAL 写调用必须受同一 owner 写路径锁保护。
         Status Reset(const GenerationFactory& factory,
             std::unique_ptr<WAL>* replacement, uint64_t* retired_generation);
         // 无参 Reset 缺少 generation 身份与权威提交锚点，永久 fail-closed。

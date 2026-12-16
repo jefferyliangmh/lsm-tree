@@ -1899,8 +1899,9 @@ namespace lsm {
         std::unique_ptr<WAL>* replacement, uint64_t* retired_generation) {
         if (!factory || !replacement || !retired_generation)
             return Status::InvalidArgument("transactional WAL Reset requires factory and outputs");
-        replacement->reset();
         *retired_generation = 0;
+        if (*replacement)
+            return Status::InvalidArgument("transactional WAL Reset replacement output must be empty");
 
         const uint64_t old_generation = metadata_callbacks_.generation;
         if (old_generation == 0 || !metadata_callbacks_.publish_segments ||
