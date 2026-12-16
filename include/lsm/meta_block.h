@@ -249,7 +249,7 @@ namespace lsm {
                     const int key_order = Slice(previous.user_key).compare(
                         Slice(mo.user_key));
                     if (key_order > 0 ||
-                        (key_order == 0 && previous.seq < mo.seq))
+                        (key_order == 0 && previous.seq <= mo.seq))
                         return false;
                 }
                 merge_operands_.push_back(std::move(mo));
