@@ -26,7 +26,9 @@
 //   case12: 两个线程争用同一目标目录，恰有一个成功，另一个拒绝已完成的非空目录。
 //   case13: 嵌套检查点目录的父目录 SyncDir 失败时，CreateCheckpoint 必须报错；
 //           不得把仅同步了检查点内部文件的结果报告为成功，故障解除后可重试。
-// 注意事项: 可传 argv[1]=1..13 单跑某个 case；默认全跑。注入文件系统用 RAII
+//   case14: 最终 checkpoint 目录 SyncDir 失败，清理文件并再次 SyncDir；主库可继续写，
+//           同一目标目录可重试并独立打开，验证失败清理的目录项持久化。
+// 注意事项: 可传 argv[1]=1..14 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
 #include "lsm/db.h"
@@ -750,6 +752,60 @@ namespace {
         fs::remove_all(Root() / "case13_parent_sync");
     }
 
+    // ------------------------------------------------------------------------
+    // case14: the final checkpoint-directory SyncDir can fail after CURRENT
+    // and all data artifacts have been materialized. Cleanup must itself try
+    // to persist deletions so a failed attempt does not leave a stale partial
+    // directory that blocks a safe retry after restart.
+    // ------------------------------------------------------------------------
+    void Case14() {
+        Step("case14: final checkpoint SyncDir failure cleanup durability");
+        const fs::path db_dir = Root() / "case14_db";
+        const fs::path checkpoint = Root() / "case14_checkpoint";
+        fs::remove_all(db_dir);
+        fs::remove_all(checkpoint);
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        {
+            test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+            lsm::DB db(OptFor(db_dir));
+            for (int i = 0; i < 4; ++i)
+                Check(db.Put(Key(i), Val(i)).ok(), "case14 seed write succeeds");
+
+            // SnapshotForCheckpoint syncs the target directory twice
+            // (MANIFEST, then CURRENT); the third matching call is the final
+            // SyncDir after SST/WAL artifacts have been created.
+            plan->ArmAfter(test::FaultPoint::kSyncDir,
+                checkpoint.generic_string(), 2);
+            const lsm::Status failed = db.CreateCheckpoint(checkpoint.generic_string());
+            Check(!failed.ok(),
+                "case14 injected final checkpoint SyncDir failure is returned");
+            Check(!plan->IsArmed(),
+                "case14 final SyncDir failure injection was actually reached");
+            Check(fs::exists(checkpoint) && fs::is_empty(checkpoint),
+                "case14 failed attempt removes all artifacts and syncs the empty directory");
+
+            Check(db.Put(Key(4), Val(4)).ok(),
+                "case14 checkpoint failure leaves the main DB writable");
+            const lsm::Status retried = db.CreateCheckpoint(checkpoint.generic_string());
+            Check(retried.ok(),
+                "case14 same target can be retried after durable cleanup");
+            auto opened = lsm::DB::OpenReadOnly(OptFor(checkpoint));
+            Check(opened != nullptr,
+                "case14 retried checkpoint opens independently");
+            if (opened) {
+                CheckKeys(*opened, 5,
+                    "case14 retried checkpoint contains pre-failure and post-failure writes");
+                CheckKeyVal(*opened, Key(4), Val(4),
+                    "case14 retried checkpoint includes the write after the failed attempt");
+            }
+            opened.reset();
+        }
+        fs::remove_all(db_dir);
+        fs::remove_all(checkpoint);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -757,7 +813,7 @@ int main(int argc, char** argv) {
     struct CaseEntry { int id; void (*fn)(); };
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
-        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11}, {12, Case12}, {13, Case13},
+        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11}, {12, Case12}, {13, Case13}, {14, Case14},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();
