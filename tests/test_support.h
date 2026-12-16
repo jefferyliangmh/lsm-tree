@@ -149,7 +149,8 @@ private:
 // FaultInjectingFileSystem: 文件系统装饰器。句柄级操作（Append/Sync/Read）
 // 由内部包装类拦截；文件级操作（Delete/Rename/SyncDir）在本类直接拦截；
 // 其余操作全部透传 base_，保证未注入时行为与真实文件系统一致。
-class FaultInjectingFileSystem final : public lsm::FileSystem {
+// Intentionally extensible for specialized test decorators (e.g. deterministic blocking I/O).
+class FaultInjectingFileSystem : public lsm::FileSystem {
 public:
 	// 参数: base=真实文件系统（生命周期须覆盖本对象）; plan=共享故障计划。
 	FaultInjectingFileSystem(lsm::FileSystem* base, std::shared_ptr<FaultPlan> plan)
