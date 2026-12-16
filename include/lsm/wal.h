@@ -72,9 +72,11 @@ namespace lsm {
         struct MetadataCallbacks {
             // Zero denotes a legacy/untracked WAL. Transactional Reset requires a
             // nonzero identity owned by an authoritative MANIFEST.
-            uint64_t generation = 0;
+            uint64_t generation;
             std::function<Status(uint32_t first_segment, uint32_t last_segment)> publish_segments;
             std::function<Status(uint32_t segment, uint64_t durable_size, uint64_t last_sequence)> durable_boundary;
+
+            MetadataCallbacks() noexcept : generation(0) {}
         };
 
         // The factory must durably create segment 0, sync its directory entry,
