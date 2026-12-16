@@ -2528,6 +2528,30 @@ namespace {
             Check(status.IsCorruption(),
                 "case35 durable boundary splitting a WAL record is rejected");
         }
+        for (uint64_t split = 1; split < durable_size; ++split) {
+            lsm::WAL wal(wal_path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true,
+                split, 1);
+            Check(status.IsCorruption(),
+                "case35 every interior byte offset splitting a WAL record is rejected");
+        }
+
+        std::string wrong_sequence;
+        EncodeV2(&wrong_sequence, 2, lsm::ValueType::kValue, Key(0), Val(0));
+        WriteBytes(wal_path, wrong_sequence);
+        {
+            lsm::WAL wal(wal_path.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto status = wal.Recover(0, &records,
+                lsm::WalRecoveryMode::kTolerateCorruptedTail, nullptr, true,
+                wrong_sequence.size(), 1);
+            Check(status.IsCorruption(),
+                "case35 CRC-valid record with mismatched durable sequence is rejected");
+        }
         fs::remove_all(dir);
     }
 
