@@ -52,7 +52,8 @@
 //   case39: A legacy WAL-only directory without CURRENT still replays acknowledged data.
 //   case40-43: WAL snapshot/base-image position and replay-floor transition invariants.
 //   case44: Durable sequence boundaries strictly increase across segments and generations.
-// 注意事项: 可传 argv[1]=1..44 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case45: Out-of-order Sync callbacks remain valid when the resulting replay order is monotonic.
+// 注意事项: 可传 argv[1]=1..45 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -2335,6 +2336,55 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case45: A later sealed segment may finish Sync and commit its boundary
+    // before an earlier sealed segment; final replay order must still be valid.
+    // ------------------------------------------------------------------------
+    void TestWalDurableBoundaryCallbacksMayCommitOutOfOrder() {
+        const fs::path dir = Root() / "wal_boundary_out_of_order_callbacks";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case45 initialize MANIFEST base image");
+            lsm::VersionEdit create;
+            create.SetLogNumber(2);
+            create.SetNextFileNumber(3);
+            create.EnableWalTracking(0);
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, 2, 0);
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kPublishSegment, 2, 1);
+            Check(versions.LogAndApply(&create, {}).ok(),
+                "case45 create two tracked segments");
+            lsm::VersionEdit later_segment;
+            later_segment.AddWalDurableBoundary(2, 1, 256, 20);
+            Check(versions.LogAndApply(&later_segment, {}).ok(),
+                "case45 later segment boundary may commit first");
+            lsm::VersionEdit earlier_segment;
+            earlier_segment.AddWalDurableBoundary(2, 0, 128, 10);
+            Check(versions.LogAndApply(&earlier_segment, {}).ok(),
+                "case45 earlier segment boundary may commit afterward");
+        }
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
+            Check(reopened.Recover().ok(),
+                "case45 out-of-order boundary commits recover successfully");
+            const auto generations = reopened.WalGenerations();
+            const auto found = generations.find(2);
+            Check(found != generations.end() &&
+                found->second.durable_segments.at(0).last_sequence == 10 &&
+                found->second.durable_segments.at(1).last_sequence == 20,
+                "case45 recovered boundaries remain strictly ordered by segment");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case39: A legacy WAL-only directory without CURRENT must be replayed,
     // not mistaken for an empty database and silently abandoned.
     // ------------------------------------------------------------------------
@@ -2424,6 +2474,7 @@ int main(int argc, char** argv) {
         { 42, "case42 WAL kCreate generation 不得低于 replay floor", TestWalGenerationCreateBelowReplayFloorIsRejected },
         { 43, "case43 LogNumber 推进必须同时 obsolete 低代际", TestWalReplayFloorAdvanceRequiresObsoleteTransition },
         { 44, "case44 WAL durable sequence 边界按重放顺序严格递增", TestWalDurableSequenceBoundariesFollowReplayOrder },
+        { 45, "case45 不同封口段 durable boundary 回调可乱序提交", TestWalDurableBoundaryCallbacksMayCommitOutOfOrder },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
