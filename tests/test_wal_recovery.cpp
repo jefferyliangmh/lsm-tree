@@ -49,6 +49,7 @@
 //   case42: Uncertain MANIFEST kCreate Append/Sync outcomes preserve old/new files and reopen from authoritative metadata.
 //   case43: Directory Sync before kCreate and new-WAL open after kCreate fail safely.
 //   case44: Reset rejects mismatched replacement generation identity and sequence base.
+//   case45: A CRC-valid WAL sequence hole is rejected within one generation and across generations.
 // 注意事项: 可传 argv[1]=1..44 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -1430,6 +1431,61 @@ namespace {
         Check(rejected,
             "case17 DB rejects cross-generation sequence regression with a recovery error");
         fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case45: sequence allocation is contiguous. A valid CRC and strictly
+    // increasing sequence are insufficient when an intermediate WAL record is
+    // absent: recovery must not silently accept the resulting sequence hole.
+    // Exercise both a single WAL file and a cross-generation boundary.
+    // ------------------------------------------------------------------------
+    void TestDbRejectsWalSequenceGap() {
+        const auto run_case = [](const std::string& suffix, bool split_generation) {
+            const fs::path dir = Root() / ("db_wal_sequence_gap_" + suffix);
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+
+            {
+                lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+                Check(versions.Recover().ok(),
+                    "case45 initialize legacy MANIFEST without WAL tracking");
+                Check(!versions.WalTrackingEnabled(),
+                    "case45 fixture remains in legacy WAL compatibility mode");
+            }
+
+            // replay floor zero requires the legacy WAL to remain present.
+            WriteBytes(dir / "wal.log", "");
+            std::string first, later;
+            EncodeV2(&first, 1, lsm::ValueType::kValue, Key(0), Val(0));
+            EncodeV2(&later, 3, lsm::ValueType::kValue, Key(2), Val(2));
+            if (split_generation) {
+                WriteBytes(dir / "WAL-100.log", first);
+                WriteBytes(dir / "WAL-101.log", later);
+            }
+            else {
+                first.append(later);
+                WriteBytes(dir / "WAL-100.log", first);
+            }
+
+            bool rejected = false;
+            try {
+                lsm::DB db(opt);
+            }
+            catch (const std::exception& e) {
+                rejected = std::string(e.what()).find(
+                    "WAL sequence gap, duplicate, or unordered sequence") != std::string::npos;
+            }
+            Check(rejected, split_generation
+                ? "case45 DB rejects a sequence hole across WAL generations"
+                : "case45 DB rejects a sequence hole within one WAL generation");
+            fs::remove_all(dir);
+        };
+
+        run_case("single_generation", false);
+        run_case("cross_generation", true);
     }
 
     // ------------------------------------------------------------------------
@@ -3678,6 +3734,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 42) { Step("case42 transactional Reset uncertain MANIFEST kCreate Append/Sync"); TestTransactionalWalResetManifestCreateUncertain(); }
     if (only == 0 || only == 43) { Step("case43 transactional Reset factory preparation failures"); TestTransactionalWalResetFactoryPreparationFailures(); }
     if (only == 0 || only == 44) { Step("case44 transactional Reset rejects mismatched replacement"); TestTransactionalWalResetRejectsMismatchedReplacement(); }
+    if (only == 0 || only == 45) { Step("case45 reject WAL sequence holes"); TestDbRejectsWalSequenceGap(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
