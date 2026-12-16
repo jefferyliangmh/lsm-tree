@@ -52,7 +52,7 @@
 //   case45: A CRC-valid WAL sequence hole is rejected within one generation and across generations.
 //   case46: Transactional Reset waits for background SyncLoop segment precreation to finish,
 //           retains every MANIFEST-published segment, and continues the global sequence.
-// 注意事项: 可传 argv[1]=1..46 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..47 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -4122,6 +4122,116 @@ namespace {
 
 } // namespace
 
+    // ------------------------------------------------------------------------
+    // case47: WAL Sync may succeed while MANIFEST durable-boundary Sync fails.
+    // The write must fail closed; recovery resolves the uncertain MANIFEST append.
+    // ------------------------------------------------------------------------
+    void TestWalSyncThenManifestBoundarySyncFailure() {
+        const fs::path dir = Root() / "wal_boundary_manifest_sync_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride override_fs(&injected);
+
+        uint64_t generation = 0;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(), "case47 initialize MANIFEST");
+            Check(versions.NewFileNumber(&generation).ok(),
+                "case47 reserve WAL generation");
+
+            const std::string path =
+                (dir / ("WAL-" + std::to_string(generation) + ".log")).generic_string();
+            std::unique_ptr<lsm::WritableFile> file;
+            Check(lsm::FileSystem::Default()->NewWritableFile(path, &file).ok(),
+                "case47 create WAL segment zero");
+            Check(file && file->Sync().ok(), "case47 sync WAL segment zero");
+            file.reset();
+            Check(lsm::FileSystem::Default()->SyncDir(dir.generic_string()).ok(),
+                "case47 sync WAL directory entry");
+
+            lsm::VersionEdit create;
+            create.EnableWalTracking(0);
+            create.SetLogNumber(generation);
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, generation, 0);
+            Check(versions.LogAndApply(&create, {}).ok(),
+                "case47 commit tracked generation");
+
+            lsm::WAL::MetadataCallbacks callbacks;
+            callbacks.generation = generation;
+            callbacks.publish_segments = [](uint32_t, uint32_t) {
+                return lsm::Status::OK();
+            };
+            callbacks.durable_boundary = [&](uint32_t segment,
+                uint64_t size, uint64_t sequence) {
+                lsm::VersionEdit boundary;
+                boundary.AddWalDurableBoundary(generation, segment, size, sequence);
+                return versions.LogAndApply(&boundary, {});
+            };
+
+            lsm::WAL wal(path, false, 1, false, lsm::WAL::Tuning{},
+                false, callbacks);
+            Check(wal.OpenStatus().ok(), "case47 open tracked WAL");
+
+            // Match only MANIFEST Sync: the preceding WAL Sync must succeed.
+            plan->Arm(test::FaultPoint::kSync, "MANIFEST-",
+                test::FaultAction::kError);
+            const auto write = wal.Append("boundary-sync-failure", "value",
+                lsm::RecordType::kValue, nullptr, true);
+            Check(!write.ok(), "case47 write fails when MANIFEST boundary Sync fails");
+            Check(!plan->IsArmed(), "case47 MANIFEST Sync fault was consumed");
+            Check(versions.CommitStateUncertain(),
+                "case47 failed MANIFEST Sync marks commit state uncertain");
+            Check(!wal.Append("must-remain-failed", "value",
+                lsm::RecordType::kValue, nullptr, true).ok(),
+                "case47 WAL remains fail-closed after uncertain boundary commit");
+            Check(!wal.StopAndSync().ok(),
+                "case47 StopAndSync preserves the boundary commit error");
+        }
+
+        // A Sync error is an uncertain commit, not proof that the record was
+        // absent. This same-process fixture can resolve the appended bytes.
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet recovered(dir.generic_string(), opt, nullptr);
+            Check(recovered.Recover().ok(),
+                "case47 reopen resolves the complete appended boundary record");
+            const auto states = recovered.WalGenerations();
+            const auto state = states.find(generation);
+            Check(state != states.end() && !state->second.obsolete,
+                "case47 generation remains authoritative after reopen");
+            if (state != states.end()) {
+                const auto boundary = state->second.durable_segments.find(0);
+                Check(boundary != state->second.durable_segments.end() &&
+                    boundary->second.has_durable_boundary &&
+                    boundary->second.durable_size > 0 &&
+                    boundary->second.last_sequence == 1,
+                    "case47 recovered MANIFEST boundary matches the synced WAL record");
+                if (boundary != state->second.durable_segments.end()) {
+                    lsm::WAL reader(
+                        (dir / ("WAL-" + std::to_string(generation) + ".log")).generic_string(),
+                        false, 1);
+                    std::vector<lsm::WAL::Record> records;
+                    const auto replay = reader.Recover(0, &records,
+                        lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
+                        boundary->second.durable_size, boundary->second.last_sequence);
+                    Check(replay.ok() && records.size() == 1 &&
+                        records[0].sequence == 1 &&
+                        records[0].key == "boundary-sync-failure" &&
+                        records[0].value == "value",
+                        "case47 recovered durable prefix contains exactly the synced record");
+                }
+            }
+        }
+        fs::remove_all(dir);
+    }
+
 int main(int argc, char** argv) {
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     if (only == 0 || only == 1) { Step("case1 clean all modes"); TestCleanAllModes(); }
@@ -4170,6 +4280,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 44) { Step("case44 transactional Reset rejects mismatched replacement"); TestTransactionalWalResetRejectsMismatchedReplacement(); }
     if (only == 0 || only == 45) { Step("case45 reject WAL sequence holes"); TestDbRejectsWalSequenceGap(); }
     if (only == 0 || only == 46) { Step("case46 transactional Reset waits for background segment preparation"); TestTransactionalWalResetWaitsForBackgroundSegmentPreparation(); }
+    if (only == 0 || only == 47) { Step("case47 WAL Sync then MANIFEST boundary Sync failure"); TestWalSyncThenManifestBoundarySyncFailure(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
