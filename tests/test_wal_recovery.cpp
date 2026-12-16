@@ -3914,9 +3914,15 @@ namespace {
             Check(std::adjacent_find(old_sequences.begin(), old_sequences.end()) ==
                 old_sequences.end(),
                 "case46 background-sync writers receive unique sequences");
-            for (size_t i = 0; i < old_sequences.size(); ++i)
-                Check(old_sequences[i] == static_cast<uint64_t>(i) + 2,
-                    "case46 old-generation sequences remain contiguous");
+            bool old_sequences_contiguous = true;
+            for (size_t i = 0; i < old_sequences.size(); ++i) {
+                if (old_sequences[i] != static_cast<uint64_t>(i) + 2) {
+                    old_sequences_contiguous = false;
+                    break;
+                }
+            }
+            Check(old_sequences_contiguous,
+                "case46 old-generation sequences remain contiguous");
         }
 
         std::unique_ptr<lsm::WAL> replacement;
@@ -3978,6 +3984,7 @@ namespace {
             "case46 Reset waits for in-flight segment preparation before factory");
         blocking_fs.Release();
         resetter.join();
+        if (replacement) new_generation = replacement->Generation();
 
         Check(reset_status.ok() && replacement &&
             retired_generation == old_generation,
@@ -4068,12 +4075,15 @@ namespace {
                     Check(recovered.ok(),
                         "case46 each durable segment recovers in absolute consistency mode");
                     if (!recovered.ok()) continue;
+                    bool segment_sequence_contiguous = true;
                     for (const auto& record : records) {
-                        Check(record.sequence == last_sequence + 1,
-                            "case46 sequence continuity spans segment boundaries");
+                        if (record.sequence != last_sequence + 1)
+                            segment_sequence_contiguous = false;
                         last_sequence = record.sequence;
                         ++recovered_count;
                     }
+                    Check(segment_sequence_contiguous,
+                        "case46 sequence continuity spans segment boundaries");
                     Check(last_sequence == durable_last_sequence,
                         "case46 segment durable boundary matches its last recovered sequence");
                 }
