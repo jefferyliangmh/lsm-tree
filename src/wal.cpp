@@ -228,6 +228,15 @@ namespace lsm {
             sync_cv_.notify_all();
             sync_thread_.join();
         }
+        // Budget workers finalize on exit; strict/no-background WALs do not have
+        // that exit hook. FinalSync is idempotent, so both paths share one contract.
+        try {
+            FinalSync();
+        }
+        catch (...) {
+            std::lock_guard<std::mutex> guard(mu_);
+            if (last_error_.ok()) last_error_ = Status(Code::kIOError);
+        }
         std::lock_guard<std::mutex> lk(mu_);
         return last_error_;
     }
