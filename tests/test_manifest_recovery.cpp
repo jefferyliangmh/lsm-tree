@@ -53,7 +53,8 @@
 //   case40-43: WAL snapshot/base-image position and replay-floor transition invariants.
 //   case44: Durable sequence boundaries strictly increase across segments and generations.
 //   case45: Out-of-order Sync callbacks remain valid when the resulting replay order is monotonic.
-// 注意事项: 可传 argv[1]=1..45 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case46: WAL high-water and durable boundary survive a failed CURRENT rename during snapshot rewrite.
+// 注意事项: 可传 argv[1]=1..46 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
