@@ -1952,13 +1952,11 @@ namespace lsm {
             return last_error_;
         };
 
-        // Stop the worker first, then explicitly finalize strict/no-background
-        // WALs as well. Budget-mode workers already finalized on exit, and the
-        // final_sync_done_ guard makes the second call a no-op.
+        // StopAndSync joins the budget worker and performs FinalSync itself,
+        // including for strict/no-background WALs.
         Status st;
         try {
             st = StopAndSync();
-            FinalSync();
         }
         catch (...) {
             return fail_closed(Status(Code::kIOError));
