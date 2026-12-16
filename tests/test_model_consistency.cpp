@@ -30,14 +30,14 @@ static void FlushChecked(lsm::DB& db, const char* context) {
     const lsm::Status status = db.Flush();
     CHECK(status.ok(), context);
     if (!status.ok())
-        std::printf("  [Flush] %s\\n", status.ToString().c_str());
+        std::printf("  [Flush] %s\n", status.ToString().c_str());
 }
 
 static void CompactChecked(lsm::DB& db, const char* context) {
     const lsm::Status status = db.Compact();
     CHECK(status.ok(), context);
     if (!status.ok())
-        std::printf("  [Compact] %s\\n", status.ToString().c_str());
+        std::printf("  [Compact] %s\n", status.ToString().c_str());
 }
 
 // 参考模型：std::map 存最终的 key → value（StringAppendOperator 语义）。
