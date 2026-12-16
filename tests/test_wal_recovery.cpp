@@ -166,6 +166,49 @@ void operator delete[](void* p, std::size_t, std::align_val_t) noexcept {
 
 namespace fs = std::filesystem;
 
+class BlockingAppendableFileSystem final : public test::FaultInjectingFileSystem {
+public:
+    BlockingAppendableFileSystem(lsm::FileSystem* base,
+        std::shared_ptr<test::FaultPlan> plan, std::string target_path)
+        : test::FaultInjectingFileSystem(base, std::move(plan)),
+          target_path_(std::move(target_path)) {}
+
+    lsm::Status NewAppendableFile(const std::string& path,
+        std::unique_ptr<lsm::WritableFile>* file) override {
+        bool expected = false;
+        if (path.find(target_path_) != std::string::npos &&
+            blocked_once_.compare_exchange_strong(expected, true,
+                std::memory_order_acq_rel)) {
+            std::unique_lock<std::mutex> lock(mu_);
+            blocked_ = true;
+            cv_.notify_all();
+            cv_.wait(lock, [&] { return released_; });
+        }
+        return test::FaultInjectingFileSystem::NewAppendableFile(path, file);
+    }
+
+    bool WaitUntilBlocked(std::chrono::milliseconds timeout) {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, timeout, [&] { return blocked_; });
+    }
+
+    void Release() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            released_ = true;
+        }
+        cv_.notify_all();
+    }
+
+private:
+    const std::string target_path_;
+    std::atomic<bool> blocked_once_{false};
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool blocked_ = false;
+    bool released_ = false;
+};
+
 namespace {
 
     int g_failures = 0;   // 失败检查计数（决定退出码）
