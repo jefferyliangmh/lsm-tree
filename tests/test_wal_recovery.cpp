@@ -50,7 +50,7 @@
 //   case43: Directory Sync before kCreate and new-WAL open after kCreate fail safely.
 //   case44: Reset rejects mismatched replacement generation identity and sequence base.
 //   case45: A CRC-valid WAL sequence hole is rejected within one generation and across generations.
-// 注意事项: 可传 argv[1]=1..44 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..45 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
