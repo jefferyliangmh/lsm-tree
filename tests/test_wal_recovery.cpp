@@ -3107,11 +3107,13 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
-    // case42: MANIFEST kCreate Sync failure has an uncertain commit outcome.
+    // case42: MANIFEST kCreate Append/Sync uncertain outcomes preserve old and new files.
     // Reset must preserve both generations' files and let reopen trust MANIFEST.
     // ------------------------------------------------------------------------
-    void TestTransactionalWalResetManifestCreateSyncUncertain() {
-        const fs::path dir = Root() / "transactional_wal_reset_manifest_create_sync_uncertain";
+    void TestTransactionalWalResetManifestCreateUncertain() {
+        const auto run_case = [](const std::string& suffix,
+            test::FaultPoint fault_point, test::FaultAction action) {
+        const fs::path dir = Root() / suffix;
         fs::remove_all(dir);
         fs::create_directories(dir);
         auto plan = std::make_shared<test::FaultPlan>();
@@ -3180,9 +3182,9 @@ namespace {
                 st = lsm::FileSystem::Default()->SyncDir(dir.generic_string());
                 if (!st.ok()) return st;
 
-                // New WAL file and directory entry are durable. Fail only the
-                // MANIFEST Sync after the complete kCreate record has been appended.
-                plan->Arm(test::FaultPoint::kSync, "MANIFEST-", test::FaultAction::kError);
+                // New WAL file and directory entry are durable. Inject an uncertain
+                // MANIFEST Append-after-write or Sync failure at the kCreate boundary.
+                plan->Arm(fault_point, "MANIFEST-", action);
                 lsm::VersionEdit create_new;
                 create_new.AddWalGeneration(
                     lsm::VersionEdit::WalGenerationAction::kCreate, new_generation, 0);
@@ -3213,8 +3215,8 @@ namespace {
             uint64_t retired_generation = 0;
             const auto reset = old_wal.Reset(factory, &replacement, &retired_generation);
             Check(!reset.ok() && !replacement && retired_generation == 0,
-                "case42 uncertain MANIFEST kCreate Sync fails Reset closed");
-            Check(!plan->IsArmed(), "case42 MANIFEST Sync fault was consumed");
+                "case42 uncertain MANIFEST kCreate Append/Sync fails Reset closed");
+            Check(!plan->IsArmed(), "case42 MANIFEST Append/Sync fault was consumed");
             Check(!old_wal.Append("after-uncertain-create", "must-fail",
                 lsm::RecordType::kValue).ok(),
                 "case42 old WAL rejects writes after uncertain kCreate");
@@ -3258,6 +3260,11 @@ namespace {
             }
         }
         fs::remove_all(dir);
+        };
+        run_case("transactional_wal_reset_manifest_sync_uncertain",
+            test::FaultPoint::kSync, test::FaultAction::kError);
+        run_case("transactional_wal_reset_manifest_append_uncertain",
+            test::FaultPoint::kAppend, test::FaultAction::kThrowExceptionAfter);
     }
 
     // ------------------------------------------------------------------------
@@ -3346,7 +3353,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 39) { Step("case39 transactional WAL Reset uses MANIFEST generation anchor"); TestTransactionalWalResetUsesManifestGenerationAnchor(); }
     if (only == 0 || only == 40) { Step("case40 transactional Reset stops on old final Sync failure"); TestTransactionalWalResetStopsOnOldFinalSyncFailure(); }
     if (only == 0 || only == 41) { Step("case41 transactional Reset from nonzero active segment"); TestTransactionalWalResetFromNonzeroSegment(); }
-    if (only == 0 || only == 42) { Step("case42 transactional Reset uncertain MANIFEST kCreate Sync"); TestTransactionalWalResetManifestCreateSyncUncertain(); }
+    if (only == 0 || only == 42) { Step("case42 transactional Reset uncertain MANIFEST kCreate Sync"); TestTransactionalWalResetManifestCreateUncertain(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
