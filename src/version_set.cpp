@@ -116,6 +116,13 @@ namespace lsm {
                 return fail("MANIFEST WAL metadata appears without tracking schema marker");
 
             for (const auto& event : edit.WalGenerationEdits()) {
+                // The first MANIFEST record is a base image, never a transition.
+                // Empty databases may have no generation events in that record;
+                // once WAL tracking is present, its generation events must all be
+                // kSnapshot entries emitted by WriteSnapshotLocked.
+                if (allow_snapshot &&
+                    event.action != VersionEdit::WalGenerationAction::kSnapshot)
+                    return fail("initial MANIFEST record contains a WAL transition instead of a snapshot");
                 if (event.generation == 0 ||
                     event.generation <= *legacy_max_generation ||
                     event.generation >= next_file_number)

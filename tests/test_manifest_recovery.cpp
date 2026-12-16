@@ -2140,6 +2140,47 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case41: The first MANIFEST record is a base image; it cannot bootstrap a
+    // generation with kCreate (only kSnapshot entries belong in that record).
+    // ------------------------------------------------------------------------
+    void TestWalGenerationInitialRecordRejectsCreateTransition() {
+        const fs::path dir = Root() / "wal_initial_record_rejects_create";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case41 initialize a fresh MANIFEST base image");
+        }
+
+        // Replace the one-record base image with a structurally valid record
+        // that tries to introduce a generation via kCreate. Its file number is
+        // below the declared next-file-number watermark, so rejection must come
+        // from the base-image/transition distinction, not number validation.
+        constexpr uint64_t generation = 2;
+        lsm::VersionEdit forged_base;
+        forged_base.SetNextFileNumber(generation + 1);
+        forged_base.EnableWalTracking(0);
+        forged_base.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kCreate, generation, 0);
+        {
+            std::ofstream out(ManifestPath(dir), std::ios::binary | std::ios::trunc);
+            const std::string record = EncodeRecord(forged_base);
+            out.write(record.data(), static_cast<std::streamsize>(record.size()));
+        }
+
+        lsm::Options reopen_options;
+        reopen_options.db_path = dir.generic_string();
+        lsm::VersionSet reopened(dir.generic_string(), reopen_options, nullptr);
+        const lsm::Status recovered = reopened.Recover();
+        Check(recovered.IsCorruption(),
+            "case41 initial MANIFEST record cannot contain kCreate transition");
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case39: A legacy WAL-only directory without CURRENT must be replayed,
     // not mistaken for an empty database and silently abandoned.
     // ------------------------------------------------------------------------
@@ -2225,6 +2266,7 @@ int main(int argc, char** argv) {
         { 38, "case38 文件号预留触发快照不抢占调用方号码", TestFileNumberReservationSnapshotDoesNotConsumeAllocatedWalNumber },
         { 39, "case39 无 CURRENT 的 legacy WAL-only 目录仍恢复数据", TestLegacyWalOnlyDirectoryWithoutCurrentRecoversData },
         { 40, "case40 WAL Snapshot 事件仅允许出现在 MANIFEST 首记录", TestWalGenerationSnapshotOnlyAllowedInInitialManifestRecord },
+        { 41, "case41 MANIFEST 首记录拒绝 WAL kCreate 增量事件", TestWalGenerationInitialRecordRejectsCreateTransition },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
