@@ -58,3 +58,12 @@ VersionEdit 新增 tag 7/8/9，细节见《WAL代际元数据与Reset事务化�
 ### 2.3 WAL legacy cutoff
 
 MANIFEST tag9 schema v2 在 version 后追加 u64 `legacy_max_generation`。新读端兼容 schema v1（按 cutoff=0 解释）；首次启用 tracking 时 cutoff 固定，后续 edit/snapshot 不得改变。低于等于 cutoff 的未跟踪 WAL 仅作为 legacy/unverified；高于 cutoff 的非空未跟踪 WAL 必须拒绝打开。cutoff 只能由显式升级/迁移时的历史边界确定，不能在普通 Open 中扫描目录后重新推断。
+
+
+### 2.4 WAL Reset API 与 source compatibility（2026-12-16）
+
+- WAL v2 与 MANIFEST tag 7–9 磁盘编码未因 transactional Reset 改变。
+- `WAL::Reset()` 无参签名保留，但继续 fail-closed 返回 InvalidArgument；它不再删除旧 segment。
+- 新增 `WAL::Reset(factory, replacement, retired_generation)`，要求外部 GenerationFactory 提供新 generation 的 MANIFEST kCreate 权威提交，并返回新 WAL 对象；调用方必须在外部写路径锁内替换 unique_ptr。
+- MetadataCallbacks 增加 generation identity，同时保留旧的双 callback 构造形式；generation=0 仍代表 untracked/legacy，不能使用 transactional Reset。
+- 这是公共 C++ API 扩展，不是磁盘格式变更。使用新重载的调用方必须遵守“先新代际 kCreate、再发布 replacement、旧代际等 replay floor 推进后再 obsolete/reclaim”的顺序。

@@ -10,7 +10,7 @@
 
 1. `DB::Open` 对 WAL 文件名按 generation、segment 排序，并拒绝可见的中间段缺失；但它只能检查当前目录中可见的文件，无法知道最高编号段是否曾经存在而后被删除。
 2. `WAL::PrepareNextSegment` 会预建最多 8 个 segment，先创建文件、同步目录，再把句柄发布到内存池。当前没有持久化记录“已发布最高 segment”的独立证据。
-3. `WAL::Reset` 在关闭写入准入并排空写者后，仍逐个删除同一 generation 的 segment。删除中途失败时，之前已删除的 segment 不可恢复；错误返回只能阻止继续写入，不能恢复被删除的已确认记录。
+3. **历史基线缺陷（现已禁止该路径）**：旧版 `WAL::Reset` 曾在关闭写入准入并排空写者后逐个删除同一 generation 的 segment；删除中途失败会使之前已删除的已确认记录不可恢复。当前无参 Reset 已 fail-closed；新的事务化重载通过新 generation 替换对象，不删除旧代际。
 4. DB 的生产 MemTable 轮转不是调用 `WAL::Reset`：它创建新的 WAL generation，并在持锁提交区切换 WAL、MemTable 和 SuperVersion。该生产切换路径也必须纳入 generation 元数据协议，不能只修 WAL 独立方法。
 
 ## 2. DB 模式的权威 Generation 元数据
@@ -82,14 +82,19 @@ Legacy 边界：
 
 ## 6. Reset 的事务语义与当前 API
 
-Reset 不得对当前 generation 原地逐段删除。
+Reset 不得对当前 generation 原地逐段删除。当前公开 API 分为两种：
 
-- 当前无参数 `WAL::Reset()` 已 fail-closed 返回 InvalidArgument，不改变 WAL 文件或目录，也不清除 sticky error。
-- DB 生产轮转使用独立新 generation，并非调用 `WAL::Reset()`。
-- standalone transactional Reset 尚未实现。它必须接收由调用方/DB 文件号分配器保证唯一的新 generation identity，并提供独立权威提交锚点；缺少 MANIFEST 或等价外部 durable metadata sink 时，不得宣称具备 R-13 完整性保证。
-- 事务化 Reset 必须先 drain active writers、CAS leader、buffered writes 与后台 Sync；final Sync 或元数据提交失败即 abort，旧 generation 保持完整。
-- 新 generation segment 0 文件 Sync、目录持久化和权威元数据提交成功后，才允许切换活动 WAL；新 generation 发布后旧 generation 才可标记 obsolete 并延迟回收。
-- 每个提交点都必须覆盖故障返回、进程立即退出、重开和二次崩溃；任意旧段删除失败不能影响新 generation 或已确认数据。
+- 无参数 `WAL::Reset()` 继续 fail-closed 返回 InvalidArgument，不改变 WAL 文件或目录，也不清除 sticky error。它保留旧源码调用形态，但不再提供破坏性重置语义。
+- 新增 `WAL::Reset(factory, replacement, retired_generation)`。调用方必须提供 GenerationFactory；成功时返回一个全新 WAL 对象和旧 generation identity。当前 WAL 对象在 Reset 成功或失败后都保持 stopped/fail-closed，调用方必须在外部写路径锁内用 replacement 替换旧 unique_ptr。
+- `MetadataCallbacks` 显式携带 generation identity；generation=0 表示 legacy/untracked，不能用于事务化 Reset。原有两个 callback 的构造方式仍保留。
+- GenerationFactory 接收 drain 后的 initial_sequence，负责全局文件号分配与预留、创建新 generation 的 segment 0、文件 Sync、目录 Sync、提交 MANIFEST kCreate，并返回已成功打开且回调绑定到新 generation 的 WAL。MANIFEST kCreate 是 DB 模式的唯一权威提交锚点；没有该锚点的 WAL 不得执行该重载。
+- Reset 先统一关闭 CAS 与 legacy 写入准入，等待在途 writer、leader、编码票号和待刷批次排空；再停止后台 Sync，并显式执行最终 Sync/durable-boundary callback（无后台线程的 strict WAL 同样必须走最终 Sync）。任何最终 Sync 错误都禁止调用 factory。
+- 新 generation 的 kCreate 成功且 replacement 校验通过后，Reset 才返回成功。旧 generation 不会在 Reset 中 obsolete 或删除；上层必须先持久化 SST 并推进 MANIFEST replay floor，再通过独立 VersionEdit 标记 obsolete，最后幂等回收文件。
+- generation identity 必须与 WAL 文件名一致。旧 WAL 可以从该代际的非零活动 segment 执行 Reset；新 replacement 必须从新代际 segment 0 开始。
+
+**失败语义**：旧代际排空/最终 Sync 失败时不创建新 generation；新文件创建、文件/目录 Sync 或 MANIFEST kCreate 失败时旧对象 fail-closed、旧文件保留；kCreate 提交结果不确定或提交后 WAL 构造失败时新旧文件全部保留，重开由 MANIFEST 裁决。Reset 从不主动删除可能已被 MANIFEST 引用的文件。
+
+**仍未完成的验收**：factory 在 MANIFEST Append/Sync uncertain 时的 kill/reopen；kCreate 已提交但新 WAL 打开/后台线程启动失败；factory 抛异常/OOM；replacement 已返回但调用方指针发布前后崩溃；CAS/legacy writer 复杂交错和旧代际多段回收的二次崩溃。R-15 继续 OPEN。
 
 ## 7. 故障注入矩阵
 
@@ -204,15 +209,19 @@ tag9 schema v2 在 schema version 后增加 `legacy_max_generation`。该 cutoff
 当前 DB Open 已实现上述磁盘集合核验的首版；WAL Sync/segment publish 尚未通过回调自动更新 MANIFEST，因此不能将当前实现理解为完整的运行期 R-13 协议。
 
 
-## 10.7 当前代码接线状态更新（2026-12-15，覆盖 10.3 的早期阶段描述）
+## 10.7 当前代码接线状态更新（2026-12-16，覆盖早期阶段描述）
 
-第 10.3 节记录的是回调接线前的状态。按当前分支 HEAD `ef4d1fd0d2f9eeb9540b500589ac9546a0c98d5b` 的代码复核，以下部分已进入生产代码：
+按当前分支 `correctness/integrity-gate-20261213b` 的代码复核，DB 模式 MANIFEST/WAL 接线仍保持第 10.7 节早期已实现的四项能力：DB Open 按 MANIFEST 校验 tracked generation；WAL segment publish 与 durable-boundary callback 写回 MANIFEST；DB 轮转先创建新 generation 并要求旧 WAL StopAndSync 成功；Flush 推进 replay floor 后才 obsolete/reclaim 旧 generation。
 
-1. **DB Open 核验**：读取 MANIFEST tracked-generation 状态，逐段检查已发布的 0..high-water 文件存在性和 durable_size 下限；将 MANIFEST durable_size/last_sequence 传入 WAL Recover。boundary 内要求完整记录、CRC、记录边界和末序号一致。
-2. **WAL 事件回调**：segment 预建文件 Sync 与目录操作完成后提交 MANIFEST high-water；显式 Sync、后台 in-place Sync、sealed segment Sync 在 WAL 文件 Sync 后提交 durable byte size 与 last sequence。元数据提交失败进入 sticky error，不向强同步调用方报告成功。
-3. **DB 代际轮转/回收**：新 tracked generation 创建和 MANIFEST 事件先于新写路径发布；旧 WAL StopAndSync 必须成功；Flush 在 MANIFEST edit 中推进 replay floor 并标记低于 floor 的 generation obsolete，随后执行旧代际回收。
-4. **无参 Reset**：`WAL::Reset()` 当前 fail-closed 返回 InvalidArgument，避免缺少新 generation 身份与提交锚点时原地删除旧段。它不是 transactional Reset 的实现。
+新增 standalone transactional Reset API 已进入代码：
+- `include/lsm/wal.h`：MetadataCallbacks 增加 generation identity；保留无参 Reset fail-closed；增加 GenerationFactory 与返回 replacement WAL 的 Reset 重载；保留旧双 callback 构造方式。
+- `src/db.cpp`：DB 构造 WAL metadata callbacks 时绑定 generation identity。
+- `src/wal.cpp`：Reset 共用 CAS/legacy admission gate，排空在途写者与票号；旧 WAL 最终 Sync/durable-boundary 成功后才调用 factory；验证新 WAL generation、路径、segment 0、空文件、初始 sequence 和同步配置；失败时旧对象永久 fail-closed；不删除、不 obsolete 旧 generation。
+- `tests/test_wal_recovery.cpp`：case39 覆盖 CAS 与 legacy 并发写者竞争 Reset、replacement sequence 延续、两代 WAL 恢复和 factory 失败；case40 覆盖旧 WAL 最终 Sync 失败时不调用 factory；case41 覆盖从旧 generation 的非零活动 segment Reset。
+- `.github/workflows/ci.yml`：将 case39 纳入 Linux TSan smoke。
 
-以上接线仍未达到第 9 节完整验收条件。未完成项继续包括：旧格式数据库显式迁移与 legacy replay 保留；metadata commit uncertain/崩溃重开矩阵；所有 active/background/budget/sealed Sync 交错；Checkpoint 与只读打开；MANIFEST snapshot/replay-floor/obsolete 二次崩溃；standalone transactional Reset API 及每个提交点 kill/reopen；Windows unsupported directory flush 的平台保证边界。
+关键提交：`c5bcf858`（事务化 Reset 初始实现）、`01ec49a0`（MetadataCallbacks 默认构造修正）、`98ff669a`（generation 路径身份校验与测试句柄关闭）、`c350032e`（CAS/legacy 并发 Reset 测试）、`7fdac4d1`（case39 纳入 TSan）、`9cc1ce4d`（双 callback 构造兼容）、`38ebd046`（非零活动 segment 测试）。
 
-**CI 记录**：HEAD `ef4d1fd0d2f9eeb9540b500589ac9546a0c98d5b` 对应 run `49499062910`：Linux TSan success；Linux GCC 全量构建、Regressions、tune quick、soak profile smoke success，RocksDB A/B 尚在运行；Windows MSVC Release 全量构建、Regressions、tune quick success，soak 尚在运行。workflow 尚未整体结束，不记为最终全绿。本地 clean build 未执行。
+**验证状态**：基线提交 `01ec49a0` 的 Linux GCC、Linux TSan、Windows MSVC CI 已全部通过；该结果覆盖 Reset 基础实现与 case39/40 初版。提交 `7fdac4d1` 的 TSan case39 运行已通过。当前 HEAD `38ebd046` 的路径校验、并发增强和 case41 仍以其对应 Actions run `49690916721` 为准（当前排队）；不得用较早 HEAD 的成功替代当前 HEAD 的验证。未执行本地 clean build。
+
+**未关闭**：MANIFEST kCreate Append/Sync uncertain 与二次崩溃；kCreate 已提交但新 WAL 打开/后台线程启动失败；factory 抛异常/OOM；replacement 发布给 DB 写路径前后的故障；旧 generation 多段回收故障矩阵；legacy 多段数据库显式迁移；Checkpoint 与只读 Open；Windows 目录持久化保证边界。R-13/R-15 仍 OPEN。
