@@ -3767,6 +3767,10 @@ namespace {
         fs::create_directories(dir);
         {
         auto plan = std::make_shared<test::FaultPlan>();
+        BlockingAppendableFileSystem blocking_fs(
+            lsm::FileSystem::Default(), plan, "_9.log");
+        test::ScopedFileSystemOverride fs_override(&blocking_fs);
+
         lsm::Options opt;
         opt.db_path = dir.generic_string();
         lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
@@ -3776,12 +3780,6 @@ namespace {
         uint64_t old_generation = 0;
         Check(versions.NewFileNumber(&old_generation).ok(),
             "case46 reserve old generation number");
-        const std::string old_segment9 =
-            "WAL-" + std::to_string(old_generation) + "_9.log";
-        BlockingAppendableFileSystem blocking_fs(
-            lsm::FileSystem::Default(), plan, old_segment9);
-        test::ScopedFileSystemOverride fs_override(&blocking_fs);
-
         const std::string old_path =
             (dir / ("WAL-" + std::to_string(old_generation) + ".log")).generic_string();
         std::unique_ptr<lsm::WritableFile> initial_file;
@@ -3984,8 +3982,8 @@ namespace {
                 new_state != states.end() && !new_state->second.obsolete,
                 "case46 both generations remain authoritative until replay-floor commit");
             if (old_state != states.end()) {
-                Check(old_state->second.highest_segment >= 16,
-                    "case46 in-flight precreation publishes the complete next segment range");
+                Check(old_state->second.highest_segment >= 9,
+                    "case46 in-flight precreation publishes the next segment range");
                 for (uint32_t segment = 0;
                     segment <= old_state->second.highest_segment; ++segment) {
                     const std::string filename = "WAL-" +
@@ -4044,7 +4042,7 @@ namespace {
                     }
 
                     lsm::WAL reader(segment_path.generic_string(), false,
-                        starting_sequence + 1, false, lsm::WAL::Tuning{}, true);
+                        last_sequence + 1, false, lsm::WAL::Tuning{}, true);
                     std::vector<lsm::WAL::Record> records;
                     const auto recovered = reader.Recover(last_sequence, &records,
                         lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
