@@ -228,3 +228,43 @@ tag9 schema v2 在 schema version 后增加 `legacy_max_generation`。该 cutoff
 **验证状态**：基线提交 `01ec49a0` 的 Linux GCC、Linux TSan、Windows MSVC CI 已全部通过；该结果覆盖 Reset 基础实现与 case39/40 初版。提交 `7fdac4d1` 的 TSan case39 运行已通过。当前 HEAD `38ebd046` 的路径校验、并发增强和 case41 仍以其对应 Actions run `49690916721` 为准（当前排队）；不得用较早 HEAD 的成功替代当前 HEAD 的验证。未执行本地 clean build。
 
 **未关闭**：MANIFEST kCreate Append/Sync uncertain 与二次崩溃；kCreate 已提交但新 WAL 打开/后台线程启动失败；factory 抛异常/OOM；replacement 发布给 DB 写路径前后的故障；旧 generation 多段回收故障矩阵；legacy 多段数据库显式迁移；Checkpoint 与只读 Open；Windows 目录持久化保证边界。R-13/R-15 仍 OPEN。
+
+
+## 10.8 Reset 生命周期与 factory 失败矩阵的第二轮加固（2026-12-16）
+
+在首版实现之后继续检查调用方对象生命周期，发现仅等待“已登记 writer”不足以保证旧 WAL 可析构：如果新 writer 在 condition_variable 上等待 Reset 结束，但未计入 writer count，Reset 可能先返回，调用方随即销毁旧对象，等待者仍会访问旧 mutex/cv。
+
+当前实现改为 64 位原子 admission state：
+- 最高位为 closed，低 63 位为已准入写调用计数。
+- legacy Append/AppendBatch 与 CAS 单条/批量路径都在取得 mu_ 前 TryEnterWriter。
+- Reset 用 fetch_or 关闭准入；CAS 竞争保证写调用要么先计入低位并被等待，要么看到 closed 并立即失败。
+- WriterAdmissionGuard 在 legacy 锁释放后、或 CAS EndCasWrite 后递减计数；Reset 只有在计数归零且 leader、gathering、队列和票号状态排空后才能进入最终同步。
+- sticky error 下允许排空计数后直接进入 fail-closed 收尾，不会因失败遗留的 pending 队列永久等待。
+- replacement 必须为空；新 WAL 必须保持初始 sequence、CAS queue base、generation identity、文件名、segment 0、空文件和同步配置一致。
+- `StopAndSync()` 恢复对 strict/no-background WAL 执行 FinalSync 的行为；后台 worker 已 FinalSync 时由幂等标志避免重复。DB::RotateMemtable 原有最终持久化语义因此保留。
+
+新增故障矩阵：
+- case42：MANIFEST kCreate 完整 Append 后抛异常，以及 Append 成功后 MANIFEST Sync 失败。Reset fail-closed；新旧文件均保留；重开由 MANIFEST 的实际记录决定新 generation 是否被引用；旧代际已确认数据仍按 durable boundary 恢复。
+- case43：新 WAL 文件已创建并 Sync，但目录 Sync 失败时不得提交 kCreate；以及 kCreate 已提交、NewAppendableFile 打开新 WAL 句柄失败时，新 generation 仍由 MANIFEST 权威引用，文件不得删除。
+- case41 进一步断言 replacement 的新代际 durable boundary 已记录延续后的 sequence。
+
+**当前验证状态**：
+- `dc0dc4d8`：原子 admission gate 及 sticky-error drain predicate，Run `49691877312` 全部 Linux GCC、Linux TSan、Windows MSVC success。
+- `38ebd046`：generation 路径校验与 case41 初版，Run `49690916721` 全部 success。
+- `8294e86e`：case42 Append-after-write/Sync uncertain，Run `49692487269` 的 TSan 与 Windows job success；Linux GCC A/B 仍在执行。
+- `2cf6e848`：case43 directory Sync / new-WAL open failure，Run `49693028042` 的 TSan success；Linux GCC A/B 与 Windows job仍在执行。
+- `3c2b1fcd`：恢复 StopAndSync strict/no-background final Sync，Run `49693248907` 仍在执行。
+- `36c05732`：加强 case41 replacement durable-boundary 断言，Run `49693450738` 仍在执行。
+- 以上每个提交均以其对应 HEAD 的 CI 为准；未完成的 job 不标记 PASS。未执行本地 clean build。
+
+R-15 仍 OPEN：replacement 对象构造后的后台线程启动失败、MANIFEST snapshot rewrite/CURRENT 切换与 generation metadata 组合故障、owner 锁生命周期误用、old generation 多 segment 回收二次崩溃仍需继续验证。
+
+## 10.9 对照上游 WAL/MANIFEST 与平台持久化实践（2026-12-16）
+
+对照 RocksDB 上游资料后确认，本项目的权威方向与主流设计一致：WAL 的 creation、closing、obsoletion 和同步边界由 MANIFEST/VersionEdit 记录；恢复时先从 MANIFEST 得到活跃 WAL 集合，再与磁盘文件核对，避免仅依赖目录枚举而静默漏放缺失 WAL。RocksDB 的设计资料还明确区分逻辑 obsolete 与后台物理删除：逻辑 obsolete 先写 MANIFEST，物理删除可以稍后进行。参考：[Track WAL in MANIFEST](https://github.com/facebook/rocksdb/wiki/Track-WAL-in-MANIFEST)。
+
+**重要性能差异**：RocksDB 当前 `options.h` 对 `track_and_verify_wals_in_manifest` 的说明是只追踪已关闭 WAL 的 Sync；活动 WAL 的 `SyncWAL` / `WriteOptions::sync=true` 不逐次写入 MANIFEST，原因是性能与效率。RocksDB 还提供实验性 `track_and_verify_wals` 前驱链验证方向。参考：[RocksDB options.h](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/options.h)。
+
+本项目当前策略更严格：每个成功的 durable-boundary callback 都提交到 MANIFEST，因此活动 WAL 的已确认同步前缀也有精确权威边界。这比 RocksDB 当前默认追踪策略提供更强的 active-WAL 检查，但也可能让单写者 sync=true 路径承担额外 MANIFEST Append/Sync 延迟与记录量。**不能为追求 benchmark 数字直接改成只追踪 closed WAL**；后续应先量化 group commit 对 boundary 次数的合并效果，再研究不降低已确认数据证明强度的元数据批处理方案。任何改为 predecessor-chain 或 sidecar authority 的磁盘格式/API 方案均属重大变化，需先提出设计，不可静默实施。
+
+平台持久化方面，Linux `fsync(2)` 文档明确指出：对文件执行 fsync 并不保证包含该文件的目录项也已落盘；要保证目录项持久化，还需对目录文件描述符执行 fsync。参考：[fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html)。因此 generation 创建顺序必须是 segment 文件 Sync、目录 Sync、再提交 MANIFEST kCreate；不能以文件 fsync 代替目录 fsync。
