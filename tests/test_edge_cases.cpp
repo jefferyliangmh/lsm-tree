@@ -5,6 +5,7 @@
 //       ② DeleteRange 边界（begin >= end 拒绝）；
 //       ③ 迭代器 Seek 回退到更小 key。
 // ============================================================================
+#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -28,7 +29,7 @@ static int g_failures = 0;
 // 同时实现 PartialMerge（两个 operand 合成一个），并统计调用次数。
 class CounterMergeOperator : public lsm::MergeOperator {
 public:
-    mutable int partial_calls = 0;   // PartialMerge 调用计数（测试断言用）
+    mutable std::atomic<int> partial_calls{0};   // PartialMerge 调用计数（测试断言用）
 
     bool FullMerge(const MergeInput& in, std::string* out) const override {
         long long total = in.has_base ? std::stoll(in.base_value) : 0;
@@ -38,7 +39,7 @@ public:
     }
     bool PartialMerge(const std::string& left, const std::string& right,
         std::string* out) const override {
-        ++partial_calls;
+        partial_calls.fetch_add(1, std::memory_order_relaxed);
         *out = std::to_string(std::stoll(left) + std::stoll(right));
         return true;
     }
@@ -70,7 +71,7 @@ int main() {
             // FullMerge 集成：Put 10 → Merge 5 → Merge 3，最终 18。
             lsm::Options opt;
             opt.db_path = (root / "db1").string();
-            opt.level0_trigger = 1;   // 1 个 SST 即触发 compaction（便于显式触发）
+            opt.level0_trigger = 100; // 禁止 Flush 后后台抢先 compaction；只验证显式 Compact
             opt.memtable_entries = 100;
             lsm::DB db(opt);
             auto op2 = std::make_shared<CounterMergeOperator>();
@@ -81,10 +82,11 @@ int main() {
             std::string v;
             CHECK(db.Get("k", &v).ok() && v == "18", "Put+Merge+Merge = 18");
             // flush 把两个 operand（5、3）写进 SST，compact 时 PartialMerge 应合并成 8。
-            db.Flush();
-            const int calls_before = op2->partial_calls;
-            db.Compact();
-            CHECK(op2->partial_calls > calls_before, "compaction 触发 PartialMerge");
+            CHECK(db.Flush().ok(), "Merge operands 刷入 SST");
+            const int calls_before = op2->partial_calls.load(std::memory_order_relaxed);
+            CHECK(db.Compact().ok(), "显式 Compact 成功");
+            CHECK(op2->partial_calls.load(std::memory_order_relaxed) > calls_before,
+                "显式 compaction 触发 PartialMerge");
             CHECK(db.Get("k", &v).ok() && v == "18", "compaction 后仍 18");
         }
 
