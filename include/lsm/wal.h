@@ -267,8 +267,18 @@ namespace lsm {
         // sync=本次写入是否要求强制 fsync（入队时 OR 进 pending_sync_）。
         Status AppendInternal(const std::string& key, const std::string& value,
             RecordType type, uint64_t* sequence, bool sync);
+        bool TryEnterWriter(Status* error);
+        void LeaveWriter() noexcept;
         bool BeginCasWrite(Status* error);
         void EndCasWrite();
+
+        struct WriterAdmissionGuard {
+            explicit WriterAdmissionGuard(WAL* owner) noexcept : wal(owner) {}
+            ~WriterAdmissionGuard() { if (wal) wal->LeaveWriter(); }
+            WriterAdmissionGuard(const WriterAdmissionGuard&) = delete;
+            WriterAdmissionGuard& operator=(const WriterAdmissionGuard&) = delete;
+            WAL* wal;
+        };
         struct CasWriterGuard {
             WAL* owner;
             ~CasWriterGuard() { owner->EndCasWrite(); }
@@ -291,7 +301,11 @@ namespace lsm {
         std::unique_ptr<WritableFile> file_;  // 追加写句柄（可套缓冲装饰器）
         mutable std::mutex mu_;               // 组提交锁：保护队列/票号/水位
         std::condition_variable cv_;          // cv 等待路径 + Reset 排空等待
-        bool        cas_resetting_ = false;    // mu_ 保护：Reset 期间拒绝 CAS 与 legacy 新写者
+        // High bit closes admission; lower bits count every admitted write call,
+        // including callers that have not acquired mu_ yet.
+        static constexpr uint64_t kWriterAdmissionClosed = uint64_t{ 1 } << 63;
+        static constexpr uint64_t kWriterAdmissionCountMask = ~kWriterAdmissionClosed;
+        std::atomic<uint64_t> writer_admission_state_{ 0 };
         bool        stopped_ = false;           // mu_ 保护：Reset 后旧 WAL 永久 fail-closed
         size_t      cas_writers_inflight_ = 0; // mu_ 保护：已准入且尚未完成的 CAS 写者
         bool        sync_;                    // true=调用方要求持久化（严格或预算）
@@ -325,8 +339,8 @@ namespace lsm {
         MpscQueue<CasNode>::Node* cas_old_head_ = nullptr;  // 上一次 drain 的 last（head_，待释放）
         std::atomic<uint64_t> cas_flushed_seq_{ 0 };    // 已刷连续前缀水位
         // 空洞等待专用，不复用组提交 mu_/cv_。
-        // DrainCas 若在 mu_ 上睡，而 Reset 持着 mu_ 等 cas_leader_ 落下，
-        // 两边互相等，写路径死锁。写者 Push 之后 notify 这把 cv。
+        // DrainCas 的空洞等待使用独立锁；Reset 等待时会释放 mu_，
+        // 但仍不能让消费者在组提交锁上等待生产者链接。写者 Push 后 notify。
         std::mutex              cas_hole_mu_;
         std::condition_variable cas_hole_cv_;
 
@@ -345,7 +359,6 @@ namespace lsm {
         std::string io_buf_;       // legacy 路径：leader 拼接整批的复用缓冲
         bool        leader_active_ = false;  // 是否有 leader 正在 mu_ 外刷盘
         bool        gathering_ = false;      // leader 已放开锁，正在等跟随者入队
-        std::atomic<int> writers_in_{ 0 };   // 正停在 Append/AppendBatch 里的写者数
         std::atomic<int> cv_waiters_{ 0 };   // 正睡在 cv_ 上的写者数（编码路径按需 notify）
         uint64_t    next_ticket_ = 0;        // 下一个可领取的票号（单调递增）
         // 下一条允许把编码字节接进 active_buf_/pending_ 的票号。

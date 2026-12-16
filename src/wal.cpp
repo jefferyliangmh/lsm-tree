@@ -97,18 +97,7 @@ namespace lsm {
             return stem.substr(0, pos);
         }
 
-        struct WriterCount {
-            std::atomic<int>& n;
-            std::condition_variable& cv;
-            explicit WriterCount(std::atomic<int>& counter, std::condition_variable& condition)
-                : n(counter), cv(condition) {
-                n.fetch_add(1, std::memory_order_acq_rel);
-            }
-            ~WriterCount() {
-                n.fetch_sub(1, std::memory_order_acq_rel);
-                cv.notify_all();
-            }
-        };
+
 
         // 小端序追加 u32（逐字节移位，跨平台字节序一致）。
         void PutU32LE(std::string* out, uint32_t value) {
@@ -336,20 +325,56 @@ namespace lsm {
 
     // CAS 写者准入与 Reset 共用 mu_/cv_。计数覆盖从预留前到 done/引用释放，
     // 因此 Reset 关闭准入后，计数归零即意味着没有生产者或 leader 再访问队列。
+    bool WAL::TryEnterWriter(Status* error) {
+        uint64_t state = writer_admission_state_.load(std::memory_order_acquire);
+        for (;;) {
+            if ((state & kWriterAdmissionClosed) != 0) {
+                *error = Status::IOError("WAL generation writer admission is closed");
+                return false;
+            }
+            if ((state & kWriterAdmissionCountMask) == kWriterAdmissionCountMask) {
+                *error = Status(Code::kBusy, "WAL writer admission counter is exhausted");
+                return false;
+            }
+            if (writer_admission_state_.compare_exchange_weak(
+                state, state + 1, std::memory_order_acq_rel,
+                std::memory_order_acquire))
+                return true;
+        }
+    }
+
+    void WAL::LeaveWriter() noexcept {
+        const uint64_t previous =
+            writer_admission_state_.fetch_sub(1, std::memory_order_acq_rel);
+        if ((previous & kWriterAdmissionCountMask) == 1)
+            cv_.notify_all();
+    }
+
     bool WAL::BeginCasWrite(Status* error) {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [this] { return !cas_resetting_ || stopped_; });
-        if (stopped_) {
-            *error = last_error_.ok()
-                ? Status::IOError("WAL generation has been stopped") : last_error_;
+        if (!TryEnterWriter(error)) return false;
+        try {
+            std::unique_lock<std::mutex> lk(mu_);
+            if (stopped_) {
+                *error = last_error_.ok()
+                    ? Status::IOError("WAL generation has been stopped") : last_error_;
+                lk.unlock();
+                LeaveWriter();
+                return false;
+            }
+            if (!last_error_.ok()) {
+                *error = last_error_;
+                lk.unlock();
+                LeaveWriter();
+                return false;
+            }
+            ++cas_writers_inflight_;
+            return true;
+        }
+        catch (...) {
+            LeaveWriter();
+            *error = Status(Code::kIOError);
             return false;
         }
-        if (!last_error_.ok()) {
-            *error = last_error_;
-            return false;
-        }
-        ++cas_writers_inflight_;
-        return true;
     }
 
     void WAL::EndCasWrite() {
@@ -360,14 +385,15 @@ namespace lsm {
 
     // ============================================================================
     // CAS leader 快速路径：入队预留原子取号（带序号 tail）→ 锁外编码 → 链接 →
-    // CAS 竞争 leader 批量按入队序 append。仅在入口/退出时短暂持 mu_ 更新
-    // Reset 准入计数；序号预留、编码、链接与 leader drain 不持组提交锁，也不
+    // CAS 竞争 leader 批量按入队序 append。入口通过原子 admission gate 登记，
+    // 退出时先结束 leader/inflight 状态再释放准入计数；序号预留、编码、链接与 leader drain 不持组提交锁，也不
     // 经过 ticket 顺序等待，避免传统 leader/follower 的全局锁排队。
     // ============================================================================
     Status WAL::AppendCasLeader(const std::string& key, const std::string& value,
         RecordType type, uint64_t* sequence, bool sync) {
         Status admission;
         if (!BeginCasWrite(&admission)) return admission;
+        WriterAdmissionGuard writer_admission(this);
         CasWriterGuard writer_guard{ this };
         // 带序号 tail：入队预留（CAS 循环替换 tail）原子返回入队序号，
         // seq 分配顺序 = 入队顺序，天然连续无空洞。先分配节点再预留，
@@ -709,6 +735,7 @@ namespace lsm {
         if (tuning_.cas_leader) {
             Status admission;
             if (!BeginCasWrite(&admission)) return admission;
+            WriterAdmissionGuard writer_admission(this);
             CasWriterGuard writer_guard{ this };
             using QNode = MpscQueue<CasNode>::Node;
             // 节点在入队预留之前分配完。中途 new 失败不能留下已经预留的序号空洞。
@@ -803,14 +830,15 @@ namespace lsm {
             return err.ok() ? Status::IOError("WAL append failed") : err;
         }
 
+        Status admission_error;
+        if (!TryEnterWriter(&admission_error)) return admission_error;
+        WriterAdmissionGuard writer_admission(this);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
-        cv_.wait(lk, [this] { return !cas_resetting_ || stopped_; });
         if (stopped_)
             return last_error_.ok()
                 ? Status::IOError("WAL generation has been stopped") : last_error_;
-        WriterCount writer_count(writers_in_, cv_);
         if (collect_write_path_stats_)
             mutex_wait_ns_.fetch_add(NanosSince(lock_started), std::memory_order_relaxed);
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
@@ -1058,14 +1086,15 @@ namespace lsm {
             return AppendCasLeader(key, value, type, sequence, sync);
         }
 
+        Status admission_error;
+        if (!TryEnterWriter(&admission_error)) return admission_error;
+        WriterAdmissionGuard writer_admission(this);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
-        cv_.wait(lk, [this] { return !cas_resetting_ || stopped_; });
         if (stopped_)
             return last_error_.ok()
                 ? Status::IOError("WAL generation has been stopped") : last_error_;
-        WriterCount writer_count(writers_in_, cv_);
         if (collect_write_path_stats_)
             mutex_wait_ns_.fetch_add(NanosSince(lock_started), std::memory_order_relaxed);
         if (!file_) return open_status_.ok() ? Status::IOError("WAL not open") : open_status_;
@@ -1290,7 +1319,8 @@ namespace lsm {
         if (budget_mode_ || tuning_.group_commit_us == 0) return;
         if (gathering_ || leader_active_) return;
         if (!sync_ && !pending_sync_) return;
-        if (writers_in_.load(std::memory_order_acquire) < 2) return;
+        if ((writer_admission_state_.load(std::memory_order_acquire) &
+            kWriterAdmissionCountMask) < 2) return;
         if (next_ticket_ > my_ticket + 1) return;
         gathering_ = true;
         const auto deadline = std::chrono::steady_clock::now() +
@@ -1879,14 +1909,23 @@ namespace lsm {
             return Status::InvalidArgument(
                 "transactional WAL Reset requires a canonical MANIFEST-tracked generation path");
 
-        std::unique_lock<std::mutex> lk(mu_);
-        if (stopped_ || cas_resetting_)
-            return Status(Code::kBusy, "WAL generation is already stopping/resetting");
         if (!open_status_.ok()) return open_status_;
-        if (!file_) return Status::IOError("cannot Reset a WAL without an open file");
-        cas_resetting_ = true; // gates both CAS and legacy admission paths
+        {
+            std::lock_guard<std::mutex> guard(mu_);
+            if (!file_) return Status::IOError("cannot Reset a WAL without an open file");
+            if (stopped_)
+                return Status(Code::kBusy, "WAL generation is already stopped");
+        }
+        const uint64_t previous_admission =
+            writer_admission_state_.fetch_or(kWriterAdmissionClosed,
+                std::memory_order_acq_rel);
+        if ((previous_admission & kWriterAdmissionClosed) != 0)
+            return Status(Code::kBusy, "WAL generation is already stopping/resetting");
+
+        std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [this] {
-            return writers_in_.load(std::memory_order_acquire) == 0 &&
+            return (writer_admission_state_.load(std::memory_order_acquire) &
+                    kWriterAdmissionCountMask) == 0 &&
                 cas_writers_inflight_ == 0 && !leader_active_ && !gathering_ &&
                 pending_.empty() && pending_records_ == 0 &&
                 (tuning_.cas_leader ||
@@ -1903,7 +1942,6 @@ namespace lsm {
         const auto fail_closed = [this](Status error) {
             std::lock_guard<std::mutex> guard(mu_);
             stopped_ = true;
-            cas_resetting_ = true;
             if (last_error_.ok())
                 last_error_ = error.ok()
                     ? Status::IOError("transactional WAL Reset failed") : error;
@@ -1956,6 +1994,7 @@ namespace lsm {
             next->path_ == path_ || next->stopped_ ||
             next->segment_index_ != 0 || !next->segment_switch_ ||
             next->file_->Size() != 0 ||
+            next->writer_admission_state_.load(std::memory_order_acquire) != 0 ||
             next->sync_ != sync_ || next->budget_mode_ != budget_mode_ ||
             next->tuning_.cas_leader != tuning_.cas_leader ||
             next->BytesWritten() != 0 ||
