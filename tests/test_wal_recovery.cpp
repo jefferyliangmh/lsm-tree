@@ -54,7 +54,8 @@
 //           retains every MANIFEST-published segment, and continues the global sequence.
 //   case47: WAL Sync succeeds but MANIFEST durable-boundary Sync fails; reopen checks the committed prefix.
 //   case48: Crash after replacement kCreate but before old-generation retirement; reopen replays both generations.
-//   case49: Flush commits SST/replay floor/obsolete metadata before old-WAL deletion; failed deletion leaves a harmless orphan.\n//   case50: Flush MANIFEST commit failure preserves the old replay floor and WAL recovery source.
+//   case49: Flush commits SST/replay floor/obsolete metadata before old-WAL deletion; failed deletion leaves a harmless orphan.
+//   case50: Flush MANIFEST commit failure preserves the old replay floor and WAL recovery source.
 // 注意事项: 可传 argv[1]=1..50 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
@@ -4590,7 +4591,8 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 46) { Step("case46 transactional Reset waits for background segment preparation"); TestTransactionalWalResetWaitsForBackgroundSegmentPreparation(); }
     if (only == 0 || only == 47) { Step("case47 WAL Sync then MANIFEST boundary Sync failure"); TestWalSyncThenManifestBoundarySyncFailure(); }
     if (only == 0 || only == 48) { Step("case48 Reset crash before old generation retirement"); TestResetCrashBeforeOldGenerationRetirement(); }
-    if (only == 0 || only == 49) { Step("case49 Flush obsolete WAL deletion failure survives reopen"); TestFlushObsoleteWalDeleteFailureSurvivesReopen(); }\n    if (only == 0 || only == 50) { Step("case50 Flush MANIFEST commit failure keeps old WAL authoritative"); TestFlushManifestCommitFailureKeepsOldWalAuthoritative(); }
+    if (only == 0 || only == 49) { Step("case49 Flush obsolete WAL deletion failure survives reopen"); TestFlushObsoleteWalDeleteFailureSurvivesReopen(); }
+    if (only == 0 || only == 50) { Step("case50 Flush MANIFEST commit failure keeps old WAL authoritative"); TestFlushManifestCommitFailureKeepsOldWalAuthoritative(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
