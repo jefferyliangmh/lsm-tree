@@ -2741,10 +2741,7 @@ namespace {
                 Check(reset.ok() && replacement &&
                     retired_generation == old_generation,
                     suffix + " Reset returns a new generation and retired identity");
-                if (!reset.ok() || !replacement) {
-                    fs::remove_all(dir);
-                    return;
-                }
+                if (reset.ok() && replacement) {
                 const uint64_t new_generation = replacement->Generation();
                 const auto states = versions.WalGenerations();
                 Check(states.size() == 2 &&
@@ -2791,6 +2788,7 @@ namespace {
                     old_generation, 0);
                 Check(versions.LogAndApply(&obsolete, {}).ok(),
                     suffix + " old generation becomes obsolete only after replay-floor advance");
+                }
             }
             old_wal.reset();
             replacement.reset();
