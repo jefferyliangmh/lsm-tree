@@ -3850,6 +3850,7 @@ namespace {
         constexpr int kWritesPerWriter = 512;
         std::vector<uint64_t> old_sequences;
         std::mutex old_sequences_mu;
+        std::atomic<int> writer_errors{0};
         std::atomic<int> writers_ready{0};
         std::atomic<bool> release_writers{false};
         std::vector<std::thread> writers;
@@ -3866,7 +3867,10 @@ namespace {
                         "background-reset-" + std::to_string(writer) + "-" +
                             std::to_string(i),
                         value, lsm::RecordType::kValue, &sequence, false);
-                    if (!status.ok()) break;
+                    if (!status.ok()) {
+                        writer_errors.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
                     {
                         std::lock_guard<std::mutex> lock(old_sequences_mu);
                         old_sequences.push_back(sequence);
@@ -3890,9 +3894,11 @@ namespace {
         Check(preparation_blocked,
             "case46 background sync reaches segment-9 precreation");
         for (auto& writer : writers) writer.join();
+        Check(writer_errors.load(std::memory_order_relaxed) == 0,
+            "case46 writers finish all appends before Reset closes admission");
         {
             std::lock_guard<std::mutex> lock(old_sequences_mu);
-            Check(old_sequences.size() > 0,
+            Check(old_sequences.size() == static_cast<size_t>(kWriterCount * kWritesPerWriter),
                 "case46 concurrent CAS writers append before Reset");
             std::sort(old_sequences.begin(), old_sequences.end());
             Check(std::adjacent_find(old_sequences.begin(), old_sequences.end()) ==
@@ -3986,9 +3992,10 @@ namespace {
                     "case46 in-flight precreation publishes the next segment range");
                 for (uint32_t segment = 0;
                     segment <= old_state->second.highest_segment; ++segment) {
+                    const std::string segment_suffix = segment == 0
+                        ? std::string() : "_" + std::to_string(segment);
                     const std::string filename = "WAL-" +
-                        std::to_string(old_generation) +
-                        (segment == 0 ? "" : "_" + std::to_string(segment)) + ".log";
+                        std::to_string(old_generation) + segment_suffix + ".log";
                     Check(fs::exists(dir / filename),
                         "case46 every MANIFEST-published old segment remains on disk");
                 }
@@ -4019,9 +4026,10 @@ namespace {
                 size_t recovered_count = 0;
                 for (uint32_t segment = 0;
                     segment <= state.highest_segment; ++segment) {
+                    const std::string segment_suffix = segment == 0
+                        ? std::string() : "_" + std::to_string(segment);
                     const std::string filename = "WAL-" +
-                        std::to_string(generation) +
-                        (segment == 0 ? "" : "_" + std::to_string(segment)) + ".log";
+                        std::to_string(generation) + segment_suffix + ".log";
                     const fs::path segment_path = dir / filename;
                     Check(fs::exists(segment_path),
                         "case46 generation high-water segment exists");
