@@ -3967,7 +3967,10 @@ namespace {
         const auto factory = [&](uint64_t initial_sequence,
             std::unique_ptr<lsm::WAL>* out, uint64_t* generation) {
             factory_called.store(true, std::memory_order_release);
-            return create_generation(initial_sequence, out, generation);
+            const lsm::Status status =
+                create_generation(initial_sequence, out, generation);
+            if (status.ok()) new_generation = *generation;
+            return status;
         };
 
         std::thread resetter([&] {
