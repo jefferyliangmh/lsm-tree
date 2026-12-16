@@ -2067,6 +2067,11 @@ private:
         Status meta_st = ReadMetaBlockFromDisk(
             &verified_meta_payload, &verified_meta_reader);
         if (!meta_st.ok()) return meta_st;
+        // The normal read path uses meta_reader_ backed by meta_buf_. A fresh
+        // on-disk payload can be CRC-valid yet differ from that cached view;
+        // report the divergence instead of validating one view while serving another.
+        if (verified_meta_payload != meta_buf_)
+            return Status::Corruption("SST Meta bytes changed since open: " + path_);
         if (verified_meta_reader) {
             for (const auto& rt : verified_meta_reader->RangeTombstones()) {
                 include_meta_key(rt.begin_key);
