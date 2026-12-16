@@ -42,8 +42,8 @@
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
 //   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
 //   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
-//   case39: Transactional Reset uses MANIFEST kCreate, returns a replacement WAL,
-//           preserves the old generation, and fail-closes on factory failure.
+//   case39: Transactional Reset races CAS/legacy writers, uses MANIFEST kCreate,
+//           returns a replacement WAL, preserves the old generation, and fail-closes on factory failure.
 //   case40: Old-generation final Sync failure prevents factory invocation and preserves MANIFEST authority.
 // 注意事项: 可传 argv[1]=1..40 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
@@ -2751,11 +2751,19 @@ namespace {
                         }
                     });
                 }
-                while (writers_ready.load(std::memory_order_acquire) != kWriterCount)
+                const auto writers_deadline = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(10);
+                while (writers_ready.load(std::memory_order_acquire) != kWriterCount &&
+                    std::chrono::steady_clock::now() < writers_deadline)
                     std::this_thread::yield();
+                Check(writers_ready.load(std::memory_order_acquire) == kWriterCount,
+                    suffix + " all concurrent writers reach the start barrier");
                 release_writers.store(true, std::memory_order_release);
-                while (first_writes_done.load(std::memory_order_acquire) != kWriterCount)
+                while (first_writes_done.load(std::memory_order_acquire) != kWriterCount &&
+                    std::chrono::steady_clock::now() < writers_deadline)
                     std::this_thread::yield();
+                Check(first_writes_done.load(std::memory_order_acquire) == kWriterCount,
+                    suffix + " every concurrent writer commits its first old-generation record");
             }
 
             std::unique_ptr<lsm::WAL> replacement;
