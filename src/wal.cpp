@@ -78,6 +78,19 @@ namespace lsm {
             *stem = dir + "WAL-" + std::to_string(generation);
         }
 
+        bool IsGenerationPath(const std::string& path, uint64_t generation) {
+            if (generation == 0) return false;
+            std::string stem;
+            uint32_t segment = 0;
+            bool switchable = false;
+            DescribeWalPath(path, &stem, &segment, &switchable);
+            const auto slash = path.find_last_of("/\\");
+            const std::string directory = slash == std::string::npos
+                ? std::string() : path.substr(0, slash + 1);
+            return switchable &&
+                stem == directory + "WAL-" + std::to_string(generation);
+        }
+
         std::string ParentDir(const std::string& stem) {
             const auto pos = stem.find_last_of("/\\");
             if (pos == std::string::npos || pos == 0) return ".";
@@ -1861,9 +1874,10 @@ namespace lsm {
 
         const uint64_t old_generation = metadata_callbacks_.generation;
         if (old_generation == 0 || !metadata_callbacks_.publish_segments ||
-            !metadata_callbacks_.durable_boundary)
+            !metadata_callbacks_.durable_boundary ||
+            !IsGenerationPath(path_, old_generation))
             return Status::InvalidArgument(
-                "transactional WAL Reset requires an authoritative tracked generation");
+                "transactional WAL Reset requires a canonical MANIFEST-tracked generation path");
 
         std::unique_lock<std::mutex> lk(mu_);
         if (stopped_ || cas_resetting_)
@@ -1935,6 +1949,7 @@ namespace lsm {
         if (!st.ok()) return fail_closed(st);
         if (!next || new_generation <= old_generation ||
             next->metadata_callbacks_.generation != new_generation ||
+            !IsGenerationPath(next->path_, new_generation) ||
             !next->metadata_callbacks_.publish_segments ||
             !next->metadata_callbacks_.durable_boundary ||
             !next->OpenStatus().ok() || !next->file_ ||

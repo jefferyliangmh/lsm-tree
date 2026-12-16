@@ -2647,6 +2647,7 @@ namespace {
             const fs::path dir = Root() / suffix;
             fs::remove_all(dir);
             fs::create_directories(dir);
+            {
             lsm::Options opt;
             opt.db_path = dir.generic_string();
             lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
@@ -2761,6 +2762,8 @@ namespace {
                     suffix + " replacement continues the global sequence");
                 Check(replacement->StopAndSync().ok(),
                     suffix + " replacement StopAndSync succeeds");
+                old_wal.reset();
+                replacement.reset();
 
                 const auto durable_states = versions.WalGenerations();
                 for (const auto generation : { old_generation, new_generation }) {
@@ -2789,6 +2792,9 @@ namespace {
                 Check(versions.LogAndApply(&obsolete, {}).ok(),
                     suffix + " old generation becomes obsolete only after replay-floor advance");
             }
+            old_wal.reset();
+            replacement.reset();
+            }
             fs::remove_all(dir);
         };
         run_case("transactional_wal_reset_success", false);
@@ -2803,6 +2809,7 @@ namespace {
         const fs::path dir = Root() / "transactional_wal_reset_old_sync_failure";
         fs::remove_all(dir);
         fs::create_directories(dir);
+        {
         auto plan = std::make_shared<test::FaultPlan>();
         test::FaultInjectingFileSystem injected(
             lsm::FileSystem::Default(), plan);
@@ -2875,6 +2882,7 @@ namespace {
         const auto states = versions.WalGenerations();
         Check(states.size() == 1 && !states.at(generation).obsolete,
             "case40 MANIFEST still identifies the old generation as authoritative");
+        }
         fs::remove_all(dir);
     }
 
