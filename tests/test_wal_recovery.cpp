@@ -44,7 +44,8 @@
 //   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
 //   case39: Transactional Reset uses MANIFEST kCreate, returns a replacement WAL,
 //           preserves the old generation, and fail-closes on factory failure.
-// 注意事项: 可传 argv[1]=1..39 单跑某个 case；默认全跑。磁盘格式常量与
+//   case40: Old-generation final Sync failure prevents factory invocation and preserves MANIFEST authority.
+// 注意事项: 可传 argv[1]=1..40 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -2795,6 +2796,89 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case40: Transactional Reset must not call the generation factory when
+    // the old generation's final Sync fails; the old file remains authoritative.
+    // ------------------------------------------------------------------------
+    void TestTransactionalWalResetStopsOnOldFinalSyncFailure() {
+        const fs::path dir = Root() / "transactional_wal_reset_old_sync_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride fs_override(&injected);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+        Check(versions.Recover().ok(), "case40 initialize MANIFEST");
+
+        uint64_t generation = 0;
+        Check(versions.NewFileNumber(&generation).ok(),
+            "case40 reserve old WAL generation number");
+        const std::string path =
+            (dir / ("WAL-" + std::to_string(generation) + ".log")).generic_string();
+        std::unique_ptr<lsm::WritableFile> file;
+        Check(lsm::FileSystem::Default()->NewWritableFile(path, &file).ok(),
+            "case40 create old segment zero");
+        Check(file && file->Sync().ok(), "case40 sync old segment zero");
+        file.reset();
+        Check(lsm::FileSystem::Default()->SyncDir(dir.generic_string()).ok(),
+            "case40 sync old generation directory entry");
+
+        lsm::VersionEdit create;
+        create.EnableWalTracking(0);
+        create.SetLogNumber(generation);
+        create.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kCreate, generation, 0);
+        Check(versions.LogAndApply(&create, {}).ok(),
+            "case40 commit old generation to MANIFEST");
+
+        lsm::WAL::MetadataCallbacks callbacks;
+        callbacks.generation = generation;
+        callbacks.publish_segments = [](uint32_t, uint32_t) {
+            return lsm::Status::OK();
+        };
+        callbacks.durable_boundary = [&](uint32_t segment, uint64_t size,
+            uint64_t sequence) {
+            lsm::VersionEdit edit;
+            edit.AddWalDurableBoundary(generation, segment, size, sequence);
+            return versions.LogAndApply(&edit, {});
+        };
+        lsm::WAL old_wal(path, true, 1, false, lsm::WAL::Tuning{}, false, callbacks);
+        Check(old_wal.OpenStatus().ok(), "case40 open old tracked WAL");
+        Check(old_wal.Append("confirmed-before-reset", "value",
+            lsm::RecordType::kValue, nullptr, true).ok(),
+            "case40 acknowledge data before injected final Sync failure");
+
+        plan->Arm(test::FaultPoint::kSync, path, test::FaultAction::kError);
+        bool factory_called = false;
+        const auto factory = [&](uint64_t, std::unique_ptr<lsm::WAL>*,
+            uint64_t*) {
+            factory_called = true;
+            return lsm::Status::IOError("factory must not be called");
+        };
+        std::unique_ptr<lsm::WAL> replacement;
+        uint64_t retired_generation = 0;
+        const lsm::Status reset = old_wal.Reset(
+            factory, &replacement, &retired_generation);
+        Check(!reset.ok() && !factory_called && !replacement &&
+            retired_generation == 0,
+            "case40 old final Sync failure prevents new generation creation");
+        Check(!plan->IsArmed(),
+            "case40 old WAL Sync fault was consumed by Reset finalization");
+        Check(lsm::FileSystem::Default()->FileExists(path).ok(),
+            "case40 old WAL file is preserved after final Sync failure");
+        Check(!old_wal.Append("after-failed-reset", "must-fail",
+            lsm::RecordType::kValue).ok(),
+            "case40 old WAL is fail-closed after final Sync failure");
+        const auto states = versions.WalGenerations();
+        Check(states.size() == 1 && !states.at(generation).obsolete,
+            "case40 MANIFEST still identifies the old generation as authoritative");
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case38: DB's MANIFEST callback must persist the sequence paired with the
     // exact synced bytes, and recovery must retain that sequence proof.
     // ------------------------------------------------------------------------
@@ -2878,6 +2962,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 37) { Step("case37 WAL durable boundaries track exact sequences"); TestWalDurableBoundaryTracksExactSequence(); }
     if (only == 0 || only == 38) { Step("case38 DB MANIFEST durable boundary stores sequence"); TestDbManifestDurableBoundaryStoresSequence(); }
     if (only == 0 || only == 39) { Step("case39 transactional WAL Reset uses MANIFEST generation anchor"); TestTransactionalWalResetUsesManifestGenerationAnchor(); }
+    if (only == 0 || only == 40) { Step("case40 transactional Reset stops on old final Sync failure"); TestTransactionalWalResetStopsOnOldFinalSyncFailure(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

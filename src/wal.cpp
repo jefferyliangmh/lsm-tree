@@ -1870,7 +1870,6 @@ namespace lsm {
             return Status(Code::kBusy, "WAL generation is already stopping/resetting");
         if (!open_status_.ok()) return open_status_;
         if (!file_) return Status::IOError("cannot Reset a WAL without an open file");
-        if (!last_error_.ok()) return last_error_;
         cas_resetting_ = true; // gates both CAS and legacy admission paths
         cv_.wait(lk, [this] {
             return writers_in_.load(std::memory_order_acquire) == 0 &&
@@ -1898,19 +1897,12 @@ namespace lsm {
             return last_error_;
         };
 
-        if (initial_sequence == 0 ||
-            initial_sequence > kMaxAssignableSequenceNumber)
-            return fail_closed(Status::Corruption(
-                "WAL sequence space exhausted before transactional Reset"));
-
-        // StopAndSync performs a final file Sync and commits the old generation's
-        // durable boundary even when no budget-sync worker was configured.
-        Status st = StopAndSync();
-        if (!st.ok()) return fail_closed(st);
-        // Strict/no-background WALs do not have a worker exit hook; explicitly
-        // run the same finalization path. Budget-mode workers already finalized,
-        // and final_sync_done_ makes this second call a no-op.
+        // Stop the worker first, then explicitly finalize strict/no-background
+        // WALs as well. Budget-mode workers already finalized on exit, and the
+        // final_sync_done_ guard makes the second call a no-op.
+        Status st;
         try {
+            st = StopAndSync();
             FinalSync();
         }
         catch (...) {
@@ -1918,9 +1910,15 @@ namespace lsm {
         }
         {
             std::lock_guard<std::mutex> guard(mu_);
+            if (!st.ok() && last_error_.ok()) last_error_ = st;
             st = last_error_;
         }
         if (!st.ok()) return fail_closed(st);
+
+        if (initial_sequence == 0 ||
+            initial_sequence > kMaxAssignableSequenceNumber)
+            return fail_closed(Status::Corruption(
+                "WAL sequence space exhausted before transactional Reset"));
 
         std::unique_ptr<WAL> next;
         uint64_t new_generation = 0;
