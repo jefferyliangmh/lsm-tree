@@ -4,7 +4,6 @@
 // 职责: 用 std::map 参考模型对随机增删改查序列做全量一致性校验，覆盖
 //       compaction、正常关闭后重开、运行期参数调整；进程异常退出/WAL replay
 //       由 test_data_integrity 的独立子进程测试覆盖，不能把析构重开称为崩溃。
-//       正确一致」。
 // ============================================================================
 #include <cstdio>
 #include <cstdlib>
@@ -28,14 +27,14 @@ static int g_failures = 0;
 } while (0)
 
 static void FlushChecked(lsm::DB& db, const char* context) {
-    const lsm::Status status = FlushChecked(db, "Flush 成功");
+    const lsm::Status status = db.Flush();
     CHECK(status.ok(), context);
     if (!status.ok())
         std::printf("  [Flush] %s\\n", status.ToString().c_str());
 }
 
 static void CompactChecked(lsm::DB& db, const char* context) {
-    const lsm::Status status = CompactChecked(db, "Compact 成功");
+    const lsm::Status status = db.Compact();
     CHECK(status.ok(), context);
     if (!status.ok())
         std::printf("  [Compact] %s\\n", status.ToString().c_str());
