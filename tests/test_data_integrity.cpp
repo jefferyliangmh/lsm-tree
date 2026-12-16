@@ -1932,7 +1932,19 @@ static void TestFullIntegrityDetectsMetaCacheDivergence() {
     if (!tombstones || tombstones->size() != 1) return;
 
     lsm::MetaBlockBuilder replacement;
-    replacement.AddRangeTombstone({ "c", "e", tombstones->front().seq });
+    for (size_t i = 0; i < tombstones->size(); ++i) {
+        auto tombstone = (*tombstones)[i];
+        if (i == 0) {
+            // Same encoded lengths, but a different valid half-open interval.
+            tombstone.begin_key = "c";
+            tombstone.end_key = "e";
+        }
+        replacement.AddRangeTombstone(tombstone);
+    }
+    if (const auto* operands = reader->MetaMergeOperands()) {
+        for (const auto& operand : *operands)
+            replacement.AddMergeOperand(operand);
+    }
     const std::string replacement_payload = replacement.Finish();
 
     uint32_t meta_off = 0;
@@ -1964,6 +1976,10 @@ static void TestFullIntegrityDetectsMetaCacheDivergence() {
                 rewritten = file.good();
             }
         }
+    }
+    if (!rewritten) {
+        std::printf("  [Meta fixture] off=%u size=%u replacement=%zu\\n",
+            meta_off, meta_size, replacement_payload.size());
     }
     CHECK(rewritten, "fixture replaces Meta payload and recomputes a valid CRC32C");
     if (rewritten) {
