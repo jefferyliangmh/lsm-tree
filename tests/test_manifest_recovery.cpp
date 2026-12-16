@@ -2423,10 +2423,109 @@ namespace {
         }
         fs::remove_all(dir);
     }
+    // ------------------------------------------------------------------------
+    // case46: A failed CURRENT rename during post-commit snapshot rewrite must
+    // leave the old MANIFEST authoritative, including WAL generation high-water
+    // and durable boundaries. Reopen must recover that state from the old log.
+    // ------------------------------------------------------------------------
+    void TestWalMetadataSurvivesSnapshotCurrentRenameFailure() {
+        const fs::path dir = Root() / "wal_snapshot_current_rename_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.manifest_compaction_records = 100000;
+        opt.manifest_compaction_bytes = 0;
+
+        uint64_t generation = 0;
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case46 initialize VersionSet before snapshot failure");
+            Check(versions.NewFileNumber(&generation).ok(),
+                "case46 reserve tracked WAL generation");
+            lsm::VersionEdit create;
+            create.EnableWalTracking(0);
+            create.SetLogNumber(generation);
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, generation, 0);
+            Check(versions.LogAndApply(&create, {}).ok(),
+                "case46 commit tracked WAL generation");
+            lsm::VersionEdit publish;
+            publish.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                generation, 1);
+            Check(versions.LogAndApply(&publish, {}).ok(),
+                "case46 publish segment high-water");
+            lsm::VersionEdit boundary;
+            boundary.AddWalDurableBoundary(generation, 1, 256, 1);
+            Check(versions.LogAndApply(&boundary, {}).ok(),
+                "case46 commit segment durable boundary");
+        }
+
+        // Force the next committed edit to request snapshot rewrite. Rename
+        // failure happens after the edit itself is durably appended to old MANIFEST.
+        opt.manifest_compaction_records = 1;
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case46 reopen old MANIFEST before forced snapshot");
+            const std::string old_current = ReadBytes(dir / "CURRENT");
+            const std::string old_manifest_path =
+                (dir / old_current).generic_string();
+            Check(fs::exists(old_manifest_path),
+                "case46 old CURRENT target exists before rewrite");
+            auto plan = std::make_shared<test::FaultPlan>();
+            plan->Arm(test::FaultPoint::kRenameFile, "CURRENT");
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride override_fs(&injected);
+
+            lsm::VersionEdit trigger;
+            trigger.SetLastSequence(1);
+            Check(versions.LogAndApply(&trigger, {}).ok(),
+                "case46 durable edit succeeds despite best-effort snapshot rename failure");
+            Check(!plan->IsArmed(),
+                "case46 CURRENT rename fault is consumed");
+            Check(ReadBytes(dir / "CURRENT") == old_current,
+                "case46 failed rename leaves old CURRENT authoritative");
+            Check(fs::exists(old_manifest_path),
+                "case46 old MANIFEST remains available after failed rename");
+            const auto state = versions.WalGenerations();
+            const auto found = state.find(generation);
+            Check(found != state.end() && !found->second.obsolete &&
+                found->second.highest_segment == 1 &&
+                found->second.durable_segments.count(1) == 1 &&
+                found->second.durable_segments.at(1).durable_size == 256 &&
+                found->second.durable_segments.at(1).last_sequence == 1,
+                "case46 in-memory WAL metadata survives failed snapshot rewrite");
+            Check(!versions.CommitStateUncertain(),
+                "case46 pre-rename failure is not an ambiguous CURRENT commit");
+        }
+
+        {
+            lsm::VersionSet recovered(dir.generic_string(), opt, nullptr);
+            Check(recovered.Recover().ok(),
+                "case46 reopen recovers from old authoritative MANIFEST");
+            const auto state = recovered.WalGenerations();
+            const auto found = state.find(generation);
+            Check(found != state.end() && !found->second.obsolete &&
+                found->second.highest_segment == 1 &&
+                found->second.durable_segments.count(1) == 1 &&
+                found->second.durable_segments.at(1).has_durable_boundary &&
+                found->second.durable_segments.at(1).durable_size == 256 &&
+                found->second.durable_segments.at(1).last_sequence == 1,
+                "case46 recovered WAL high-water and durable boundary remain exact");
+            Check(recovered.LastSequence() == 1,
+                "case46 last sequence from triggering edit survives reopen");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..44 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..46 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
@@ -2475,6 +2574,7 @@ int main(int argc, char** argv) {
         { 43, "case43 LogNumber 推进必须同时 obsolete 低代际", TestWalReplayFloorAdvanceRequiresObsoleteTransition },
         { 44, "case44 WAL durable sequence 边界按重放顺序严格递增", TestWalDurableSequenceBoundariesFollowReplayOrder },
         { 45, "case45 不同封口段 durable boundary 回调可乱序提交", TestWalDurableBoundaryCallbacksMayCommitOutOfOrder },
+        { 46, "case46 WAL 元数据在快照 CURRENT Rename 失败后保留", TestWalMetadataSurvivesSnapshotCurrentRenameFailure },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;
