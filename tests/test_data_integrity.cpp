@@ -1946,17 +1946,20 @@ static void TestFullIntegrityDetectsMetaCacheDivergence() {
             file.seekg(length - std::streamoff(8));
             file.read(reinterpret_cast<char*>(&meta_off), sizeof(meta_off));
             file.read(reinterpret_cast<char*>(&meta_size), sizeof(meta_size));
-            if (file && meta_off != 0 && meta_size == replacement_payload.size() + 4) {
+            if (file && meta_off != 0 && meta_size == replacement_payload.size()) {
                 const uint32_t crc = lsm::CRC32C::Compute(
                     replacement_payload.data(), replacement_payload.size());
-                char crc_bytes[4];
+                char trailer[5] = {
+                    static_cast<char>(lsm::CompressionType::kNone), 0, 0, 0, 0
+                };
                 for (int i = 0; i < 4; ++i)
-                    crc_bytes[i] = static_cast<char>((crc >> (8 * i)) & 0xff);
+                    trailer[i + 1] = static_cast<char>((crc >> (8 * i)) & 0xff);
                 file.seekp(static_cast<std::streamoff>(meta_off));
                 file.write(replacement_payload.data(),
                     static_cast<std::streamsize>(replacement_payload.size()));
-                file.seekp(static_cast<std::streamoff>(meta_off + meta_size - 4));
-                file.write(crc_bytes, sizeof(crc_bytes));
+                file.seekp(static_cast<std::streamoff>(
+                    static_cast<uint64_t>(meta_off) + meta_size));
+                file.write(trailer, sizeof(trailer));
                 file.flush();
                 rewritten = file.good();
             }
