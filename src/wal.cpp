@@ -1726,12 +1726,16 @@ namespace lsm {
         Status st = sealed->Sync();
         if (collect_write_path_stats_)
             sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
-        if (st.ok())
+        if (st.ok()) {
             if (sealed->Size() != 0 && sealed_last_sequence == 0 &&
-                metadata_callbacks_.durable_boundary)
+                metadata_callbacks_.durable_boundary) {
                 st = Status::Corruption("sealed WAL segment has no durable sequence boundary");
-            else
-                st = CommitDurableBoundary(sealed_segment_index, sealed->Size(), sealed_last_sequence);
+            }
+            else {
+                st = CommitDurableBoundary(sealed_segment_index, sealed->Size(),
+                    sealed_last_sequence);
+            }
+        }
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
             if (last_error_.ok()) last_error_ = st;
