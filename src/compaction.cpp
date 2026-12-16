@@ -42,6 +42,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <exception>
+#include <mutex>
 #include <queue>
 #include <map>
 #include <set>
@@ -739,7 +741,33 @@ namespace lsm {
         // 旧 operand。无快照最底层（is_bottommost && snaps.empty()）可安全丢弃这些 operand，
         // 其余场景保守保留（快照读可能需要）。此 map 记录「输出 key → 最新数据区记录 seq」。
         std::map<std::string, uint64_t> latest_data_seq;
-        bool metadata_written = false;
+        // CP-D4: meta 分摊——输入 SST 的 range tombstone / merge operand 只收集
+        // 一次（原先每次 finalize 重复收集，且全部写进首个输出文件，首文件区间
+        // 被全部 meta key 撑大、与后续输出文件重叠，L1 二分查找退化为线性扫）。
+        // 现把 operand 按 user key 归属分摊到对应数据输出文件；range tombstone
+        // 的 [begin,end) 跨度可能覆盖多个输出文件且不可拆分，仍整体写入首个
+        // 输出文件。读路径（meta_query.h / db_iterator.cpp）跨全部 has_meta
+        // 文件聚合并按全局 seq 排序，meta 的物理分布不影响读结果。
+        std::vector<RangeTombstone> all_rts;
+        std::vector<MergeOperand> all_mos;
+        for (const auto& reader : readers) {
+            if (!reader) continue;
+            const auto* rts = reader->MetaRangeTombstones();
+            if (rts) all_rts.insert(all_rts.end(), rts->begin(), rts->end());
+            const auto* mos = reader->MetaMergeOperands();
+            if (mos) all_mos.insert(all_mos.end(), mos->begin(), mos->end());
+        }
+        std::sort(all_rts.begin(), all_rts.end(),
+            [](const RangeTombstone& a, const RangeTombstone& b) {
+                return a.begin_key < b.begin_key;
+            });
+        std::sort(all_mos.begin(), all_mos.end(),
+            [](const MergeOperand& a, const MergeOperand& b) {
+                if (a.user_key != b.user_key) return a.user_key < b.user_key;
+                return a.seq > b.seq;
+            });
+        bool rts_written = false;   // rt 整体只写首个输出文件（一次即清）
+        size_t mo_idx = 0;          // all_mos 消费游标（key 升序单调推进）
 
         // B.3: 快照保留游标——active_snapshots 升序；snap_idx 指向「尚未被
         // 任何已保留记录覆盖」的最大快照下标+1（初始 = snaps.size()）。
@@ -754,24 +782,32 @@ namespace lsm {
         // finalize_output: 收尾当前输出 SST——有记录则 Finish（写尾部元数据
         // + fsync）并登记元数据到 outputs；空文件（记录全被去重/墓碑丢弃）
         // 则删除，NotFound 容忍（可能根本没落过盘）。
-        auto finalize_output = [&]() -> Status {
+        // is_final=true 表示归并主循环已结束的最后一次收尾：消费全部剩余
+        // operand（含 user key 超出全部数据 key 的 meta-only 键）。
+        // CP-D4 meta 分摊正确性依据：
+        //   ① 读路径（meta_query.h）跨全部 has_meta 文件聚合并按全局 seq
+        //      排序，operand 的物理文件分布不影响读结果；
+        //   ② 切分只发生在 user key 边界，finalize(false) 时本文件末数据
+        //      key 之前的全部数据记录已处理完毕——latest_data_seq /
+        //      dropped_tombstone_keys 对归属本文件的 operand key 已完整，
+        //      丢弃判定与原「集中首文件」口径一致或更精确（原实现首文件
+        //      finalize 时后续 key 尚未归并，只能保守全留）；
+        //   ③ range tombstone 的 [begin,end) 跨度不可拆分，仍整体写入首个
+        //      输出文件（rts_written 一次即清），其区间扩张是残留重叠的
+        //      唯一来源；无 rt 时输出文件区间互不重叠。
+        auto finalize_output = [&](bool is_final) -> Status {
             // 分支: 空输出 → 删文件不登记（避免 MANIFEST 出现零记录 SST）。
             const bool had_data_entries = out_has_entry;
             bool output_has_meta = false;
-            const bool write_meta_this_file = !metadata_written;
-            // 归并输入 SST 的 meta block 到输出 SST:
-            // range tombstone 和 merge operand 需要从输入文件传递到输出文件。
-            // 收集所有输入 SST 的 meta 数据，合并后写入当前 builder。
+            // 先捕获本文件末数据 user key：下方 rt 的 include_meta_key 可能把
+            // out_largest 扩到 rt.end_key（超出数据范围），operand 归属必须以
+            // 真实数据边界为准，否则会认领属于后续文件归并阶段的 key。
+            std::string last_data_uk;
+            if (had_data_entries) {
+                const Slice uk = UserKeyOf(Slice(out_largest));
+                last_data_uk.assign(uk.data(), uk.size());
+            }
             {
-                std::vector<RangeTombstone> all_rts;
-                std::vector<MergeOperand> all_mos;
-                for (const auto& reader : readers) {
-                    if (!reader) continue;
-                    const auto* rts = reader->MetaRangeTombstones();
-                    if (rts) all_rts.insert(all_rts.end(), rts->begin(), rts->end());
-                    const auto* mos = reader->MetaMergeOperands();
-                    if (mos) all_mos.insert(all_mos.end(), mos->begin(), mos->end());
-                }
                 // Expand Version key bounds to cover metadata as well as data.
                 auto include_meta_key = [&](const std::string& key, uint64_t seq) {
                     const std::string low = MakeInternalKey(
@@ -791,37 +827,47 @@ namespace lsm {
                     }
                     if (seq > out_max_seq) out_max_seq = seq;
                 };
-                if (write_meta_this_file) {
-                    for (const auto& rt : all_rts) {
-                        include_meta_key(rt.begin_key, rt.seq);
-                        include_meta_key(rt.end_key, rt.seq);
+                // range tombstone：整体写入首个输出文件（含首文件为空的
+                // meta-only 场景，与原实现一致）。all_rts 本体不清空——
+                // 后续文件丢弃 operand 时仍需扫描 rt 遮蔽。
+                if (!rts_written) {
+                    rts_written = true;
+                    if (!all_rts.empty()) {
+                        for (const auto& rt : all_rts) {
+                            include_meta_key(rt.begin_key, rt.seq);
+                            include_meta_key(rt.end_key, rt.seq);
+                        }
+                        for (const auto& rt : all_rts)
+                            builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                        output_has_meta = true;
                     }
-                    for (const auto& mo : all_mos)
-                        include_meta_key(mo.user_key, mo.seq);
                 }
-                if (write_meta_this_file && !all_rts.empty()) {
-                    std::sort(all_rts.begin(), all_rts.end(),
-                        [](const RangeTombstone& a, const RangeTombstone& b) {
-                            return a.begin_key < b.begin_key;
-                        });
-                    for (const auto& rt : all_rts)
-                        builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
-                    output_has_meta = true;
+                // operand 归属：消费 user key <= 本文件末数据 key 的 pending
+                // operand（游标单调推进，前一文件已消费更小 key）；末次收尾
+                // 消费全部剩余。空中间文件（无数据边界）不认领 operand，
+                // 留给后续文件，保证不重不漏。
+                size_t mo_end = mo_idx;
+                if (is_final) {
+                    mo_end = all_mos.size();
                 }
-                if (write_meta_this_file && !all_mos.empty()) {
-                    std::sort(all_mos.begin(), all_mos.end(),
-                        [](const MergeOperand& a, const MergeOperand& b) {
-                            if (a.user_key != b.user_key) return a.user_key < b.user_key;
-                            return a.seq > b.seq;
-                        });
+                else if (had_data_entries) {
+                    while (mo_end < all_mos.size() &&
+                        CompareUserKeys(Slice(all_mos[mo_end].user_key), Slice(last_data_uk)) <= 0)
+                        ++mo_end;
+                }
+                if (mo_end > mo_idx) {
+                    // 区间扩张覆盖本文件认领的全部 operand（含随后被丢弃的，
+                    // 与原实现同口径——保守扩界不影响正确性）。
+                    for (size_t i = mo_idx; i < mo_end; ++i)
+                        include_meta_key(all_mos[i].user_key, all_mos[i].seq);
                     // 无快照最底层才可安全丢弃被覆盖的 operand 并做 PartialMerge 合并；
                     // 其余场景（有活跃快照/非最底层）operand 必须原样保留（快照读可能需要）。
                     const bool can_drop = input.is_bottommost && snaps.empty();
                     // 逐 key 处理：过滤被覆盖的 operand + PartialMerge 合并。
-                    for (size_t i = 0; i < all_mos.size(); ) {
+                    for (size_t i = mo_idx; i < mo_end; ) {
                         const std::string& key = all_mos[i].user_key;
                         size_t j = i;
-                        while (j < all_mos.size() && all_mos[j].user_key == key) ++j;
+                        while (j < mo_end && all_mos[j].user_key == key) ++j;
                         // [i, j) 是同 key 的 operand（seq 降序，新→旧）。
                         // 丢弃下界：最新数据区记录（Put/Delete）与丢弃墓碑的最大 seq，
                         // seq <= 下界的 operand 已被覆盖/删除，可安全丢弃。
@@ -878,9 +924,9 @@ namespace lsm {
                         output_has_meta = true;
                         i = j;
                     }
+                    mo_idx = mo_end;
                 }
             }
-            if (output_has_meta) metadata_written = true;
             if (!had_data_entries && !output_has_meta) {
                 builder.reset();
                 Status empty_st = FileSystem::Default()->DeleteFile(out_path);
@@ -976,7 +1022,7 @@ namespace lsm {
                 // 关键: 切分只发生在 user key 边界——同一 user key 的记录
                 // 不会被切进两个输出文件，保持输出文件区间语义简单。
                 if (builder->ApproxSize() >= opt.max_file_size) {
-                    Status st = finalize_output();
+                    Status st = finalize_output(false);
                     if (!st.ok()) {
                         cleanup_outputs();
                         return st;
@@ -1028,9 +1074,27 @@ namespace lsm {
                     const bool snapshot_needs_value = new_user_key &&
                         std::any_of(snaps.begin(), snaps.end(),
                             [cur_seq](uint64_t snap) { return snap >= cur_seq; });
-                    const bool filtered = new_user_key && !snapshot_needs_value &&
-                        opt.compaction_filter &&
-                        opt.compaction_filter->Filter(input.to_level, uk, c.Value());
+                    // CP-D2: 用户 Filter 回调可能抛异常——就地捕获、清理全部
+                    // 输出并返回 IOError，不让异常逃逸出归并执行器（否则
+                    // 半成品文件残留且调用方只见异常不见错误码）。
+                    bool filtered = false;
+                    if (new_user_key && !snapshot_needs_value && opt.compaction_filter) {
+                        try {
+                            filtered = opt.compaction_filter->Filter(
+                                input.to_level, uk, c.Value());
+                        }
+                        catch (const std::exception& e) {
+                            std::fprintf(stderr,
+                                "[Compaction] filter threw: %s\n", e.what());
+                            cleanup_outputs();
+                            return Status::IOError("compaction filter threw");
+                        }
+                        catch (...) {
+                            std::fprintf(stderr, "[Compaction] filter threw\n");
+                            cleanup_outputs();
+                            return Status::IOError("compaction filter threw");
+                        }
+                    }
                     if (!filtered) {
                         if (!out_has_entry) {
                             out_smallest.assign(c.Key().data(), c.Key().size());
@@ -1092,8 +1156,9 @@ namespace lsm {
                 heap.push(HeapCand{ &c, best });
         }
 
-        // 收尾最后一个输出文件；失败同样清理全部已产出文件。
-        Status st = finalize_output();
+        // 收尾最后一个输出文件（is_final=true：消费全部剩余 operand，含
+        // user key 超出全部数据 key 的 meta-only 键）；失败清理全部已产出文件。
+        Status st = finalize_output(true);
         if (!st.ok()) cleanup_outputs();
         return st;
     }
@@ -1213,8 +1278,26 @@ namespace lsm {
             if (t.joinable()) t.join();
         }
         // 3. 按段顺序汇总输出（段间 key 有序，输出可直接按序提交 L1）。
+        // CP-D1: 任一段失败即整体失败——先删除所有段已产出的输出文件
+        //（含失败段自清理后仍可能残留的定型文件），再清空 outputs，
+        // 兑现 Run 契约「失败时清理全部半成品、调用方不提交半成品
+        // VersionEdit」。删除失败忽略（Recover 会清孤儿 SST）。
+        Status first_err;
         for (auto& s : segs) {
-            if (!s.st.ok()) return s.st;
+            if (!s.st.ok() && first_err.ok()) first_err = s.st;
+        }
+        if (!first_err.ok()) {
+            for (auto& s : segs) {
+                for (const auto& m : s.metas) {
+                    (void)FileSystem::Default()->DeleteFile(output_dir + "/" +
+                        std::to_string(m.file_number) + ".sst");
+                }
+                s.metas.clear();
+            }
+            outputs->clear();
+            return first_err;
+        }
+        for (auto& s : segs) {
             for (auto& m : s.metas) outputs->push_back(std::move(m));
         }
         return Status::OK();
@@ -1222,10 +1305,16 @@ namespace lsm {
 
     // 单段归并：与 SyncCompactionIO::Run 主循环同构；显式边界标志允许
     // 空字符串作为合法 user key，不再与无界分区哨兵冲突。
-    // 元数据归属：只有首个 key-range segment 写入所有输入 SST 的 range
-    // tombstone 与 merge operand。各 segment 的数据 key map 仅覆盖本段；所有
-    // operand 原样保留且不跨段 PartialMerge。bottommost Delete 仅在快照需要，
-    // 或其 sequence 晚于某个旧 operand 时保留为屏障，避免 no-base FullMerge 复活旧值。
+    // 元数据归属（CP-D4 分摊）：merge operand 按 user key 落入段 key 窗口
+    // [seg_start, seg_end) 归属到对应段的输出文件（段窗口不重不漏覆盖全
+    // key 空间，故每条 operand 恰好写一次）；range tombstone 的 [begin,end)
+    // 跨度不可拆分，仍整体写入首个 key-range segment。各 segment 的数据
+    // key map 仅覆盖本段，无法证明跨段 Put/Delete 不分隔 operand 链——所有
+    // operand 原样保留（can_drop 恒 false）且不做 PartialMerge。bottommost
+    // Delete 仅在快照需要，或其 sequence 晚于某个旧 operand 时保留为屏障，
+    // 避免 no-base FullMerge 复活旧值（屏障判定用全量 oldest_operand_seq_by_key，
+    // 与 operand 分摊到哪个段无关）。读路径跨全部 has_meta 文件按全局 seq
+    // 聚合（meta_query.h），operand 物理分布不影响读结果。
     Status SyncCompactionIO::MergeOneSegment(
         const CompactionPolicy::Input& input,
         const std::vector<std::shared_ptr<TableReader>>& readers,
@@ -1286,24 +1375,64 @@ namespace lsm {
                     it->second = operand.seq;
             }
         }
-        bool metadata_written = false;
+        // CP-D4: 输入 meta 只收集一次（原先每次 finalize 重复收集）。
+        // operand 按 user key 归属本段窗口 [seg_start, seg_end)——段窗口
+        // 不重不漏覆盖全 key 空间（首段无下界、末段无上界），每条 operand
+        // 恰好被一个段认领；rt 跨度不可拆分，仍整体写入首段。
+        std::vector<RangeTombstone> all_rts;
+        std::vector<MergeOperand> all_mos;
+        for (const auto& reader : readers) {
+            if (!reader) continue;
+            const auto* rts = reader->MetaRangeTombstones();
+            if (rts) all_rts.insert(all_rts.end(), rts->begin(), rts->end());
+            const auto* mos = reader->MetaMergeOperands();
+            if (mos) all_mos.insert(all_mos.end(), mos->begin(), mos->end());
+        }
+        std::sort(all_rts.begin(), all_rts.end(),
+            [](const RangeTombstone& a, const RangeTombstone& b) {
+                return a.begin_key < b.begin_key;
+            });
+        std::sort(all_mos.begin(), all_mos.end(),
+            [](const MergeOperand& a, const MergeOperand& b) {
+                if (a.user_key != b.user_key) return a.user_key < b.user_key;
+                return a.seq > b.seq;
+            });
+        // 本段认领的 operand 区间 [seg_mo_begin, seg_mo_end)：与主循环的
+        // Seek(seg_start) / uk >= seg_end 停止判定同口径（含下界、不含上界）。
+        size_t seg_mo_begin = 0;
+        size_t seg_mo_end = all_mos.size();
+        if (has_seg_start) {
+            seg_mo_begin = static_cast<size_t>(std::lower_bound(
+                all_mos.begin(), all_mos.end(), seg_start,
+                [](const MergeOperand& m, const std::string& k) {
+                    return CompareUserKeys(Slice(m.user_key), Slice(k)) < 0;
+                }) - all_mos.begin());
+        }
+        if (has_seg_end) {
+            seg_mo_end = static_cast<size_t>(std::lower_bound(
+                all_mos.begin(), all_mos.end(), seg_end,
+                [](const MergeOperand& m, const std::string& k) {
+                    return CompareUserKeys(Slice(m.user_key), Slice(k)) < 0;
+                }) - all_mos.begin());
+        }
+        size_t mo_idx = seg_mo_begin;   // 段内文件分摊游标（单调推进）
+        bool rts_written = false;       // rt 整体只写首段首个输出文件
         const std::vector<uint64_t>& snaps = input.active_snapshots;
         size_t snap_idx = snaps.size();
 
-        auto finalize_output = [&]() -> Status {
+        // is_final=true：段归并结束的最后一次收尾，消费本段窗口内全部剩余
+        // operand（含无数据记录的 meta-only 键，产出 meta-only 输出文件）。
+        auto finalize_output = [&](bool is_final) -> Status {
             const bool had_data_entries = out_has_entry;
             bool output_has_meta = false;
-            const bool write_meta_this_file = !has_seg_start && !metadata_written;
+            // 先捕获末数据 user key：首段 rt 的 include_meta_key 可能把
+            // out_largest 扩到 rt.end_key，operand 归属必须以真实数据边界为准。
+            std::string last_data_uk;
+            if (had_data_entries) {
+                const Slice uk = UserKeyOf(Slice(out_largest));
+                last_data_uk.assign(uk.data(), uk.size());
+            }
             {
-                std::vector<RangeTombstone> all_rts;
-                std::vector<MergeOperand> all_mos;
-                for (const auto& reader : readers) {
-                    if (!reader) continue;
-                    const auto* rts = reader->MetaRangeTombstones();
-                    if (rts) all_rts.insert(all_rts.end(), rts->begin(), rts->end());
-                    const auto* mos = reader->MetaMergeOperands();
-                    if (mos) all_mos.insert(all_mos.end(), mos->begin(), mos->end());
-                }
                 // Expand Version key bounds to cover metadata as well as data.
                 auto include_meta_key = [&](const std::string& key, uint64_t seq) {
                     const std::string low = MakeInternalKey(
@@ -1323,42 +1452,43 @@ namespace lsm {
                     }
                     if (seq > out_max_seq) out_max_seq = seq;
                 };
-                if (write_meta_this_file) {
-                    for (const auto& rt : all_rts) {
-                        include_meta_key(rt.begin_key, rt.seq);
-                        include_meta_key(rt.end_key, rt.seq);
+                // range tombstone：整体写入首个 key-range 段的首个输出文件。
+                if (!has_seg_start && !rts_written) {
+                    rts_written = true;
+                    if (!all_rts.empty()) {
+                        for (const auto& rt : all_rts) {
+                            include_meta_key(rt.begin_key, rt.seq);
+                            include_meta_key(rt.end_key, rt.seq);
+                        }
+                        for (const auto& rt : all_rts)
+                            builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                        output_has_meta = true;
                     }
-                    for (const auto& mo : all_mos)
-                        include_meta_key(mo.user_key, mo.seq);
                 }
-                if (write_meta_this_file && !all_rts.empty()) {
-                    std::sort(all_rts.begin(), all_rts.end(),
-                        [](const RangeTombstone& a, const RangeTombstone& b) {
-                            return a.begin_key < b.begin_key;
-                        });
-                    for (const auto& rt : all_rts)
-                        builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
-                    output_has_meta = true;
+                // operand 文件分摊：消费 user key <= 本文件末数据 key 的
+                // pending operand（不越过段窗口上界）；末次收尾消费段内全部
+                // 剩余。空中间文件不认领，留给后续文件，保证不重不漏。
+                size_t mo_end = mo_idx;
+                if (is_final) {
+                    mo_end = seg_mo_end;
                 }
-                if (write_meta_this_file && !all_mos.empty()) {
-                    std::sort(all_mos.begin(), all_mos.end(),
-                        [](const MergeOperand& a, const MergeOperand& b) {
-                            if (a.user_key != b.user_key) return a.user_key < b.user_key;
-                            return a.seq > b.seq;
-                        });
-                    // Subcompaction centralizes every input SST's merge metadata in
-                    // its first key-range segment, but latest_data_seq and
-                    // dropped_tombstone_keys below are local to this segment.
-                    // Therefore this segment cannot prove that a Put/Delete in a
-                    // later segment does not separate two operands. Preserve all
-                    // operands verbatim; the read path will enforce sequence barriers.
-                    // Normal (non-subcompaction) Run retains the bottommost fast path.
+                else if (had_data_entries) {
+                    while (mo_end < seg_mo_end &&
+                        CompareUserKeys(Slice(all_mos[mo_end].user_key), Slice(last_data_uk)) <= 0)
+                        ++mo_end;
+                }
+                if (mo_end > mo_idx) {
+                    for (size_t i = mo_idx; i < mo_end; ++i)
+                        include_meta_key(all_mos[i].user_key, all_mos[i].seq);
+                    // 段内 latest_data_seq / dropped_tombstone_keys 只覆盖本段
+                    // 已归并部分，无法证明其他段/后续文件的 Put/Delete 不分隔
+                    // operand 链——全部原样保留（can_drop 恒 false），读路径按
+                    // 全局 seq 施加屏障。串行 Run 保留 bottommost 快路径。
                     const bool can_drop = false;
-                    for (size_t i = 0; i < all_mos.size(); ) {
+                    for (size_t i = mo_idx; i < mo_end; ) {
                         const std::string& key = all_mos[i].user_key;
-                        // The first segment owns the complete metadata set.
                         size_t j = i;
-                        while (j < all_mos.size() && all_mos[j].user_key == key) ++j;
+                        while (j < mo_end && all_mos[j].user_key == key) ++j;
                         uint64_t drop_below = 0;
                         if (can_drop) {
                             auto d = latest_data_seq.find(key);
@@ -1401,9 +1531,9 @@ namespace lsm {
                         output_has_meta = true;
                         i = j;
                     }
+                    mo_idx = mo_end;
                 }
             }
-            if (output_has_meta) metadata_written = true;
             if (!had_data_entries && !output_has_meta) {
                 builder.reset();
                 Status empty_st = FileSystem::Default()->DeleteFile(out_path);
@@ -1449,7 +1579,7 @@ namespace lsm {
                 last_user_key.assign(uk.data(), uk.size());
                 snap_idx = snaps.size();
                 if (builder->ApproxSize() >= opt.max_file_size) {
-                    Status st = finalize_output();
+                    Status st = finalize_output(false);
                     if (!st.ok()) { cleanup_outputs(); return st; }
                     alloc_st = allocate_file_number(&out_number);
                     if (!alloc_st.ok()) { cleanup_outputs(); return alloc_st; }
@@ -1473,9 +1603,26 @@ namespace lsm {
                     const bool snapshot_needs_value = new_user_key &&
                         std::any_of(snaps.begin(), snaps.end(),
                             [cur_seq](uint64_t snap) { return snap >= cur_seq; });
-                    const bool filtered = new_user_key && !snapshot_needs_value &&
-                        opt.compaction_filter &&
-                        opt.compaction_filter->Filter(input.to_level, uk, c.Value());
+                    // CP-D2: 与串行路径同口径——Filter 抛异常就地清理本段
+                    // 输出并返回错误，段失败由 RunSubcompaction 汇总清理。
+                    bool filtered = false;
+                    if (new_user_key && !snapshot_needs_value && opt.compaction_filter) {
+                        try {
+                            filtered = opt.compaction_filter->Filter(
+                                input.to_level, uk, c.Value());
+                        }
+                        catch (const std::exception& e) {
+                            std::fprintf(stderr,
+                                "[Compaction] segment filter threw: %s\n", e.what());
+                            cleanup_outputs();
+                            return Status::IOError("compaction filter threw");
+                        }
+                        catch (...) {
+                            std::fprintf(stderr, "[Compaction] segment filter threw\n");
+                            cleanup_outputs();
+                            return Status::IOError("compaction filter threw");
+                        }
+                    }
                     if (!filtered) {
                         if (!out_has_entry) {
                             out_smallest.assign(c.Key().data(), c.Key().size());
@@ -1535,7 +1682,8 @@ namespace lsm {
             }
         }
 
-        Status st = finalize_output();
+        // 末次收尾：消费本段窗口内全部剩余 operand（含 meta-only 键）。
+        Status st = finalize_output(true);
         if (!st.ok()) cleanup_outputs();
         return st;
     }

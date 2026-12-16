@@ -13,8 +13,10 @@
 //     每步 O(log k)；置 false 回退线性扫描 O(k) 作 A/B。同 user_key 恒保留
 //     最新版；B.3 起旧版本若被活跃快照（Input.active_snapshots）覆盖也保留。
 //     墓碑在非最底层保留；串行归并最底层默认丢弃，但快照需要或必须阻断更早
-//     Merge Operand 时保留。Subcompaction 的 operand 元数据集中在首段，按每 key
-//     最小 operand sequence 精确保留需要的 Delete 屏障；无旧 operand 依赖的墓碑仍回收。
+//     Merge Operand 时保留。CP-D4: merge operand 按 user key 分摊到对应输出
+//     文件/段（读路径跨文件按全局 seq 聚合，物理分布不影响读结果）；range
+//     tombstone 跨度不可拆分，仍整体写入首个输出文件/首段。Subcompaction 按每
+//     key 最小 operand sequence 精确保留需要的 Delete 屏障；无旧 operand 依赖的墓碑仍回收。
 //     输出按 max_file_size 在 user key 边界切分。
 //   - Pipelined: 先用 AsyncIOBackend 预取输入数据块再归并，失败降级同步读。
 // 性能相关: compaction 决定写放大与空间放大；预取把随机读转批量顺序读。

@@ -22,7 +22,7 @@ namespace lsm {
     //   并打审计日志，跳过 TruncateFile 与重开追加句柄（完整记录已收进 records）。
     Status WAL::Recover(uint64_t last_sequence, std::vector<Record>* records,
         WalRecoveryMode mode, bool* stopped_early, bool read_only,
-        uint64_t durable_size, uint64_t durable_last_sequence) {
+        uint64_t durable_size, uint64_t durable_last_sequence, bool quiet) {
         if (!records) return Status::InvalidArgument("null WAL recovery output");
         std::lock_guard lk(mu_);
         records->clear();
@@ -213,12 +213,15 @@ namespace lsm {
             if (stopped_early) *stopped_early = true;
             // B.6: 只读打开绝不改动文件——尾部残留/停点只记日志，完整前缀已收齐。
             if (read_only) {
-                std::fprintf(stderr,
-                    "[lsm] WAL recovery (read-only): ignored trailing bytes in %s "
-                    "at byte %llu (mode=%s, records=%llu); file left untouched\n",
-                    path_.c_str(), static_cast<unsigned long long>(p),
-                    WalRecoveryModeName(mode),
-                    static_cast<unsigned long long>(records->size()));
+                // 完整性扫描会反复遇到活动 WAL 的未确认尾部；quiet 只抑制日志。
+                if (!quiet) {
+                    std::fprintf(stderr,
+                        "[lsm] WAL recovery (read-only): ignored trailing bytes in %s "
+                        "at byte %llu (mode=%s, records=%llu); file left untouched\n",
+                        path_.c_str(), static_cast<unsigned long long>(p),
+                        WalRecoveryModeName(mode),
+                        static_cast<unsigned long long>(records->size()));
+                }
             }
             else {
                 std::fprintf(stderr,

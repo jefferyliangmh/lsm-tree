@@ -11,7 +11,10 @@
 //   lsm_ops backup  [--db] PATH [--dest] DIR [--json]
 //   lsm_ops disk    [--path] PATH [--min-free-percent P] [--json]
 //   lsm_ops dump    [--db] PATH [--property NAME] [--create-demo] [--json]
+//   lsm_ops verify  [--db] PATH [--mode sst|recovery|readpath|full] [--json]
 // 退出码见 ops_report.h。lsm_dump 是 dump 子命令的兼容入口。
+// verify 默认 full。它只证明被请求的模式；不证明外部参考模型、
+// 独立 MemTable 实现或 replay floor 以下的 obsolete WAL。
 // ============================================================================
 #include "ops_report.h"
 
@@ -57,7 +60,7 @@ namespace {
 #endif
 
     const char* kUsage =
-        "lsm-ops — status, watch, backup, disk, dump\n"
+        "lsm-ops — status, watch, backup, disk, dump, verify\n"
         "\n"
         "  lsm_ops status [--db] PATH [--json]\n"
         "      [--l0-max N] [--immutable-max N] [--queue-max N]\n"
@@ -68,11 +71,15 @@ namespace {
         "  lsm_ops backup [--db] PATH [--dest] DIR [--json]\n"
         "  lsm_ops disk   [--path] PATH [--min-free-percent P] [--json]\n"
         "  lsm_ops dump   [--db] PATH [--property NAME] [--create-demo] [--json]\n"
+        "  lsm_ops verify [--db] PATH [--mode sst|recovery|readpath|full] [--json]\n"
         "\n"
         "BYTES accepts a K/M/G suffix. --json prints one JSON object "
         "(watch prints one JSON object per sample).\n"
         "exit 0 healthy, 1 alert, 2 usage, 3 open or I/O error.\n"
-        "status/watch/dump open the database read-only and can run beside a writer.\n"
+        "status/watch/dump/verify open the database read-only and can run beside a writer.\n"
+        "verify --mode full checks live SSTs, recovery dependencies and one pinned\n"
+        "read-path cross-check. It does not prove an external reference model,\n"
+        "obsolete WAL bytes, or that every read path cannot share the same bug.\n"
         "backup must be the only process holding the database (it calls CreateCheckpoint).\n";
 
     struct Limits {
@@ -443,6 +450,67 @@ namespace {
         return rc;
     }
 
+    lsm::IntegrityMode VerifyMode(const Args& a) {
+        if (!a.Has("mode") || a.Get("mode").empty() || a.Get("mode") == "full")
+            return lsm::IntegrityMode::kFull;
+        const std::string mode = a.Get("mode");
+        if (mode == "sst") return lsm::IntegrityMode::kLiveSst;
+        if (mode == "recovery") return lsm::IntegrityMode::kRecovery;
+        if (mode == "readpath") return lsm::IntegrityMode::kReadPath;
+        DieUsage("unknown --mode (use sst, recovery, readpath, or full)");
+        return lsm::IntegrityMode::kNone;
+    }
+
+    int CmdVerify(const Args& a) {
+        const std::string db_path = NeedPath(a, "db", 1, "database path");
+        const lsm::IntegrityMode mode = VerifyMode(a);
+        auto db = OpenRo(db_path);
+        lsm::IntegrityReport report;
+        const lsm::Status st = db->VerifyIntegrity(mode, &report);
+        Report r("verify", a.Has("json"));
+        r.Field("db", db_path);
+        if (!a.Has("mode") || a.Get("mode").empty()) r.Field("mode", "full");
+        else r.Field("mode", a.Get("mode"));
+        if (st.IsCorruption()) {
+            r.Field("proven", "no");
+            r.Alert(st.ToString());
+            // B15: 损坏时给出第一错误定位与中断前的部分进度（不构成通过证明）。
+            if (report.first_error_found) {
+                r.Field("first_error_file", report.first_error_file);
+                r.Field("first_error_offset", report.first_error_offset);
+                r.Field("first_error_message", report.first_error_message);
+            }
+            r.Field("sst_files_checked_before_error", report.sst_files_checked);
+            r.Field("wal_segments_checked_before_error", report.wal_segments_checked);
+            return r.Finish();
+        }
+        if (!st.ok()) DieError(st.ToString());
+        r.Section("coverage");
+        r.Field("modes_requested", report.modes_requested);
+        r.Field("modes_completed", report.modes_completed);
+        r.Field("sst_files", report.sst_files_checked);
+        r.Field("data_blocks", report.data_blocks_checked);
+        r.Field("meta_sst_files", report.meta_sst_files);
+        r.Bytes("sst_bytes_scanned", report.sst_bytes_scanned);
+        r.Field("version_manifest_number", report.version_manifest_number);
+        r.Field("version_file_count", report.version_file_count);
+        r.Field("wal_segments", report.wal_segments_checked);
+        r.Field("wal_durable_records", report.wal_durable_records);
+        r.Bytes("wal_bytes_scanned", report.wal_bytes_scanned);
+        r.Bytes("wal_unconfirmed_bytes", report.wal_unconfirmed_bytes);
+        r.Bytes("manifest_uncommitted_tail_bytes", report.manifest_uncommitted_tail_bytes);
+        r.Field("keys_crosschecked", report.keys_crosschecked);
+        r.Field("pinned_sequence", report.pinned_sequence);
+        r.Field("manifest_last_sequence", report.manifest_last_sequence);
+        r.Field("wal_generation_low", report.wal_generation_low);
+        r.Field("wal_generation_high", report.wal_generation_high);
+        r.Field("external_reference_model_checked", "no");
+        r.Field("memtable_isolated_checked", "no");
+        r.Field("obsolete_wal_checked", "no");
+        r.Field("proven", "requested-modes-only");
+        return r.Finish();
+    }
+
 }  // namespace
 
 int RunOps(int argc, char** argv) {
@@ -456,6 +524,7 @@ int RunOps(int argc, char** argv) {
     if (a.cmd == "backup") return CmdBackup(a);
     if (a.cmd == "disk") return CmdDisk(a);
     if (a.cmd == "dump") return CmdDump(a);
+    if (a.cmd == "verify") return CmdVerify(a);
     DieUsage("unknown command: " + a.cmd + "\n" + kUsage);
     return lsm::ops::kExitUsage;
 }

@@ -6,7 +6,8 @@
 // 关键实现要点：
 //   - CreateFileW + ReadFile/WriteFile + OVERLAPPED（等价 POSIX pread/pwrite）
 //   - Sync 用 FlushFileBuffers
-//   - RenameFile 用 MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+//   - RenameFile 用 MoveFileExW(MOVEFILE_WRITE_THROUGH)；文件源另加
+//     MOVEFILE_REPLACE_EXISTING（目录源不支持该标志，见 CP-02 注释）
 //   - SyncDir 尝试 FILE_FLAG_BACKUP_SEMANTICS + FlushFileBuffers；底层明确报告
 //     ERROR_INVALID_FUNCTION / ERROR_NOT_SUPPORTED 时 best-effort 放行，不能等同 POSIX fsync(dirfd)
 //
@@ -580,11 +581,20 @@ namespace lsm {
             // 原理: MOVEFILE_REPLACE_EXISTING 允许覆盖已存在目标（等价 POSIX
             //   rename 的替换语义）；MOVEFILE_WRITE_THROUGH 等目录项真正落盘
             //   才返回——弥补 NTFS 目录句柄无法 fsync 的能力缺口（见 SyncDir）。
+            // CP-02: 源是目录时（检查点 tmp→dir 原子发布）不能带
+            //   MOVEFILE_REPLACE_EXISTING——该标志仅支持替换文件，对目录
+            //   源会导致 MoveFileExW 失败（ERROR_ACCESS_DENIED）。目录改名
+            //   要求目标不存在（调用方保证），同卷目录 rename 本身原子。
             Status RenameFile(const std::string& src, const std::string& dst) override {
                 std::wstring wsrc = port::Utf8ToWide(src);
                 std::wstring wdst = port::Utf8ToWide(dst);
-                if (!::MoveFileExW(wsrc.c_str(), wdst.c_str(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                DWORD flags = MOVEFILE_WRITE_THROUGH;
+                const DWORD attrs = ::GetFileAttributesW(wsrc.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES)
+                    return Status::IOError(WinErrorMsg("GetFileAttributesW: " + src));
+                if (!(attrs & FILE_ATTRIBUTE_DIRECTORY))
+                    flags |= MOVEFILE_REPLACE_EXISTING;
+                if (!::MoveFileExW(wsrc.c_str(), wdst.c_str(), flags))
                     return Status::IOError(WinErrorMsg("MoveFileExW: " + src + " -> " + dst));
                 return Status::OK();
             }
@@ -619,17 +629,24 @@ namespace lsm {
                     return Status::IOError(WinErrorMsg("FindFirstFileW: " + dir));
                 }
                 result->clear();
-                // 循环: do-while 保证首个结果（已在 data 中）也被处理；
-                // FindNextFileW 返回 FALSE（枚举完毕）即终止。
-                do {
+                // 循环: do-while 保证首个结果（已在 data 中）也被处理。
+                // PL-D4: FindNextFileW 返回 FALSE 须区分 ERROR_NO_MORE_FILES
+                //   （枚举正常结束）与其他错误（如 ERROR_ACCESS_DENIED）——
+                //   吞错会把不完整列表当完整，恢复/清理路径据此误判文件缺失。
+                //   错误时清空输出并如实上报（先存错误码，FindClose 会覆盖）。
+                for (;;) {
                     const wchar_t* name = data.cFileName;
                     // 跳过 "." / ".." 伪目录项，与 POSIX readdir 行为对齐。
-                    if (std::wcscmp(name, L".") == 0 || std::wcscmp(name, L"..") == 0)
-                        continue;
-                    result->push_back(port::WideToUtf8(name));
-                } while (::FindNextFileW(h, &data));
-                ::FindClose(h);
-                return Status::OK();
+                    if (std::wcscmp(name, L".") != 0 && std::wcscmp(name, L"..") != 0)
+                        result->push_back(port::WideToUtf8(name));
+                    if (::FindNextFileW(h, &data)) continue;
+                    const DWORD err = ::GetLastError();
+                    ::FindClose(h);
+                    if (err == ERROR_NO_MORE_FILES) return Status::OK();
+                    result->clear();
+                    ::SetLastError(err);
+                    return Status::IOError(WinErrorMsg("FindNextFileW: " + dir));
+                }
             }
 
             // 功能: 持久化目录元数据（新建文件/rename 的目录项），防掉电丢
@@ -653,8 +670,6 @@ namespace lsm {
                 // Fail closed if a writable directory handle cannot be obtained.
                 if (h == INVALID_HANDLE_VALUE)
                     return Status::IOError(WinErrorMsg("CreateFile(dir, write): " + dir));
-                if (h == INVALID_HANDLE_VALUE)
-                    return Status::IOError(WinErrorMsg("CreateFile(dir): " + dir));
 
                 BOOL ok = ::FlushFileBuffers(h);
                 DWORD err = ok ? ERROR_SUCCESS : ::GetLastError();

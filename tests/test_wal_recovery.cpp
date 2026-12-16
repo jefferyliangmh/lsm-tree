@@ -57,7 +57,11 @@
 //   case49: Flush commits SST/replay floor/obsolete metadata before old-WAL deletion; failed deletion leaves a harmless orphan.
 //   case50: Flush MANIFEST commit failure preserves the old replay floor and WAL recovery source.
 //   case51: Recovery rejects a missing highest MANIFEST-published WAL segment.
-// 注意事项: 可传 argv[1]=1..51 单跑某个 case；默认全跑。磁盘格式常量与
+//   case52: PL-D6 post-delete directory sync: obsolete-WAL sync failure fails Flush; obsolete-SST sync failure is best-effort.
+//   case53: B18 real-callback deterministic out-of-order durable-boundary commits: segment-one commits
+//           first while segment-zero's callback is paused; MANIFEST keeps strict per-segment sequence
+//           order, reopen replays both records, and one-sided boundary advance is rejected.
+// 注意事项: 可传 argv[1]=1..53 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -4634,6 +4638,389 @@ namespace {
     }
 
 
+    // ------------------------------------------------------------------------
+    // case52: PL-D6 删除持久化——废弃文件删除之后必须补 SyncDir 固化目录项。
+    // 场景一: obsolete WAL 删除成功但其后的 SyncDir 失败，Flush 必须上抛
+    //   （数据已提交进 SST/MANIFEST，重开幂等；旧 WAL 已物理删除）。
+    // 场景二: compaction 旧 SST 删除成功但其后的 SyncDir 失败仅告警——
+    //   提交已完成，Compact 仍返回 OK，重开数据完整（孤儿由 Recover 兜底）。
+    // ------------------------------------------------------------------------
+    // 场景二装饰器: armed_ 后首次成功的 .sst 删除置 pending，下一次 SyncDir
+    // 返回 IOError 并清 pending（一次性）。前台 Compact 单线程执行，
+    // bg_interval_ms 拉大避免后台线程干扰，无需加锁。
+    class SstDeleteSyncFailingFs final : public test::FaultInjectingFileSystem {
+    public:
+        using test::FaultInjectingFileSystem::FaultInjectingFileSystem;
+        lsm::Status DeleteFile(const std::string& path) override {
+            lsm::Status st = test::FaultInjectingFileSystem::DeleteFile(path);
+            if (armed_ && st.ok() && path.size() >= 4 &&
+                path.compare(path.size() - 4, 4, ".sst") == 0) {
+                ++sst_deletes;
+                pending_sync_fail_ = true;
+            }
+            return st;
+        }
+        lsm::Status SyncDir(const std::string& dir) override {
+            if (pending_sync_fail_) {
+                pending_sync_fail_ = false;
+                ++injected_sync_failures;
+                return lsm::Status::IOError(
+                    "injected obsolete-SST directory sync failure: " + dir);
+            }
+            return test::FaultInjectingFileSystem::SyncDir(dir);
+        }
+        bool armed_ = false;
+        int sst_deletes = 0;
+        int injected_sync_failures = 0;
+    private:
+        bool pending_sync_fail_ = false;
+    };
+
+    void TestObsoleteDeletionDirectorySyncDurability() {
+        // ---- 场景一: obsolete WAL 删除后 SyncDir 失败 → Flush 上抛 ----
+        {
+            const fs::path dir = Root() / "obsolete_wal_delete_syncdir_failure";
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            auto plan = std::make_shared<test::FaultPlan>();
+            test::FaultInjectingFileSystem injected(
+                lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride fs_override(&injected);
+
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.sync_wal = true;
+            opt.wal_sync_interval_us = 0;
+            opt.memtable_entries = 10000;
+            opt.memtable_bytes = 4 * 1024 * 1024;
+            opt.max_wal_bytes = 0;
+            opt.bg_interval_ms = 60000;
+
+            std::string old_wal_path;
+            {
+                lsm::DB db(opt);
+                Check(db.Put("wal-delete-syncdir-key", "durable-in-sst").ok(),
+                    "case52 seed acknowledged value");
+                std::vector<std::string> children;
+                Check(lsm::FileSystem::Default()->GetChildren(dir.generic_string(),
+                    &children).ok(), "case52 enumerate active WAL before Flush");
+                for (const auto& child : children) {
+                    if (child.rfind("WAL-", 0) == 0 &&
+                        child.find('_') == std::string::npos &&
+                        child.size() > 8 &&
+                        child.compare(child.size() - 4, 4, ".log") == 0) {
+                        old_wal_path = (dir / child).generic_string();
+                        break;
+                    }
+                }
+                Check(!old_wal_path.empty(), "case52 locate old active generation");
+                // Flush 路径 SyncDir 依次: 新 WAL①、SST②、obsolete WAL
+                // 删除后③（PL-D6）。放过前两次，只让删除后的目录同步失败。
+                plan->ArmAfter(test::FaultPoint::kSyncDir, dir.generic_string(), 2);
+                const lsm::Status flushed = db.Flush();
+                Check(!flushed.ok(),
+                    "case52 Flush reports obsolete-WAL post-delete directory sync failure");
+                Check(!plan->IsArmed(),
+                    "case52 post-delete SyncDir fault was consumed");
+                if (!old_wal_path.empty())
+                    Check(!lsm::FileSystem::Default()->FileExists(old_wal_path).ok(),
+                        "case52 old WAL was physically deleted before the sync failure");
+            }
+            {
+                lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+                Check(versions.Recover().ok(),
+                    "case52 recover MANIFEST after post-delete sync failure");
+                bool found_obsolete = false;
+                for (const auto& [generation, state] : versions.WalGenerations()) {
+                    if (!old_wal_path.empty() &&
+                        old_wal_path.find("WAL-" + std::to_string(generation) + ".log") !=
+                            std::string::npos && state.obsolete)
+                        found_obsolete = true;
+                }
+                Check(found_obsolete,
+                    "case52 MANIFEST marks the deleted generation obsolete");
+            }
+            {
+                lsm::DB reopened(opt);
+                std::string value;
+                const auto read = reopened.Get("wal-delete-syncdir-key", &value);
+                Check(read.ok() && value == "durable-in-sst",
+                    "case52 flushed value survives post-delete sync failure");
+                Check(reopened.Put("wal-delete-syncdir-key2", "after-reopen").ok() &&
+                    reopened.Flush().ok(),
+                    "case52 reopen continues writing and flushing idempotently");
+            }
+            fs::remove_all(dir);
+        }
+
+        // ---- 场景二: compaction 旧 SST 删除后 SyncDir 失败 → 仅告警 ----
+        {
+            const fs::path dir = Root() / "obsolete_sst_delete_syncdir_failure";
+            fs::remove_all(dir);
+            fs::create_directories(dir);
+            auto plan = std::make_shared<test::FaultPlan>();
+            SstDeleteSyncFailingFs injected(lsm::FileSystem::Default(), plan);
+            test::ScopedFileSystemOverride fs_override(&injected);
+
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.sync_wal = true;
+            opt.wal_sync_interval_us = 0;
+            opt.memtable_entries = 10000;
+            opt.memtable_bytes = 4 * 1024 * 1024;
+            opt.max_wal_bytes = 0;
+            opt.bg_interval_ms = 60000;
+            opt.level0_trigger = 2;
+            {
+                lsm::DB db(opt);
+                Check(db.Put("sst-delete-syncdir-key", "v1").ok() && db.Flush().ok(),
+                    "case52 first L0 SST committed");
+                Check(db.Put("sst-delete-syncdir-key", "v2").ok() && db.Flush().ok(),
+                    "case52 second overlapping L0 SST committed");
+                injected.armed_ = true;
+                const lsm::Status compacted = db.Compact();
+                Check(compacted.ok(),
+                    "case52 post-commit obsolete-SST sync failure is best-effort (Compact OK)");
+                Check(injected.sst_deletes >= 1,
+                    "case52 compaction physically deleted obsolete SST inputs");
+                Check(injected.injected_sync_failures >= 1,
+                    "case52 post-delete directory sync failure was actually injected");
+                std::string value;
+                Check(db.Get("sst-delete-syncdir-key", &value).ok() && value == "v2",
+                    "case52 merged value readable in-process after sync failure");
+            }
+            {
+                lsm::DB reopened(opt);
+                std::string value;
+                Check(reopened.Get("sst-delete-syncdir-key", &value).ok() && value == "v2",
+                    "case52 merged value survives reopen after best-effort sync failure");
+                Check(reopened.Put("sst-delete-syncdir-key2", "after-reopen").ok() &&
+                    reopened.Flush().ok(),
+                    "case52 reopen continues writing after best-effort sync failure");
+            }
+            fs::remove_all(dir);
+        }
+    }
+
+
+    // ------------------------------------------------------------------------
+    // case53 (B18): 真实 WAL 回调层的确定性乱序 durable-boundary 提交。
+    // case45（test_manifest_recovery）只在 VersionSet 层直接乱序 LogAndApply；
+    // 本用例走真实路径：后台 SyncLoop 封口段0 后其边界回调被测试钩子暂停，
+    // 主线程在已成为活动段的段1 上显式 sync 写入并先提交段1 边界，随后释放
+    // 暂停让段0 边界迟到提交。断言：提交顺序确为 [1,0]；MANIFEST 按
+    // (generation,segment) 身份保持严格序列递增；重开后两段边界与全部记录
+    // 完整。负例：同段 size 前进但 sequence 回退的编辑必须被拒绝且不污染状态。
+    // ------------------------------------------------------------------------
+    void TestWalBoundaryCallbacksCommitOutOfOrderDeterministically() {
+        const fs::path dir = Root() / "wal_boundary_out_of_order_real_callbacks";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+
+        // RAII：异常逃逸时也解除暂停，避免后台线程停在暂停点导致 join 挂起。
+        // release=true 后即使一次性武装尚未被消费，后续任何暂停点都会立即
+        // 通过（wait 谓词已真）；下一次 Pause 会重置全部标志，无跨用例泄漏。
+        struct HookGuard {
+            ~HookGuard() {
+                lsm::WAL::ReleasePausedDurableBoundaryForTesting();
+            }
+        };
+
+        uint64_t generation = 0;
+        uint64_t size0 = 0, size1 = 0;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(), "case53 initialize MANIFEST");
+            Check(versions.NewFileNumber(&generation).ok(),
+                "case53 reserve WAL generation");
+
+            const std::string path =
+                (dir / ("WAL-" + std::to_string(generation) + ".log")).generic_string();
+            std::unique_ptr<lsm::WritableFile> file;
+            Check(lsm::FileSystem::Default()->NewWritableFile(path, &file).ok(),
+                "case53 create WAL segment zero");
+            Check(file && file->Sync().ok(), "case53 sync WAL segment zero");
+            file.reset();
+            Check(lsm::FileSystem::Default()->SyncDir(dir.generic_string()).ok(),
+                "case53 sync WAL directory entry");
+
+            lsm::VersionEdit create;
+            create.EnableWalTracking(0);
+            create.SetLogNumber(generation);
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, generation, 0);
+            Check(versions.LogAndApply(&create, {}).ok(),
+                "case53 commit tracked generation");
+
+            std::mutex order_mu;
+            std::vector<uint32_t> commit_order;
+            lsm::WAL::MetadataCallbacks callbacks;
+            callbacks.generation = generation;
+            callbacks.publish_segments = [&, generation](uint32_t first, uint32_t last) {
+                lsm::VersionEdit edit;
+                for (uint32_t segment = first; segment <= last; ++segment) {
+                    edit.AddWalGeneration(
+                        lsm::VersionEdit::WalGenerationAction::kPublishSegment,
+                        generation, segment);
+                    if (segment == (std::numeric_limits<uint32_t>::max)()) break;
+                }
+                return versions.LogAndApply(&edit, {});
+            };
+            callbacks.durable_boundary = [&, generation](uint32_t segment,
+                uint64_t size, uint64_t sequence) {
+                {
+                    std::lock_guard<std::mutex> lock(order_mu);
+                    commit_order.push_back(segment);
+                }
+                lsm::VersionEdit edit;
+                edit.AddWalDurableBoundary(generation, segment, size, sequence);
+                return versions.LogAndApply(&edit, {});
+            };
+
+            // 纯字节阈值预算：sync_interval_us=0 时超时唤醒不封口，只有
+            // unsynced>=bytes_per_sync 才触发 SealActiveSegment——封口时机
+            // 完全由写入驱动，乱序窗口确定。
+            lsm::WAL::Tuning tuning;
+            tuning.bytes_per_sync = 1;
+            lsm::WAL wal(path, false, 1, false, tuning, false, callbacks);
+            Check(wal.OpenStatus().ok(), "case53 open budget-mode tracked WAL");
+
+            HookGuard guard;
+            lsm::WAL::PauseNextDurableBoundaryCommitForTesting();
+            uint64_t seq_a = 0;
+            Check(wal.Append("ooo-key-a", "value-a", lsm::RecordType::kValue,
+                &seq_a, false).ok() && seq_a == 1,
+                "case53 async write enters segment zero");
+            // 非 sync 写只排空进内核并 notify；SyncLoop 因字节阈值封口段0，
+            // 段1 成为活动段，段0 的边界回调停在钩子暂停点。
+            const bool entered =
+                lsm::WAL::WaitPausedDurableBoundaryEnteredForTesting(10000);
+            Check(entered,
+                "case53 segment-zero boundary callback reaches the pause point");
+            if (!entered) {
+                // 防挂起：武装可能尚未被消费。先置 release，之后任何暂停点
+                // 都会立即通过；本用例余下断言会失败但不会死锁。
+                lsm::WAL::ReleasePausedDurableBoundaryForTesting();
+            }
+
+            uint64_t seq_b = 0;
+            Check(wal.Append("ooo-key-b", "value-b", lsm::RecordType::kValue,
+                &seq_b, true).ok() && seq_b == 2,
+                "case53 explicit-sync write lands in segment one while zero is paused");
+            {
+                std::lock_guard<std::mutex> lock(order_mu);
+                Check(commit_order.size() == 1 && commit_order[0] == 1,
+                    "case53 segment-one boundary committed first (newer-before-older)");
+            }
+
+            lsm::WAL::ReleasePausedDurableBoundaryForTesting();
+            Check(wal.StopAndSync().ok(),
+                "case53 late segment-zero commit and final Sync succeed");
+            {
+                std::lock_guard<std::mutex> lock(order_mu);
+                // FinalSync 可能对活动段1 再提交一次完全相同的稳定前缀
+                // （幂等重复，MANIFEST 契约允许）。核心断言：前两次提交
+                // 必须是 [1,0]——后封口段先提交、前封口段迟到提交；其后
+                // 只允许段1 的重复项，不允许再出现段0。
+                Check(commit_order.size() >= 2 &&
+                    commit_order[0] == 1 && commit_order[1] == 0,
+                    "case53 deterministic out-of-order commit sequence [1,0,...]");
+                bool tail_only_duplicate_one = true;
+                for (size_t i = 2; i < commit_order.size(); ++i)
+                    if (commit_order[i] != 1) tail_only_duplicate_one = false;
+                Check(tail_only_duplicate_one,
+                    "case53 post-release commits are only idempotent segment-one repeats");
+            }
+
+            const auto states = versions.WalGenerations();
+            const auto state = states.find(generation);
+            Check(state != states.end(), "case53 generation tracked");
+            if (state != states.end()) {
+                const auto b0 = state->second.durable_segments.find(0);
+                const auto b1 = state->second.durable_segments.find(1);
+                Check(b0 != state->second.durable_segments.end() &&
+                    b0->second.has_durable_boundary &&
+                    b0->second.last_sequence == 1 && b0->second.durable_size > 0,
+                    "case53 late segment-zero boundary registered with sequence one");
+                Check(b1 != state->second.durable_segments.end() &&
+                    b1->second.has_durable_boundary &&
+                    b1->second.last_sequence == 2 && b1->second.durable_size > 0,
+                    "case53 early segment-one boundary registered with sequence two");
+                if (b0 != state->second.durable_segments.end())
+                    size0 = b0->second.durable_size;
+                if (b1 != state->second.durable_segments.end())
+                    size1 = b1->second.durable_size;
+
+                // 负例：同段 size 前进但 sequence 回退——字节与序列边界必须
+                // 描述同一完整记录前缀，单侧前进一律拒绝（fail-closed）。
+                lsm::VersionEdit bad;
+                bad.AddWalDurableBoundary(generation, 0, size0 + 1, 1);
+                Check(!versions.LogAndApply(&bad, {}).ok(),
+                    "case53 one-sided boundary advance is rejected");
+            }
+        }
+
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet reopened(dir.generic_string(), opt, nullptr);
+            Check(reopened.Recover().ok(),
+                "case53 out-of-order real callbacks recover successfully");
+            const auto states = reopened.WalGenerations();
+            const auto state = states.find(generation);
+            Check(state != states.end() && !state->second.obsolete,
+                "case53 generation remains authoritative after reopen");
+            if (state != states.end()) {
+                const auto b0 = state->second.durable_segments.find(0);
+                const auto b1 = state->second.durable_segments.find(1);
+                Check(b0 != state->second.durable_segments.end() &&
+                    b0->second.has_durable_boundary &&
+                    b0->second.durable_size == size0 &&
+                    b0->second.last_sequence == 1,
+                    "case53 recovered segment-zero boundary unchanged");
+                Check(b1 != state->second.durable_segments.end() &&
+                    b1->second.has_durable_boundary &&
+                    b1->second.durable_size == size1 &&
+                    b1->second.last_sequence == 2,
+                    "case53 recovered segment-one boundary unchanged");
+
+                // 按 MANIFEST 边界逐段重放：两条记录都必须完整恢复。
+                if (b0 != state->second.durable_segments.end()) {
+                    lsm::WAL reader0(
+                        (dir / ("WAL-" + std::to_string(generation) + ".log")).generic_string(),
+                        false, 1);
+                    std::vector<lsm::WAL::Record> records;
+                    const auto replay = reader0.Recover(0, &records,
+                        lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
+                        b0->second.durable_size, b0->second.last_sequence);
+                    Check(replay.ok() && records.size() == 1 &&
+                        records[0].sequence == 1 &&
+                        records[0].key == "ooo-key-a" &&
+                        records[0].value == "value-a",
+                        "case53 segment-zero durable prefix replays exactly record a");
+                }
+                if (b1 != state->second.durable_segments.end()) {
+                    lsm::WAL reader1(
+                        (dir / ("WAL-" + std::to_string(generation) + "_1.log")).generic_string(),
+                        false, 2);
+                    std::vector<lsm::WAL::Record> records;
+                    const auto replay = reader1.Recover(1, &records,
+                        lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
+                        b1->second.durable_size, b1->second.last_sequence);
+                    Check(replay.ok() && records.size() == 1 &&
+                        records[0].sequence == 2 &&
+                        records[0].key == "ooo-key-b" &&
+                        records[0].value == "value-b",
+                        "case53 segment-one durable prefix replays exactly record b");
+                }
+            }
+        }
+        fs::remove_all(dir);
+    }
+
+
 int main(int argc, char** argv) {
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     if (only == 0 || only == 1) { Step("case1 clean all modes"); TestCleanAllModes(); }
@@ -4687,6 +5074,8 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 49) { Step("case49 Flush obsolete WAL deletion failure survives reopen"); TestFlushObsoleteWalDeleteFailureSurvivesReopen(); }
     if (only == 0 || only == 50) { Step("case50 Flush MANIFEST commit failure keeps old WAL authoritative"); TestFlushManifestCommitFailureKeepsOldWalAuthoritative(); }
     if (only == 0 || only == 51) { Step("case51 reject missing highest published WAL segment"); TestDbRejectsMissingHighestWalSegment(); }
+    if (only == 0 || only == 52) { Step("case52 obsolete deletion directory sync durability"); TestObsoleteDeletionDirectorySyncDurability(); }
+    if (only == 0 || only == 53) { Step("case53 deterministic out-of-order durable-boundary callbacks"); TestWalBoundaryCallbacksCommitOutOfOrderDeterministically(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

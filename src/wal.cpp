@@ -125,6 +125,14 @@ namespace lsm {
             buf.clear();
             return buf;
         }
+
+        // B18 测试钩子状态（进程级一次性，风格同 db.cpp 的 WR-D1 完成登记
+        // 暂停钩子）。默认全 false，生产路径仅多一次 relaxed 原子读。
+        std::atomic<bool> g_pause_next_boundary{ false };
+        std::atomic<bool> g_boundary_pause_entered{ false };
+        std::atomic<bool> g_boundary_pause_release{ false };
+        std::mutex g_boundary_pause_mu;
+        std::condition_variable g_boundary_pause_cv;
     }
 
     // ============================================================================
@@ -407,7 +415,8 @@ namespace lsm {
         // 带序号 tail：入队预留（CAS 循环替换 tail）原子返回入队序号，
         // seq 分配顺序 = 入队顺序，天然连续无空洞。先分配节点再预留，
         // 预留与编码之间若抛异常（编码分配失败），节点以 abandon 占位入队，
-        // 推进水位不落字节，leader 不会在空洞上等死。
+        // 推进水位不落字节，leader 不会在空洞上等死；同时置 sticky 错误
+        // 冻结本代际（WAL-D1），空洞之后的写入不再被确认，交由重开恢复。
         MpscQueue<CasNode>::Node* node = nullptr;
         try {
             node = new MpscQueue<CasNode>::Node();
@@ -431,7 +440,15 @@ namespace lsm {
             EncodeRecord(&node->value.record, seq, type, key, value);
         }
         catch (...) {
+            // 编码失败（如 OOM）时号段已被预留。若只置 abandon 占位而继续
+            // 确认后续写入，WAL 字节流会留下序号空洞，崩溃后恢复在空洞处
+            // 拒开整库（WAL-D1）。与非 CAS 路径 FailLegacyQueueLocked 对齐：
+            // 立即置 sticky 错误冻结本代际，后续写入在准入处被拒，交由重开
+            // 恢复；占位节点仍入队让 leader 推进水位，不会在空洞上等死。
             node->value.abandon = true;
+            std::lock_guard<std::mutex> lk(mu_);
+            if (last_error_.ok())
+                last_error_ = Status::IOError("WAL record encoding failed");
         }
         // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
         cas_queue_.Link(ticket.prev, node);
@@ -469,7 +486,7 @@ namespace lsm {
                     while (std::chrono::steady_clock::now() < slice_end) port::CpuRelax();
                 }
             }
-            DrainCas();
+            DrainCasGuarded();
             cas_leader_.store(false, std::memory_order_release);
             // 复查：反复 CAS 成为 leader；IsEmpty()/CAS hold 链只在持有 leader
             // 期间访问（head_ 是消费者私有，非 leader 读与 leader 写即数据竞争
@@ -482,7 +499,7 @@ namespace lsm {
                     cas_leader_.store(false, std::memory_order_release);
                     break;
                 }
-                DrainCas();
+                DrainCasGuarded();
                 cas_leader_.store(false, std::memory_order_release);
             }
         }
@@ -505,6 +522,36 @@ namespace lsm {
             err = last_error_;
         }
         return err.ok() ? Status::IOError("WAL append failed") : err;
+    }
+
+    // WR-D4：DrainCas 的异常守卫。任何逃逸异常（如缓冲扩容 OOM）都必须
+    // 完成在途节点并释放 leader 标志，否则 cas_leader_ 永置 true、其余写者
+    // 在 done 上无限自旋。异常批次记为失败并置 sticky，交由重开恢复。
+    void WAL::DrainCasGuarded() noexcept {
+        try {
+            DrainCas();
+        }
+        catch (...) {
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (last_error_.ok())
+                    last_error_ = Status::IOError("WAL CAS drain failed");
+            }
+            auto* completed = cas_hold_head_;
+            while (completed != nullptr) {
+                auto* next = completed == cas_hold_tail_
+                    ? nullptr : completed->next.load(std::memory_order_acquire);
+                completed->value.ok = false;
+                completed->value.done.store(true, std::memory_order_release);
+                if (completed != cas_old_head_) {
+                    if (completed->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                        delete completed;
+                }
+                completed = next;
+            }
+            cas_hold_head_ = nullptr;
+            cas_hold_tail_ = nullptr;
+        }
     }
 
     void WAL::DrainCas() {
@@ -790,6 +837,13 @@ namespace lsm {
                     node->value.abandon = true;
                 }
             }
+            if (encode_failed) {
+                // 与单条 CAS 路径同理（WAL-D1）：号段已预留而编码失败，
+                // 必须冻结本代际，禁止后续写入在空洞之后被确认。
+                std::lock_guard<std::mutex> lk(mu_);
+                if (last_error_.ok())
+                    last_error_ = Status::IOError("WAL record encoding failed");
+            }
             // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
             // 批首链接到前驱，批内按序链接。
             cas_queue_.Link(bt.prev, nodes[0]);
@@ -802,7 +856,7 @@ namespace lsm {
             bool expect = false;
             if (cas_leader_.compare_exchange_strong(expect, true,
                 std::memory_order_acq_rel)) {
-                DrainCas();
+                DrainCasGuarded();
                 cas_leader_.store(false, std::memory_order_release);
                 // 复查（与 AppendCasLeader 同协议）：IsEmpty/cas_hold_ 仅在
                 // 持有 leader 期间访问，非 leader 读 head_ 即数据竞争。
@@ -814,7 +868,7 @@ namespace lsm {
                         cas_leader_.store(false, std::memory_order_release);
                         break;
                     }
-                    DrainCas();
+                    DrainCasGuarded();
                     cas_leader_.store(false, std::memory_order_release);
                 }
             }
@@ -1432,9 +1486,42 @@ namespace lsm {
         catch (...) { return Status::IOError("WAL segment metadata callback threw"); }
     }
 
+    // B18：武装下一次边界提交暂停。先清 entered/release 再置 pause，
+    // 保证 Wait/Release 观察到的状态属于本次武装（与 WR-D1 钩子同序）。
+    void WAL::PauseNextDurableBoundaryCommitForTesting() noexcept {
+        g_boundary_pause_release.store(false, std::memory_order_release);
+        g_boundary_pause_entered.store(false, std::memory_order_release);
+        g_pause_next_boundary.store(true, std::memory_order_release);
+    }
+
+    bool WAL::WaitPausedDurableBoundaryEnteredForTesting(int timeout_ms) noexcept {
+        std::unique_lock lk(g_boundary_pause_mu);
+        return g_boundary_pause_cv.wait_for(lk,
+            std::chrono::milliseconds(timeout_ms), [] {
+                return g_boundary_pause_entered.load(std::memory_order_acquire);
+            });
+    }
+
+    void WAL::ReleasePausedDurableBoundaryForTesting() noexcept {
+        std::lock_guard lk(g_boundary_pause_mu);
+        g_boundary_pause_release.store(true, std::memory_order_release);
+        g_boundary_pause_cv.notify_all();
+    }
+
     Status WAL::CommitDurableBoundary(uint32_t segment, uint64_t durable_size,
         uint64_t last_sequence) {
         if (!metadata_callbacks_.durable_boundary) return Status::OK();
+        // B18 测试暂停点：one-shot exchange 消费武装。四个调用点均已释放
+        // mu_/io_mu_（见 wal.h 声明处注释），此处不持任何 WAL 内部锁，
+        // 暂停期间其他写者/封口可继续推进，从而确定性制造跨段乱序提交。
+        if (g_pause_next_boundary.exchange(false, std::memory_order_acq_rel)) {
+            std::unique_lock lk(g_boundary_pause_mu);
+            g_boundary_pause_entered.store(true, std::memory_order_release);
+            g_boundary_pause_cv.notify_all();
+            g_boundary_pause_cv.wait(lk, [] {
+                return g_boundary_pause_release.load(std::memory_order_acquire);
+            });
+        }
         try { return metadata_callbacks_.durable_boundary(segment, durable_size, last_sequence); }
         catch (const std::exception& e) {
             return Status::IOError(std::string("WAL durable-boundary callback threw: ") + e.what());

@@ -1617,7 +1617,9 @@ static void TestD1LoggerAndD3ErrorCallback() {
             CHECK(error_n.load() >= 1);           // D.1 ERROR 事件
             CHECK(warn_n.load() >= 1);            // D.1 重试冷却 WARN
             CHECK(!plan->IsArmed());              // 故障已消耗
-            // 故障消耗后库恢复服务（重试窗口过后后台补投）。
+            // WR-D6: 后台失败后库进入粘滞拒写态（不再自动重试补投）；
+            // 瞬时故障已消耗，前台 Flush 成功排空全部积压即清除冻结、
+            // 恢复服务。循环容忍排空与后台在途工单的短暂交错。
             bool recovered = false;
             for (int t = 0; t < 200 && !recovered; ++t) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -1660,6 +1662,158 @@ static void TestD1LoggerAndD3ErrorCallback() {
     CleanupDir(BaseOptions("d1_nolog").db_path);
     CleanupDir(BaseOptions("d1_cb").db_path);
     CleanupDir(BaseOptions("d1_file").db_path);
+}
+
+// ============================================================================
+// WR-D6 后台维护错误粘滞冻结守护：
+//   ① 后台 flush I/O 失败 → 新写被拒（错误指明 background maintenance failed），
+//      已确认键仍可读（读路径不冻结）；重开后全部已确认键恢复（WAL 完好）。
+//   ② 瞬时故障消耗后，前台 Flush 成功排空 → 清除冻结 → 写入恢复。
+//   ③ 前台 Compact 成功同样清除冻结（第二条恢复通道）。
+// 后台 compaction 失败与 flush 共用工单 catch/置位/闸门同构路径，
+// 由本用例的 flush 场景覆盖（同目录 .sst 无法确定性区分两池注入点）。
+// ============================================================================
+static void TestWRD6BackgroundErrorStickyFreezeAndRecovery() {
+    const std::string bigval(2048, 'x');   // 大值促字节阈值轮转（BaseOptions 1MiB）
+
+    // ① 冻结拒写 + 读不受影响 + 重开恢复。
+    {
+        auto opt = BaseOptions("wrd6_sticky");
+        std::atomic<int> bg_err_n{ 0 };
+        opt.background_error_handler = [&](const lsm::Status&) {
+            bg_err_n.fetch_add(1);   // 回调内只原子计数（跨线程安全）
+        };
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride guard(&injected);
+        int confirmed = 0;
+        {
+            lsm::DB db(opt);
+            // 缓冲排空走 Append（默认 64KiB 写缓冲），注入点用 kAppend。
+            plan->Arm(test::FaultPoint::kAppend, ".sst");
+            // 只统计确认成功的写入；冻结生效后 Put 开始报错即停。
+            for (int i = 0; i < 600; ++i) {
+                if (!db.Put("wrd6-" + std::to_string(i), bigval).ok()) break;
+                ++confirmed;
+            }
+            for (int t = 0; t < 300 && bg_err_n.load() == 0; ++t)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(bg_err_n.load() >= 1);
+            CHECK(!plan->IsArmed());
+            CHECK(confirmed > 0);
+            // 冻结已生效：新写必须被拒且错误串指明后台维护失败。
+            const auto rejected = db.Put("wrd6-after-freeze", bigval);
+            CHECK(!rejected.ok());
+            CHECK(rejected.ToString().find("background maintenance failed") !=
+                std::string::npos);
+            // 读路径不冻结：全部已确认键立即可读（memtable/WAL 仍在）。
+            std::string value;
+            bool all_readable = true;
+            for (int i = 0; i < confirmed; ++i) {
+                const auto st = db.Get("wrd6-" + std::to_string(i), &value);
+                if (!st.ok() || value != bigval) { all_readable = false; break; }
+            }
+            CHECK(all_readable);
+            // 析构跳过 final flush（冻结态），WAL 保留全部已确认写。
+        }
+        {
+            lsm::DB db(opt);
+            std::string value;
+            bool all_recovered = true;
+            for (int i = 0; i < confirmed; ++i) {
+                const auto st = db.Get("wrd6-" + std::to_string(i), &value);
+                if (!st.ok() || value != bigval) { all_recovered = false; break; }
+            }
+            CHECK(all_recovered);
+            CHECK(db.Get("wrd6-after-freeze", &value).IsNotFound());
+            CHECK(db.Put("wrd6-reopened-write", "ok").ok());
+        }
+        CleanupDir(opt.db_path);
+    }
+
+    // ② 瞬时故障：前台 Flush 排空成功 → 清除冻结 → 写入恢复。
+    {
+        auto opt = BaseOptions("wrd6_flush_recover");
+        std::atomic<int> bg_err_n{ 0 };
+        opt.background_error_handler = [&](const lsm::Status&) {
+            bg_err_n.fetch_add(1);
+        };
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride guard(&injected);
+        lsm::DB db(opt);
+        plan->Arm(test::FaultPoint::kAppend, ".sst");
+        for (int i = 0; i < 600; ++i)
+            db.Put("fr" + std::to_string(i), bigval);
+        for (int t = 0; t < 300 && bg_err_n.load() == 0; ++t)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(bg_err_n.load() >= 1);
+        CHECK(!plan->IsArmed());
+        CHECK(!db.Put("fr-frozen-probe", "x").ok());
+        // 故障已消耗：前台排空成功即恢复（容忍与在途工单的短暂交错）。
+        bool drained = false;
+        for (int t = 0; t < 300 && !drained; ++t) {
+            drained = db.Flush().ok();
+            if (!drained) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(drained);
+        CHECK(db.Put("fr-after-recovery", "v").ok());
+        CHECK(db.Flush().ok());
+        std::string value;
+        CHECK(db.Get("fr-after-recovery", &value).ok() && value == "v");
+        CHECK(db.Get("fr-frozen-probe", &value).IsNotFound());
+        CleanupDir(opt.db_path);
+    }
+
+    // ③ 前台 Compact 成功清除冻结（第二条恢复通道）。
+    {
+        auto opt = BaseOptions("wrd6_compact_recover");
+        std::atomic<int> bg_err_n{ 0 };
+        opt.background_error_handler = [&](const lsm::Status&) {
+            bg_err_n.fetch_add(1);
+        };
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride guard(&injected);
+        {
+            lsm::DB db(opt);
+            plan->Arm(test::FaultPoint::kAppend, ".sst");
+            // 与场景①同口径：只统计确认成功的写。冻结由在途 flush 异步置位，
+            // 可能在第 i 次 Put 处生效——被拒的写从未确认，不承诺可读。
+            int confirmed = 0;
+            for (int i = 0; i < 600; ++i) {
+                if (!db.Put("cr" + std::to_string(i), bigval).ok()) break;
+                ++confirmed;
+            }
+            for (int t = 0; t < 300 && bg_err_n.load() == 0; ++t)
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            CHECK(bg_err_n.load() >= 1);
+            CHECK(!plan->IsArmed());
+            CHECK(!db.Put("cr-frozen-probe", "x").ok());
+            // 前台 Compact 成功证明维护通路恢复 → 清除冻结。
+            // 容忍与在途后台工单的短暂交错（重试窗口）。
+            bool compacted = false;
+            for (int t = 0; t < 300 && !compacted; ++t) {
+                compacted = db.Compact().ok();
+                if (!compacted) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            CHECK(compacted);
+            CHECK(db.Put("cr-after-recovery", "v").ok());
+            // flush 积压仍在（Compact 只清冻结不排空）：显式排空后校验。
+            CHECK(db.Flush().ok());
+            std::string value;
+            CHECK(db.Get("cr-after-recovery", &value).ok() && value == "v");
+            CHECK(db.Get("cr-frozen-probe", &value).IsNotFound());
+            CHECK(confirmed > 0);
+            bool all_present = true;
+            for (int i = 0; i < confirmed; ++i) {
+                const auto st = db.Get("cr" + std::to_string(i), &value);
+                if (!st.ok() || value != bigval) { all_present = false; break; }
+            }
+            CHECK(all_present);
+        }
+        CleanupDir(opt.db_path);
+    }
 }
 
 // ============================================================================
@@ -1728,6 +1882,7 @@ int main() {
     TestBatchedFinish();
     TestTornSstIndexRefusesOpen();
     TestD1LoggerAndD3ErrorCallback();
+    TestWRD6BackgroundErrorStickyFreezeAndRecovery();
     TestD2GetProperty();
     TestHybridAndAdaptiveAndLearned();
     TestLearnedWrapperUnit();

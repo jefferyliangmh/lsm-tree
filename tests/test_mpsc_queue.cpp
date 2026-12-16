@@ -177,6 +177,54 @@ int main() {
         delete retained_head;
     }
 
+    // 测试 4（WR-D5 回归）：SetBaseSeq 后入队序号从 base+1 连续分配，
+    // drain 链完整；反复重设基线（WAL 轮转场景）不破坏队列。
+    // 契约: SetBaseSeq 仅无写者时调用；本测试全程单线程即满足。
+    {
+        using Q = lsm::MpscQueue<int>;
+        Q q;
+        bool seq_ok = true;
+        bool chain_ok = true;
+        uint64_t base = 0;
+        Q::Node* retained_head = nullptr;   // 上一轮 drain 留下的 head（队列持有）
+        for (int round = 0; round < 3; ++round) {
+            // 重设基线前队列必须已排空（无写者契约）。此时 head_/tail_ 仍指向
+            // 上一轮 last（仍存活），不得提前释放——它还是下一次入队的前驱。
+            if (round > 0) {
+                auto [f0, l0] = q.DrainAll();
+                if (f0 != nullptr || l0 != retained_head) chain_ok = false;
+            }
+            base += 1000;
+            q.SetBaseSeq(base);
+            if (q.Seq() != base) seq_ok = false;
+            const int kN = 64;
+            for (int i = 0; i < kN; ++i) {
+                Q::Node* node = new Q::Node(i);
+                Q::BatchTicket t = q.PushReserve(node);
+                if (t.first != base + 1 + static_cast<uint64_t>(i)) seq_ok = false;
+                q.Link(t.prev, node);
+            }
+            auto [first, last] = q.DrainAll();
+            int count = 0;
+            for (Q::Node* n = first; n != nullptr; ) {
+                if (n->value != count) chain_ok = false;
+                ++count;
+                Q::Node* next = n->next.load();
+                if (n == last) break;   // last 成为新 head，由队列持有
+                delete n;
+                n = next;
+            }
+            if (count != kN) chain_ok = false;
+            // head_ 已前移到本轮 last，旧 head 不再被 head_/tail_ 引用，
+            // 也不会再作为入队前驱——此时释放才安全（与测试 2 同款协议）。
+            if (retained_head) delete retained_head;
+            retained_head = last;
+        }
+        delete retained_head;   // 末轮 head；初始哨兵由队列析构释放
+        CHECK(seq_ok, "SetBaseSeq 后入队序号从 base+1 连续分配（WR-D5）");
+        CHECK(chain_ok, "SetBaseSeq 反复重设后 drain 链完整无丢失（WR-D5）");
+    }
+
     if (g_failures) {
         std::printf("\n[FAIL] %d check(s) failed\n", g_failures);
         return 1;

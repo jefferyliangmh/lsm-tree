@@ -23,6 +23,14 @@
 // 注意事项: 成员声明顺序即构造顺序（block_cache_ 先于 versions_，
 //           scheduler_ 先于 bg_），不可重排；同一 db_path 进程间/进程内
 //           双重互斥，禁止双开。
+//   - PL-D6 删除持久化契约: 废弃文件删除（obsolete WAL、compaction 旧 SST、
+//     快照切换后的旧 MANIFEST）之后均补 SyncDir 固化目录项，防止掉电复活
+//     已删文件。失败语义分级: obsolete WAL 的删除后目录同步失败上抛
+//     （Flush 返回错误；数据已提交进 SST/MANIFEST，重开幂等重试清理）；
+//     compaction 旧 SST 与旧 MANIFEST 的删除后目录同步失败仅记日志
+//     （提交已完成，复活不破坏正确性——MANIFEST 权威 + Recover 孤儿清理
+//     兜底回收）。Windows 目录同步在底层明确报告不支持时 best-effort
+//     放行（见 env_win.cpp SyncDir），不等同 POSIX fsync(dirfd)。
 // ============================================================================
 #pragma once
 #include <atomic>
@@ -134,11 +142,74 @@ namespace lsm {
         std::vector<uint64_t> compaction_tasks_by_level;
     };
 
-    // 当前 Version 中 live SST 的物理完整性扫描结果；不代表 MemTable/WAL 已扫描。计数仅成功时有效。
+    // 执行期完整性检查的范围。可按位组合。kFull 只表示下面三种检查都跑完，
+    // 不表示外部参考模型、obsolete WAL 或独立 MemTable 实现已被证明。
+    enum class IntegrityMode : uint32_t {
+        kNone = 0,
+        kLiveSst = 1u << 0,   // 固定 Version 的 live SST 物理扫描
+        kRecovery = 1u << 1,  // CURRENT / MANIFEST 锚点 / 仍需重放的 WAL
+        kReadPath = 1u << 2,  // 同一快照上 Iterator、Seek、Get、MultiGet、前缀迭代
+        kFull = (1u << 0) | (1u << 1) | (1u << 2),
+    };
+
+    constexpr IntegrityMode operator|(IntegrityMode a, IntegrityMode b) noexcept {
+        return static_cast<IntegrityMode>(
+            static_cast<uint32_t>(a) | static_cast<uint32_t>(b));
+    }
+
+    constexpr bool HasIntegrityMode(IntegrityMode set, IntegrityMode bit) noexcept {
+        return (static_cast<uint32_t>(set) & static_cast<uint32_t>(bit)) != 0;
+    }
+
+    // 完整性扫描结果。modes_completed 只标记被请求且成功完成的模式；
+    // 失败/被打断时报告仍填充中断前已完成的部分进度（计数不构成全覆盖证明，
+    // B15 契约），并给出第一错误定位（first_error_*）。
+    // external_reference_model_checked / memtable_isolated_checked /
+    // obsolete_wal_checked 为 false 时，对应内容没有被本次调用证明。
     struct IntegrityReport {
         uint64_t sst_files_checked = 0;
         uint64_t data_blocks_checked = 0;
         uint64_t meta_sst_files = 0;
+        uint32_t modes_requested = 0;
+        uint32_t modes_completed = 0;
+        uint64_t wal_segments_checked = 0;
+        uint64_t wal_durable_records = 0;
+        uint64_t wal_unconfirmed_bytes = 0;
+        uint64_t manifest_uncommitted_tail_bytes = 0;
+        uint64_t keys_crosschecked = 0;
+        uint64_t pinned_sequence = 0;
+        uint64_t manifest_last_sequence = 0;
+        uint64_t wal_generation_low = 0;
+        uint64_t wal_generation_high = 0;
+        bool external_reference_model_checked = false;
+        bool memtable_isolated_checked = false;
+        bool obsolete_wal_checked = false;
+        // B15: 完成全量扫描的 live SST 字节数（按 MANIFEST file_size 累加，
+        // 只计 ValidateFullIntegrity 成功的文件）。
+        uint64_t sst_bytes_scanned = 0;
+        // B15: 完成重放核对的 WAL 段字节数（按段实际文件大小累加）。
+        uint64_t wal_bytes_scanned = 0;
+        // B15: 被固定 Version 的身份标识——扫描时 MANIFEST 文件号 + 该
+        // Version 的 live SST 总数（Version 无序号 id，用此组合定位布局）。
+        uint64_t version_manifest_number = 0;
+        uint64_t version_file_count = 0;
+        // B15: 第一错误定位。first_error_offset 为文件内字节偏移（SST 物理
+        // 损坏可精确到块/区段起点）；错误无法定位到具体文件字节时（Version
+        // 元数据/恢复依赖类错误）file 为空、offset 为 0，message 仍记录。
+        bool first_error_found = false;
+        uint64_t first_error_offset = 0;
+        std::string first_error_file;
+        std::string first_error_message;
+    };
+
+    // B14: 完整性扫描的时限与取消。timeout_ms=0 表示不限时；cancel 为外部
+    // 原子标志，置位后扫描在下一个检查点返回 IOError（scan cancelled）。
+    // 检查点粒度：每张 live SST 前、每个 WAL 段核对/重放前、读路径互证每
+    // 128 键批；单次块读取/单段 WAL 重放内部不可抢占，超时返回 IOError
+    // （scan timed out）。两者都不得把未完成的扫描记成通过。
+    struct IntegrityScanOptions {
+        uint64_t timeout_ms = 0;
+        const std::atomic<bool>* cancel = nullptr;
     };
 
     // LSM-Tree KV 引擎。同一 db_path 进程间（LOCK 文件）+ 进程内（路径登记）
@@ -159,6 +230,16 @@ namespace lsm {
         // 参数: opt 配置（按值收走）；db_path 必须指向已存在的库目录。
         // 线程安全: 构造须单线程完成后再共享；读接口可并发。
         static std::unique_ptr<DB> OpenReadOnly(Options opt);
+        // WAL-D2 功能: 把 legacy 库（MANIFEST 无 WAL tracking 标记）显式迁移到
+        // MANIFEST 跟踪协议，返回迁移后的可写实例（失败抛异常，不留半开状态）。
+        // 原理: 等价于置 opt.migrate_legacy_wal_tracking=true 后打开——重放
+        //   legacy WAL、事务提交 tracking 标记与 legacy cutoff、新建 tracked
+        //   代际；迁移是一次性的，完成后普通 Open 即可正常打开。
+        // 契约: 普通读写 Open 对含数据的 legacy 库一律 fail-closed 拒开
+        //   （提示调用本接口），绝不隐式迁移；只读打开不受影响（零文件改动）。
+        //   已启用 tracking 的库调用本接口等价普通 Open（幂等，无副作用）。
+        // 线程安全: 构造须单线程完成后再共享；迁移期间独占目录锁。
+        static std::unique_ptr<DB> MigrateLegacyWalTracking(Options opt);
         // 功能: 置 shutdown → join 后台线程 → 关线程池 → 尽力 final flush +
         // compact → RAII 释放目录锁与进程内登记。
         // 生命周期契约: 调用方必须先结束所有前台读写，并销毁由 NewIterator /
@@ -187,6 +268,10 @@ namespace lsm {
         //   range tombstone 完全覆盖的旧版本会被丢弃。
         // 线程安全: 可并发，同 Put 路径（write_mu_ 共享锁 + WAL 组提交）。
         Status DeleteRange(const std::string& begin_key, const std::string& end_key);
+        // 按批 sync 重载：语义同 Put 的 WriteOptions 重载。旧的两参版本仍传
+        // sync=false，持久化口径只由全局 sync_wal 决定。
+        Status DeleteRange(const std::string& begin_key, const std::string& end_key,
+            const WriteOptions& wo);
         // Merge: 对 key 追加一个 merge operand（累加语义由 MergeOperator 定义）。
         // 实现: WAL 中以 RecordType::kMerge 编码（key=用户键, value=operand），
         //   存入 memtable meta 区（merge operand），flush 时写 SST meta block；
@@ -194,6 +279,9 @@ namespace lsm {
         // 线程安全: 可并发，同 Put 路径。
         // 前提: 已调用 SetMergeOperator 设置 merge 操作符，否则返回 InvalidArgument。
         Status Merge(const std::string& key, const std::string& value);
+        // 按批 sync 重载：语义同 Put 的 WriteOptions 重载。未设置 MergeOperator
+        // 时返回 InvalidArgument，不会写 WAL。旧的两参版本行为不变。
+        Status Merge(const std::string& key, const std::string& value, const WriteOptions& wo);
         // 设置 merge 操作符（影响后续 Merge 调用和读路径合并行为）。
         // 必须在首次 Merge 前配置；本接口不支持与其它 DB API 并发调用。
         // 首次 Merge 之前可重新配置；已创建的迭代器持有创建时捕获的算子。
@@ -215,11 +303,16 @@ namespace lsm {
         // 返回: OK 命中 / NotFound 不存在或墓碑 / IOError 读盘失败。
         // 线程安全: 可并发，读路径不拿写锁（GetReadView 无全局锁，只做
         // hazard + 引用计数；用完必须 Unref）。
+        // WR-D1 读己之写（默认开启）: 同线程已确认（返回 OK）的写入对本线程
+        // 后续隐式读立即可见——并发批乱序完成导致连续水位暂时落后时，本调用
+        // 短暂等待水位追平本线程最后确认序号；写路径冻结则返回 IOError。
+        // 跨线程可见性仍以连续完成水位为准（最终一致，不保证线性一致）。
         Status Get(const std::string& key, std::string* value);
         // MultiGet: 批量点查——一次获取多个 key，共享一次 SuperVersion 视图获取、
         // hazard 发布/复核与 Ref/Unref，避免每个 key 重复做视图交接。
         // 返回与 keys 等长的结果向量（RVO 零拷贝），results[i] 对应 keys[i]。
         // 线程安全: 可并发，与 Get 相同的读路径，仅共享视图获取。
+        // WR-D1: 无快照版与 Get 相同的读己之写屏障；冻结时逐 key 返回 IOError。
         std::vector<std::pair<Status, std::string>> MultiGet(
             const std::vector<std::string>& keys);
         // 快照版 MultiGet：在指定快照一致性视图下批量点查。
@@ -236,6 +329,8 @@ namespace lsm {
         //   无需手动释放，切勿 delete（Snapshot 对象由 shared_ptr 管理）。
         // 线程安全: 可并发；创建时与写路径用 write_mu_ 建立原子边界，
         //   并等待进行中的 compaction 完成，避免 Filter 在快照注册后丢弃其可见值。
+        // WR-D1: 快照序号保证覆盖本线程已确认的全部写入（必要时短暂等待连续
+        //   水位追平）；写路径冻结/关闭时抛出异常（fail-closed），不发旧快照。
         // 注意: 快照仅进程内有效（不写盘）；重开库后旧句柄不得再用于读。
         //   长期持有快照会阻止 compaction 回收对应旧版本（空间放大），
         //   用完尽快释放；GetStats().active_snapshots 可观测活跃数。
@@ -244,9 +339,14 @@ namespace lsm {
         // 功能: 强制把活跃 memtable 轮转成 immutable 并刷完整个队列（同步阻塞）。
         // 原理: RotateMemtable 后持 flush_mu_ 循环 flush，直到队列空。
         // 返回: OK / 轮转或 flush 的错误。线程安全: 可并发（flush_mu_ 串行化）。
+        // WR-D6: 后台维护失败冻结态（bg_error_）下本接口不拒绝——它是显式
+        //   恢复通道：瞬时故障消除后成功排空全部积压即清除冻结、恢复写准入。
+        //   前台失败不置冻结（错误直接返回调用方，WAL 仍是完好持久化来源）。
         Status Flush();
         // 功能: 同步执行 compaction 直到策略选不出任务。持 compaction_mu_，
         // 与后台 compaction 互斥。返回: OK / IOError。可并发调用（锁内串行）。
+        // WR-D6: 成功即清除后台维护冻结（第二条恢复通道；flush 积压仍需
+        //   Flush 排空或冻结解除后的后台巡检补投）。
         Status Compact();
         // 计划 C.2: 运行期调整后台 SST 写限速（字节/秒；0=不限速）。
         // 只影响 flush/compaction 输出，不影响 WAL 前台写。可并发。
@@ -257,45 +357,67 @@ namespace lsm {
         // flush/compaction 不阻塞。返回 RAII 句柄（unique_ptr），析构自动释放。
         // 生命周期: 迭代器必须先于所属 DB 析构；关闭 DB 前销毁所有迭代器。
         // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
+        // WR-D1: 无快照创建保证覆盖本线程已确认写入（必要时短暂等待水位追平）；
+        //   写路径冻结/关闭时抛出异常（fail-closed）。跨线程仍为水位语义。
         std::unique_ptr<DBIterator> NewIterator(const Snapshot* snap = nullptr);
-        // 前缀迭代器：只遍历以 prefix 开头的 user key（前缀扫描），并固定创建
-        // 时的连续完成水位（与 NewIterator(nullptr) 一致）；并发写入中不会
-        // 越过尚未完成的序列号空洞。Seek 定位后 Next 直到 Valid()=false。
-        // 生命周期: 迭代器必须先于所属 DB 析构；关闭 DB 前销毁所有迭代器。
-        // 线程安全: 可并发创建；单个迭代器仅一个线程使用。
-        std::unique_ptr<DBIterator> NewPrefixIterator(const std::string& prefix);
+        // 前缀迭代器：只遍历以 prefix 开头的 user key。snap 非空时使用该快照的
+        // 序列上界；nullptr 时固定创建瞬间的连续完成水位（含 WR-D1 读己之写
+        // 屏障，语义与 NewIterator 相同）。Seek 定位后 Next
+        // 直到 Valid()=false。生命周期与线程安全同 NewIterator。
+        std::unique_ptr<DBIterator> NewPrefixIterator(const std::string& prefix,
+            const Snapshot* snap = nullptr);
         // ★ B.4 功能: 创建一致性检查点——把一致性点的库状态
         //   （SST + MANIFEST + CURRENT + 全部 MANIFEST-published WAL 段）落进独立目录，
         //   检查点可被 DB/OpenReadOnly 独立打开，与主库后续写删/归并/重启互不影响。
         // 原理: 关闭写入准入并排空在途写者 → Flush 固化所有先前写入 →
         //   持 compaction_mu_+flush_mu_ 冻结布局 → 同一 MANIFEST 快照捕获 WAL
-        //   high-water → SST 逐个硬链接（不支持时回退全量复制）并创建全部空 WAL 段。
-        //   逐层 SyncDir 新建目录项的父目录，最后 SyncDir 检查点目录本身；
-        //   POSIX 下分别持久化路径组件与内部文件项，Windows unsupported 目录
-        //   flush 仍按 env_win.cpp 的 best-effort 能力处理，不承诺等价 POSIX fsync。
-        //   注意: SnapshotForCheckpoint 会先写 MANIFEST/CURRENT，再物化 SST/WAL；
-        //   CURRENT 在创建过程中不是 ready 标记，只有本 API 返回 OK 才保证可独立打开。
+        //   high-water → 全部产物（MANIFEST/CURRENT、SST 硬链接或全量复制、
+        //   空 WAL 段）写入兄弟临时目录 dir + ".tmp" → SyncDir(tmp) →
+        //   原子 RenameFile(tmp, dir) → SyncDir 父目录持久化目录项。
+        //   原子发布（CP-02）: 构建全程目标目录不可见半成品；外部观察者
+        //   要么看不到目标目录、要么看到完整可用的检查点。CURRENT 不再
+        //   中途可见，只有本 API 返回 OK 才保证可独立打开。
+        //   POSIX 下 fsync 持久化路径组件与内部文件项，Windows unsupported
+        //   目录 flush 按 env_win.cpp best-effort 能力处理（rename 带
+        //   MOVEFILE_WRITE_THROUGH），不承诺等价 POSIX fsync。
         //   硬链接共享底层数据：主库删文件只删目录项，检查点链接仍可读。
-        // 参数: dir 检查点目录（不存在则逐层创建；已存在必须为空；不得等于
-        //   主库目录，规范化比较）。
-        // 返回: OK / IOError（只读实例、commit 不确定、I/O 失败）/
-        //   InvalidArgument（空路径、目标非空、与主库同目录）。
+        // 参数: dir 检查点目录（不存在则由 rename 原子发布；已存在必须为空
+        //   目录，发布前移除；不得等于主库目录，规范化比较）。
+        // 返回: OK / IOError（只读实例、commit 不确定、I/O 失败、存在残留
+        //   "<dir>.tmp" 临时目录——可能是崩溃残留，fail-closed 拒绝，须人工
+        //   确认无用后删除再重试）/ InvalidArgument（空路径、目标非空、
+        //   与主库同目录）。
         // 线程安全: 可并发；创建期间写入会短暂等待，确保检查点不混入 Flush 后的新 WAL
         //   metadata，也不丢失已发布 segment。检查点内容为写入准入关闭后完成 Flush 的一致性点。
-        // 注意: 失败时 best-effort 删除已建文件并 SyncDir；若清理同步也失败，
-        //   目标目录可能残留不完整产物，必须视为不可用并清理后再重试；目录本身保留。
+        // 注意: 失败时 best-effort 清理临时目录（删除全部已建文件、移除
+        //   目录、SyncDir 父目录）；失败返回后目标目录不存在（调用方预置的
+        //   空目录保留原样），同一路径可直接重试。若清理自身失败残留
+        //   "<dir>.tmp"，后续调用 fail-closed 拒绝，须清理后再重试。
         //   磁盘格式零变化。
         Status CreateCheckpoint(const std::string& dir);
-        // live-SST 物理完整性扫描：固定一个不可变 Version 快照，逐个读取该快照
-        // 中所有 live SST 的全部数据块并验证 CRC、块结构、块内/跨块顺序；
-        // 复读无 CRC 的 Index 原始字节并与打开时解析结果逐项比对、验证 separator；
-        // 同时核对 MANIFEST 文件号/大小/键范围/最大序列号/
-        // Meta 标志及层布局。共享 Version/TableReader 所有权保证并发 compaction
-        // 删除路径名后，本次扫描仍可通过已打开的文件句柄/映射完成读取。
-        // 不扫描 mutable/immutable MemTable、WAL 字节或 replay floor 以下的 obsolete
-        // WAL，也不验证业务期望值；正常 DB Open 已单独执行 MANIFEST/WAL 恢复校验。
-        // report 可空；仅成功时填充统计。显式昂贵操作，适用于诊断/离线核查。
+        // 执行期完整性检查。单参数重载只做 kLiveSst，保持既有调用的范围不变。
+        // 传入 IntegrityMode 时只证明被请求且成功完成的模式：
+        //   kLiveSst  — 固定 Version 的 live SST（CRC、顺序、范围、Index/Meta/Bloom）。
+        //   kRecovery — 只读核对 CURRENT 是否仍指向本次打开的 MANIFEST，MANIFEST
+        //               文件不短于已提交长度，以及 replay floor 之上已发布 WAL 段
+        //               的连续性、durable boundary 和记录序列。不截断、不删除。
+        //               未启用 MANIFEST WAL tracking 时无法证明恢复依赖，返回 Corruption。
+        //   kReadPath — 取一个快照，要求正向迭代严格有序且与 Seek/Get/MultiGet/
+        //               前缀迭代一致。这不能发现两条路径共同跳过的键，也不是外部参考模型。
+        // 不扫描 replay floor 以下的 obsolete WAL，不隔离证明 MemTable，不对照业务期望值。
+        // 恢复依赖检查期间若 MANIFEST 锚点发生变化，返回 IOError 表示这次扫描被打断，
+        // 不得把并发提交造成的撕裂读记成 Corruption，也不得记成通过。
+        // 验证期间文件被并发回收或元数据切换导致无法完成时返回 IOError，不得当作通过。
+        // B14: 三参重载可指定时限/取消（IntegrityScanOptions）；超时/取消返回
+        //   IOError（消息含 "scan timed out" / "scan cancelled"）。检查点之间
+        //   的单次块读取或单段 WAL 重放不可抢占，时限是软上限。
+        // report 可空；B15 契约：成功时填充完整结果；失败/被打断时填充中断前
+        //   的部分进度与第一错误定位（modes_completed 仍只标记完成模式，
+        //   部分进度不构成通过证明）。显式昂贵操作。
         Status VerifyIntegrity(IntegrityReport* report = nullptr);
+        Status VerifyIntegrity(IntegrityMode mode, IntegrityReport* report = nullptr);
+        Status VerifyIntegrity(IntegrityMode mode, IntegrityReport* report,
+            const IntegrityScanOptions& scan_options);
         // 用当前假阳性窗口调整后续 SSTable 的 bloom bits。后台循环也会调用。
         // 原理: FilterPolicy::Tune 按窗口 fpr ±1 bit（standard 策略为空操作），
         // 结果写 impl_->filter_telemetry_->tuned_bits（relaxed），建表时消费。
@@ -518,6 +640,11 @@ namespace lsm {
         // 连续完成前缀吸收进完成水位 completed_seq_；乱序批由挂起集合补发。
         // 线程安全: 可并发；watermark_mu_ 短临界区，与 memtable_mu_/write_mu_ 独立。
         void   CompleteSequenceRange(uint64_t first, uint64_t last);
+        // WR-D1: 隐式读/新建快照的读己之写屏障——等待连续完成水位追平本线程
+        // 最近一次已确认写入的序号上界后输出该水位；写路径冻结/关闭时返回
+        // IOError（fail-closed，绝不返回可能不含己写的旧水位）。调用方只可
+        // 持读视图引用或 snapshot/write 门禁锁调用，不得持 memtable_mu_。
+        Status AwaitReadYourWrites(uint64_t* watermark);
 
         // Pimpl：实现细节（全部成员变量与内部状态）隐藏在 Impl 中，公共头
         // 不暴露 mutex/atomic/内部类实例，改动实现不触发用户重新编译。
@@ -528,6 +655,14 @@ namespace lsm {
         // 测试钩子：在完成区间消耗 completion slot 后、发布水位前注入 bad_alloc。
         // 用于验证异常时 DB 会 fail-closed 且重开能从 WAL 恢复完整批次。
         static void FailNextCompletionRangeAfterSlotReleaseForTesting() noexcept;
+        // WR-D1 测试钩子：让下一次完成登记在入口暂停（WAL 已落盘、memtable 已
+        // 插入、无 WAL 内部锁），确定性制造连续水位落后于后完成的高序号批。
+        // 暂停期间该写者仍持 write_mu_ 共享端——测试不得请求 Flush/轮转等独占操作。
+        static void PauseNextCompletionRangeForTesting() noexcept;
+        // 等待被暂停的完成登记真正进入暂停点；超时返回 false。
+        static bool WaitPausedCompletionEnteredForTesting(int timeout_ms) noexcept;
+        // 释放被暂停的完成登记，让其继续发布水位。
+        static void ReleasePausedCompletionForTesting() noexcept;
         // 测试钩子：让下一次点查路径抛出 bad_alloc，验证 Get/MultiGet 错误边界与 RAII。
         static void FailNextPointReadForTesting() noexcept;
         // Test-only: make the currently active WAL's background sync loop exit

@@ -1600,10 +1600,13 @@ static void TestManifestChecksumCorruptionIsReported() {
     SafeRemoveAll(path);
 }
 
-// 验证意图: flush 首次失败（注入 AppendAt 错误）后 immutable 滞留 →
-// 触发 stop 背压；后台重试成功后队列排空，后续写入恢复，三条键
-// 全部可读且重启后仍在。守护"失败重试 + 背压解除"闭环，
-// 且 immutable 峰值不超过 stop 阈值（背压真的拦住了写者）。
+// 验证意图（WR-D6 适配）: 后台 flush 首次失败（注入 AppendAt 错误）后——
+// (1) 库进入粘滞拒写态：新 Put 被拒绝且错误指明后台维护失败需重开恢复，
+//     不再依赖后台自动重试（冻结期间调度闸门拒投）；
+// (2) 前台 Flush 成功排空全部积压即清除冻结（瞬时故障恢复通道），
+//     后续写入恢复；慢后台下新写入仍触发 stop 背压且峰值不越阈值；
+// (3) 全部已确认键可读且重启后仍在。守护"失败冻结 → 显式恢复 →
+//     背压解除"闭环与"已确认写不丢"不变量。
 static void TestImmutableQueueBackpressureAndRetry() {
     const std::string path = FreshPath("immutable_backpressure");
     lsm::Options opt;
@@ -1633,28 +1636,59 @@ static void TestImmutableQueueBackpressureAndRetry() {
         plan->Arm(test::FaultPoint::kAppendAt, ".sst");
         CHECK(db.Put("first", "v1").ok());
 
-        // 等待循环: 最多 3 秒，直到故障被后台重试消耗（IsArmed 变 false）。
-        // 超时上限防挂死：重试若永不发生，用例要失败而不是卡住。
+        // 等待循环: 最多 3 秒，直到故障被后台 flush 消耗（IsArmed 变 false）。
+        // 超时上限防挂死：后台若永不触发，用例要失败而不是卡住。
         const auto deadline = std::chrono::steady_clock::now() +
             std::chrono::seconds(3);
         while (plan->IsArmed() && std::chrono::steady_clock::now() < deadline)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         CHECK(!plan->IsArmed());
-        // 再等 50ms 让重试后的 flush 完整收尾（队列排空）。
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-        // 背压解除后写入必须恢复；两条新写各触发一次轮转。
+        // WR-D6: 后台失败 → 粘滞拒写。等冻结生效（回调/置位有微小窗口），
+        // 再断言新写被拒且错误指明后台维护失败；已确认键仍可读（读不冻结）。
+        bool frozen = false;
+        bool probe_written = false;   // 置位窗口内探测写可能已确认（须持久化）
+        lsm::Status rejected = lsm::Status::OK();
+        const auto freeze_deadline = std::chrono::steady_clock::now() +
+            std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < freeze_deadline) {
+            rejected = db.Put("while-frozen", "must-be-rejected");
+            if (!rejected.ok()) { frozen = true; break; }
+            probe_written = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(frozen);
+        CHECK(rejected.code() == lsm::Code::kIOError);
+        CHECK(rejected.ToString().find("background maintenance failed") !=
+            std::string::npos);
+        std::string value;
+        CHECK(db.Get("first", &value).ok() && value == "v1");
+
+        // 瞬时故障已消耗：前台 Flush 排空全部积压 → 清除冻结（显式恢复通道）。
+        CHECK(db.Flush().ok());
         CHECK(db.Put("second", "v2").ok());
         CHECK(db.Put("third", "v3").ok());
+
+        // 恢复后受控慢后台下继续写：entries=1 每条轮转、bg 500ms 慢消化，
+        // 队列堆到 stop 阈值触发停写背压（write_stops>0），峰值不越阈值。
+        for (int i = 0; i < 6; ++i)
+            CHECK(db.Put("more-" + std::to_string(i), "v").ok());
         pressure_stats = db.GetStats();
         CHECK(pressure_stats.write_stops > 0);
         // 关键: 峰值不超过 stop 阈值 → 停写确实拦住了队列增长。
         CHECK(pressure_stats.immutable_memtables_peak <= opt.immutable_stop_threshold);
         CHECK(db.Flush().ok());
-        std::string value;
         CHECK(db.Get("first", &value).ok() && value == "v1");
         CHECK(db.Get("second", &value).ok() && value == "v2");
         CHECK(db.Get("third", &value).ok() && value == "v3");
+        for (int i = 0; i < 6; ++i)
+            CHECK(db.Get("more-" + std::to_string(i), &value).ok() && value == "v");
+        // 冻结置位与故障消耗之间存在微小窗口：探测写若在窗口内被确认，
+        // 它也是已确认写，必须可读且重启后仍在；被拒则不得留下痕迹。
+        if (probe_written)
+            CHECK(db.Get("while-frozen", &value).ok() && value == "must-be-rejected");
+        else
+            CHECK(db.Get("while-frozen", &value).IsNotFound());
     }
     {
         lsm::DB db(opt);
@@ -1662,6 +1696,11 @@ static void TestImmutableQueueBackpressureAndRetry() {
         CHECK(db.Get("first", &value).ok() && value == "v1");
         CHECK(db.Get("second", &value).ok() && value == "v2");
         CHECK(db.Get("third", &value).ok() && value == "v3");
+        for (int i = 0; i < 6; ++i)
+            CHECK(db.Get("more-" + std::to_string(i), &value).ok() && value == "v");
+        const auto probe_read = db.Get("while-frozen", &value);
+        CHECK(probe_read.IsNotFound() ||
+            (probe_read.ok() && value == "must-be-rejected"));
     }
     SafeRemoveAll(path);
 }

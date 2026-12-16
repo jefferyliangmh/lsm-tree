@@ -267,6 +267,191 @@ static void TestCompletionWatermarkFailureRecovery() {
     }
 }
 
+// ---------------- WR-D1 frozen read-your-writes barrier ----------------
+// Construct a thread whose own acknowledged bound sits ABOVE a permanently
+// frozen contiguous watermark: L's lower range pauses before publication, the
+// main thread confirms a higher range (bound raised, watermark lags), then L's
+// completion is failed -> generation frozen, hole never fills. The main
+// thread's implicit reads must NOT hang and must NOT silently sample the stale
+// watermark: all five entry points exit fail-closed IOError. A thread with no
+// own-write bound keeps plain watermark semantics. The barrier's bounded
+// 10ms-poll wait guarantees termination once the freeze flag is set; reads run
+// on the bound-holding thread itself (a helper thread would have no bound).
+static void TestFrozenRywBarrierFailClosed() {
+    std::printf("=== WR-D1 frozen read-your-writes barrier ===\n");
+    TmpDir dir("lsm_integrity_frozen_ryw");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.sync_wal = true;
+    opt.wal_sync_interval_us = 0;
+    opt.memtable_entries = 100000;
+    opt.memtable_bytes = 64ull * 1024 * 1024;
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put("ryw-old", "old-value").ok(),
+            "WR-D1 fixture write succeeds before freezing");
+
+        // L: lower range, paused before its completion publication.
+        lsm::DB::PauseNextCompletionRangeForTesting();
+        lsm::Status low_status;
+        std::thread low([&] { low_status = db.Put("ryw-low", "low-value"); });
+        CHECK(lsm::DB::WaitPausedCompletionEnteredForTesting(10000),
+            "WR-D1 freeze fixture: lower completion paused");
+        // Main thread confirms a higher range: own bound raised, watermark lag.
+        CHECK(db.Put("ryw-high", "high-value").ok(),
+            "WR-D1 freeze fixture: higher range acknowledges above the hole");
+        // Fail L's publication -> sticky freeze; the hole can never fill.
+        lsm::DB::FailNextCompletionRangeAfterSlotReleaseForTesting();
+        lsm::DB::ReleasePausedCompletionForTesting();
+        low.join();
+        CHECK(!low_status.ok(),
+            "WR-D1 freeze fixture: lower completion failure is not acknowledged");
+
+        // Same (bound-holding) thread: all five implicit entry points must
+        // exit fail-closed instead of hanging or returning stale data.
+        std::string v;
+        auto st_get = db.Get("ryw-old", &v);
+        CHECK(st_get.code() == lsm::Code::kIOError,
+            "WR-D1 frozen implicit Get is fail-closed IOError (no stale read)");
+        auto multi = db.MultiGet(std::vector<std::string>{ "ryw-old" });
+        CHECK(multi.size() == 1 && multi[0].first.code() == lsm::Code::kIOError,
+            "WR-D1 frozen MultiGet is fail-closed IOError");
+        bool it_threw = false;
+        try { auto it = db.NewIterator(); (void)it; }
+        catch (...) { it_threw = true; }
+        CHECK(it_threw, "WR-D1 frozen NewIterator throws fail-closed");
+        bool pit_threw = false;
+        try { auto it = db.NewPrefixIterator("ryw"); (void)it; }
+        catch (...) { pit_threw = true; }
+        CHECK(pit_threw, "WR-D1 frozen NewPrefixIterator throws fail-closed");
+        bool snap_threw = false;
+        try { auto s = db.GetSnapshot(); (void)s; }
+        catch (...) { snap_threw = true; }
+        CHECK(snap_threw, "WR-D1 frozen GetSnapshot throws fail-closed");
+
+        // A different thread has no own-write bound: plain watermark semantics
+        // still allow reading data below the frozen watermark.
+        std::string other_value;
+        lsm::Status other_status;
+        std::thread other([&] { other_status = db.Get("ryw-old", &other_value); });
+        other.join();
+        CHECK(other_status.ok() && other_value == "old-value",
+            "WR-D1 other threads keep watermark semantics on a frozen DB");
+    }
+    {
+        lsm::DB reopened(opt);
+        std::string v;
+        CHECK(reopened.Get("ryw-old", &v).ok() && v == "old-value",
+            "WR-D1 reopen recovers acknowledged data after frozen barrier");
+        // Both WAL batches were durable (Append+Sync succeeded); only the
+        // completion publication failed. Reopen replays them completely,
+        // matching TestCompletionWatermarkFailureRecovery semantics.
+        CHECK(reopened.Get("ryw-high", &v).ok() && v == "high-value",
+            "WR-D1 reopen replays the acknowledged higher batch");
+        CHECK(reopened.Get("ryw-low", &v).ok() && v == "low-value",
+            "WR-D1 reopen replays the durable lower batch whose publication failed");
+    }
+}
+
+// ---------------- WR-D1 deterministic out-of-order read-your-writes ----------
+// Pause writer L's completion publication at CompleteSequenceRange entry (WAL
+// durable, MemTable applied, all WAL locks released). Writer H then confirms a
+// higher sequence on its own thread while the contiguous watermark lags behind
+// L's unpublished range. Every implicit read entry on H's thread must wait for
+// L's release and then see H's write; without the barrier they would sample the
+// lagging watermark and return NotFound. Deterministic (cv-gated), not timing.
+// While H waits, the main thread churns the layout (Flush+Compact) so a reader
+// that failed to pin its view before waiting would lose its own write.
+static void TestRywDeterministicOutOfOrderVisibility() {
+    std::printf("=== WR-D1 deterministic out-of-order visibility ===\n");
+    TmpDir dir("lsm_integrity_ryw_out_of_order");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.sync_wal = true;
+    opt.wal_sync_interval_us = 0;
+    opt.memtable_entries = 100000;
+    opt.memtable_bytes = 64ull * 1024 * 1024;
+    opt.level0_trigger = 1;   // 等待期间一次 Flush+Compact 即可换版丢弃旧视图历史
+    lsm::DB db(opt);
+    CHECK(db.Put("ryw-base", "base-value").ok(), "WR-D1 out-of-order fixture write");
+
+    // Writer L: reserves the lower range, applies it, then pauses before
+    // publishing its completion. It still holds write_mu_ shared, so the main
+    // thread must not request exclusive-write operations until L is released.
+    lsm::DB::PauseNextCompletionRangeForTesting();
+    lsm::Status low_status;
+    std::thread low([&] { low_status = db.Put("ryw-low", "low-value"); });
+    CHECK(lsm::DB::WaitPausedCompletionEnteredForTesting(10000),
+        "WR-D1 low-sequence completion deterministically paused before publication");
+
+    // Writer H: confirms a higher sequence, then exercises every implicit entry.
+    std::atomic<int> violations{ 0 };
+    std::atomic<bool> high_write_ok{ false };
+    std::atomic<bool> high_in_barrier{ false };
+    std::thread high([&] {
+        if (!db.Put("ryw-high", "high-value").ok()) return;
+        high_write_ok.store(true, std::memory_order_release);
+        std::string got;
+        high_in_barrier.store(true, std::memory_order_release);
+        auto st = db.Get("ryw-high", &got);   // blocks until L completes
+        if (!st.ok() || got != "high-value")
+            violations.fetch_add(1, std::memory_order_relaxed);
+        auto multi = db.MultiGet(std::vector<std::string>{ "ryw-high" });
+        if (multi.size() != 1 || !multi[0].first.ok() || multi[0].second != "high-value")
+            violations.fetch_add(1, std::memory_order_relaxed);
+        {
+            auto it = db.NewIterator();
+            it->Seek("ryw-high");
+            if (!it->Valid() || it->Key().ToString() != "ryw-high" ||
+                it->Value().ToString() != "high-value")
+                violations.fetch_add(1, std::memory_order_relaxed);
+        }
+        {
+            auto pit = db.NewPrefixIterator("ryw-h");
+            pit->SeekToFirst();
+            if (!pit->Valid() || pit->Key().ToString() != "ryw-high" ||
+                pit->Value().ToString() != "high-value")
+                violations.fetch_add(1, std::memory_order_relaxed);
+        }
+        {
+            auto snap = db.GetSnapshot();
+            std::string sv;
+            auto sst = db.Get("ryw-high", &sv, snap.get());
+            if (!sst.ok() || sv != "high-value")
+                violations.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!high_write_ok.load(std::memory_order_acquire) &&
+        std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(high_write_ok.load(std::memory_order_acquire),
+        "WR-D1 higher-sequence write confirms while the lower range is unpublished");
+    // Wait until H's Get has pinned its view and entered the barrier, then
+    // release L FIRST so the paused writer drops write_mu_ shared before any
+    // exclusive-write maintenance runs. H stays blocked on the watermark only
+    // for the instant between release and L's publication; the churn below
+    // still replaces the view H pinned, exercising pin-across-wait retention.
+    const auto barrier_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!high_in_barrier.load(std::memory_order_acquire) &&
+        std::chrono::steady_clock::now() < barrier_deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    lsm::DB::ReleasePausedCompletionForTesting();
+    low.join();
+    CHECK(low_status.ok(), "WR-D1 paused low-sequence write completes after release");
+    CHECK(db.Flush().ok(), "WR-D1 layout churn Flush succeeds while a reader waits");
+    CHECK(db.Compact().ok(), "WR-D1 layout churn Compact succeeds while a reader waits");
+    high.join();
+    CHECK(violations.load() == 0,
+        "WR-D1 all implicit entry points see the confirmed higher-sequence own write");
+    std::string v;
+    CHECK(db.Get("ryw-low", &v).ok() && v == "low-value",
+        "WR-D1 released low-sequence write is visible afterwards");
+}
+
 // ---------------- SuperVersion publication failure recovery ----------------
 // Let rotation publish its staged future view, then fail the publication after
 // the flush VersionEdit is durable. The previous view must stay readable, WAL
@@ -2716,23 +2901,747 @@ static void TestIteratorOwnsMergeOperator() {
     }
 }
 
+// 执行期验证必须同时给出成功路径和“损坏不能被记成通过”的路径。
+// kFull 不声称外部参考模型、obsolete WAL 或独立 MemTable 已被证明。
+static void TestRuntimeIntegrityModes() {
+    std::printf("=== runtime integrity modes ===\n");
+    const uint32_t full_bits = static_cast<uint32_t>(lsm::IntegrityMode::kFull);
+    {
+        TmpDir dir("lsm_runtime_integrity_positive");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        lsm::WriteOptions synced;
+        synced.sync = true;
+        CHECK(db.Put("a", "A", synced).ok(), "runtime integrity durable put");
+        CHECK(db.Merge("a", "+B", synced).ok(), "runtime integrity durable merge");
+        CHECK(db.Put("c", "C", synced).ok(), "runtime integrity deleted key");
+        CHECK(db.Delete("c", synced).ok(), "runtime integrity point delete");
+        CHECK(db.Put("e", "E", synced).ok(), "runtime integrity ranged key");
+        CHECK(db.DeleteRange("d", "f", synced).ok(), "runtime integrity delete range");
+        CHECK(db.Put("z", "Z", synced).ok(), "runtime integrity survivor");
+
+        lsm::IntegrityReport recovery;
+        const lsm::Status recovery_status =
+            db.VerifyIntegrity(lsm::IntegrityMode::kRecovery, &recovery);
+        CHECK(recovery_status.ok(),
+            "synced WAL recovery dependencies verify: " + recovery_status.ToString());
+        CHECK(recovery_status.ok() && recovery.wal_segments_checked >= 1 &&
+              recovery.wal_durable_records >= 1,
+            "recovery mode parses at least one durable WAL record");
+        CHECK(!recovery.external_reference_model_checked &&
+              !recovery.memtable_isolated_checked &&
+              !recovery.obsolete_wal_checked,
+            "recovery mode does not claim unchecked oracles");
+
+        lsm::IntegrityReport mem_only;
+        const lsm::Status mem_status =
+            db.VerifyIntegrity(lsm::IntegrityMode::kReadPath, &mem_only);
+        CHECK(mem_status.ok() && mem_only.keys_crosschecked == 2,
+            "read-path mode cross-checks the two visible memtable keys");
+
+        CHECK(db.Flush().ok(), "runtime integrity flush");
+        lsm::IntegrityReport full;
+        const lsm::Status full_status = db.VerifyIntegrity(lsm::IntegrityMode::kFull, &full);
+        CHECK(full_status.ok() && full.modes_completed == full_bits &&
+              full.sst_files_checked > 0 && full.keys_crosschecked == 2,
+            "full mode completes SST, recovery and read-path checks together: " +
+                full_status.ToString());
+        std::string visible;
+        CHECK(db.Get("a", &visible).ok() && visible == "A+B",
+            "full mode leaves the merge result readable");
+        CHECK(db.Get("e", &visible).IsNotFound() && db.Get("c", &visible).IsNotFound(),
+            "full mode leaves point and range deletes in effect");
+    }
+    {
+        TmpDir dir("lsm_runtime_integrity_damage");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        {
+            lsm::DB db(opt);
+            lsm::WriteOptions synced;
+            synced.sync = true;
+            CHECK(db.Put("k", "v", synced).ok(), "damage fixture durable put");
+            CHECK(db.Flush().ok(), "damage fixture flush");
+        }
+        auto db = lsm::DB::OpenReadOnly(opt);
+        lsm::IntegrityReport sst;
+        CHECK(db->VerifyIntegrity(&sst).ok() && sst.sst_files_checked > 0,
+            "SST-only verification still passes before WAL damage");
+
+        bool removed_wal = false;
+        for (const auto& entry : fs::directory_iterator(dir.p)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind("WAL-", 0) == 0 && name.size() >= 8 &&
+                name.compare(name.size() - 4, 4, ".log") == 0) {
+                fs::remove(entry.path());
+                removed_wal = true;
+            }
+        }
+        CHECK(removed_wal, "damage fixture removed at least one published WAL segment");
+        lsm::IntegrityReport broken;
+        const lsm::Status broken_status =
+            db->VerifyIntegrity(lsm::IntegrityMode::kRecovery, &broken);
+        CHECK(broken_status.IsCorruption() &&
+              broken_status.ToString().find("missing a published segment") != std::string::npos,
+            "recovery mode rejects a missing published WAL segment");
+        CHECK(db->VerifyIntegrity(&sst).ok(),
+            "SST-only mode does not pretend to have checked the missing WAL");
+
+        {
+            std::ofstream current(dir.p / "CURRENT", std::ios::binary | std::ios::trunc);
+            current << "MANIFEST-999999";
+        }
+        const lsm::Status current_status =
+            db->VerifyIntegrity(lsm::IntegrityMode::kRecovery, &broken);
+        CHECK(current_status.IsCorruption() &&
+              current_status.ToString().find("CURRENT does not name the pinned MANIFEST") !=
+                  std::string::npos,
+            "recovery mode rejects a CURRENT pointer that no longer names the pinned MANIFEST");
+    }
+}
+
+// SST-D1: 恢复依赖扫描期间 MANIFEST 锚点发生并发提交（WAL durable boundary
+// 推进），即使全部文件检查通过，也不得把基于过期锚点的结论记为通过——必须
+// 返回 IOError（扫描被打断）。注入手法：装饰 GetChildren（恢复扫描在锚点
+// 捕获之后调用），在扫描中途经同一 DB 提交一条真实的同步写（sync=true 的
+// durable boundary 回调会推进锚点），确定性改变锚点；不依赖线程调度时序，
+// 也不引入第二个 VersionSet 实例的陈旧写偏移。
+static void TestRecoveryVerifyAnchorChangeDuringScan() {
+    std::printf("=== recovery verify anchor change during scan ===\n");
+    TmpDir dir("lsm_recovery_verify_anchor_change");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    struct AnchorMutatingFs : public test::FaultInjectingFileSystem {
+        std::string db_path;
+        lsm::DB* db = nullptr;
+        bool mutate_once = false;
+        bool mutated = false;
+        bool commit_ok = false;
+        AnchorMutatingFs(lsm::FileSystem* base)
+            : test::FaultInjectingFileSystem(base, std::make_shared<test::FaultPlan>()) {}
+        lsm::Status GetChildren(const std::string& d,
+            std::vector<std::string>* result) override {
+            if (mutate_once && !mutated && d == db_path && db != nullptr) {
+                mutated = true;  // 先置位：写入路径若再枚举目录不会递归注入。
+                // 真实并发提交：同步写的 durable boundary 回调推进锚点。
+                lsm::WriteOptions synced;
+                synced.sync = true;
+                commit_ok = db->Put("concurrent-key", "concurrent-value", synced).ok();
+            }
+            return test::FaultInjectingFileSystem::GetChildren(d, result);
+        }
+    };
+    auto injected = std::make_unique<AnchorMutatingFs>(lsm::FileSystem::Default());
+    injected->db_path = dir.Str();
+    test::ScopedFileSystemOverride override_fs(injected.get());
+    {
+        lsm::DB db(opt);
+        injected->db = &db;
+        lsm::WriteOptions synced;
+        synced.sync = true;
+        CHECK(db.Put("anchor-key", "anchor-value", synced).ok(),
+            "anchor-change fixture durable put");
+
+        // 基线：无并发提交时恢复模式通过。
+        lsm::IntegrityReport baseline;
+        const lsm::Status baseline_status =
+            db.VerifyIntegrity(lsm::IntegrityMode::kRecovery, &baseline);
+        CHECK(baseline_status.ok(),
+            "recovery verify passes without concurrent metadata change: " +
+                baseline_status.ToString());
+
+        // 扫描中途提交真实同步写 → 必须记为被打断，不得记为通过。
+        injected->mutate_once = true;
+        lsm::IntegrityReport interrupted;
+        const lsm::Status st =
+            db.VerifyIntegrity(lsm::IntegrityMode::kRecovery, &interrupted);
+        CHECK(injected->mutated && injected->commit_ok,
+            "concurrent durable commit fired inside the recovery scan");
+        CHECK(st.code() == lsm::Code::kIOError &&
+              st.ToString().find("recovery metadata changed during the scan") !=
+                  std::string::npos,
+            "OK-path anchor recheck reports interrupted scan instead of pass: " +
+                st.ToString());
+
+        // 提交完成后锚点已稳定：再次校验必须通过（数据本身没有损坏）。
+        injected->mutate_once = false;
+        lsm::IntegrityReport after;
+        const lsm::Status after_status =
+            db.VerifyIntegrity(lsm::IntegrityMode::kRecovery, &after);
+        CHECK(after_status.ok(),
+            "recovery verify passes again once the anchor is stable: " +
+                after_status.ToString());
+        std::string value;
+        CHECK(db.Get("anchor-key", &value).ok() && value == "anchor-value" &&
+              db.Get("concurrent-key", &value).ok() && value == "concurrent-value",
+            "anchor-change scan leaves all acknowledged data readable");
+        injected->db = nullptr;
+    }
+}
+
+// B14: 完整性扫描的软时限。装饰随机读文件句柄，每次 Read 前睡固定时长，
+// 使扫描确定性地超过时限；必须返回 IOError（scan timed out），不得记成通过，
+// 也不得把未完成模式标进 modes_completed。默认（不限时）路径行为不变。
+static void TestIntegrityScanTimeout() {
+    std::printf("=== integrity scan timeout ===\n");
+    struct SlowReadFile : public lsm::RandomAccessFile {
+        std::unique_ptr<lsm::RandomAccessFile> inner;
+        std::chrono::milliseconds delay;
+        SlowReadFile(std::unique_ptr<lsm::RandomAccessFile> f,
+            std::chrono::milliseconds d) : inner(std::move(f)), delay(d) {}
+        lsm::Status Read(uint64_t offset, size_t n, lsm::Slice* result,
+            char* scratch) const override {
+            std::this_thread::sleep_for(delay);
+            return inner->Read(offset, n, result, scratch);
+        }
+        uint64_t Size() const override { return inner->Size(); }
+        void* NativeHandle() const override { return inner->NativeHandle(); }
+    };
+    struct SlowReadFs : public test::FaultInjectingFileSystem {
+        lsm::FileSystem* real_;  // 基类 base_ 为私有，自持底层指针。
+        bool slow = false;
+        std::chrono::milliseconds delay{ 6 };
+        explicit SlowReadFs(lsm::FileSystem* base)
+            : test::FaultInjectingFileSystem(base, std::make_shared<test::FaultPlan>()),
+              real_(base) {}
+        lsm::Status NewRandomAccessFile(const std::string& path,
+            std::unique_ptr<lsm::RandomAccessFile>* result) override {
+            std::unique_ptr<lsm::RandomAccessFile> file;
+            const lsm::Status st = real_->NewRandomAccessFile(path, &file);
+            if (!st.ok()) return st;
+            if (slow)
+                *result = std::make_unique<SlowReadFile>(std::move(file), delay);
+            else
+                *result = std::move(file);
+            return lsm::Status::OK();
+        }
+    };
+    TmpDir dir("lsm_integrity_scan_timeout");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    auto injected = std::make_unique<SlowReadFs>(lsm::FileSystem::Default());
+    test::ScopedFileSystemOverride override_fs(injected.get());
+    lsm::DB db(opt);
+    lsm::WriteOptions synced;
+    synced.sync = true;
+    for (int i = 0; i < 24; ++i) {
+        const std::string key = "timeout-key-" + std::to_string(i);
+        CHECK(db.Put(key, std::string(96, 'v'), synced).ok(),
+            "timeout fixture durable put");
+    }
+    CHECK(db.Flush().ok(), "timeout fixture flush");
+
+    // 基线：不限时（默认重载）必须通过（此时慢读装饰未布防）。
+    lsm::IntegrityReport baseline;
+    const lsm::Status baseline_status =
+        db.VerifyIntegrity(lsm::IntegrityMode::kFull, &baseline);
+    CHECK(baseline_status.ok(),
+        "unlimited scan passes with the slow-read decorator armed off: " +
+            baseline_status.ToString());
+
+    // 每次读 6ms × 多块/多段，1ms 时限确定性超时。
+    injected->slow = true;
+    lsm::IntegrityScanOptions scan;
+    scan.timeout_ms = 1;
+    lsm::IntegrityReport timed_out;
+    const lsm::Status st =
+        db.VerifyIntegrity(lsm::IntegrityMode::kFull, &timed_out, scan);
+    CHECK(st.code() == lsm::Code::kIOError &&
+          st.ToString().find("scan timed out") != std::string::npos,
+        "soft deadline interrupts the scan with IOError instead of pass: " +
+            st.ToString());
+    CHECK(timed_out.modes_requested == static_cast<uint32_t>(lsm::IntegrityMode::kFull) &&
+          timed_out.modes_completed != static_cast<uint32_t>(lsm::IntegrityMode::kFull),
+        "timed-out scan does not mark all requested modes as completed");
+    CHECK(timed_out.first_error_found &&
+          timed_out.first_error_message.find("scan timed out") != std::string::npos,
+        "timed-out report records the interruption as the first error");
+    injected->slow = false;
+
+    // 时限充裕：同一装饰器下大时限必须正常通过（证明超时来自时限而非损坏）。
+    lsm::IntegrityScanOptions generous;
+    generous.timeout_ms = 60000;
+    lsm::IntegrityReport ample;
+    const lsm::Status ample_status =
+        db.VerifyIntegrity(lsm::IntegrityMode::kFull, &ample, generous);
+    CHECK(ample_status.ok() &&
+          ample.modes_completed == static_cast<uint32_t>(lsm::IntegrityMode::kFull),
+        "generous deadline completes every mode on the same slow filesystem: " +
+            ample_status.ToString());
+}
+
+// B14: 外部取消标志。在恢复扫描的目录枚举装饰点置位 cancel（确定性命中
+// 段级检查点），必须返回 IOError（scan cancelled）；预置位则在入口即中断。
+static void TestIntegrityScanCancel() {
+    std::printf("=== integrity scan cancel ===\n");
+    TmpDir dir("lsm_integrity_scan_cancel");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    struct CancelOnListFs : public test::FaultInjectingFileSystem {
+        std::string db_path;
+        const std::atomic<bool>* flag = nullptr;
+        bool arm = false;
+        bool fired = false;
+        explicit CancelOnListFs(lsm::FileSystem* base)
+            : test::FaultInjectingFileSystem(base, std::make_shared<test::FaultPlan>()) {}
+        lsm::Status GetChildren(const std::string& d,
+            std::vector<std::string>* result) override {
+            if (arm && !fired && d == db_path && flag != nullptr) {
+                fired = true;
+                const_cast<std::atomic<bool>*>(flag)->store(
+                    true, std::memory_order_release);
+            }
+            return test::FaultInjectingFileSystem::GetChildren(d, result);
+        }
+    };
+    auto injected = std::make_unique<CancelOnListFs>(lsm::FileSystem::Default());
+    injected->db_path = dir.Str();
+    test::ScopedFileSystemOverride override_fs(injected.get());
+    lsm::DB db(opt);
+    lsm::WriteOptions synced;
+    synced.sync = true;
+    CHECK(db.Put("cancel-key", "cancel-value", synced).ok(),
+        "cancel fixture durable put");
+
+    // 预置位：入口检查点立即中断，不触碰任何扫描 I/O。
+    std::atomic<bool> pre_cancelled{ true };
+    lsm::IntegrityScanOptions pre;
+    pre.cancel = &pre_cancelled;
+    lsm::IntegrityReport pre_report;
+    const lsm::Status pre_status =
+        db.VerifyIntegrity(lsm::IntegrityMode::kFull, &pre_report, pre);
+    CHECK(pre_status.code() == lsm::Code::kIOError &&
+          pre_status.ToString().find("scan cancelled") != std::string::npos,
+        "pre-set cancel flag interrupts at the entry checkpoint: " +
+            pre_status.ToString());
+    CHECK(pre_report.modes_completed == 0,
+        "pre-cancelled scan completes no mode");
+
+    // 扫描中途置位：恢复扫描枚举目录时确定性触发，段级检查点必须中断。
+    std::atomic<bool> mid_cancel{ false };
+    injected->flag = &mid_cancel;
+    injected->arm = true;
+    lsm::IntegrityScanOptions mid;
+    mid.cancel = &mid_cancel;
+    lsm::IntegrityReport mid_report;
+    const lsm::Status mid_status =
+        db.VerifyIntegrity(lsm::IntegrityMode::kRecovery, &mid_report, mid);
+    CHECK(injected->fired, "cancel flag was set inside the recovery scan");
+    CHECK(mid_status.code() == lsm::Code::kIOError &&
+          mid_status.ToString().find("scan cancelled") != std::string::npos,
+        "mid-scan cancel interrupts with IOError instead of pass: " +
+            mid_status.ToString());
+    CHECK((mid_report.modes_completed &
+           static_cast<uint32_t>(lsm::IntegrityMode::kRecovery)) == 0,
+        "cancelled recovery scan does not claim the recovery mode");
+    injected->arm = false;
+
+    // 取消解除后（新标志）同一库必须恢复通过。
+    std::atomic<bool> clear{ false };
+    lsm::IntegrityScanOptions again;
+    again.cancel = &clear;
+    lsm::IntegrityReport after;
+    const lsm::Status after_status =
+        db.VerifyIntegrity(lsm::IntegrityMode::kFull, &after, again);
+    CHECK(after_status.ok() &&
+          after.modes_completed == static_cast<uint32_t>(lsm::IntegrityMode::kFull),
+        "scan passes again once cancellation is cleared: " + after_status.ToString());
+    std::string value;
+    CHECK(db.Get("cancel-key", &value).ok() && value == "cancel-value",
+        "cancelled scans leave acknowledged data readable");
+}
+
+// B15: 报告补全——扫描字节数、Version 身份标识、第一错误文件/偏移。
+// 物理损坏注入到已知数据块起点，断言 first_error_offset 精确命中该块。
+static void TestIntegrityReportFields() {
+    std::printf("=== integrity report fields ===\n");
+    TmpDir dir("lsm_integrity_report_fields");
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    uint64_t total_sst_bytes = 0;
+    std::string sst_path;
+    {
+        lsm::DB db(opt);
+        lsm::WriteOptions synced;
+        synced.sync = true;
+        // 字典序递增写入，flush 产出有序多块 SST（首块偏移恒 0）。
+        for (int i = 0; i < 48; ++i) {
+            char key[32];
+            std::snprintf(key, sizeof(key), "report-key-%04d", i);
+            CHECK(db.Put(key, std::string(200, 'x'), synced).ok(),
+                "report fixture durable put");
+        }
+        // flush 前 WAL 仍有已同步数据：此时核对 wal_bytes_scanned 才有非零口径。
+        lsm::IntegrityReport pre_flush;
+        const lsm::Status pre_status =
+            db.VerifyIntegrity(lsm::IntegrityMode::kRecovery, &pre_flush);
+        CHECK(pre_status.ok() && pre_flush.wal_bytes_scanned > 0 &&
+              pre_flush.wal_segments_checked >= 1,
+            "wal_bytes_scanned accumulates replayed segment sizes before flush: " +
+                pre_status.ToString());
+        CHECK(db.Flush().ok(), "report fixture flush");
+    }
+    for (const auto& entry : fs::directory_iterator(dir.p)) {
+        if (entry.path().extension() == ".sst") {
+            sst_path = entry.path().string();
+            total_sst_bytes += fs::file_size(entry.path());
+        }
+    }
+    CHECK(!sst_path.empty() && total_sst_bytes > 0,
+        "report fixture has at least one on-disk SST");
+    if (sst_path.empty()) return;
+
+    auto db = lsm::DB::OpenReadOnly(opt);
+    lsm::IntegrityReport ok_report;
+    const lsm::Status ok_status =
+        db->VerifyIntegrity(lsm::IntegrityMode::kFull, &ok_report);
+    CHECK(ok_status.ok(), "report fixture full verification passes: " +
+        ok_status.ToString());
+    CHECK(ok_report.sst_bytes_scanned == total_sst_bytes,
+        "sst_bytes_scanned equals the sum of live SST file sizes");
+    CHECK(ok_report.version_file_count == ok_report.sst_files_checked &&
+          ok_report.version_file_count > 0,
+        "version_file_count matches the pinned Version live file count");
+    CHECK(ok_report.version_manifest_number > 0,
+        "version_manifest_number identifies the pinned MANIFEST");
+    CHECK(ok_report.wal_segments_checked >= 1,
+        "post-flush recovery scan still checks published WAL segments");
+    CHECK(!ok_report.first_error_found,
+        "successful scan reports no first error");
+
+    // 解析 Footer → 首个索引项 → 第一个数据块的文件偏移（块句柄 offset 字段）。
+    uint64_t block_offset = 0;
+    {
+        std::ifstream in(sst_path, std::ios::binary);
+        std::string bytes((std::istreambuf_iterator<char>(in)),
+            std::istreambuf_iterator<char>());
+        bool parsed = false;
+        if (bytes.size() >= 44 + 20) {
+            const size_t footer = bytes.size() - 44;
+            uint64_t index_off = 0, index_size = 0;
+            std::memcpy(&index_off, bytes.data() + footer, sizeof(index_off));
+            std::memcpy(&index_size, bytes.data() + footer + 8, sizeof(index_size));
+            if (index_off + 20 <= bytes.size() && index_size >= 20) {
+                std::memcpy(&block_offset, bytes.data() + index_off + 4,
+                    sizeof(block_offset));
+                parsed = block_offset + 1 <= footer;
+            }
+        }
+        CHECK(parsed, "report fixture parses the first data block handle offset");
+        if (!parsed) return;
+    }
+    {
+        std::fstream file(sst_path, std::ios::in | std::ios::out | std::ios::binary);
+        file.seekp(static_cast<std::streamoff>(block_offset));
+        char byte = 0;
+        file.read(&byte, 1);
+        byte ^= 0x01;
+        file.seekp(static_cast<std::streamoff>(block_offset));
+        file.write(&byte, 1);
+        file.flush();
+        CHECK(file.good(), "report fixture flips one byte at the known block offset");
+    }
+    // 重开只读实例使 TableReader 反映损坏后的打开视图（CRC 校验在读块时触发）。
+    // 契约（db.h OpenReadOnly / B16）：恢复期首块抽样校验发现物理损坏必须
+    // fail-closed 拒开——OpenReadOnly 抛异常且不产生半开实例。夹具不得假设
+    // 损坏库能打开后再由 VerifyIntegrity 报错：未捕获异常会经 CRT
+    // terminate→__fastfail（0xC0000409）杀死测试进程，这不是产品内存缺陷。
+    db.reset();
+    bool reopen_rejected = false;
+    std::string reopen_reason;
+    try {
+        db = lsm::DB::OpenReadOnly(opt);
+    } catch (const std::exception& e) {
+        reopen_rejected = true;
+        reopen_reason = e.what();
+    }
+    CHECK(reopen_rejected && !db,
+        "damaged data block fails the open-time sampled check: OpenReadOnly "
+        "throws fail-closed without a half-open instance");
+    CHECK(reopen_reason.find("checksum mismatch") != std::string::npos,
+        "rejection carries the physical corruption detail: " + reopen_reason);
+    // 定位口径与 IntegrityReport.first_error_* 一致：错误消息点名损坏 SST
+    // 文件号与首个数据块的文件内偏移。
+    const std::string sst_name = fs::path(sst_path).filename().string();
+    const std::string sst_number = sst_name.substr(0, sst_name.size() - 4);
+    CHECK(reopen_reason.find("SST " + sst_number) != std::string::npos &&
+          reopen_reason.find("offset " + std::to_string(block_offset)) != std::string::npos,
+        "rejection pinpoints the damaged SST number and first data block offset");
+}
+
+// B16: SST 结构注入矩阵——restart 数组/shared 前缀/InternalKey 域/极值序列号/
+// 未知压缩类型/解压失败/整体截断，外加多版本跨块与 meta-only 正例。
+// 改块体后重算 trailer CRC，使失败归因于结构/域校验而不是 CRC 兜底。
+static void TestSstStructuralInjectionMatrix() {
+    std::printf("=== SST structural injection matrix (B16) ===\n");
+
+    // 功能: 重算块体 CRC 写回 trailer（trailer = 1B 类型 + 4B crc，类型字节不动）。
+    const auto reseal_crc = [](std::string* bytes, uint64_t off, uint64_t size) {
+        const uint32_t crc = lsm::CRC32C::Compute(
+            bytes->data() + off, static_cast<size_t>(size));
+        std::memcpy(bytes->data() + off + size + 1, &crc, sizeof(crc));
+    };
+    // 功能: 解析第 entry 个索引项的数据块句柄（offset 在 entry+4，size 在 entry+12）。
+    const auto block_handle = [](const SstIndexFixture& f, size_t entry,
+            uint64_t* off, uint64_t* size) {
+        const size_t e = f.entry_offsets[entry];
+        std::memcpy(off, f.bytes.data() + e + 4, sizeof(*off));
+        std::memcpy(size, f.bytes.data() + e + 12, sizeof(*size));
+    };
+    // 功能: 结构损坏后任何通路都不得静默接受坏数据。契约分层（sstable.h
+    // ValidateKeyRange 声明注释）：单文件 Open 只做索引级校验、块体懒解析，
+    // 块体损坏时 Open 可以成功，但全量完整性校验必须响亮拒绝；DB 重开
+    // （OpenBatch+Recover 首块抽样）必须 fail-closed。g) 截断在 ParseMeta
+    // 阶段即被拒，Open 返回空同样合规——两种拒绝时机都接受。
+    const auto expect_rejected = [](const SstIndexFixture& f, const lsm::Options& opt,
+            const char* what) {
+        auto reader = lsm::TableReader::Open(f.path.string(), nullptr);
+        if (reader) {
+            const lsm::Status full = reader->ValidateFullIntegrity();
+            CHECK(full.IsCorruption(),
+                std::string(what) + ": full integrity rejects what lazy open accepted: " +
+                    full.ToString());
+            reader.reset();
+        }
+        bool rejected = false;
+        try {
+            lsm::DB reopened(opt);
+        } catch (const std::exception&) {
+            rejected = true;
+        }
+        CHECK(rejected, std::string(what) + ": DB reopen rejects");
+    };
+
+    // a) restart 计数清零：块构造层即判坏；首块损坏使开库抽样校验同样拒开。
+    {
+        TmpDir dir("lsm_b16_restart_count");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt), "a) fixture builds");
+        SstIndexFixture f;
+        CHECK(LoadSstIndexFixture(dir.p, &f), "a) fixture loads");
+        uint64_t off = 0, size = 0;
+        block_handle(f, 0, &off, &size);
+        const uint32_t zero = 0;
+        std::memcpy(f.bytes.data() + off + size - 4, &zero, sizeof(zero));
+        reseal_crc(&f.bytes, off, size);
+        CHECK(WriteWholeFile(f.path, f.bytes), "a) corruption written");
+        expect_rejected(f, opt, "a) zero num_restarts");
+    }
+    // b) restart 条目 shared 前缀非 0：重启点必须完整键。
+    {
+        TmpDir dir("lsm_b16_restart_shared");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt), "b) fixture builds");
+        SstIndexFixture f;
+        CHECK(LoadSstIndexFixture(dir.p, &f), "b) fixture loads");
+        uint64_t off = 0, size = 0;
+        block_handle(f, 0, &off, &size);
+        f.bytes[static_cast<size_t>(off)] = static_cast<char>(1);  // shared: 0 → 1
+        reseal_crc(&f.bytes, off, size);
+        CHECK(WriteWholeFile(f.path, f.bytes), "b) corruption written");
+        expect_rejected(f, opt, "b) restart entry with nonzero shared prefix");
+    }
+    // c) InternalKey 类型字节改 0xFE：域校验拒绝（值字节避开 CRC 归因）。
+    {
+        TmpDir dir("lsm_b16_internal_key_type");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt), "c) fixture builds");
+        SstIndexFixture f;
+        CHECK(LoadSstIndexFixture(dir.p, &f), "c) fixture loads");
+        uint64_t off = 0, size = 0;
+        block_handle(f, 0, &off, &size);
+        // 首条 entry: varint(shared=0)+varint(non_shared)+varint(value_len)=3B 头，
+        // key = "index-key-0000"(14B) + 8B 大端 tag；类型字节在 key 末尾（低 8 位）。
+        const size_t type_byte = static_cast<size_t>(off) + 3 + 14 + 7;
+        f.bytes[type_byte] = static_cast<char>(0xFE);
+        reseal_crc(&f.bytes, off, size);
+        CHECK(WriteWholeFile(f.path, f.bytes), "c) corruption written");
+        expect_rejected(f, opt, "c) invalid InternalKey value type");
+    }
+    // d) 极值序列号：kMaxSequenceNumber 是探测哨兵，不可分配给写入记录。
+    {
+        TmpDir dir("lsm_b16_sentinel_sequence");
+        lsm::Options opt;
+        opt.block_size = 34;
+        opt.use_bloom = false;
+        const fs::path path = dir.p / "910.sst";
+        {
+            lsm::TableBuilder builder(path.string(), opt);
+            builder.Add(lsm::Slice(lsm::MakeInternalKey(
+                    "sentinel-key", lsm::kMaxSequenceNumber, lsm::ValueType::kValue)),
+                lsm::Slice("v"));
+            CHECK(builder.Finish().ok(), "d) sentinel-sequence SST built");
+        }
+        // ValidateIndexLayout 在索引分隔键就拒绝不可分配序列号（比懒打开
+        // 更早、更严的 fail-closed），Open 必须返回空。
+        auto reader = lsm::TableReader::Open(path.string(), nullptr);
+        CHECK(reader == nullptr,
+            "d) sentinel sequence rejected at open-time index validation");
+    }
+    // e) trailer 压缩类型改未知值（CRC 只盖块体，无需重算）→ 解压分派拒绝。
+    {
+        TmpDir dir("lsm_b16_unknown_compression");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt), "e) fixture builds");
+        SstIndexFixture f;
+        CHECK(LoadSstIndexFixture(dir.p, &f), "e) fixture loads");
+        uint64_t off = 0, size = 0;
+        block_handle(f, 0, &off, &size);
+        f.bytes[static_cast<size_t>(off + size)] = static_cast<char>(7);
+        CHECK(WriteWholeFile(f.path, f.bytes), "e) corruption written");
+        bool rejected = false;
+        std::string message;
+        try {
+            lsm::DB reopened(opt);
+            std::string got;
+            const lsm::Status st = reopened.Get("index-key-0000", &got);
+            rejected = st.IsCorruption();
+            message = st.ToString();
+        } catch (const std::exception& e) {
+            rejected = true;
+            message = e.what();
+        }
+        CHECK(rejected && message.find("unknown compression type") != std::string::npos,
+            "e) unknown compression type is rejected loudly: " + message);
+    }
+    // f) LZ4 压缩块体字节翻转+重算 CRC → 解压失败必须响亮拒绝。
+    if (lsm::IsCompressionAvailable(lsm::CompressionType::kLZ4)) {
+        TmpDir dir("lsm_b16_lz4_corruption");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.block_size = 4096;
+        opt.compression = lsm::CompressionType::kLZ4;
+        opt.level0_trigger = 1000;
+        opt.bg_interval_ms = 60000;
+        {
+            lsm::DB db(opt);
+            for (int i = 0; i < 24; ++i) {
+                char key[32];
+                std::snprintf(key, sizeof(key), "lz4-key-%04d", i);
+                CHECK(db.Put(key, std::string(512, 'c')).ok(), "f) put");
+            }
+            CHECK(db.Flush().ok(), "f) flush");
+        }
+        SstIndexFixture f;
+        CHECK(LoadSstIndexFixture(dir.p, &f), "f) fixture loads");
+        uint64_t off = 0, size = 0;
+        block_handle(f, 0, &off, &size);
+        CHECK(f.bytes[static_cast<size_t>(off + size)] ==
+              static_cast<char>(lsm::CompressionType::kLZ4),
+            "f) first block is actually LZ4-compressed");
+        f.bytes[static_cast<size_t>(off + size / 2)] ^= 0x55;
+        reseal_crc(&f.bytes, off, size);
+        CHECK(WriteWholeFile(f.path, f.bytes), "f) corruption written");
+        bool rejected = false;
+        std::string message;
+        try {
+            lsm::DB reopened(opt);
+            std::string got;
+            const lsm::Status st = reopened.Get("lz4-key-0000", &got);
+            rejected = st.IsCorruption();
+            message = st.ToString();
+        } catch (const std::exception& e) {
+            rejected = true;
+            message = e.what();
+        }
+        CHECK(rejected && message.find("decompression failed") != std::string::npos,
+            "f) corrupted LZ4 stream is rejected loudly: " + message);
+    } else {
+        std::printf("[ SKIP ] f) LZ4 not linked in this build\n");
+    }
+    // g) 整体截断一半：Footer 丢失，单文件与开库都必须拒绝。
+    {
+        TmpDir dir("lsm_b16_whole_truncation");
+        lsm::Options opt;
+        CHECK(CreateMultiBlockIndexFixture(dir, &opt), "g) fixture builds");
+        SstIndexFixture f;
+        CHECK(LoadSstIndexFixture(dir.p, &f), "g) fixture loads");
+        f.bytes.resize(f.bytes.size() / 2);
+        CHECK(WriteWholeFile(f.path, f.bytes), "g) truncation written");
+        expect_rejected(f, opt, "g) half-truncated SST");
+    }
+    // h) 正例：同 user key 多版本跨块，Get 取最新且全量校验通过。
+    {
+        TmpDir dir("lsm_b16_multiversion_cross_block");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.block_size = 64;  // 每条 ~110B，强制每版本独立成块
+        opt.level0_trigger = 1000;
+        opt.bg_interval_ms = 60000;
+        {
+            lsm::DB db(opt);
+            for (int i = 0; i < 6; ++i)
+                CHECK(db.Put("mv-key", "version-" + std::to_string(i)).ok(),
+                    "h) versioned put");
+            CHECK(db.Flush().ok(), "h) flush");
+        }
+        SstIndexFixture f;
+        CHECK(LoadSstIndexFixture(dir.p, &f) && f.entry_offsets.size() >= 2,
+            "h) versions span multiple data blocks");
+        {
+            lsm::DB db(opt);
+            std::string got;
+            const lsm::Status st = db.Get("mv-key", &got);
+            CHECK(st.ok() && got == "version-5", "h) Get returns the newest version");
+        }
+        auto reader = lsm::TableReader::Open(f.path.string(), nullptr);
+        CHECK(reader && reader->ValidateFullIntegrity().ok(),
+            "h) full integrity accepts multi-version cross-block SST");
+    }
+    // i) 正例：仅 DeleteRange 的 meta-only SST 可开库且 kLiveSst 通过。
+    {
+        TmpDir dir("lsm_b16_meta_only_sst");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.level0_trigger = 1000;
+        opt.bg_interval_ms = 60000;
+        {
+            lsm::DB db(opt);
+            CHECK(db.DeleteRange("aa", "zz").ok(), "i) range delete");
+            CHECK(db.Flush().ok(), "i) flush");
+        }
+        auto db = lsm::DB::OpenReadOnly(opt);
+        lsm::IntegrityReport report;
+        const lsm::Status st =
+            db->VerifyIntegrity(lsm::IntegrityMode::kLiveSst, &report);
+        CHECK(st.ok() && report.sst_files_checked >= 1,
+            "i) meta-only SST passes the live SST scan: " + st.ToString());
+        std::string got;
+        CHECK(db->Get("aa", &got).IsNotFound(), "i) range delete stays effective");
+    }
+}
+
 // ---------------- main ----------------
-static int VerifyExistingDatabase(const std::string& path) {
+static int VerifyExistingDatabase(const std::string& path, lsm::IntegrityMode mode) {
     try {
         lsm::Options opt;
         opt.db_path = path;
         auto db = lsm::DB::OpenReadOnly(opt);
         lsm::IntegrityReport report;
-        const lsm::Status status = db->VerifyIntegrity(&report);
+        const lsm::Status status = db->VerifyIntegrity(mode, &report);
         if (!status.ok()) {
             std::fprintf(stderr, "[VERIFY FAIL] %s\n", status.ToString().c_str());
             return 1;
         }
-        std::printf("[VERIFY PASS] db=%s sst_files=%llu data_blocks=%llu meta_sst_files=%llu\n",
+        std::printf("[VERIFY PASS] db=%s modes_completed=%u sst_files=%llu data_blocks=%llu "
+            "wal_segments=%llu wal_durable_records=%llu keys_crosschecked=%llu "
+            "not_proven=external_model,isolated_memtable,obsolete_wal\n",
             path.c_str(),
+            report.modes_completed,
             static_cast<unsigned long long>(report.sst_files_checked),
             static_cast<unsigned long long>(report.data_blocks_checked),
-            static_cast<unsigned long long>(report.meta_sst_files));
+            static_cast<unsigned long long>(report.wal_segments_checked),
+            static_cast<unsigned long long>(report.wal_durable_records),
+            static_cast<unsigned long long>(report.keys_crosschecked));
+        if (report.modes_completed != static_cast<uint32_t>(mode)) {
+            std::fprintf(stderr, "[VERIFY FAIL] completed modes do not match the request\n");
+            return 1;
+        }
         return 0;
     }
     catch (const std::exception& e) {
@@ -2741,26 +3650,48 @@ static int VerifyExistingDatabase(const std::string& path) {
     }
 }
 
+static lsm::IntegrityMode ParseIntegrityMode(const std::string& mode) {
+    if (mode == "full") return lsm::IntegrityMode::kFull;
+    if (mode == "sst") return lsm::IntegrityMode::kLiveSst;
+    if (mode == "recovery") return lsm::IntegrityMode::kRecovery;
+    if (mode == "readpath") return lsm::IntegrityMode::kReadPath;
+    std::fprintf(stderr, "unknown --mode %s\n", mode.c_str());
+    std::exit(2);
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--crash-child")
         return RunCrashRecoveryChild(argv[2]);
-    if (argc == 3 && std::string(argv[1]) == "--db")
-        return VerifyExistingDatabase(argv[2]);
+    if (argc >= 3 && std::string(argv[1]) == "--db") {
+        lsm::IntegrityMode mode = lsm::IntegrityMode::kFull;
+        if (argc == 5 && std::string(argv[3]) == "--mode")
+            mode = ParseIntegrityMode(argv[4]);
+        else if (argc != 3) {
+            std::fprintf(stderr,
+                "usage: test_data_integrity [--db PATH [--mode full|sst|recovery|readpath]]\n");
+            return 2;
+        }
+        return VerifyExistingDatabase(argv[2], mode);
+    }
     if (argc == 2 && (std::string(argv[1]) == "--help" ||
         std::string(argv[1]) == "-h")) {
-        std::printf("usage: test_data_integrity [--db PATH]\n"
+        std::printf("usage: test_data_integrity [--db PATH [--mode full|sst|recovery|readpath]]\n"
             "  no arguments: run temporary-database regression suite\n"
-            "  --db PATH: read-only full integrity scan of an existing database\n");
+            "  --db PATH: read-only verification. Default mode is full.\n"
+            "  full does not prove an external reference model, isolated MemTable\n"
+            "  contents, or obsolete WAL bytes below the replay floor.\n");
         return 0;
     }
     if (argc != 1) {
-        std::fprintf(stderr, "usage: test_data_integrity [--db PATH]\n");
+        std::fprintf(stderr, "usage: test_data_integrity [--db PATH [--mode full|sst|recovery|readpath]]\n");
         return 2;
     }
     g_executable_path = argv[0];
 
     TestWalSyncFailureThreeFacts();
     TestCompletionWatermarkFailureRecovery();
+    TestFrozenRywBarrierFailClosed();
+    TestRywDeterministicOutOfOrderVisibility();
     TestSuperVersionPublicationFailureRecovery();
     TestConcurrentBatchAtomicVisibility();
     TestMergeGetPressure();
@@ -2785,6 +3716,12 @@ int main(int argc, char** argv) {
     TestFullIntegrityBypassesIndexCache();
     TestFullIntegrityDetectsBloomFalseNegative();
     TestDbVerifyIntegrityApi();
+    TestRuntimeIntegrityModes();
+    TestRecoveryVerifyAnchorChangeDuringScan();
+    TestIntegrityScanTimeout();
+    TestIntegrityScanCancel();
+    TestIntegrityReportFields();
+    TestSstStructuralInjectionMatrix();
     TestLegacyMetaWithoutTrailerCompatibility();
     TestMergeOperatorFailurePropagation();
     TestIteratorOwnsMergeOperator();

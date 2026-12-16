@@ -171,11 +171,18 @@ namespace lsm {
 
         // 设置入队序号基线（WAL 构造/轮转后新 WAL 的起始序号；仅无写者时调用）。
         // 首个 PushReserve 的序号 = base + 1。
+        // WR-D5: CAS 失败时 CompareExchangeWeak 已把 old 回写为当前 tail
+        //   （lo 可能已被并发入队换掉）；neu 必须用回写后的 old 整体重建，
+        //   只重置 neu.hi 会把过期的节点指针写回 tail，损坏队列链。
+        //   契约上本函数仅在无写者时调用，重建是防御性兜底。
         void SetBaseSeq(uint64_t base) {
             port::Uint128 old = tail_.Load(std::memory_order_relaxed);
-            port::Uint128 neu = PackTail(UnpackNode(old), base);
-            while (!tail_.CompareExchangeWeak(old, neu, std::memory_order_acq_rel))
-                neu.hi = base;
+            for (;;) {
+                const port::Uint128 neu = PackTail(UnpackNode(old), base);
+                if (tail_.CompareExchangeWeak(old, neu, std::memory_order_acq_rel))
+                    return;
+                // old 已被 CAS 回写为最新值，下一轮据此重建 neu（含 lo）。
+            }
         }
 
     private:

@@ -159,6 +159,17 @@ namespace lsm {
         std::atomic<bool> g_fail_next_completion_after_slot_release{ false };
         // One-shot deterministic fault for read-path exception handling tests.
         std::atomic<bool> g_fail_next_point_read_for_testing{ false };
+        // WR-D1 test hook: pause the next CompleteSequenceRange at entry (WAL
+        // already durable, MemTable applied, WAL internal locks released) until
+        // the test releases it. This deterministically lags the contiguous
+        // watermark behind a later batch that completes on another thread.
+        // The paused writer still holds write_mu_ shared, so tests must not
+        // request exclusive-write operations (Flush/rotation) while paused.
+        std::atomic<bool> g_pause_next_completion{ false };
+        std::atomic<bool> g_completion_pause_entered{ false };
+        std::atomic<bool> g_completion_pause_release{ false };
+        std::mutex g_completion_pause_mu;
+        std::condition_variable g_completion_pause_cv;
 
         // 功能: 把 db_path 规范化为同进程登记表的键。
         // 原理: weakly_canonical 允许路径尚不存在；失败时退回 lexically_normal
@@ -237,6 +248,24 @@ namespace lsm {
         // completion interval. Capacity is reserved before WAL sequence allocation,
         // so CompleteSequenceRange never allocates after data has been published.
         size_t completion_slots_inflight_ = 0;
+        // WR-D1 (read-your-own-writes, default-on): per-thread upper bound of
+        // the last write this DB acknowledged on that thread. Implicit reads
+        // and new snapshots wait until the contiguous completed watermark has
+        // caught up with the calling thread's own acknowledged sequence, so a
+        // successful Put/Write is immediately visible to the same thread even
+        // when concurrent batches complete out of order and the watermark lags.
+        // Cross-thread visibility keeps the contiguous-watermark semantics.
+        // Entries are created before WAL sequence allocation (retryable failure
+        // zone); updates after completion are allocation-free find+assign.
+        // Thread-id reuse is harmless: the watermark is monotonic, so a stale
+        // bound left by an exited thread is either already satisfied or the DB
+        // is frozen (the wait predicate exits fail-closed).
+        std::mutex ryw_mu_;
+        std::unordered_map<std::thread::id, uint64_t> ryw_seq_;
+        // Notified by CompleteSequenceRange whenever the watermark advances.
+        // Waiters hold watermark_mu_ and use this cv; the predicate also exits
+        // on the sticky freeze flags and shutdown so no read can hang forever.
+        std::condition_variable ryw_cv_;
         // A WAL-backed write failed in a way that may leave the active generation
         // uncertain (partial MemTable apply or an escaped Append exception). Keep
         // the active WAL as the recovery source and forbid rotation/flush until reopen.
@@ -244,6 +273,15 @@ namespace lsm {
         // A durable metadata change may outlive a failed read-view publication.
         // Preserve the prior SuperVersion and reject mutations until reopen.
         std::atomic<bool> superversion_publish_failed_{ false };
+        // WR-D6: sticky background maintenance failure. Set when a background
+        // flush/compaction worker fails on SST I/O (or throws) and when a
+        // foreground flush fails after the data was already durable. The WAL
+        // still holds every acknowledged write, so the failure is recoverable
+        // by reopening; until then the instance refuses new writes instead of
+        // growing memory/WAL behind maintenance that cannot persist data.
+        // Cleared only by a successful full flush drain (foreground recovery
+        // after a transient fault) or implicitly by reopening the database.
+        std::atomic<bool> bg_error_{ false };
         std::shared_ptr<SnapshotRegistry> snapshots_ = std::make_shared<SnapshotRegistry>();
         mutable std::mutex memtable_mu_;
         std::shared_ptr<MemTable> mutable_mem_;
@@ -511,6 +549,16 @@ namespace lsm {
     // B.6 只读打开工厂：库目录必须已存在（构造内校验），失败抛异常不留半开状态。
     std::unique_ptr<DB> DB::OpenReadOnly(Options opt) {
         return std::unique_ptr<DB>(new DB(std::move(opt), true));
+    }
+
+    // WAL-D2: legacy WAL tracking 显式迁移入口。
+    // 普通 Open 对含数据的 legacy 库 fail-closed 拒开（见构造函数 legacy 分支闸门），
+    // 只有本入口允许把 legacy 库升级为 MANIFEST-tracked WAL：等价于置
+    // opt.migrate_legacy_wal_tracking=true 后正常打开。迁移在目录锁独占下进行；
+    // 幂等——对已 tracking 的库等价于普通 Open。失败抛异常，栈上守卫释放目录锁。
+    std::unique_ptr<DB> DB::MigrateLegacyWalTracking(Options opt) {
+        opt.migrate_legacy_wal_tracking = true;
+        return std::unique_ptr<DB>(new DB(std::move(opt), false));
     }
 
     // B.6 全量构造：read_only=true 时跳过建目录/LOCK/进程内登记/活动 WAL/
@@ -1003,6 +1051,16 @@ namespace lsm {
             const bool fresh_database = wal_inputs.empty() &&
                 manifest_sequence == 0 && minimum_log == 0 &&
                 !legacy_wal_exists && wal_generations.empty();
+            // WAL-D2 fail-closed 闸门：含数据的 legacy 库不允许普通 Open 隐式
+            // 升级 tracking（那会改变恢复语义并新建 WAL 代际）。必须显式调用
+            // DB::MigrateLegacyWalTracking（或只读打开抢救数据）。全新空库
+            // （fresh_database）首次启用 tracking 不算 legacy 迁移，不受限。
+            // 闸门位于重放之后：数据本身的损坏/序列错误仍优先按原语义报出。
+            if (!fresh_database && !impl_->opt_.migrate_legacy_wal_tracking)
+                throw std::runtime_error(
+                    "legacy WAL database requires explicit migration: call "
+                    "DB::MigrateLegacyWalTracking (ordinary Open refuses to change "
+                    "recovery semantics)");
             uint64_t new_generation = 0;
             {
                 std::lock_guard number_lock(impl_->file_number_mu_);
@@ -1061,6 +1119,12 @@ namespace lsm {
         impl_->shutdown_.store(true, std::memory_order_release);
         impl_->background_cv_.notify_all();
         impl_->memtable_cv_.notify_all();
+        // WR-D1: implicit readers waiting for their own writes must observe
+        // shutdown and exit fail-closed instead of hanging in teardown.
+        {
+            std::lock_guard lk(impl_->watermark_mu_);
+            impl_->ryw_cv_.notify_all();
+        }
 
         struct LockRelease {
             void** handle;
@@ -1134,6 +1198,14 @@ namespace lsm {
                     "[DB::~DB] SuperVersion publication failed; skipping final flush/compaction\n");
                 return;
             }
+            // WR-D6: background maintenance already failed on this instance;
+            // a final flush would very likely fail the same way and add noise.
+            // Every acknowledged write is still in the WAL; reopen recovers.
+            if (impl_->bg_error_.load(std::memory_order_acquire)) {
+                std::fprintf(stderr,
+                    "[DB::~DB] background maintenance failed; preserving WAL for recovery\n");
+                return;
+            }
             // 错误分支: MANIFEST 提交状态不确定（此前 LogAndApply 半途失败）
             // 时不能再写元数据，直接跳过收尾，留给重开时恢复流程裁决。
             if (impl_->versions_.CommitStateUncertain()) return;
@@ -1189,6 +1261,10 @@ namespace lsm {
             impl_->superversion_publish_failed_.store(true, std::memory_order_release);
             impl_->memtable_cv_.notify_all();
             impl_->background_cv_.notify_all();
+            {
+                std::lock_guard lk(impl_->watermark_mu_);
+                impl_->ryw_cv_.notify_all();
+            }
             std::fprintf(stderr,
                 "[lsm] SuperVersion publication failed; preserving old read view, "
                 "reopen required: %s\n", e.what());
@@ -1198,6 +1274,10 @@ namespace lsm {
             impl_->superversion_publish_failed_.store(true, std::memory_order_release);
             impl_->memtable_cv_.notify_all();
             impl_->background_cv_.notify_all();
+            {
+                std::lock_guard lk(impl_->watermark_mu_);
+                impl_->ryw_cv_.notify_all();
+            }
             std::fprintf(stderr,
                 "[lsm] SuperVersion publication failed; preserving old read view, "
                 "reopen required\n");
@@ -1295,13 +1375,19 @@ namespace lsm {
     // 实现: WAL 中以 kRangeDeletion 类型编码（key=begin_key, value=end_key）。
     //   存入 memtable meta 区域，随 flush 持久化到 SST meta block。
     //   不进入 memtable/SST 的 internal key 序列，排序语义不受影响。
+    // 旧签名不附带显式 sync，与 Put 的两参版本一样只跟随全局 sync_wal。
     Status DB::DeleteRange(const std::string& begin_key, const std::string& end_key) {
+        return DeleteRange(begin_key, end_key, WriteOptions{});
+    }
+
+    Status DB::DeleteRange(const std::string& begin_key, const std::string& end_key,
+        const WriteOptions& wo) {
         if (begin_key >= end_key)
             return Status::InvalidArgument("DeleteRange: begin >= end");
         try {
             WriteBatch batch;
             batch.entries.push_back({ RecordType::kRangeDeletion, begin_key, end_key });
-            return WriteInternal(batch.entries, false);
+            return WriteInternal(batch.entries, wo.sync);
         }
         catch (...) { return Status(Code::kIOError); }
     }
@@ -1309,13 +1395,19 @@ namespace lsm {
     // Merge: 对 key 追加一个 merge operand。
     // WAL 编码: kMerge 类型（key=用户键, value=operand）。
     // 存入 memtable meta 区域，随 flush 持久化到 SST meta block。
+    // 旧签名不附带显式 sync。wo.sync 只表示本批显式要求，不把全局 sync_wal
+    // 折进这个布尔值（预算刷盘要能区分二者）。
     Status DB::Merge(const std::string& key, const std::string& value) {
+        return Merge(key, value, WriteOptions{});
+    }
+
+    Status DB::Merge(const std::string& key, const std::string& value, const WriteOptions& wo) {
         if (!impl_->merge_op_)
             return Status::InvalidArgument("Merge: no merge operator set");
         try {
             WriteBatch batch;
             batch.entries.push_back({ RecordType::kMerge, key, value });
-            return WriteInternal(batch.entries, false);
+            return WriteInternal(batch.entries, wo.sync);
         }
         catch (...) { return Status(Code::kIOError); }
     }
@@ -1371,6 +1463,10 @@ namespace lsm {
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status(Code::kIOError);
+        // WR-D6: sticky background maintenance failure refuses new writes;
+        // acknowledged data stays in the WAL and a reopen recovers the instance.
+        if (impl_->bg_error_.load(std::memory_order_acquire))
+            return Status::IOError("background maintenance failed; reopen for recovery");
         if (entries.empty()) return Status::OK();
         // single: 单条快路径开关——走 WAL::Append 免批编码开销。
         const bool single = entries.size() == 1;
@@ -1412,6 +1508,10 @@ namespace lsm {
                 return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 return Status::IOError("reopen required");
+            // WR-D6: re-check under the write lock; a background worker may
+            // have frozen maintenance between capacity wait and admission.
+            if (impl_->bg_error_.load(std::memory_order_acquire))
+                return Status::IOError("background maintenance failed; reopen for recovery");
             // 拿到锁后复核 stop 阈值（默认 4）：WaitForWriteCapacity 到这里
             // 之间队列可能又被别的写者填满。
             bool capacity_available;
@@ -1459,6 +1559,15 @@ namespace lsm {
                     impl_->completion_slots_inflight_ + 1;
                 if (impl_->completed_ranges_.capacity() < required)
                     impl_->completed_ranges_.reserve(required);
+                // WR-D1: register this thread's read-your-writes slot before
+                // any WAL sequence exists. A map allocation failure here is a
+                // retryable pre-sequence error handled by the catch below;
+                // the post-completion update is then an allocation-free
+                // find+assign and cannot fail after the write is durable.
+                {
+                    std::lock_guard ryw_lk(impl_->ryw_mu_);
+                    impl_->ryw_seq_.try_emplace(std::this_thread::get_id(), 0);
+                }
                 ++impl_->completion_slots_inflight_;
             }
             catch (...) {
@@ -1521,8 +1630,13 @@ namespace lsm {
                 // 但号段必须记为已消耗，防止后续写入复用造成序列号冲突。
                 if (s != 0) {
                     // A failed WAL append still consumes its assigned sequence
-                    // range. If publishing that gap itself throws, the outer
-                    // boundary freezes the DB rather than reusing the sequence.
+                    // range. Freeze the DB exactly like the escaped-exception
+                    // path above (WAL-D1): the WAL may carry a sequence hole or
+                    // a torn tail, so later writes must not be acknowledged on
+                    // this generation; recovery after reopen decides the truth.
+                    // If publishing that gap itself throws, the outer boundary
+                    // freezes the DB rather than reusing the sequence.
+                    impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     wal_range_pending_apply = s;
                     completion_slot.Release();
                     CompleteSequenceRange(s, s + entries.size() - 1);
@@ -1642,6 +1756,20 @@ namespace lsm {
                     (impl_->opt_.max_wal_bytes > 0 && impl_->wal_ &&
                         impl_->wal_->BytesWritten() >= impl_->opt_.max_wal_bytes);
             }
+            // WR-D1: publish this thread's acknowledged sequence bound. The
+            // entry was created in the pre-WAL reservation zone, so this is an
+            // allocation-free find+assign that cannot throw bad_alloc. Only
+            // successful writes (batch_completed) reach this point; failed
+            // writes never raise the bound. The catch-all below may still
+            // return OK for this write, and the bound is already recorded.
+            {
+                std::lock_guard ryw_lk(impl_->ryw_mu_);
+                auto ryw_it = impl_->ryw_seq_.find(std::this_thread::get_id());
+                if (ryw_it != impl_->ryw_seq_.end()) {
+                    const uint64_t last = s + entries.size() - 1;
+                    if (last > ryw_it->second) ryw_it->second = last;
+                }
+            }
             impl_->stats_.user_write_bytes.fetch_add(user_bytes, std::memory_order_relaxed);
             impl_->stats_.puts.fetch_add(entries.size(), std::memory_order_relaxed);
 
@@ -1710,6 +1838,19 @@ namespace lsm {
     //       GetSnapshot 的 acquire 配对。挂起表是按 first 排序的 vector，
     //       不用 map，避免并发完成时每条写入都做一次节点分配。
     void DB::CompleteSequenceRange(uint64_t first, uint64_t last) {
+        // WR-D1 test hook: deterministically hold this completion unpublished.
+        // Entered with no WAL locks held (Append/AppendBatch already returned)
+        // and before watermark_mu_, so other writers can reserve, append and
+        // complete higher ranges while this one lags. One-shot; released by
+        // ReleasePausedCompletionForTesting.
+        if (g_pause_next_completion.exchange(false, std::memory_order_acq_rel)) {
+            std::unique_lock pause_lk(g_completion_pause_mu);
+            g_completion_pause_entered.store(true, std::memory_order_release);
+            g_completion_pause_cv.notify_all();
+            g_completion_pause_cv.wait(pause_lk, [] {
+                return g_completion_pause_release.load(std::memory_order_acquire);
+            });
+        }
         std::lock_guard lk(impl_->watermark_mu_);
         // Every caller owns a pre-reserved slot. Decrement while holding the
         // same mutex used by new reservations, preserving the capacity invariant.
@@ -1740,10 +1881,73 @@ namespace lsm {
             impl_->completed_ranges_.erase(impl_->completed_ranges_.begin());
         }
         impl_->completed_seq_.store(impl_->next_expected_ - 1, std::memory_order_release);
+        // WR-D1: wake implicit readers waiting for the watermark to cover
+        // their own acknowledged writes. Notifying under watermark_mu_ is
+        // safe: waiters re-check the predicate under the same mutex.
+        impl_->ryw_cv_.notify_all();
+    }
+
+    // WR-D1 功能: 隐式读/新建快照前的读己之写屏障——返回可供采样的连续完成
+    // 水位，保证 >= 本线程最近一次已确认写入的序号上界。
+    // 原理: 并发批乱序完成时连续水位可能暂时落后于本线程已确认的批；直接采
+    //       水位会让同线程写后读偶发读不到己写。此处等待水位追平（完成登记
+    //       必然发生：写入返回 OK 前 WAL 已落盘且 memtable 已插入完毕，
+    //       CompleteSequenceRange 只是时间问题），等待有界。
+    // fail-closed: 写路径冻结（memtable_apply_failed_/superversion_publish_failed_）
+    //       或关闭中时立即返回 IOError，绝不静默返回可能不含己写的旧水位。
+    // 线程安全: 只短暂持 ryw_mu_（查本线程上界）与 watermark_mu_（条件等待），
+    //       不持写锁/视图引用调用；无锁序嵌套风险（ryw_mu_ 内不取其它锁）。
+    Status DB::AwaitReadYourWrites(uint64_t* watermark) {
+        uint64_t needed = 0;
+        {
+            std::lock_guard ryw_lk(impl_->ryw_mu_);
+            auto it = impl_->ryw_seq_.find(std::this_thread::get_id());
+            if (it != impl_->ryw_seq_.end()) needed = it->second;
+        }
+        uint64_t completed = impl_->completed_seq_.load(std::memory_order_acquire);
+        if (completed < needed) {
+            std::unique_lock lk(impl_->watermark_mu_);
+            while (true) {
+                completed = impl_->completed_seq_.load(std::memory_order_acquire);
+                if (completed >= needed) break;
+                if (impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
+                    impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+                    impl_->shutdown_.load(std::memory_order_acquire))
+                    return Status::IOError(
+                        "write path failed; reopen for recovery before implicit reads");
+                // Bounded wait as a liveness safety net: watermark advances
+                // notify ryw_cv_ for low latency, but not every freeze site
+                // notifies it. Re-checking every 10ms guarantees a frozen or
+                // closing DB exits this wait fail-closed instead of hanging.
+                impl_->ryw_cv_.wait_for(lk, std::chrono::milliseconds(10));
+            }
+        }
+        *watermark = completed;
+        return Status::OK();
     }
 
     void DB::FailNextCompletionRangeAfterSlotReleaseForTesting() noexcept {
         g_fail_next_completion_after_slot_release.store(true, std::memory_order_release);
+    }
+
+    void DB::PauseNextCompletionRangeForTesting() noexcept {
+        g_completion_pause_release.store(false, std::memory_order_release);
+        g_completion_pause_entered.store(false, std::memory_order_release);
+        g_pause_next_completion.store(true, std::memory_order_release);
+    }
+
+    bool DB::WaitPausedCompletionEnteredForTesting(int timeout_ms) noexcept {
+        std::unique_lock lk(g_completion_pause_mu);
+        return g_completion_pause_cv.wait_for(lk,
+            std::chrono::milliseconds(timeout_ms), [] {
+                return g_completion_pause_entered.load(std::memory_order_acquire);
+            });
+    }
+
+    void DB::ReleasePausedCompletionForTesting() noexcept {
+        std::lock_guard lk(g_completion_pause_mu);
+        g_completion_pause_release.store(true, std::memory_order_release);
+        g_completion_pause_cv.notify_all();
     }
 
     void DB::FailNextPointReadForTesting() noexcept {
@@ -1828,8 +2032,21 @@ namespace lsm {
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
         SuperVersion* sv = view_guard.get();
-        const uint64_t snap_seq = snap ? snap->Sequence()
-            : impl_->completed_seq_.load(std::memory_order_acquire);
+        // WR-D1: implicit MultiGet waits for this thread's own acknowledged
+        // writes to be covered by the contiguous watermark (fail-closed on a
+        // frozen write path); the per-key Status channel carries the error.
+        uint64_t implicit_watermark = 0;
+        if (!snap) {
+            Status ryw = AwaitReadYourWrites(&implicit_watermark);
+            if (!ryw.ok()) {
+                for (size_t idx : order) {
+                    results[idx] = { ryw, std::string{} };
+                    impl_->stats_.gets.fetch_add(1, std::memory_order_relaxed);
+                }
+                return results;
+            }
+        }
+        const uint64_t snap_seq = snap ? snap->Sequence() : implicit_watermark;
 
         for (size_t idx : order) {
             std::string val;
@@ -1863,7 +2080,9 @@ namespace lsm {
         if (!value) return Status::InvalidArgument("null value output");
         // Pin the view first. A later compaction may discard history in its newly
         // published Version, but this reference retains the exact older Version
-        // and memtables needed by the read.
+        // and memtables needed by the read. Sampling the boundary before pinning
+        // would let a concurrent flush+compaction publish a newer view that has
+        // already discarded versions needed by that older boundary.
         auto unref_view = [](SuperVersion* view) noexcept {
             if (view) view->Unref();
         };
@@ -1873,10 +2092,17 @@ namespace lsm {
         if (g_fail_next_point_read_for_testing.exchange(
                 false, std::memory_order_acq_rel))
             throw std::bad_alloc();
-        // For an implicit read, sample the contiguous completed prefix only after
-        // pinning the view. Explicit Snapshot reads keep their immutable sequence.
-        const uint64_t snap = use_completed_watermark
-            ? impl_->completed_seq_.load(std::memory_order_acquire) : snap_seq;
+        // WR-D1: implicit reads wait (holding only the view pin, no write lock)
+        // until the contiguous completed watermark covers this thread's own
+        // acknowledged writes, then use that watermark. The pin precedes the
+        // sample, so every sequence <= the boundary remains visible in the
+        // pinned view. Explicit Snapshot reads keep their immutable sequence.
+        uint64_t implicit_watermark = 0;
+        if (use_completed_watermark) {
+            Status ryw = AwaitReadYourWrites(&implicit_watermark);
+            if (!ryw.ok()) return ryw;
+        }
+        const uint64_t snap = use_completed_watermark ? implicit_watermark : snap_seq;
         bool found = false;
         ValueType type = ValueType::kValue;
         uint64_t found_seq = 0;   // 命中记录的序列号（与 range tombstone seq 比较遮蔽先后）
@@ -2276,8 +2502,16 @@ namespace lsm {
         // a snapshot from being registered in the middle of a filter/compaction run.
         std::unique_lock compaction_gate(impl_->snapshot_compaction_mu_);
         std::unique_lock write_gate(impl_->write_mu_);
-        const uint64_t snapshot_seq =
-            impl_->completed_seq_.load(std::memory_order_acquire);
+        // WR-D1: a snapshot created after this thread's confirmed write must
+        // include that write. Wait for the contiguous watermark to cover the
+        // thread's acknowledged bound before fixing the snapshot sequence.
+        // Lock order is snapshot_compaction_mu_ -> write_mu_ -> watermark_mu_;
+        // CompleteSequenceRange only takes watermark_mu_, so the wait cannot
+        // deadlock. If the write path froze, throw fail-closed instead of
+        // handing out a snapshot that might miss the thread's own write.
+        uint64_t snapshot_seq = 0;
+        Status ryw = AwaitReadYourWrites(&snapshot_seq);
+        if (!ryw.ok()) throw std::runtime_error(ryw.ToString());
         return std::shared_ptr<const Snapshot>(
             new Snapshot(impl_->snapshots_, snapshot_seq));
     }
@@ -2297,22 +2531,37 @@ namespace lsm {
         };
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
-        const uint64_t seq = snap ? snap->Sequence()
-            : impl_->completed_seq_.load(std::memory_order_acquire);
+        // WR-D1: an iterator created after this thread's confirmed write must
+        // see that write. Wait for the watermark under the view pin only; a
+        // frozen write path throws fail-closed rather than yielding a stale scan.
+        uint64_t implicit_watermark = 0;
+        if (!snap) {
+            Status ryw = AwaitReadYourWrites(&implicit_watermark);
+            if (!ryw.ok()) throw std::runtime_error(ryw.ToString());
+        }
+        const uint64_t seq = snap ? snap->Sequence() : implicit_watermark;
         auto it = std::unique_ptr<DBIterator>(
             new DBIterator(view_guard.get(), seq, {}, impl_->merge_op_));
         view_guard.release();  // DBIterator now owns the SuperVersion reference.
         return it;
     }
 
-    std::unique_ptr<DBIterator> DB::NewPrefixIterator(const std::string& prefix) {
-        // Same view-before-watermark ordering as NewIterator(nullptr).
+    std::unique_ptr<DBIterator> DB::NewPrefixIterator(const std::string& prefix,
+        const Snapshot* snap) {
+        // 与 NewIterator 相同：先固定读视图，再取序列上界。显式快照与点查共用
+        // 同一个已完成水位，避免前缀扫描独自观察到更新的写入。
         auto unref_view = [](SuperVersion* view) noexcept {
             if (view) view->Unref();
         };
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
-        const uint64_t seq = impl_->completed_seq_.load(std::memory_order_acquire);
+        // WR-D1: same read-your-writes barrier as NewIterator.
+        uint64_t implicit_watermark = 0;
+        if (!snap) {
+            Status ryw = AwaitReadYourWrites(&implicit_watermark);
+            if (!ryw.ok()) throw std::runtime_error(ryw.ToString());
+        }
+        const uint64_t seq = snap ? snap->Sequence() : implicit_watermark;
         auto it = std::unique_ptr<DBIterator>(
             new DBIterator(view_guard.get(), seq, prefix, impl_->merge_op_));
         view_guard.release();  // DBIterator now owns the SuperVersion reference.
@@ -2343,11 +2592,17 @@ namespace lsm {
             return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
+        // WR-D6: a frozen background path must not let writers park in the
+        // capacity wait behind maintenance that will never drain the queue.
+        if (impl_->bg_error_.load(std::memory_order_acquire))
+            return Status::IOError("background maintenance failed; reopen for recovery");
         if (impl_->opt_.lock_free_backpressure) {
             // 快路径：只读原子镜像。无背压时一把互斥锁都不抢，
             // 这是写路径上原来每次 Put 都要付的三把锁（版本集 / 内存表 / 线程池）。
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 return Status::IOError("reopen required");
+            if (impl_->bg_error_.load(std::memory_order_acquire))
+                return Status::IOError("background maintenance failed; reopen for recovery");
             if (impl_->versions_.CommitStateUncertainFast())
                 return Status::IOError("database commit state is uncertain; reopen database");
             if (impl_->shutdown_.load(std::memory_order_acquire))
@@ -2386,6 +2641,7 @@ namespace lsm {
                 impl_->shutdown_.load(std::memory_order_acquire) ||
                 impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
                 impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+                impl_->bg_error_.load(std::memory_order_acquire) ||
                 impl_->versions_.CommitStateUncertain();
         };
         // stop 停等循环: 队列满则反复 wait_for；50ms 超时是防丢通知的兜底
@@ -2406,6 +2662,8 @@ namespace lsm {
             return Status::IOError("reopen required");
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
+        if (impl_->bg_error_.load(std::memory_order_acquire))
+            return Status::IOError("background maintenance failed; reopen for recovery");
         // slowdown 分支: 队列过了 slowdown，但 L0 还健康就直接放行。
         // L0 也堆过门槛才短睡；期间队列降下来、L0 被归并掉、或关闭则提前醒。
         const size_t l0_files = impl_->l0_file_count_.load(std::memory_order_acquire);
@@ -2421,6 +2679,7 @@ namespace lsm {
                     impl_->shutdown_.load(std::memory_order_acquire) ||
                     impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
                     impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+                    impl_->bg_error_.load(std::memory_order_acquire) ||
                     impl_->versions_.CommitStateUncertain();
             });
             if (impl_->shutdown_.load(std::memory_order_acquire))
@@ -2429,6 +2688,8 @@ namespace lsm {
                 return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
             if (impl_->versions_.CommitStateUncertain())
                 return Status::IOError("database commit state is uncertain; reopen database");
+            if (impl_->bg_error_.load(std::memory_order_acquire))
+                return Status::IOError("background maintenance failed; reopen for recovery");
         }
         // backlog 分支: compaction 消化不过来时同样短睡，防止 L0 堆积
         // 拖垮读放大。C2: 谓词等待——backlog 降到阈值以下（工单收尾/flush
@@ -2443,6 +2704,7 @@ namespace lsm {
                     impl_->shutdown_.load(std::memory_order_acquire) ||
                     impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
                     impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+                    impl_->bg_error_.load(std::memory_order_acquire) ||
                     impl_->versions_.CommitStateUncertain();
             };
             if (!backlog_below()) {
@@ -2455,12 +2717,16 @@ namespace lsm {
                     return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
                 if (impl_->versions_.CommitStateUncertain())
                     return Status::IOError("database commit state is uncertain; reopen database");
+                if (impl_->bg_error_.load(std::memory_order_acquire))
+                    return Status::IOError("background maintenance failed; reopen for recovery");
             }
         }
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
+        if (impl_->bg_error_.load(std::memory_order_acquire))
+            return Status::IOError("background maintenance failed; reopen for recovery");
         return Status::OK();
     }
 
@@ -2509,7 +2775,15 @@ namespace lsm {
         uint64_t old_log_number = 0;
         {
             std::lock_guard lk(impl_->memtable_mu_);
-            if (!impl_->mutable_mem_ || impl_->mutable_mem_->Size() == 0) return Status::OK();
+            // B17b-i: 判空必须同时看 meta 区域。Size() 只计点记录；仅含
+            // DeleteRange/Merge 元数据的 memtable 若被当作空表跳过轮转，
+            // Flush() 会静默无事可做——tombstone 永不固化到 SST、对应 WAL
+            // 代际无法退役，检查点（只固化 MANIFEST/SST）还会丢失范围删除。
+            // meta_mu_ 是 MemTable 内部叶子锁（临界区无回调），在
+            // memtable_mu_ 内获取与写路径嵌套顺序一致，无死锁风险。
+            if (!impl_->mutable_mem_ ||
+                (impl_->mutable_mem_->Size() == 0 && !impl_->mutable_mem_->HasMeta()))
+                return Status::OK();
             old = impl_->mutable_mem_;
             last_sequence = impl_->seq_.load(std::memory_order_acquire);
             old_log_number = impl_->mutable_log_number_;
@@ -2600,6 +2874,10 @@ namespace lsm {
                             true, std::memory_order_release);
                         impl_->memtable_cv_.notify_all();
                         impl_->background_cv_.notify_all();
+                        {
+                            std::lock_guard lk(impl_->watermark_mu_);
+                            impl_->ryw_cv_.notify_all();
+                        }
                         new_wal.reset();
                         return st;
                     }
@@ -2617,6 +2895,10 @@ namespace lsm {
                     impl_->superversion_publish_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
                     impl_->background_cv_.notify_all();
+                    {
+                        std::lock_guard lk(impl_->watermark_mu_);
+                        impl_->ryw_cv_.notify_all();
+                    }
                 }
                 // Stage 失败时同样保留整个空 WAL 代际；仅删除基础文件会让
                 // 后台预建的段 1..N 变成缺段代际，导致下次 DB::Open 拒绝恢复。
@@ -2629,6 +2911,10 @@ namespace lsm {
                     impl_->superversion_publish_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
                     impl_->background_cv_.notify_all();
+                    {
+                        std::lock_guard lk(impl_->watermark_mu_);
+                        impl_->ryw_cv_.notify_all();
+                    }
                 }
                 new_wal.reset();
                 return Status(Code::kIOError);
@@ -2684,11 +2970,16 @@ namespace lsm {
     // 线程安全: 由 flush 提交路径串行调用（impl_->flush_mu_ 保护）。
     // 注意: 旧版 "wal.log" 仅在 minimum_log != 0（已切换到代际制）时删除；
     //       NotFound 视为已删成功（幂等），其它错误上抛。
+    // PL-D6: 发生过删除后必须 SyncDir 固化目录项——否则掉电可能让已删
+    //       WAL 复活。此时 MANIFEST 已把该代际标 obsolete，恢复会跳过它
+    //       （正确性不受影响），但"删除已持久化"的运维预期不成立。同步
+    //       失败按既有清理失败口径上抛（调用方报错，重开幂等重试）。
     Status DB::CleanupObsoleteWals(uint64_t minimum_log_number) {
         if (minimum_log_number == 0) return Status::OK();
         std::vector<std::string> children;
         Status st = FileSystem::Default()->GetChildren(impl_->opt_.db_path, &children);
         if (!st.ok()) return st;
+        bool deleted_any = false;
         // 循环意图: 遍历目录，删旧代际 WAL；>= 阈值的跳过（仍需重放）。
         for (const auto& child : children) {
             if (child == "wal.log") {
@@ -2701,6 +2992,11 @@ namespace lsm {
                 st = FileSystem::Default()->DeleteFile(impl_->opt_.db_path + "/" + child);
             }
             if (!st.ok() && !st.IsNotFound()) return st;
+            deleted_any = true;
+        }
+        if (deleted_any) {
+            st = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
+            if (!st.ok()) return st;
         }
         return Status::OK();
     }
@@ -3285,7 +3581,10 @@ namespace lsm {
     //       工单结束时会重新检查队列。
     void DB::ScheduleFlushWork() {
         if (impl_->shutdown_.load(std::memory_order_acquire) || !impl_->scheduler_ ||
-            impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
+            impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+            // WR-D6: frozen maintenance stops scheduling; only a successful
+            // foreground drain (which clears bg_error_) or reopen resumes it.
+            impl_->bg_error_.load(std::memory_order_acquire)) return;
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         // 失败退避分支: 上次 flush 失败后设了重试时间窗（bg_interval_ms，
@@ -3314,8 +3613,16 @@ namespace lsm {
                 ok = FlushWorkerBody();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[lsm] flush worker exception: %s\n", e.what());
+                // WR-D6: an escaped exception may leave staging state partially
+                // built; freeze writes exactly like an I/O failure.
+                impl_->bg_error_.store(true, std::memory_order_release);
+                impl_->memtable_cv_.notify_all();
+                impl_->background_cv_.notify_all();
                 NotifyBackgroundError(Status(Code::kIOError));
             } catch (...) {
+                impl_->bg_error_.store(true, std::memory_order_release);
+                impl_->memtable_cv_.notify_all();
+                impl_->background_cv_.notify_all();
                 NotifyBackgroundError(Status(Code::kIOError));
             }
             // 工单收尾: 先释放在途标志（让新投单可行），失败或关闭则停链；
@@ -3375,6 +3682,13 @@ namespace lsm {
             if (!st.ok()) {
                 std::fprintf(stderr, "[lsm] background rotation failed: %s\n",
                     st.ToString().c_str());
+                // WR-D6: rotation failure is part of the flush pipeline; freeze
+                // writes like any other background maintenance I/O failure.
+                impl_->bg_error_.store(true, std::memory_order_release);
+                impl_->memtable_cv_.notify_all();
+                impl_->background_cv_.notify_all();
+                NotifyBackgroundError(Status::IOError(
+                    "background rotation failed: " + st.ToString()));
                 return false;
             }
         }
@@ -3407,9 +3721,17 @@ namespace lsm {
             impl_->stats_.background_flushes.fetch_add(1, std::memory_order_relaxed);
         }
         if (!st.ok()) {
+            // WR-D6: 后台 flush I/O 失败进入粘滞拒写态——已确认数据仍在 WAL，
+            // 但维护通路已证明不能持久化新数据；继续收写只会让内存/WAL 无界
+            // 增长且掩盖故障。冻结后写入口拒绝，重开（或前台 Flush 成功排空
+            // 全部积压，瞬时故障场景）解除。唤醒可能停在背压/慢速等待的写者。
+            impl_->bg_error_.store(true, std::memory_order_release);
+            impl_->memtable_cv_.notify_all();
+            impl_->background_cv_.notify_all();
             // 错误分支: 设置重试时间窗（now + bg_interval_ms，默认 50ms），
-            // ScheduleFlushWork 在窗口内拒绝投单；返回 false 停止续投链，
-            // 由后台巡检线程在窗口过后重新拉起。
+            // ScheduleFlushWork 在窗口内拒绝投单；返回 false 停止续投链。
+            // 冻结期间不再自动重试（投单/巡检入口检查 bg_error_）；冷却窗口
+            // 保留给前台 Flush 成功清除冻结后的续投链使用。
             // D.1+D.3: 统一事件通知（ERROR 日志 + 后台错误回调），并记重试冷却。
             NotifyBackgroundError(Status::IOError("background flush failed: " + st.ToString()));
             LogEvent(LogLevel::kWarn, "flush retry cooldown " +
@@ -3431,7 +3753,8 @@ namespace lsm {
 
     // 功能: 请求 compaction：置 pending 标志并尝试投单（flush 完成后调用）。
     void DB::ScheduleCompaction() {
-        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
+        if (impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+            impl_->bg_error_.load(std::memory_order_acquire)) return;   // WR-D6
         impl_->compaction_pending_.store(true, std::memory_order_release);
         ScheduleCompactionWork();
     }
@@ -3443,7 +3766,8 @@ namespace lsm {
     // 线程安全: 可并发；投单失败回滚标志防卡死。
     void DB::ScheduleCompactionWork() {
         if (impl_->shutdown_.load(std::memory_order_acquire) || !impl_->scheduler_ ||
-            impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
+            impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+            impl_->bg_error_.load(std::memory_order_acquire)) return;   // WR-D6
         // C4: 失败冷却窗口内拒绝投单（与 flush 退避同构）。pending 标志保留，
         // 窗口过后由后台巡检补投；避免盘错/损坏时高频空转重试。
         const int64_t not_before =
@@ -3479,8 +3803,15 @@ namespace lsm {
                 CompactionWorkerBody();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[lsm] compaction worker exception: %s\n", e.what());
+                // WR-D6: freeze writes on escaped compaction exceptions too.
+                impl_->bg_error_.store(true, std::memory_order_release);
+                impl_->memtable_cv_.notify_all();
+                impl_->background_cv_.notify_all();
                 NotifyBackgroundError(Status(Code::kIOError));
             } catch (...) {
+                impl_->bg_error_.store(true, std::memory_order_release);
+                impl_->memtable_cv_.notify_all();
+                impl_->background_cv_.notify_all();
                 NotifyBackgroundError(Status(Code::kIOError));
             }
             // 收尾: 释放在途标志；期间若又有新 pending（flush 完成等）则续投。
@@ -3536,6 +3867,12 @@ namespace lsm {
         // must be released here on every exit so write backpressure cannot stick.
         Status st = CompactLocked(&lk, false);
         if (!st.ok()) {
+            // WR-D6: 后台 compaction I/O 失败同样进入粘滞拒写态（输入文件仍
+            // 在版本中，已确认数据不丢；但维护通路故障必须传导到 DB 状态而
+            // 非仅日志重试）。前台 Compact 成功或重开解除。
+            impl_->bg_error_.store(true, std::memory_order_release);
+            impl_->memtable_cv_.notify_all();
+            impl_->background_cv_.notify_all();
             // D.1+D.3: 统一事件通知（ERROR 日志 + 后台错误回调），并记重试冷却。
             NotifyBackgroundError(Status::IOError("background compaction stopped: " + st.ToString()));
             LogEvent(LogLevel::kWarn, "compaction retry cooldown " +
@@ -3596,6 +3933,14 @@ namespace lsm {
             }
             Status st = CompactLocked(&lk);
             impl_->compaction_pending_.store(false, std::memory_order_release);
+            // WR-D6: 前台 Compact 成功证明归并通路恢复——清除后台冻结，
+            // 让写准入与后台调度恢复（flush 积压仍需 Flush 排空或巡检补投）。
+            if (st.ok() && impl_->bg_error_.exchange(false, std::memory_order_acq_rel)) {
+                impl_->memtable_cv_.notify_all();
+                impl_->background_cv_.notify_all();
+                LogEvent(LogLevel::kInfo,
+                    "background maintenance recovered after successful foreground compaction");
+            }
             return st;
         }
         catch (...) {
@@ -3915,8 +4260,22 @@ namespace lsm {
                 return Status::IOError("reopen required");
             return impl_->versions_.NewFileNumber(number);
         };
-        job->status = impl_->compaction_io_->Run(job->input, job->readers, impl_->opt_.db_path,
-            allocate, job->build_opt, impl_->merge_op_.get(), &job->outputs);
+        // CP-D2: 自定义执行器或内部意外异常不得逃逸出执行段——统一转错误码，
+        // outputs 清空（失败不提交）；残留半成品文件由 Recover 清孤儿兜底。
+        try {
+            job->status = impl_->compaction_io_->Run(job->input, job->readers, impl_->opt_.db_path,
+                allocate, job->build_opt, impl_->merge_op_.get(), &job->outputs);
+        }
+        catch (const std::exception& e) {
+            std::fprintf(stderr, "[DoCompaction] Run threw: %s\n", e.what());
+            job->outputs.clear();
+            job->status = Status::IOError("compaction run threw");
+        }
+        catch (...) {
+            std::fprintf(stderr, "[DoCompaction] Run threw\n");
+            job->outputs.clear();
+            job->status = Status::IOError("compaction run threw");
+        }
         if (!job->status.ok()) {
             std::fprintf(stderr, "[DoCompaction] Run failed: %s\n",
                 job->status.ToString().c_str());
@@ -3996,6 +4355,7 @@ namespace lsm {
             return st;
         }
         // 清理旧 SST：先逐出缓存块再删文件；删除失败只告警（孤儿可被恢复识别）。
+        bool deleted_any = false;
         for (uint64_t num : input.input_file_numbers) {
             if (impl_->block_cache_) impl_->block_cache_->EvictFile(num);
             Status delete_status = FileSystem::Default()->DeleteFile(
@@ -4003,6 +4363,18 @@ namespace lsm {
             if (!delete_status.ok() && !delete_status.IsNotFound())
                 std::fprintf(stderr, "[DoCompaction] obsolete SST cleanup failed: %s\n",
                     delete_status.ToString().c_str());
+            else
+                deleted_any = true;
+        }
+        // PL-D6: 删除后 SyncDir 固化目录项，防止掉电复活已删 SST。复活本身
+        // 不破坏正确性（MANIFEST 已提交删除，Recover 孤儿清理会再回收），
+        // 但删除的持久化预期需要目录同步兑现。失败仅告警——与删除失败同
+        // 口径：提交已完成，回收可由下次打开幂等重试。
+        if (deleted_any) {
+            Status sync_status = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
+            if (!sync_status.ok())
+                std::fprintf(stderr, "[DoCompaction] obsolete SST directory sync failed: %s\n",
+                    sync_status.ToString().c_str());
         }
         return Status::OK();
     }
@@ -4019,6 +4391,10 @@ namespace lsm {
             return Status(Code::kIOError);
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status(Code::kIOError);
+        // WR-D6: 前台 Flush 是冻结态的显式恢复入口——bg_error_ 时不拒绝，
+        // 允许调用方在瞬时故障消除后重试排空积压；成功排空即清除冻结。
+        // 前台失败不置冻结：错误已直接返回给调用方，且 WAL 仍是完好的
+        // 持久化来源（后台失败才需要粘滞态替调用方把关）。
         try {
             Status st = RotateMemtable();
             if (!st.ok()) return st;
@@ -4028,7 +4404,17 @@ namespace lsm {
             while (true) {
                 {
                     std::lock_guard memtable_lock(impl_->memtable_mu_);
-                    if (impl_->immutable_mems_.empty()) return Status::OK();
+                    if (impl_->immutable_mems_.empty()) {
+                        // WR-D6: 全部积压已持久化且元数据已提交——维护通路被
+                        // 证明恢复，清除粘滞冻结并唤醒等待的写者/巡检。
+                        if (impl_->bg_error_.exchange(false, std::memory_order_acq_rel)) {
+                            impl_->memtable_cv_.notify_all();
+                            impl_->background_cv_.notify_all();
+                            LogEvent(LogLevel::kInfo,
+                                "background maintenance recovered after successful flush drain");
+                        }
+                        return Status::OK();
+                    }
                 }
                 // !=1 批量构建；<0 自适应就绪即落盘。
                 st = (impl_->opt_.parallel_flush_builders != 1)
@@ -4053,18 +4439,26 @@ namespace lsm {
     // ============================================================================
 
     // 功能: 创建一致性检查点（契约与原理见 db.h 声明处注释）。
-    // 流程: 前置校验 → 逐层建目录/验空 → checkpoint_serial_mu_ 串行化 →
+    // 流程: 前置校验 → 逐层建父目录/验目标空 → checkpoint_serial_mu_ 串行化 →
     //   write_mu_ 独占排空在途写者并关闭写准入 → Flush → compaction_mu_ +
-    //   flush_mu_ 冻结布局 → 原子捕获 MANIFEST/WAL high-water → 复制 SST 并创建
-    //   所有已发布的空 WAL 段 → SyncDir → RAII 恢复写准入。
+    //   flush_mu_ 冻结布局 → 全部产物写入临时目录 dir + ".tmp"（MANIFEST 快照、
+    //   SST 硬链接/复制、空 WAL 段）→ SyncDir(tmp) → 原子 RenameFile(tmp, dir)
+    //   → SyncDir(dir 父目录) 持久化目录项 → RAII 恢复写准入。
     // 锁序: checkpoint_serial_mu_ → write_mu_ → checkpoint_gate_mu_；
     //   随后释放 write_mu_ 执行 Flush；布局锁顺序 compaction_mu_ → flush_mu_；
     //   SnapshotForCheckpoint 内部短暂持 versions_.mu_。
-    // 失败语义: 任一步失败 best-effort 删除已建文件并 SyncDir（NotFound 容忍），
-    //   目录保留，错误如实上抛；若清理同步也失败，目标目录可能残留不完整产物，
-    //   调用方必须视为不可用并清理后再重试；主库状态全程不受影响。
+    // 原子发布（CP-02）: 构建全程目标目录不可见半成品；rename 是唯一发布点，
+    //   外部观察者要么看不到目标目录、要么看到完整可用的检查点。tmp 与 dir
+    //   同父目录保证同卷 rename（Windows MoveFileExW / POSIX rename 均原子）。
+    // 失败语义: 任一步失败 best-effort 删除 tmp 内全部文件后移除 tmp 目录并
+    //   SyncDir 父目录（NotFound 容忍）；目标目录不被创建（调用方预置的空
+    //   目录保留原样）。若清理失败残留 "<dir>.tmp"，后续调用 fail-closed 拒绝
+    //   （可能是崩溃残留，不自动删除未知数据），须人工确认后清理再重试；
+    //   主库状态全程不受影响。
     Status DB::CreateCheckpoint(const std::string& dir) {
-        bool owns_output_directory = false;
+        bool owns_tmp_directory = false;
+        bool published = false;
+        std::string tmp;
         try {
         // 分支: 只读实例无刷盘语义，不能产生一致性固化点。
         if (impl_->read_only_) return Status::IOError("database is read-only");
@@ -4083,15 +4477,55 @@ namespace lsm {
             return Status::InvalidArgument("checkpoint directory must differ from db_path");
 
         auto fs = FileSystem::Default();
-        // 逐层创建目录（CreateDirIfMissing 不递归）：沿 parent_path 链收集
-        // 全部祖先（含自身），反转后从根到叶依次建，已存在幂等放行。
+        // CP-02: 全部产物先写入兄弟临时目录 tmp = dir + ".tmp"，完成后原子
+        // rename 发布为 dir。构建期间目标目录不可见半成品（CURRENT 不再是
+        // 中途可见的伪 ready 标记）。tmp 与 dir 同父目录 → 必然同卷，rename
+        // 原子性由平台保证（POSIX rename / Windows MoveFileExW）。
+        // checkpoint_serial_mu_ 已串行化本 API，tmp 命名无并发冲突；已存在
+        // 的 tmp 只可能是上次崩溃/清理失败的残留，fail-closed 拒绝（不自动
+        // 删除未知数据，由调用方确认后清理再重试）。
+        tmp = dir + ".tmp";
+        {
+            Status exists = fs->FileExists(tmp);
+            if (exists.ok())
+                return Status::IOError(
+                    "stale checkpoint temporary directory exists: " + tmp +
+                    "; remove it manually after confirming it is not needed");
+            if (!exists.IsNotFound()) return exists;
+        }
+        // 目标目录校验：不存在 → rename 直接发布；已存在 → 必须是空目录
+        //（发布前移除该空目录再 rename；非空一律拒绝，防混入旧文件破坏
+        // 检查点自足性）。FileExists 对目录同样返回 OK（access/GetFileAttributes）。
+        bool preexisting_empty_dir = false;
+        {
+            Status exists = fs->FileExists(dir);
+            if (exists.ok()) {
+                std::vector<std::string> children;
+                Status st = fs->GetChildren(dir, &children);
+                if (!st.ok()) return st;   // 非目录等异常如实上抛
+                if (!children.empty())
+                    return Status::InvalidArgument("checkpoint directory is not empty: " + dir);
+                preexisting_empty_dir = true;
+            }
+            else if (!exists.IsNotFound()) return exists;
+        }
+        // 逐层创建父目录链（CreateDirIfMissing 不递归）：沿 parent_path 链
+        // 收集 dir 的全部祖先（不含 dir 自身——dir 由最终 rename 发布），
+        // 反转后从根到叶依次建，已存在幂等放行。
         // 不用 path 迭代器拆分——Windows 下根分隔符是独立分量，会拼出
         // "C://" 这类非法路径；parent_path 链天然给出合法祖先目录。
         // 根目录（盘符根 "C:"/"C:/" 或 POSIX "/"）必然已存在且不可创建
         // （"C:" 是驱动器相对路径，CreateDirectoryW 会拒绝）——直接跳过。
+        std::string parent_dir;
         {
             std::vector<std::string> ancestors;
+            std::vector<std::string> created_ancestors;
             std::filesystem::path p(dir);
+            {
+                std::filesystem::path parent = p.parent_path();
+                parent_dir = parent.empty() ? std::string(".") : parent.generic_string();
+                p = parent.empty() ? std::filesystem::path(".") : parent;
+            }
             while (true) {
                 if (p != p.root_path())
                     ancestors.push_back(p.generic_string());
@@ -4101,33 +4535,73 @@ namespace lsm {
                 p = parent;
             }
             for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) {
+                // 只记录"本次新建"的分量：已存在的祖先没有新目录项需要
+                // 持久化，也不得对其强制 SyncDir——Windows 上系统目录
+                // （如 C:\Users）可能拒绝写权限打开，对既有目录刷盘失败
+                // 不代表检查点不可持久化，反而会把正常创建误判为 IOError。
+                const bool preexisting = fs->FileExists(*it).ok();
                 Status st = fs->CreateDirIfMissing(*it);
                 if (!st.ok()) return st;
+                if (!preexisting) created_ancestors.push_back(*it);
             }
             // Persist each newly-created path component in its containing
-            // directory. SyncDir(dir) at the end only persists entries *inside*
-            // the checkpoint; without syncing its parent, a successful return
-            // could still lose the checkpoint directory name after a crash.
-            for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) {
-                std::filesystem::path created(*it);
-                std::filesystem::path parent = created.parent_path();
+            // directory. The final SyncDir(parent) after the publish rename
+            // persists the checkpoint directory entry itself; without syncing
+            // the ancestors, a successful return could still lose an
+            // intermediate directory name after a crash.
+            // 每个新建分量的父目录要么也是本次新建（其目录项在更上一层
+            // 的 SyncDir 中持久化），要么是既有目录（分量创建后 SyncDir
+            // 该既有目录即可）。根目录（"C:/" / "/"）永不新建、永不刷盘。
+            for (const auto& created : created_ancestors) {
+                std::filesystem::path parent =
+                    std::filesystem::path(created).parent_path();
                 if (parent.empty()) parent = ".";
+                if (parent == std::filesystem::path(created).root_path()) continue;
                 Status st = fs->SyncDir(parent.generic_string());
                 if (!st.ok()) return st;
             }
         }
-        // 分支: 目录已存在且非空 → 拒绝（防混入旧文件破坏检查点自足性）。
+        // 创建 tmp。从这里起 tmp 内每个文件都属于本次尝试；此前不得清理
+        //（调用方预置的非空目标目录必须原样保留）。
         {
-            std::vector<std::string> children;
-            Status st = fs->GetChildren(dir, &children);
+            Status st = fs->CreateDirIfMissing(tmp);
             if (!st.ok()) return st;
-            if (!children.empty())
-                return Status::InvalidArgument("checkpoint directory is not empty: " + dir);
         }
-        // From here on, every file in dir belongs to this checkpoint attempt.
-        // Do not clean up before this point: the caller may have supplied a
-        // pre-existing non-empty directory that must remain untouched.
-        owns_output_directory = true;
+        owns_tmp_directory = true;
+
+        // 失败收口: best-effort 删除 tmp 内全部已建文件 → 移除 tmp 目录 →
+        // SyncDir 父目录持久化清理。tmp 由本次尝试创建，其中任何文件都是
+        // 本次产物，整体清扫即可覆盖元数据复制中途失败留下的半套
+        // MANIFEST/CURRENT。目标目录从未被写入；调用方预置的空目录保留。
+        // FileSystem 接口无 DeleteDir，空目录移除用 std::filesystem::remove
+        //（等价 rmdir，目录非空时失败——此时残留 tmp 使后续调用 fail-closed）。
+        // 定义于 Flush 之前：tmp 已创建，任何后续失败（含 Flush）都必须
+        // 清理 tmp，否则残留会让后续调用 fail-closed 拒绝。
+        auto fail = [&](Status err) -> Status {
+            std::vector<std::string> children;
+            if (fs->GetChildren(tmp, &children).ok()) {
+                for (const auto& name : children) {
+                    Status del = fs->DeleteFile(tmp + "/" + name);
+                    if (!del.ok() && !del.IsNotFound())
+                        std::fprintf(stderr, "[Checkpoint] cleanup failed: %s\n",
+                            del.ToString().c_str());
+                }
+            }
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            if (ec)
+                std::fprintf(stderr,
+                    "[Checkpoint] stale temporary directory retained: %s (%s); "
+                    "later calls fail closed until it is removed\n",
+                    tmp.c_str(), ec.message().c_str());
+            // Persist best-effort cleanup. If this also fails, the caller
+            // must treat "<dir>.tmp" as unusable and remove it before retry.
+            Status cleanup_sync = fs->SyncDir(parent_dir);
+            if (!cleanup_sync.ok())
+                std::fprintf(stderr, "[Checkpoint] cleanup directory sync failed: %s\n",
+                    cleanup_sync.ToString().c_str());
+            return err;
+        };
 
         // Close write admission at a shared-mutex boundary. Existing writers drain
         // before checkpoint_active_ is published; later writers release their
@@ -4151,7 +4625,7 @@ namespace lsm {
         // Flush after closing admission: all writes completed before the gate
         // are now in SSTs; no later write can mutate the WAL inventory copied below.
         Status st = Flush();
-        if (!st.ok()) return st;
+        if (!st.ok()) return fail(st);
 
         // 冻结布局：checkpoint gate 阻止新写入；compaction_mu_ 挡归并（防 SST 被删），
         // flush_mu_ 挡后台刷盘（防元数据在复制窗口内变动）。检查点创建期间写者等待，
@@ -4162,39 +4636,14 @@ namespace lsm {
         TimedFlushLock flush_lk(impl_->flush_mu_, impl_->stats_.flush_mutex_wait_ns,
             impl_->opt_.collect_write_path_stats);
 
-        // 失败收口: best-effort 删除检查点目录内全部已建文件后返回错误
-        //（目录本身保留）。目录在创建前已验空，其中任何文件都是本次产物，
-        // 整体清扫即可覆盖元数据复制中途失败留下的半套 MANIFEST/CURRENT。
-        auto fail = [&](Status err) -> Status {
-            std::vector<std::string> children;
-            if (fs->GetChildren(dir, &children).ok()) {
-                for (const auto& name : children) {
-                    Status del = fs->DeleteFile(dir + "/" + name);
-                    if (!del.ok() && !del.IsNotFound())
-                        std::fprintf(stderr, "[Checkpoint] cleanup failed: %s\n",
-                            del.ToString().c_str());
-                }
-                // Persist best-effort cleanup. If this also fails, the caller
-                // must treat the target as unusable and remove/recreate it before retry.
-                Status cleanup_sync = fs->SyncDir(dir);
-                if (!cleanup_sync.ok())
-                    std::fprintf(stderr, "[Checkpoint] cleanup directory sync failed: %s\n",
-                        cleanup_sync.ToString().c_str());
-            }
-            return err;
-        };
-
         std::vector<uint64_t> live;
         uint64_t log_number = 0;
         bool wal_tracking_enabled = false;
         std::vector<std::pair<uint64_t, uint32_t>> wal_segments;
-        // SnapshotForCheckpoint writes the snapshot MANIFEST and CURRENT before
-        // the SST links/copies and WAL placeholders below are materialized. CURRENT
-        // alone is therefore NOT a readiness marker while CreateCheckpoint is running.
-        // The checkpoint is guaranteed usable only after every artifact is synced,
-        // the final SyncDir succeeds, and this API returns. The target directory is
-        // visible throughout construction; atomic directory publication is not provided.
-        st = impl_->versions_.SnapshotForCheckpoint(dir, &live, &log_number,
+        // CP-02: 快照 MANIFEST/CURRENT 先于 SST/WAL 物化写入 tmp——但 tmp
+        // 不是对外契约路径，外部观察者在 rename 之前看不到任何检查点内容。
+        // 目标目录只在发布点一次性出现完整可用的检查点（原子发布）。
+        st = impl_->versions_.SnapshotForCheckpoint(tmp, &live, &log_number,
             &wal_tracking_enabled, &wal_segments);
         if (!st.ok()) return fail(st);
 
@@ -4203,7 +4652,7 @@ namespace lsm {
         for (uint64_t num : live) {
             const std::string name = std::to_string(num) + ".sst";
             const std::string src = impl_->opt_.db_path + "/" + name;
-            const std::string dst = dir + "/" + name;
+            const std::string dst = tmp + "/" + name;
             Status link = fs->LinkFile(src, dst);
             if (!link.ok()) {
                 if (!copy_fallback_announced) {
@@ -4231,7 +4680,7 @@ namespace lsm {
                         : "WAL-" + std::to_string(generation) + "_" +
                             std::to_string(segment) + ".log";
                     std::unique_ptr<WritableFile> wf;
-                    st = fs->NewWritableFile(dir + "/" + name, &wf);
+                    st = fs->NewWritableFile(tmp + "/" + name, &wf);
                     if (!st.ok()) return fail(st);
                     st = wf->Sync();
                     if (!st.ok()) return fail(st);
@@ -4247,21 +4696,64 @@ namespace lsm {
                 wal_name = "wal.log";
             if (!wal_name.empty()) {
                 std::unique_ptr<WritableFile> wf;
-                st = fs->NewWritableFile(dir + "/" + wal_name, &wf);
+                st = fs->NewWritableFile(tmp + "/" + wal_name, &wf);
                 if (!st.ok()) return fail(st);
                 st = wf->Sync();
                 if (!st.ok()) return fail(st);
             }
         }
 
-        st = fs->SyncDir(dir);
+        // tmp 内部文件项全部持久化后才允许发布。
+        st = fs->SyncDir(tmp);
         if (!st.ok()) return fail(st);
+
+        // 原子发布点: 预置空目录先移除（rename 目标必须不存在——Windows
+        // MoveFileExW 不能替换目录，POSIX rename 替换空目录虽合法，统一
+        // 先移除保证两平台同一语义），再 rename(tmp, dir)。
+        if (preexisting_empty_dir) {
+            std::error_code ec;
+            std::filesystem::remove(dir, ec);   // 仅移除已验空的目录（rmdir）
+            if (ec)
+                return fail(Status::IOError(
+                    "cannot remove pre-existing empty checkpoint directory: " + dir));
+        }
+        st = fs->RenameFile(tmp, dir);
+        if (!st.ok()) return fail(st);
+        owns_tmp_directory = false;   // tmp 已发布为 dir
+        published = true;
+        // 持久化父目录中的新目录项：rename 只保证改名操作本身，目录项
+        // 掉电不丢仍需 fsync 父目录（Windows 由 MOVEFILE_WRITE_THROUGH 兜底，
+        // SyncDir 按平台能力 best-effort）。
+        st = fs->SyncDir(parent_dir);
+        if (!st.ok()) {
+            // 发布已完成但父目录项持久化失败：不得把未完整持久化的结果
+            // 报告为成功。检查点尚未向调用方确认，属于本次尝试的产物，
+            // 与 tmp 同口径 best-effort 清理（主库数据不受影响）；清理后
+            // 目标不存在，同一路径可安全重试。若清理失败残留完整目录，
+            // 重试会因目标非空被拒绝——残留本身是可用的完整检查点。
+            std::vector<std::string> children;
+            if (fs->GetChildren(dir, &children).ok()) {
+                for (const auto& name : children) {
+                    Status del = fs->DeleteFile(dir + "/" + name);
+                    if (!del.ok() && !del.IsNotFound())
+                        std::fprintf(stderr, "[Checkpoint] cleanup failed: %s\n",
+                            del.ToString().c_str());
+                }
+            }
+            std::error_code ec;
+            std::filesystem::remove(dir, ec);
+            Status cleanup_sync = fs->SyncDir(parent_dir);
+            if (!cleanup_sync.ok())
+                std::fprintf(stderr, "[Checkpoint] cleanup directory sync failed: %s\n",
+                    cleanup_sync.ToString().c_str());
+            return st;
+        }
         return Status::OK();
         }
         catch (...) {
-            if (owns_output_directory) {
-                // Best-effort, allocation-contained cleanup of files created by
-                // this attempt. The directory itself is intentionally retained.
+            if (published) {
+                // rename 之后、父目录同步之前抛异常：已发布目录是本次
+                // 未确认的产物，按同一口径 best-effort 清理。
                 try {
                     auto cleanup_fs = FileSystem::Default();
                     std::vector<std::string> children;
@@ -4270,15 +4762,52 @@ namespace lsm {
                             try { (void)cleanup_fs->DeleteFile(dir + "/" + name); }
                             catch (...) {}
                         }
-                        try {
-                            const Status cleanup_sync = cleanup_fs->SyncDir(dir);
-                            if (!cleanup_sync.ok())
-                                std::fprintf(stderr,
-                                    "[Checkpoint] cleanup directory sync failed: %s\n",
-                                    cleanup_sync.ToString().c_str());
-                        }
-                        catch (...) {}
                     }
+                    try {
+                        std::error_code ec;
+                        std::filesystem::remove(dir, ec);
+                    }
+                    catch (...) {}
+                    try {
+                        std::filesystem::path parent =
+                            std::filesystem::path(dir).parent_path();
+                        (void)cleanup_fs->SyncDir(
+                            parent.empty() ? "." : parent.generic_string());
+                    }
+                    catch (...) {}
+                }
+                catch (...) {}
+            }
+            else if (owns_tmp_directory) {
+                // Best-effort, allocation-contained cleanup of the temporary
+                // directory created by this attempt. The published target is
+                // never touched here (owns_tmp_directory is cleared before the
+                // parent sync); a pre-existing empty target dir is retained.
+                try {
+                    auto cleanup_fs = FileSystem::Default();
+                    std::vector<std::string> children;
+                    if (cleanup_fs->GetChildren(tmp, &children).ok()) {
+                        for (const auto& name : children) {
+                            try { (void)cleanup_fs->DeleteFile(tmp + "/" + name); }
+                            catch (...) {}
+                        }
+                    }
+                    try {
+                        std::error_code ec;
+                        std::filesystem::remove(tmp, ec);
+                    }
+                    catch (...) {}
+                    try {
+                        std::filesystem::path parent =
+                            std::filesystem::path(dir).parent_path();
+                        const Status cleanup_sync = cleanup_fs->SyncDir(
+                            parent.empty() ? "." : parent.generic_string());
+                        if (!cleanup_sync.ok())
+                            std::fprintf(stderr,
+                                "[Checkpoint] cleanup directory sync failed: %s\n",
+                                cleanup_sync.ToString().c_str());
+                    }
+                    catch (...) {}
                 }
                 catch (...) {}
             }
@@ -4323,9 +4852,13 @@ namespace lsm {
                 impl_->flush_pending_.store(false, std::memory_order_release);
             }
 
-            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) {
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
+                impl_->bg_error_.load(std::memory_order_acquire)) {
+                // WR-D6: frozen maintenance keeps RCU reclamation alive (readers
+                // may still hold retired views) but stops flush/compaction ticks
+                // until a foreground drain clears the freeze or the DB reopens.
                 impl_->version_mgr_.PurgeObsolete();
-                continue;  // keep RCU reclamation alive but stop all metadata maintenance
+                continue;
             }
             bool has_immutable = false;
             bool mutable_over_threshold = false;
@@ -4462,113 +4995,734 @@ namespace lsm {
         impl_->filter_telemetry_->tuned_bits.store(next, std::memory_order_relaxed);
     }
 
-    // 功能: 汇总一份统计快照（计数器、写路径分段耗时、层级布局、缓存/过滤器
-    //       遥测、调度队列深度），供基准与观测使用。
-    // 原理: 各计数器独立 relaxed 读——快照允许字段间瞬时不一致（观测用途，
-    //       不参与正确性判定），换取零锁开销；只有 WAL 统计与 memtable 状态
-    //       需要短暂持锁读一致值。
-    // 线程安全: const 可并发；impl_->stats_ 与 EngineCounters 均为 atomic。
-    // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
-    //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
+    namespace {
+
+    // B14: 扫描检查点——取消标志优先于超时。单次块读取/单段 WAL 重放内部
+    // 不可抢占，时限是软上限；两者都返回 IOError，不得记成通过。
+    Status CheckScanInterrupted(const IntegrityScanOptions& opts,
+        std::chrono::steady_clock::time_point deadline) {
+        if (opts.cancel && opts.cancel->load(std::memory_order_acquire))
+            return Status::IOError("verification interrupted; scan cancelled");
+        if (opts.timeout_ms != 0 && std::chrono::steady_clock::now() >= deadline)
+            return Status::IOError("verification interrupted; scan timed out");
+        return Status::OK();
+    }
+
+    // B15: 记录第一错误定位（只记第一处；file 为空表示错误不在具体文件字节上）。
+    void RecordIntegrityError(IntegrityReport* report, const Status& st,
+        std::string file, uint64_t offset) {
+        if (!report || report->first_error_found) return;
+        report->first_error_found = true;
+        report->first_error_offset = offset;
+        report->first_error_file = std::move(file);
+        report->first_error_message = st.ToString();
+    }
+
+    // 只读核对恢复依赖。调用方已经拒绝 commit 状态不确定。本函数不截断、
+    // 不删除、不创建文件。未启用 WAL tracking 时直接失败，避免把“没证明”
+    // 记成通过。obsolete generation 不在本次扫描范围内。
+    // B14: scan_options/deadline 提供段级检查点；B15: 累加 wal_bytes_scanned
+    // 并在 WAL 段错误处记录第一错误文件。
+    Status VerifyRecoveryDependencies(const std::string& db_path,
+        const VersionSet::RecoveryAnchor& anchor, WalRecoveryMode mode,
+        IntegrityReport* report, const IntegrityScanOptions& scan_options,
+        std::chrono::steady_clock::time_point deadline) {
+        if (!report) return Status::InvalidArgument("null integrity report");
+        {
+            const Status ist = CheckScanInterrupted(scan_options, deadline);
+            if (!ist.ok()) return ist;
+        }
+        report->manifest_last_sequence = anchor.last_sequence;
+        report->external_reference_model_checked = false;
+        report->memtable_isolated_checked = false;
+        report->obsolete_wal_checked = false;
+        if (!anchor.wal_tracking_enabled) {
+            return Status::Corruption(
+                "recovery integrity cannot be proven: MANIFEST WAL tracking is disabled");
+        }
+
+        auto fs = FileSystem::Default();
+        const std::string current_path = db_path + "/CURRENT";
+        std::string manifest_name;
+        {
+            std::unique_ptr<RandomAccessFile> current;
+            Status st = fs->NewRandomAccessFile(current_path, &current);
+            if (!st.ok()) return st;
+            const uint64_t size = current->Size();
+            if (size == 0 || size > 256)
+                return Status::Corruption("bad CURRENT size");
+            std::string buf(static_cast<size_t>(size), '\0');
+            Slice result;
+            st = current->Read(0, size, &result, buf.data());
+            if (!st.ok()) return st;
+            if (result.size() != size)
+                return Status::IOError("short read from CURRENT");
+            manifest_name = std::move(buf);
+            while (!manifest_name.empty() &&
+                (manifest_name.back() == '\n' || manifest_name.back() == '\r'))
+                manifest_name.pop_back();
+        }
+        const std::string expected_manifest =
+            "MANIFEST-" + std::to_string(anchor.manifest_number);
+        if (manifest_name != expected_manifest) {
+            return Status::Corruption(
+                "CURRENT does not name the pinned MANIFEST");
+        }
+
+        std::unique_ptr<RandomAccessFile> manifest;
+        Status st = fs->NewRandomAccessFile(db_path + "/" + expected_manifest, &manifest);
+        if (!st.ok())
+            return Status::IOError("cannot open pinned MANIFEST: " + st.ToString());
+        const uint64_t manifest_size = manifest->Size();
+        if (manifest_size < anchor.manifest_bytes) {
+            return Status::Corruption(
+                "MANIFEST is shorter than its committed length");
+        }
+        report->manifest_uncommitted_tail_bytes = manifest_size - anchor.manifest_bytes;
+
+        std::vector<std::string> children;
+        st = fs->GetChildren(db_path, &children);
+        if (!st.ok()) return st;
+
+        struct WalRef {
+            uint64_t generation = 0;
+            uint32_t segment = 0;
+            std::string name;
+        };
+        std::vector<WalRef> wal_files;
+        for (const auto& child : children) {
+            WalFileName parsed;
+            if (ParseWalName(child, &parsed)) {
+                wal_files.push_back({ parsed.generation, parsed.segment, child });
+            } else if (child.rfind("WAL-", 0) == 0 && child.size() >= 8 &&
+                child.compare(child.size() - 4, 4, ".log") == 0) {
+                return Status::Corruption("malformed WAL segment filename: " + child);
+            }
+        }
+        std::sort(wal_files.begin(), wal_files.end(),
+            [](const WalRef& a, const WalRef& b) {
+                if (a.generation != b.generation) return a.generation < b.generation;
+                return a.segment < b.segment;
+            });
+        for (size_t i = 1; i < wal_files.size(); ++i) {
+            if (wal_files[i - 1].generation == wal_files[i].generation &&
+                wal_files[i - 1].segment == wal_files[i].segment)
+                return Status::Corruption("duplicate WAL generation/segment identity");
+        }
+
+        const auto find_wal = [&wal_files](uint64_t generation, uint32_t segment) {
+            return std::lower_bound(wal_files.begin(), wal_files.end(),
+                std::make_pair(generation, segment),
+                [](const WalRef& entry, const std::pair<uint64_t, uint32_t>& key) {
+                    if (entry.generation != key.first) return entry.generation < key.first;
+                    return entry.segment < key.second;
+                });
+        };
+        const auto file_size_of = [&](const std::string& name, uint64_t* size) -> Status {
+            std::unique_ptr<RandomAccessFile> file;
+            const Status opened = fs->NewRandomAccessFile(db_path + "/" + name, &file);
+            if (opened.IsNotFound()) {
+                return Status::IOError(
+                    "verification interrupted; required WAL disappeared during the scan: " + name);
+            }
+            if (!opened.ok()) return opened;
+            *size = file->Size();
+            return Status::OK();
+        };
+
+        bool has_active = false;
+        bool generation_span_set = false;
+        for (const auto& [generation, state] : anchor.wal_generations) {
+            if (state.obsolete) {
+                if (generation >= anchor.log_number) {
+                    return Status::Corruption(
+                        "MANIFEST marks a WAL generation obsolete before replay floor");
+                }
+                continue;
+            }
+            has_active = true;
+            if (generation < anchor.log_number) {
+                return Status::Corruption(
+                    "MANIFEST retains an active WAL generation below replay floor");
+            }
+            if (!generation_span_set) {
+                report->wal_generation_low = generation;
+                generation_span_set = true;
+            }
+            report->wal_generation_high = generation;
+            for (uint64_t segment = 0;
+                segment <= static_cast<uint64_t>(state.highest_segment); ++segment) {
+                const Status ist = CheckScanInterrupted(scan_options, deadline);
+                if (!ist.ok()) return ist;
+                const auto found = find_wal(generation, static_cast<uint32_t>(segment));
+                if (found == wal_files.end() || found->generation != generation ||
+                    found->segment != segment) {
+                    Status err = Status::Corruption(
+                        "MANIFEST-tracked WAL generation is missing a published segment");
+                    RecordIntegrityError(report, err, {}, 0);
+                    return err;
+                }
+                uint64_t actual_size = 0;
+                st = file_size_of(found->name, &actual_size);
+                if (!st.ok()) {
+                    RecordIntegrityError(report, st, db_path + "/" + found->name, 0);
+                    return st;
+                }
+                const auto boundary = state.durable_segments.find(
+                    static_cast<uint32_t>(segment));
+                if (boundary != state.durable_segments.end() &&
+                    boundary->second.has_durable_boundary &&
+                    boundary->second.durable_size > actual_size) {
+                    Status err = Status::Corruption(
+                        "MANIFEST-tracked WAL is shorter than its durable boundary");
+                    RecordIntegrityError(report, err, db_path + "/" + found->name,
+                        actual_size);
+                    return err;
+                }
+            }
+        }
+        if (!has_active) {
+            return Status::Corruption(
+                "MANIFEST enables WAL tracking but has no active replay generation");
+        }
+
+        std::vector<WalRef> replay_files;
+        replay_files.reserve(wal_files.size());
+        for (const auto& entry : wal_files) {
+            const auto tracked = anchor.wal_generations.find(entry.generation);
+            bool uncommitted = false;
+            if (tracked != anchor.wal_generations.end()) {
+                if (tracked->second.obsolete) {
+                    replay_files.push_back(entry);
+                    continue;
+                }
+                uncommitted = entry.segment > tracked->second.highest_segment;
+            } else {
+                uncommitted = entry.generation > anchor.wal_legacy_max_generation &&
+                    entry.generation >= anchor.log_number;
+            }
+            if (!uncommitted) {
+                replay_files.push_back(entry);
+                continue;
+            }
+            uint64_t size = 0;
+            st = file_size_of(entry.name, &size);
+            if (!st.ok()) return st;
+            if (size != 0) {
+                return Status::Corruption(
+                    "nonempty WAL file is not declared by MANIFEST tracking metadata");
+            }
+        }
+
+        for (size_t first = 0; first < replay_files.size();) {
+            size_t last = first + 1;
+            while (last < replay_files.size() &&
+                replay_files[last].generation == replay_files[first].generation)
+                ++last;
+            if (replay_files[first].generation >= anchor.log_number) {
+                uint64_t expected = 0;
+                for (size_t i = first; i < last; ++i) {
+                    if (replay_files[i].segment != expected) {
+                        return Status::Corruption(
+                            "WAL generation has a missing segment; refusing incomplete verification");
+                    }
+                    if (expected == (std::numeric_limits<uint64_t>::max)()) {
+                        return Status::Corruption("WAL segment index space exhausted");
+                    }
+                    expected = static_cast<uint64_t>(replay_files[i].segment) + 1;
+                }
+            }
+            first = last;
+        }
+
+        const bool legacy_wal_exists = std::find(children.begin(), children.end(),
+            "wal.log") != children.end();
+        if (anchor.log_number != 0 && std::none_of(replay_files.begin(), replay_files.end(),
+            [&anchor](const WalRef& entry) { return entry.generation == anchor.log_number; })) {
+            return Status::Corruption("MANIFEST references a missing WAL generation");
+        }
+        if (anchor.log_number == 0 && !legacy_wal_exists &&
+            (!replay_files.empty() || anchor.last_sequence != 0)) {
+            return Status::Corruption(
+                "database is missing its referenced legacy WAL generation");
+        }
+
+        struct Replay {
+            uint64_t generation = 0;
+            uint32_t segment = 0;
+            std::string path;
+            uint64_t file_size = 0;
+            bool has_boundary = false;
+            uint64_t durable_size = 0;
+            uint64_t durable_last_sequence = 0;
+        };
+        std::vector<Replay> inputs;
+        if (legacy_wal_exists && anchor.log_number == 0) {
+            Replay legacy;
+            legacy.path = db_path + "/wal.log";
+            uint64_t size = 0;
+            st = file_size_of("wal.log", &size);
+            if (!st.ok()) return st;
+            legacy.file_size = size;
+            inputs.push_back(std::move(legacy));
+        }
+        for (const auto& entry : replay_files) {
+            if (anchor.log_number != 0 && entry.generation < anchor.log_number) continue;
+            Replay input;
+            input.generation = entry.generation;
+            input.segment = entry.segment;
+            input.path = db_path + "/" + entry.name;
+            st = file_size_of(entry.name, &input.file_size);
+            if (!st.ok()) return st;
+            const auto tracked = anchor.wal_generations.find(entry.generation);
+            if (tracked != anchor.wal_generations.end() && !tracked->second.obsolete) {
+                const auto boundary = tracked->second.durable_segments.find(entry.segment);
+                if (boundary != tracked->second.durable_segments.end() &&
+                    boundary->second.has_durable_boundary &&
+                    boundary->second.durable_size != 0) {
+                    input.has_boundary = true;
+                    input.durable_size = boundary->second.durable_size;
+                    input.durable_last_sequence = boundary->second.last_sequence;
+                }
+            }
+            inputs.push_back(std::move(input));
+        }
+
+        std::vector<size_t> later_nonempty(inputs.size() + 1, 0);
+        for (size_t i = 0; i < inputs.size(); ++i)
+            if (inputs[i].file_size != 0) later_nonempty[i] = 1;
+        for (size_t i = inputs.size(); i > 0; --i)
+            later_nonempty[i - 1] += later_nonempty[i];
+
+        uint64_t recovered = anchor.last_sequence;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const Replay& input = inputs[i];
+            {
+                const Status ist = CheckScanInterrupted(scan_options, deadline);
+                if (!ist.ok()) return ist;
+            }
+            if (recovered > kMaxAssignableSequenceNumber) {
+                Status err = Status::Corruption("sequence number space exhausted");
+                RecordIntegrityError(report, err, input.path, 0);
+                return err;
+            }
+            WAL reader(input.path, false, 1, false, WAL::Tuning{}, true);
+            std::vector<WAL::Record> records;
+            bool stopped_early = false;
+            WalRecoveryMode segment_mode = mode;
+            if (segment_mode == WalRecoveryMode::kTolerateCorruptedTail &&
+                later_nonempty[i + 1] != 0) {
+                segment_mode = WalRecoveryMode::kAbsoluteConsistency;
+            }
+            st = reader.Recover(recovered, &records, segment_mode, &stopped_early,
+                true, input.durable_size, input.durable_last_sequence, true);
+            if (!st.ok()) {
+                RecordIntegrityError(report, st, input.path, 0);
+                return st;
+            }
+            if (stopped_early && segment_mode == WalRecoveryMode::kPointInTime &&
+                later_nonempty[i + 1] != 0) {
+                Status err = Status::Corruption(
+                    "point-in-time recovery would stop before later nonempty WAL data");
+                RecordIntegrityError(report, err, input.path, 0);
+                return err;
+            }
+            if (input.has_boundary) {
+                if (input.file_size < input.durable_size) {
+                    Status err = Status::Corruption(
+                        "MANIFEST-tracked WAL is shorter than its durable boundary");
+                    RecordIntegrityError(report, err, input.path, input.file_size);
+                    return err;
+                }
+                report->wal_unconfirmed_bytes += input.file_size - input.durable_size;
+            } else {
+                report->wal_unconfirmed_bytes += input.file_size;
+            }
+            for (const auto& record : records) {
+                const bool proven = input.has_boundary &&
+                    record.sequence <= input.durable_last_sequence;
+                if (record.sequence <= anchor.last_sequence) {
+                    if (proven) ++report->wal_durable_records;
+                    continue;
+                }
+                if (recovered >= kMaxAssignableSequenceNumber ||
+                    record.sequence != recovered + 1) {
+                    Status err = Status::Corruption(
+                        "WAL sequence gap, duplicate, or unordered sequence detected during verification");
+                    RecordIntegrityError(report, err, input.path, 0);
+                    return err;
+                }
+                recovered = record.sequence;
+                if (proven) ++report->wal_durable_records;
+            }
+            ++report->wal_segments_checked;
+            report->wal_bytes_scanned += input.file_size;
+        }
+        return Status::OK();
+    }
+
+    bool UserKeyHasPrefix(const std::string& key, const std::string& prefix) {
+        return key.size() >= prefix.size() &&
+            key.compare(0, prefix.size(), prefix) == 0;
+    }
+
+    // 同一快照上的读路径互证。只能发现路径之间的分歧，不能发现它们一起漏键，
+    // 也不等价于独立参考模型。按批核对后丢弃键，避免把整库物化进内存。
+    // B14: 每 128 键批一个检查点；B15: 批核对成功即累计 keys_crosschecked，
+    // 中断时保留已核对的部分进度（不构成全库通过证明）。
+    Status CrossCheckPinnedReadPaths(DB& db, IntegrityReport* report,
+        const IntegrityScanOptions& scan_options,
+        std::chrono::steady_clock::time_point deadline) {
+        if (!report) return Status::InvalidArgument("null integrity report");
+        {
+            const Status ist = CheckScanInterrupted(scan_options, deadline);
+            if (!ist.ok()) return ist;
+        }
+        const auto snapshot = db.GetSnapshot();
+        if (!snapshot) return Status::Corruption("snapshot pin failed");
+        report->pinned_sequence = snapshot->Sequence();
+        auto scan = db.NewIterator(snapshot.get());
+        if (!scan) return Status::Corruption("iterator pin failed");
+        auto seeker = db.NewIterator(snapshot.get());
+        if (!seeker) return Status::Corruption("seek iterator pin failed");
+
+        std::string first_key;
+        std::string previous;
+        bool have_previous = false;
+        uint64_t count = 0;
+        std::vector<std::string> batch_keys;
+        std::vector<std::string> batch_values;
+        batch_keys.reserve(128);
+        batch_values.reserve(128);
+
+        const auto flush_batch = [&]() -> Status {
+            if (batch_keys.empty()) return Status::OK();
+            const Status ist = CheckScanInterrupted(scan_options, deadline);
+            if (!ist.ok()) return ist;
+            const auto got = db.MultiGet(batch_keys, snapshot.get());
+            if (got.size() != batch_keys.size())
+                return Status::Corruption("MultiGet returned a different result count");
+            for (size_t i = 0; i < batch_keys.size(); ++i) {
+                if (!got[i].first.ok() || got[i].second != batch_values[i])
+                    return Status::Corruption("MultiGet diverges from the pinned iterator");
+                std::string point;
+                const Status get = db.Get(batch_keys[i], &point, snapshot.get());
+                if (!get.ok() || point != batch_values[i])
+                    return Status::Corruption("Get diverges from the pinned iterator");
+            }
+            report->keys_crosschecked += batch_keys.size();
+            batch_keys.clear();
+            batch_values.clear();
+            return Status::OK();
+        };
+
+        scan->SeekToFirst();
+        for (; scan->Valid(); scan->Next()) {
+            if (!scan->status().ok()) return scan->status();
+            const std::string key = scan->Key().ToString();
+            const std::string value = scan->Value().ToString();
+            if (have_previous && CompareUserKeys(Slice(previous), Slice(key)) >= 0)
+                return Status::Corruption("iterator user keys are not strictly increasing");
+            if (!have_previous) first_key = key;
+            previous = key;
+            have_previous = true;
+            seeker->Seek(Slice(key));
+            if (!seeker->status().ok()) return seeker->status();
+            if (!seeker->Valid() || seeker->Key().ToString() != key ||
+                seeker->Value().ToString() != value)
+                return Status::Corruption("iterator seek diverges from the forward scan");
+            batch_keys.push_back(key);
+            batch_values.push_back(value);
+            if (batch_keys.size() == 128) {
+                const Status flushed = flush_batch();
+                if (!flushed.ok()) return flushed;
+            }
+            if (count == std::numeric_limits<uint64_t>::max())
+                return Status::Corruption("read-path key count overflow");
+            ++count;
+        }
+        if (!scan->status().ok()) return scan->status();
+        {
+            const Status flushed = flush_batch();
+            if (!flushed.ok()) return flushed;
+        }
+
+        if (count == 0) {
+            const char* probes[] = { "", "a", "\xff" };
+            for (const char* probe : probes) {
+                std::string ignored;
+                const Status get = db.Get(probe, &ignored, snapshot.get());
+                if (get.ok())
+                    return Status::Corruption("iterator omitted a visible key");
+                if (!get.IsNotFound()) return get;
+            }
+        } else {
+            // 前缀取第一条可见键本身。锁步比较，不保存全库。
+            auto full = db.NewIterator(snapshot.get());
+            if (!full) return Status::Corruption("prefix cross-check iterator pin failed");
+            auto prefixed = db.NewPrefixIterator(first_key, snapshot.get());
+            if (!prefixed) return Status::Corruption("prefix iterator pin failed");
+            full->SeekToFirst();
+            prefixed->SeekToFirst();
+            uint64_t prefix_steps = 0;
+            for (; full->Valid(); full->Next()) {
+                if ((++prefix_steps & 127u) == 0) {
+                    const Status ist = CheckScanInterrupted(scan_options, deadline);
+                    if (!ist.ok()) return ist;
+                }
+                if (!full->status().ok()) return full->status();
+                const std::string key = full->Key().ToString();
+                if (!UserKeyHasPrefix(key, first_key)) continue;
+                const std::string value = full->Value().ToString();
+                if (!prefixed->status().ok()) return prefixed->status();
+                if (!prefixed->Valid() || prefixed->Key().ToString() != key ||
+                    prefixed->Value().ToString() != value)
+                    return Status::Corruption(
+                        "prefix iterator diverges from the pinned full scan");
+                prefixed->Next();
+            }
+            if (!full->status().ok()) return full->status();
+            if (!prefixed->status().ok()) return prefixed->status();
+            if (prefixed->Valid())
+                return Status::Corruption(
+                    "prefix iterator diverges from the pinned full scan");
+        }
+
+        // keys_crosschecked 已按批累计（B15 部分进度契约）。
+        return Status::OK();
+    }
+
+    bool SameWalGeneration(const VersionSet::WalGenerationState& a,
+        const VersionSet::WalGenerationState& b) {
+        if (a.highest_segment != b.highest_segment || a.obsolete != b.obsolete ||
+            a.durable_segments.size() != b.durable_segments.size())
+            return false;
+        for (const auto& [segment, state] : a.durable_segments) {
+            const auto found = b.durable_segments.find(segment);
+            if (found == b.durable_segments.end() ||
+                found->second.has_durable_boundary != state.has_durable_boundary ||
+                found->second.durable_size != state.durable_size ||
+                found->second.last_sequence != state.last_sequence)
+                return false;
+        }
+        return true;
+    }
+
+    // 两次 mu_ 快照不一致时，中间的目录扫描不能被解释成损坏或通过。
+    bool SameRecoveryAnchor(const VersionSet::RecoveryAnchor& a,
+        const VersionSet::RecoveryAnchor& b) {
+        if (a.manifest_number != b.manifest_number ||
+            a.manifest_bytes != b.manifest_bytes ||
+            a.last_sequence != b.last_sequence ||
+            a.log_number != b.log_number ||
+            a.wal_tracking_enabled != b.wal_tracking_enabled ||
+            a.wal_legacy_max_generation != b.wal_legacy_max_generation ||
+            a.wal_generations.size() != b.wal_generations.size())
+            return false;
+        for (const auto& [generation, state] : a.wal_generations) {
+            const auto found = b.wal_generations.find(generation);
+            if (found == b.wal_generations.end() ||
+                !SameWalGeneration(state, found->second))
+                return false;
+        }
+        return true;
+    }
+
+    }  // namespace
+
     // Explicit live-SST scan of one immutable Version snapshot. Shared TableReader
     // ownership keeps its OS file handle/mapping alive if concurrent compaction
-    // removes the pathname. This scan does not include mutable/immutable MemTables
-    // or WAL bytes; MANIFEST and replay-required WAL validation happens during Open.
+    // removes the pathname. Requested modes that do not complete are not reported
+    // as proven. Obsolete WAL, an isolated MemTable oracle and an external
+    // reference model stay explicitly unchecked.
     Status DB::VerifyIntegrity(IntegrityReport* report) {
+        return VerifyIntegrity(IntegrityMode::kLiveSst, report);
+    }
+
+    Status DB::VerifyIntegrity(IntegrityMode mode, IntegrityReport* report) {
+        return VerifyIntegrity(mode, report, IntegrityScanOptions{});
+    }
+
+    Status DB::VerifyIntegrity(IntegrityMode mode, IntegrityReport* report,
+        const IntegrityScanOptions& scan_options) {
+        if (mode == IntegrityMode::kNone)
+            return Status::InvalidArgument("integrity mode is empty");
         if (impl_->versions_.CommitStateUncertain() ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("database commit state is uncertain; reopen before verification");
 
-        const auto version = impl_->versions_.Current();
-        if (!version) return Status::Corruption("database has no current Version");
-        if (version->level_disjoint.size() < version->levels.size())
-            return Status::Corruption("Version level-layout metadata is incomplete");
-
         IntegrityReport result;
-        const uint64_t manifest_last_sequence = impl_->versions_.LastSequence();
-        std::unordered_set<uint64_t> seen_files;
-        for (size_t level = 0; level < version->levels.size(); ++level) {
-            const auto& files = version->levels[level];
-            for (size_t i = 0; i < files.size(); ++i) {
-                const auto& meta = files[i];
-                if (!seen_files.insert(meta.number).second)
-                    return Status::Corruption("duplicate SST file number in Version: " +
-                        std::to_string(meta.number));
-                if (!meta.reader)
-                    return Status::Corruption("live SST has no TableReader: " +
-                        std::to_string(meta.number));
-                if (meta.reader->FileNumber() != meta.number ||
-                    meta.reader->FileSize() != meta.file_size)
-                    return Status::Corruption("SST identity/size differs from MANIFEST: " +
-                        std::to_string(meta.number));
+        result.modes_requested = static_cast<uint32_t>(mode);
+        result.external_reference_model_checked = false;
+        result.memtable_isolated_checked = false;
+        result.obsolete_wal_checked = false;
 
-                std::string actual_smallest, actual_largest;
-                uint64_t actual_max_sequence = 0;
-                uint64_t blocks = 0;
-                Status st = meta.reader->ValidateFullIntegrity(
-                    &actual_smallest, &actual_largest, &actual_max_sequence, &blocks);
-                if (!st.ok()) return st;
-                if (actual_smallest.empty() || actual_largest.empty() ||
-                    meta.smallest_ikey.size() < 8 || meta.largest_ikey.size() < 8)
-                    return Status::Corruption("empty or invalid live SST key bounds: " +
-                        std::to_string(meta.number));
+        // B14: 软时限。检查点之间的单次块读取/单段 WAL 重放不可抢占。
+        const auto deadline = std::chrono::steady_clock::now() +
+            std::chrono::milliseconds(scan_options.timeout_ms);
+        // B15: 所有失败出口统一记录第一错误并回填部分进度；modes_completed
+        // 仍只标记完成模式，部分进度不构成通过证明。
+        const auto finish = [&](Status st) {
+            if (!st.ok()) RecordIntegrityError(&result, st, {}, 0);
+            if (report) *report = result;
+            return st;
+        };
 
-                // MANIFEST bounds may conservatively include a wider range, but
-                // must never exclude a point key, range-tombstone endpoint or merge key.
-                if (CompareUserKeys(UserKeyOf(Slice(meta.smallest_ikey)),
-                        UserKeyOf(Slice(actual_smallest))) > 0 ||
-                    CompareUserKeys(UserKeyOf(Slice(meta.largest_ikey)),
-                        UserKeyOf(Slice(actual_largest))) < 0)
-                    return Status::Corruption("SST contents escape MANIFEST key bounds: " +
-                        std::to_string(meta.number));
+        {
+            const Status ist = CheckScanInterrupted(scan_options, deadline);
+            if (!ist.ok()) return finish(ist);
+        }
 
-                if (meta.has_meta != meta.reader->HasMeta())
-                    return Status::Corruption("SST Meta presence differs from Version metadata: " +
-                        std::to_string(meta.number));
-                if (meta.last_sequence != 0 && meta.last_sequence < actual_max_sequence)
-                    return Status::Corruption("SST last_sequence is below an on-disk record: " +
-                        std::to_string(meta.number));
-                if (manifest_last_sequence != 0 &&
-                    actual_max_sequence > manifest_last_sequence)
-                    return Status::Corruption("SST record sequence exceeds MANIFEST LastSequence: " +
-                        std::to_string(meta.number));
+        if (HasIntegrityMode(mode, IntegrityMode::kLiveSst)) {
+            const auto version = impl_->versions_.Current();
+            if (!version)
+                return finish(Status::Corruption("database has no current Version"));
+            if (version->level_disjoint.size() < version->levels.size())
+                return finish(Status::Corruption("Version level-layout metadata is incomplete"));
 
-                ++result.sst_files_checked;
-                result.data_blocks_checked += blocks;
-                if (meta.has_meta) ++result.meta_sst_files;
+            const uint64_t manifest_last_sequence = impl_->versions_.LastSequence();
+            result.manifest_last_sequence = manifest_last_sequence;
+            // B15: 固定 Version 的身份标识（MANIFEST 文件号 + live 文件总数）。
+            result.version_manifest_number =
+                impl_->versions_.GetRecoveryAnchor().manifest_number;
+            for (const auto& files : version->levels)
+                result.version_file_count += files.size();
+            std::unordered_set<uint64_t> seen_files;
+            for (size_t level = 0; level < version->levels.size(); ++level) {
+                const auto& files = version->levels[level];
+                for (size_t i = 0; i < files.size(); ++i) {
+                    const auto& meta = files[i];
+                    {
+                        const Status ist = CheckScanInterrupted(scan_options, deadline);
+                        if (!ist.ok()) return finish(ist);
+                    }
+                    const std::string sst_path = impl_->opt_.db_path + "/" +
+                        std::to_string(meta.number) + ".sst";
+                    // 文件级错误统一带 SST 路径；物理块错误再补块偏移。
+                    const auto fail_file = [&](Status st, uint64_t offset = 0) {
+                        RecordIntegrityError(&result, st, sst_path, offset);
+                        if (report) *report = result;
+                        return st;
+                    };
+                    if (!seen_files.insert(meta.number).second)
+                        return fail_file(Status::Corruption(
+                            "duplicate SST file number in Version: " +
+                            std::to_string(meta.number)));
+                    if (!meta.reader)
+                        return fail_file(Status::Corruption(
+                            "live SST has no TableReader: " + std::to_string(meta.number)));
+                    if (meta.reader->FileNumber() != meta.number ||
+                        meta.reader->FileSize() != meta.file_size)
+                        return fail_file(Status::Corruption(
+                            "SST identity/size differs from MANIFEST: " +
+                            std::to_string(meta.number)));
 
-                if (level == 0 && i > 0 &&
-                    files[i - 1].number <= meta.number)
-                    return Status::Corruption("L0 files are not ordered newest-to-oldest");
-                if (level > 0 && i > 0 &&
-                    CompareInternal(Slice(files[i - 1].smallest_ikey),
-                        Slice(meta.smallest_ikey)) > 0)
-                    return Status::Corruption("non-L0 files are not ordered by smallest key");
-            }
+                    std::string actual_smallest, actual_largest;
+                    uint64_t actual_max_sequence = 0;
+                    uint64_t blocks = 0;
+                    uint64_t error_offset = 0;
+                    Status st = meta.reader->ValidateFullIntegrity(
+                        &actual_smallest, &actual_largest, &actual_max_sequence,
+                        &blocks, &error_offset);
+                    if (!st.ok()) return fail_file(std::move(st), error_offset);
+                    if (actual_smallest.empty() || actual_largest.empty() ||
+                        meta.smallest_ikey.size() < 8 || meta.largest_ikey.size() < 8)
+                        return fail_file(Status::Corruption(
+                            "empty or invalid live SST key bounds: " +
+                            std::to_string(meta.number)));
 
-            // Recompute the exact disjointness bit from verified MANIFEST ranges.
-            // L0 storage order is by file number, so sort a pointer view by key first.
-            std::vector<const Version::FileMeta*> by_key;
-            by_key.reserve(files.size());
-            for (const auto& file : files) by_key.push_back(&file);
-            if (level == 0) {
-                std::sort(by_key.begin(), by_key.end(),
-                    [](const auto* a, const auto* b) {
-                        return CompareInternal(Slice(a->smallest_ikey),
-                            Slice(b->smallest_ikey)) < 0;
-                    });
-            }
-            bool disjoint = true;
-            for (size_t i = 1; i < by_key.size(); ++i) {
-                if (CompareUserKeys(
-                        UserKeyOf(Slice(by_key[i - 1]->largest_ikey)),
-                        UserKeyOf(Slice(by_key[i]->smallest_ikey))) >= 0) {
-                    disjoint = false;
-                    break;
+                    // MANIFEST bounds may conservatively include a wider range, but
+                    // must never exclude a point key, range-tombstone endpoint or merge key.
+                    if (CompareUserKeys(UserKeyOf(Slice(meta.smallest_ikey)),
+                            UserKeyOf(Slice(actual_smallest))) > 0 ||
+                        CompareUserKeys(UserKeyOf(Slice(meta.largest_ikey)),
+                            UserKeyOf(Slice(actual_largest))) < 0)
+                        return fail_file(Status::Corruption(
+                            "SST contents escape MANIFEST key bounds: " +
+                            std::to_string(meta.number)));
+
+                    if (meta.has_meta != meta.reader->HasMeta())
+                        return fail_file(Status::Corruption(
+                            "SST Meta presence differs from Version metadata: " +
+                            std::to_string(meta.number)));
+                    if (meta.last_sequence != 0 && meta.last_sequence < actual_max_sequence)
+                        return fail_file(Status::Corruption(
+                            "SST last_sequence is below an on-disk record: " +
+                            std::to_string(meta.number)));
+                    if (manifest_last_sequence != 0 &&
+                        actual_max_sequence > manifest_last_sequence)
+                        return fail_file(Status::Corruption(
+                            "SST record sequence exceeds MANIFEST LastSequence: " +
+                            std::to_string(meta.number)));
+
+                    ++result.sst_files_checked;
+                    result.data_blocks_checked += blocks;
+                    result.sst_bytes_scanned += meta.file_size;
+                    if (meta.has_meta) ++result.meta_sst_files;
+
+                    if (level == 0 && i > 0 &&
+                        files[i - 1].number <= meta.number)
+                        return fail_file(Status::Corruption(
+                            "L0 files are not ordered newest-to-oldest"));
+                    if (level > 0 && i > 0 &&
+                        CompareInternal(Slice(files[i - 1].smallest_ikey),
+                            Slice(meta.smallest_ikey)) > 0)
+                        return fail_file(Status::Corruption(
+                            "non-L0 files are not ordered by smallest key"));
                 }
+
+                std::vector<const Version::FileMeta*> by_key;
+                by_key.reserve(files.size());
+                for (const auto& file : files) by_key.push_back(&file);
+                if (level == 0) {
+                    std::sort(by_key.begin(), by_key.end(),
+                        [](const auto* a, const auto* b) {
+                            return CompareInternal(Slice(a->smallest_ikey),
+                                Slice(b->smallest_ikey)) < 0;
+                        });
+                }
+                bool disjoint = true;
+                for (size_t i = 1; i < by_key.size(); ++i) {
+                    if (CompareUserKeys(
+                            UserKeyOf(Slice(by_key[i - 1]->largest_ikey)),
+                            UserKeyOf(Slice(by_key[i]->smallest_ikey))) >= 0) {
+                        disjoint = false;
+                        break;
+                    }
+                }
+                if (version->IsLevelDisjoint(static_cast<int>(level)) != disjoint)
+                    return finish(Status::Corruption(
+                        "Version level-disjoint cache disagrees with file ranges"));
             }
-            if (version->IsLevelDisjoint(static_cast<int>(level)) != disjoint)
-                return Status::Corruption("Version level-disjoint cache disagrees with file ranges");
+            result.modes_completed |= static_cast<uint32_t>(IntegrityMode::kLiveSst);
+        }
+
+        if (HasIntegrityMode(mode, IntegrityMode::kRecovery)) {
+            const auto anchor = impl_->versions_.GetRecoveryAnchor();
+            const Status st = VerifyRecoveryDependencies(impl_->opt_.db_path,
+                anchor, impl_->opt_.wal_recovery_mode, &result, scan_options, deadline);
+            if (st.IsNotFound())
+                return finish(Status::IOError(
+                    "verification interrupted; a recovery file disappeared during the scan"));
+            if (st.IsCorruption() &&
+                !SameRecoveryAnchor(anchor, impl_->versions_.GetRecoveryAnchor()))
+                return finish(Status::IOError(
+                    "verification interrupted; recovery metadata changed during the scan"));
+            if (!st.ok()) return finish(st);
+            // SST-D1: OK 路径同样必须复核锚点。扫描期间并发提交（WAL durable
+            // boundary 推进、MANIFEST 追加/快照切换）会改变恢复元数据；此时本次
+            // 扫描结论基于过期锚点，按契约记为"被打断"（IOError），不得记为通过。
+            if (!SameRecoveryAnchor(anchor, impl_->versions_.GetRecoveryAnchor()))
+                return finish(Status::IOError(
+                    "verification interrupted; recovery metadata changed during the scan"));
+            result.modes_completed |= static_cast<uint32_t>(IntegrityMode::kRecovery);
+        }
+
+        if (HasIntegrityMode(mode, IntegrityMode::kReadPath)) {
+            const Status st = CrossCheckPinnedReadPaths(*this, &result,
+                scan_options, deadline);
+            if (!st.ok()) return finish(st);
+            result.modes_completed |= static_cast<uint32_t>(IntegrityMode::kReadPath);
         }
 
         if (report) *report = result;
@@ -4663,8 +5817,10 @@ namespace lsm {
         std::fprintf(stderr, "[lsm][%s] %s\n", LogLevelName(level), msg.c_str());
     }
 
-    // D.3: 后台错误通知。记 ERROR 日志 + 调回调（若设）。不改变拒写保护态
-    //（commit_state_uncertain 由 VersionSet 独立维护）。回调契约见 options.h。
+    // D.3: 后台错误通知。记 ERROR 日志 + 调回调（若设）。本函数只作观测
+    // 分发，不改变保护态——WR-D6 粘滞拒写（bg_error_）由各失败点调用方
+    // 置位/清除；commit_state_uncertain 由 VersionSet 独立维护。回调契约
+    // 见 options.h（回调内禁止再入 DB 写接口）。
     void DB::NotifyBackgroundError(const Status& st) const noexcept {
         try {
             LogEvent(LogLevel::kError, st.ToString());
@@ -4682,6 +5838,14 @@ namespace lsm {
         }
     }
 
+    // 功能: 汇总一份统计快照（计数器、写路径分段耗时、层级布局、缓存/过滤器
+    //       遥测、调度队列深度），供基准与观测使用。
+    // 原理: 各计数器独立 relaxed 读——快照允许字段间瞬时不一致（观测用途，
+    //       不参与正确性判定），换取零锁开销；只有 WAL 统计与 memtable 状态
+    //       需要短暂持锁读一致值。
+    // 线程安全: const 可并发；impl_->stats_ 与 EngineCounters 均为 atomic。
+    // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
+    //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
     Stats DB::GetStats() const {
         Stats s;
         s.puts = impl_->stats_.puts.load(std::memory_order_relaxed);

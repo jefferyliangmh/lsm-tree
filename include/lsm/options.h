@@ -28,8 +28,13 @@ namespace lsm {
     // D.3 后台错误回调：flush/compaction 失败（含重试冷却触发）时通知调用方。
     // 参数: 失败状态。契约: 回调内禁止再入 DB 写接口（Put/Delete/Write/Flush/
     //   Compact），否则可能死锁；只读 Get/GetStats 安全。回调须自身线程安全。
-    //   与 commit_state_uncertain 衔接：提交状态不确定时库已进入拒写保护态，
-    //   回调仅作通知，不改变该保护逻辑。
+    // WR-D6: 普通后台维护 I/O 错误/异常现在同时置粘滞 bg_error_ 拒写态——
+    //   新写被拒（"background maintenance failed; reopen for recovery"），
+    //   已确认写仍在 WAL，重开可恢复；前台 Flush 成功排空全部积压或前台
+    //   Compact 成功清除冻结（瞬时故障恢复通道）。回调仅作观测通知，
+    //   置位/清除由库内部完成，回调本身不改变保护逻辑。
+    //   与 commit_state_uncertain 衔接：提交状态不确定时库已独立进入拒写
+    //   保护态（superversion_publish_failed_），两套保护互不替代。
     using BackgroundErrorCallback = std::function<void(const class Status&)>;
 
     // Leveled：层间有序、无重叠，读放大低、写放大高。
@@ -165,6 +170,14 @@ namespace lsm {
         // kTruncateTail 适合运维抢救：崩溃留下 MANIFEST 尾部半写时，备份后截断恢复服务。
         // 语义详见 ManifestRecoveryMode 枚举注释与 version_set.cpp Recover 实现。
         ManifestRecoveryMode manifest_recovery_mode = ManifestRecoveryMode::kStrict;
+        // WAL-D2: legacy 库（MANIFEST 无 WAL tracking 标记）显式迁移开关。
+        // 默认 false：普通读写 Open 检测到 legacy WAL 数据时 fail-closed 拒开，
+        // 绝不隐式改变恢复协议语义；必须显式调用 DB::MigrateLegacyWalTracking
+        //（内部置本开关）完成一次性迁移：重放 legacy WAL → 事务提交 tracking
+        // 标记与 legacy cutoff → 新建 tracked 代际。迁移后本开关不再需要。
+        // 只读打开（OpenReadOnly）不受本开关限制：零文件改动，保留 legacy
+        // 重放能力用于抢救读取。全新空库首次打开自动启用 tracking，不算 legacy。
+        bool        migrate_legacy_wal_tracking = false;
         // 是否为 SST 构建 Bloom filter。默认 true；关闭省建表 CPU 与内存，
         // 但点查需真读数据块，读放大显著上升。
         bool        use_bloom = true;
@@ -443,7 +456,9 @@ namespace lsm {
 
         // --- D.3 后台错误回调 ---
         // flush/compaction 失败（含重试冷却触发）时通知调用方。默认空（不通知）。
-        // 契约见 BackgroundErrorCallback 注释：回调内禁止再入 DB 写接口。
+        // WR-D6: 失败同时置粘滞拒写态（回调仅观测）；恢复=前台 Flush 排空
+        // 或前台 Compact 成功，或重开。契约见 BackgroundErrorCallback 注释：
+        // 回调内禁止再入 DB 写接口。
         BackgroundErrorCallback background_error_handler;
     };
 

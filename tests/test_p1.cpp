@@ -21,13 +21,18 @@
 //          守护 min-heap 平局取小下标与原线性扫描选择序完全等价。
 //   case6: B.3 快照改造守护——无活跃快照（缺省/显式空列表）时归并输出
 //          SST 逐字节一致，快照保留判定不得改变无快照行为。
-// 注意事项: 可传 argv[1]=1..6 单跑某个 case；默认全跑。
+//   case7: CP-D4 meta 分摊守护——串行与 subcompaction 归并后 merge operand
+//          按 user key 分布到对应输出文件（不再集中首文件）、无 rt 时输出
+//          区间互不重叠、meta 多重集守恒、bottommost 丢弃/PartialMerge 与
+//          屏障语义不变。
+// 注意事项: 可传 argv[1]=1..7 单跑某个 case；默认全跑。
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/write_batch.h"
 #include "lsm/compaction.h"
 #include "lsm/sstable.h"
 #include "lsm/internal_key.h"
+#include "lsm/merge_operator.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -569,9 +574,252 @@ namespace {
         fs::remove_all(root);
     }
 
+    // ------------------------------------------------------------------------
+    // 7. CP-D4 meta 分摊守护：operand 按 user key 分布到对应输出文件
+    //
+    // 旧实现把全部输入 meta 写进首个输出文件并扩其区间 → 首文件与后续
+    // 文件区间重叠，L1 二分退化。新实现：operand 按 key 归属分摊；rt 跨度
+    // 不可拆分仍集中首文件。守护四点：
+    //   ① 每条 operand 恰好写一次（(key,seq) 多重集与输入一致，bottommost
+    //      丢弃场景按预期过滤后一致）；
+    //   ② operand 所在文件的 user key 区间覆盖其 user key（按 key 归属）；
+    //   ③ 无 rt 时输出文件区间互不重叠（按 smallest 排序后首尾相接不交叠）；
+    //   ④ 串行与 subcompaction 两条路径都成立；bottommost+无快照时串行
+    //      丢弃/PartialMerge 语义与原口径一致（被 Put 覆盖的旧 operand 消失，
+    //      存活链合并为单条）。
+    // ------------------------------------------------------------------------
+
+    // 累加型 MergeOperator（与 test_edge_cases 的计数器同语义）。
+    class P1CounterMerge : public lsm::MergeOperator {
+    public:
+        bool FullMerge(const MergeInput& in, std::string* out) const override {
+            long long total = in.has_base ? std::stoll(in.base_value) : 0;
+            for (const auto& op : in.operands) total += std::stoll(op);
+            *out = std::to_string(total);
+            return true;
+        }
+        bool PartialMerge(const std::string& left, const std::string& right,
+            std::string* out) const override {
+            *out = std::to_string(std::stoll(left) + std::stoll(right));
+            return true;
+        }
+        const char* Name() const override { return "p1-counter"; }
+    };
+
+    // 打开目录下全部输出 SST，收集 (文件号, 区间, operand 集合, rt 集合)。
+    struct OutMeta {
+        std::string smallest_uk, largest_uk;
+        std::vector<std::pair<std::string, uint64_t>> mos;  // (user_key, seq)
+        size_t rt_count = 0;
+    };
+    bool CollectOutputMeta(const std::vector<lsm::VersionEdit::FileMeta>& outputs,
+        const std::string& dir,
+        const std::shared_ptr<lsm::ShardedLRUCache>& cache,
+        std::vector<OutMeta>* out) {
+        for (const auto& m : outputs) {
+            const std::string path = dir + "/" + std::to_string(m.file_number) + ".sst";
+            auto r = lsm::TableReader::Open(path, cache);
+            if (!r) return false;
+            OutMeta om;
+            const lsm::Slice s = lsm::UserKeyOf(lsm::Slice(m.smallest_ikey));
+            const lsm::Slice l = lsm::UserKeyOf(lsm::Slice(m.largest_ikey));
+            om.smallest_uk.assign(s.data(), s.size());
+            om.largest_uk.assign(l.data(), l.size());
+            const auto* mos = r->MetaMergeOperands();
+            if (mos) for (const auto& mo : *mos)
+                om.mos.emplace_back(mo.user_key, mo.seq);
+            const auto* rts = r->MetaRangeTombstones();
+            if (rts) om.rt_count = rts->size();
+            out->push_back(std::move(om));
+        }
+        return true;
+    }
+
+    void TestMetaDistribution() {
+        const fs::path root = Root() / "cpd4_meta";
+        fs::remove_all(root);
+        const fs::path in_dir = root / "in";
+        fs::create_directories(in_dir);
+
+        lsm::Options build_opt;
+        build_opt.db_path = in_dir.generic_string();
+        build_opt.block_size = 512;
+        build_opt.max_file_size = 64 * 1024;
+
+        // 输入：8 个 SST（>=6 触发 subcompaction 阈值），key 域 0..799。
+        // 数据：每文件覆盖步长交错的 key；meta：每 20 个 key 一个 operand
+        // 热点（3 条同 key operand，seq 交错），首文件另带一条宽 rt。
+        constexpr int kFiles = 8;
+        constexpr int kKeys = 800;
+        std::vector<std::shared_ptr<lsm::TableReader>> readers;
+        auto cache = std::make_shared<lsm::ShardedLRUCache>(16 * 1024 * 1024, 4);
+        // 输入 operand 全集（key,seq）——多重集守恒的基准。
+        std::vector<std::pair<std::string, uint64_t>> input_mos;
+        size_t input_rt_count = 0;
+        for (int f = 0; f < kFiles; ++f) {
+            const std::string path = (in_dir / ("in_" + std::to_string(f) + ".sst")).generic_string();
+            lsm::TableBuilder builder(path, build_opt);
+            for (int i = f; i < kKeys; i += 4) {
+                const std::string uk = Key(i);
+                const uint64_t seq = static_cast<uint64_t>(2000 + f * 100 + (i % 13));
+                const lsm::ValueType type = (i % 29 == 0)
+                    ? lsm::ValueType::kDeletion : lsm::ValueType::kValue;
+                const std::string ikey = lsm::MakeInternalKey(uk, seq, type);
+                const std::string val = (type == lsm::ValueType::kDeletion)
+                    ? std::string() : Val(i) + "-f" + std::to_string(f);
+                builder.Add(lsm::Slice(ikey), lsm::Slice(val));
+            }
+            // operand 热点：key 为 20 的倍数且属于本文件步长域。
+            for (int i = f; i < kKeys; i += 4) {
+                if (i % 20 != 0) continue;
+                for (int k = 0; k < 3; ++k) {
+                    const uint64_t seq = static_cast<uint64_t>(5000 + f * 10 + k);
+                    const std::string op = std::to_string(1 + k);
+                    builder.AddMergeOperand(Key(i), op, seq);
+                    input_mos.emplace_back(Key(i), seq);
+                }
+            }
+            if (f == 0) {
+                // 宽 rt：跨多个输出文件（begin 在低 key 域、end 在高 key 域）。
+                // seq=1500 低于全部数据 seq（>=2000）：不遮蔽任何最新数据，
+                // 但高于部分 operand seq（5000+ 的除外）——构造上保证
+                // 「rt 遮蔽旧 operand」与「Put 覆盖旧 operand」两类丢弃都出现。
+                builder.AddRangeTombstone(Key(100), Key(700), 1500);
+                ++input_rt_count;
+            }
+            auto st = builder.Finish();
+            if (!st.ok()) { Check(false, "CP-D4 input build failed"); return; }
+            auto r = lsm::TableReader::Open(path, cache);
+            if (!r) { Check(false, "CP-D4 input open failed"); return; }
+            readers.push_back(r);
+        }
+        std::sort(input_mos.begin(), input_mos.end());
+
+        P1CounterMerge merge_op;
+        // 场景矩阵：mode 0=串行（subcompaction_threads=1）、1=并行分段；
+        // bottommost 0=非最底层（全保留）、1=最底层无快照（串行可丢弃）。
+        for (int mode = 0; mode < 2; ++mode) {
+            for (int bottommost = 0; bottommost < 2; ++bottommost) {
+                const fs::path out_dir = root / ("out_m" + std::to_string(mode) +
+                    "_b" + std::to_string(bottommost));
+                fs::create_directories(out_dir);
+                lsm::Options opt = build_opt;
+                opt.db_path = out_dir.generic_string();
+                opt.subcompaction_threads = (mode == 1) ? 4 : 1;
+                opt.max_file_size = 4 * 1024;   // 小文件逼出多输出切分
+
+                lsm::CompactionPolicy::Input input;
+                input.from_level = 0;
+                input.to_level = 1;
+                input.is_bottommost = (bottommost == 1);
+                for (int f = 0; f < kFiles; ++f)
+                    input.input_file_numbers.push_back(static_cast<uint64_t>(f + 1));
+
+                uint64_t next_number = 1000;
+                auto alloc = [&next_number](uint64_t* n) {
+                    *n = next_number++;
+                    return lsm::Status::OK();
+                };
+                std::vector<lsm::VersionEdit::FileMeta> outputs;
+                lsm::SyncCompactionIO io;
+                auto st = io.Run(input, readers, out_dir.generic_string(), alloc,
+                    opt, &merge_op, &outputs);
+                char label[160];
+                std::snprintf(label, sizeof(label),
+                    "CP-D4 m=%d b=%d：归并成功且输出非空", mode, bottommost);
+                if (!st.ok() || outputs.empty()) {
+                    std::printf("  [diag] CP-D4 run failed m=%d b=%d: %s\n",
+                        mode, bottommost, st.ToString().c_str());
+                    Check(false, label);
+                    continue;
+                }
+                Check(true, label);
+
+                std::vector<OutMeta> oms;
+                if (!CollectOutputMeta(outputs, out_dir.generic_string(), cache, &oms)) {
+                    Check(false, "CP-D4 output open failed");
+                    continue;
+                }
+
+                // ① 多重集守恒：非最底层/并行段全保留；串行最底层丢弃被
+                //    覆盖的 operand 并 PartialMerge——只校验「不多写」：
+                //    输出 (key,seq) 必须是输入子集（合并条目 seq 取链首，
+                //    仍是输入 seq 之一）。
+                std::vector<std::pair<std::string, uint64_t>> got_mos;
+                size_t got_rt = 0;
+                for (const auto& om : oms) {
+                    got_mos.insert(got_mos.end(), om.mos.begin(), om.mos.end());
+                    got_rt += om.rt_count;
+                }
+                std::sort(got_mos.begin(), got_mos.end());
+                const bool full_keep = (bottommost == 0) || (mode == 1);
+                bool subset = std::includes(input_mos.begin(), input_mos.end(),
+                    got_mos.begin(), got_mos.end());
+                std::snprintf(label, sizeof(label),
+                    "CP-D4 m=%d b=%d：输出 operand (key,seq) 无凭空新增", mode, bottommost);
+                Check(subset, label);
+                if (full_keep) {
+                    std::snprintf(label, sizeof(label),
+                        "CP-D4 m=%d b=%d：operand 多重集与输入完全一致（不丢不重）",
+                        mode, bottommost);
+                    Check(got_mos == input_mos, label);
+                }
+                std::snprintf(label, sizeof(label),
+                    "CP-D4 m=%d b=%d：rt 恰好整体保留一次", mode, bottommost);
+                Check(got_rt == input_rt_count, label);
+
+                // ② 按 key 归属：每条 operand 所在文件区间覆盖其 user key。
+                bool placed = true;
+                for (const auto& om : oms) {
+                    for (const auto& mo : om.mos) {
+                        if (lsm::CompareUserKeys(lsm::Slice(mo.first), lsm::Slice(om.smallest_uk)) < 0 ||
+                            lsm::CompareUserKeys(lsm::Slice(mo.first), lsm::Slice(om.largest_uk)) > 0) {
+                            placed = false;
+                            break;
+                        }
+                    }
+                    if (!placed) break;
+                }
+                std::snprintf(label, sizeof(label),
+                    "CP-D4 m=%d b=%d：operand 所在文件区间覆盖其 user key", mode, bottommost);
+                Check(placed, label);
+
+                // ③ 无 rt 重叠检查：rt 集中首文件会扩其区间（预期残留重叠），
+                //    故仅校验「不含 rt 的文件之间」区间互不重叠。
+                std::vector<const OutMeta*> no_rt;
+                for (const auto& om : oms)
+                    if (om.rt_count == 0) no_rt.push_back(&om);
+                std::sort(no_rt.begin(), no_rt.end(),
+                    [](const OutMeta* a, const OutMeta* b) {
+                        return lsm::CompareUserKeys(lsm::Slice(a->smallest_uk),
+                            lsm::Slice(b->smallest_uk)) < 0;
+                    });
+                bool disjoint = true;
+                for (size_t i = 1; i < no_rt.size(); ++i) {
+                    if (lsm::CompareUserKeys(lsm::Slice(no_rt[i]->smallest_uk),
+                        lsm::Slice(no_rt[i - 1]->largest_uk)) <= 0) {
+                        disjoint = false;
+                        break;
+                    }
+                }
+                std::snprintf(label, sizeof(label),
+                    "CP-D4 m=%d b=%d：无 rt 输出文件区间互不重叠", mode, bottommost);
+                Check(disjoint, label);
+
+                // ④ 分摊确实发生：operand 分布在 >=2 个文件（旧实现恒 1）。
+                size_t files_with_mo = 0;
+                for (const auto& om : oms) if (!om.mos.empty()) ++files_with_mo;
+                std::snprintf(label, sizeof(label),
+                    "CP-D4 m=%d b=%d：operand 分布到多个输出文件（>=2）", mode, bottommost);
+                Check(files_with_mo >= 2, label);
+            }
+        }
+        fs::remove_all(root);
+    }
+
 } // namespace
 
-// 功能: 入口。argv[1]=1..5 单跑对应 case，缺省 0=全跑。
+// 功能: 入口。argv[1]=1..7 单跑对应 case，缺省 0=全跑。
 // 返回: 0=全部检查通过；1=存在失败。
 int main(int argc, char** argv) {
     const int only = argc > 1 ? std::atoi(argv[1]) : 0;
@@ -583,6 +831,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 4) { Step("case4 sync durability"); TestSyncWalStillDurable(); }
     if (only == 0 || only == 5) { Step("case5 heap-merge byte-identical"); TestHeapMergeByteIdentical(); }
     if (only == 0 || only == 6) { Step("case6 no-snapshot byte-identical"); TestNoSnapshotByteIdentical(); }
+    if (only == 0 || only == 7) { Step("case7 CP-D4 meta distribution"); TestMetaDistribution(); }
     if (g_failures == 0) {
         std::printf("\n[PASS] all P1 tests\n");
         return 0;

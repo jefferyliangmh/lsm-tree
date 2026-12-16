@@ -8,7 +8,9 @@
 //      （SST+MANIFEST+CURRENT+全部 MANIFEST-published 空 WAL 段），可独立打开；③ SST 优先硬链接（共享底层
 //      数据），主库删除/归并/重启孤儿清理不影响检查点可读；硬链接不可用
 //      时回退全量复制；④ 目标目录必须为空且不得等于主库目录；⑤ 只读实例
-//      与 commit 不确定态拒绝创建；⑥ 失败 best-effort 清理已建文件。
+//      与 commit 不确定态拒绝创建；⑥ CP-02 原子发布——全部产物写入
+//      "<dir>.tmp" 后原子 rename 发布，失败 best-effort 清理临时目录，
+//      失败后目标目录不存在；残留 ".tmp" 使后续调用 fail-closed 拒绝。
 //
 // 各 case 守护点:
 //   case1: 基础——检查点只读打开全键一致；主库续写后检查点不见新键。
@@ -24,11 +26,13 @@
 //   case10: 预算模式预建段 1..8 后创建检查点，所有 MANIFEST-published 段均须存在并可重开。
 //   case11: 两个线程同时 CreateCheckpoint，验证 gate 串行化且两份快照均可独立打开。
 //   case12: 两个线程争用同一目标目录，恰有一个成功，另一个拒绝已完成的非空目录。
-//   case13: 嵌套检查点目录的父目录 SyncDir 失败时，CreateCheckpoint 必须报错；
-//           不得把仅同步了检查点内部文件的结果报告为成功，故障解除后可重试。
-//   case14: 最终 checkpoint 目录 SyncDir 失败，清理文件并再次 SyncDir；主库可继续写，
-//           同一目标目录可重试并独立打开，验证失败清理的目录项持久化。
-// 注意事项: 可传 argv[1]=1..14 单跑某个 case；默认全跑。注入文件系统用 RAII
+//   case13: 发布 rename 之后的父目录 SyncDir 失败时，CreateCheckpoint 必须报错
+//           并清理已发布但未确认的检查点目录；不得谎报成功，故障解除后可重试。
+//   case14: tmp 最终 SyncDir 失败——目标目录从未出现，tmp 内产物全部清理并
+//           移除 tmp；主库可继续写，同一目标目录可重试并独立打开。
+//   case15: 原子发布观测——构建全程目标目录不可见；失败后无 .tmp 残留，重试成功。
+//   case16: 预置残留 "<dir>.tmp" → fail-closed 拒绝且不改动残留；人工清理后重试成功。
+// 注意事项: 可传 argv[1]=1..16 单跑某个 case；默认全跑。注入文件系统用 RAII
 //           恢复，且应在 DB 打开前安装以覆盖其长生命周期文件句柄。
 // ============================================================================
 #include "lsm/db.h"
@@ -511,11 +515,15 @@ namespace {
             Check(!failed.ok(),
                 "case9 检查点 MANIFEST Append 抛异常转换为 IOError");
             Check(!plan->IsArmed(), "case9 检查点 Append 异常注入已命中");
+            // CP-02 原子发布：失败后目标目录不存在（产物全部在 tmp 中
+            // 构建并被清理），或调用方预置的空目录保留。
             std::error_code ec;
-            const bool empty_after_failure =
-                fs::exists(ckpt, ec) && !ec && fs::is_empty(ckpt, ec) && !ec;
-            Check(empty_after_failure,
-                "case9 异常后检查点目录保留但半成品文件已清理");
+            const bool clean_after_failure =
+                !fs::exists(ckpt, ec) || (!ec && fs::is_empty(ckpt, ec) && !ec);
+            Check(clean_after_failure,
+                "case9 异常后目标目录不存在或为空，半成品临时目录已清理");
+            Check(!fs::exists(ckpt.generic_string() + ".tmp"),
+                "case9 异常后无 .tmp 临时目录残留");
 
             CheckKeyVal(db, Key(0), Val(0),
                 "case9 检查点失败不影响主库数据");
@@ -710,8 +718,12 @@ namespace {
 
     // ------------------------------------------------------------------------
     // case13: a checkpoint directory's own name must be durable in its parent.
-    // SyncDir(checkpoint) only persists entries inside the directory; it does
-    // not persist the checkpoint directory entry in the parent directory.
+    // CP-02 原子发布下，父目录 SyncDir 是 rename 发布之后的最后一步；它失败
+    // 时 API 不得报成功，且必须清理已发布但未确认的检查点目录（同一路径可
+    // 安全重试）。注入计数（路径子串匹配 parent="…/nested" 前缀）：祖先链
+    // 同步的是各级祖先的父目录（不含 nested 子串，不匹配）；SyncDir(tmp)
+    // 3 次（MANIFEST、CURRENT、最终）＝跳过 3 次，第 4 次匹配调用是发布
+    // rename 之后的 SyncDir(parent)。
     // ------------------------------------------------------------------------
     void Case13() {
         Step("case13: checkpoint parent-directory durability");
@@ -728,14 +740,18 @@ namespace {
             test::ScopedFileSystemOverride override_fs(&injected);
             {
                 lsm::DB db(OptFor(db_dir));
-                plan->Arm(test::FaultPoint::kSyncDir, parent.generic_string());
+                plan->ArmAfter(test::FaultPoint::kSyncDir, parent.generic_string(), 3);
                 const lsm::Status failed = db.CreateCheckpoint(checkpoint.generic_string());
                 Check(!failed.ok(),
                     "case13 parent SyncDir failure prevents successful checkpoint return");
                 Check(!plan->IsArmed(),
                     "case13 parent SyncDir failure injection was actually reached");
-                Check(fs::exists(checkpoint) && fs::is_empty(checkpoint),
-                    "case13 failed parent SyncDir leaves only an empty target directory");
+                // 发布后父目录同步失败：已发布目录被 best-effort 清理，
+                // 目标不存在（或至多为空），且无临时目录残留。
+                Check(!fs::exists(checkpoint) || fs::is_empty(checkpoint),
+                    "case13 failed parent SyncDir leaves no published checkpoint directory");
+                Check(!fs::exists(checkpoint.generic_string() + ".tmp"),
+                    "case13 failed parent SyncDir leaves no temporary directory");
 
                 const lsm::Status retried = db.CreateCheckpoint(checkpoint.generic_string());
                 Check(retried.ok(),
@@ -773,18 +789,25 @@ namespace {
             for (int i = 0; i < 4; ++i)
                 Check(db.Put(Key(i), Val(i)).ok(), "case14 seed write succeeds");
 
-            // SnapshotForCheckpoint syncs the target directory twice
+            // SnapshotForCheckpoint syncs the temporary directory twice
             // (MANIFEST, then CURRENT); the third matching call is the final
-            // SyncDir after SST/WAL artifacts have been created.
+            // SyncDir(tmp) after SST/WAL artifacts have been created. The
+            // fragment is the exact tmp path so the cleanup SyncDir(parent)
+            // (which contains the checkpoint prefix but not ".tmp") cannot
+            // be matched by mistake.
             plan->ArmAfter(test::FaultPoint::kSyncDir,
-                checkpoint.generic_string(), 2);
+                checkpoint.generic_string() + ".tmp", 2);
             const lsm::Status failed = db.CreateCheckpoint(checkpoint.generic_string());
             Check(!failed.ok(),
                 "case14 injected final checkpoint SyncDir failure is returned");
             Check(!plan->IsArmed(),
                 "case14 final SyncDir failure injection was actually reached");
-            Check(fs::exists(checkpoint) && fs::is_empty(checkpoint),
-                "case14 failed attempt removes all artifacts and syncs the empty directory");
+            // CP-02: 发布 rename 尚未执行，目标目录不存在；tmp 内产物
+            // 全部清理且 tmp 目录被移除。
+            Check(!fs::exists(checkpoint) || fs::is_empty(checkpoint),
+                "case14 failed attempt never publishes the checkpoint directory");
+            Check(!fs::exists(checkpoint.generic_string() + ".tmp"),
+                "case14 failed attempt removes the temporary directory and all artifacts");
 
             Check(db.Put(Key(4), Val(4)).ok(),
                 "case14 checkpoint failure leaves the main DB writable");
@@ -806,6 +829,116 @@ namespace {
         fs::remove_all(checkpoint);
     }
 
+    // ------------------------------------------------------------------------
+    // case15: CP-02 原子发布观测——构建全程（tmp 内每次 SyncDir 时刻）目标
+    // 目录都不可见；注入失败后无 .tmp 残留、目标不存在；故障消耗后重试成功。
+    // ------------------------------------------------------------------------
+    // 观测装饰器: 在透传故障注入装饰器的基础上，记录每次 SyncDir(tmp) 时刻
+    // 目标目录是否存在。原子发布契约要求 rename 之前目标恒不可见。
+    class PublishObservingFs final : public test::FaultInjectingFileSystem {
+    public:
+        PublishObservingFs(lsm::FileSystem* base, std::shared_ptr<test::FaultPlan> plan,
+            std::string target, std::string tmp)
+            : test::FaultInjectingFileSystem(base, std::move(plan)),
+              target_(std::move(target)), tmp_(std::move(tmp)) {}
+        lsm::Status SyncDir(const std::string& dir) override {
+            if (dir == tmp_) {
+                ++tmp_sync_count;
+                if (fs::exists(target_)) saw_target_during_build = true;
+            }
+            return test::FaultInjectingFileSystem::SyncDir(dir);
+        }
+        int tmp_sync_count = 0;
+        bool saw_target_during_build = false;
+    private:
+        std::string target_;
+        std::string tmp_;
+    };
+
+    void Case15() {
+        Step("case15: atomic publication visibility");
+        const fs::path dir = Root() / "case15_db";
+        const fs::path ckpt = Root() / "case15_ckpt";
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+        fs::remove_all(ckpt.generic_string() + ".tmp");
+        MakeFlushedDb(dir, 8);
+
+        auto plan = std::make_shared<test::FaultPlan>();
+        {
+            PublishObservingFs observing(lsm::FileSystem::Default(), plan,
+                ckpt.generic_string(), ckpt.generic_string() + ".tmp");
+            test::ScopedFileSystemOverride override_fs(&observing);
+            lsm::DB db(OptFor(dir));
+            // 命中 tmp 的最终 SyncDir（Snapshot 内 2 次 + 最终 1 次 → skip 2）。
+            plan->ArmAfter(test::FaultPoint::kSyncDir,
+                ckpt.generic_string() + ".tmp", 2);
+            const lsm::Status failed = db.CreateCheckpoint(ckpt.generic_string());
+            Check(!failed.ok(), "case15 注入 tmp 最终 SyncDir 失败被如实返回");
+            Check(!plan->IsArmed(), "case15 注入确已命中");
+            Check(observing.tmp_sync_count >= 3,
+                "case15 构建期 tmp 目录同步被观测到（覆盖 MANIFEST/CURRENT/最终）");
+            Check(!observing.saw_target_during_build,
+                "case15 构建全程目标目录不可见（原子发布，无中途半成品）");
+            Check(!fs::exists(ckpt), "case15 失败后目标目录不存在");
+            Check(!fs::exists(ckpt.generic_string() + ".tmp"),
+                "case15 失败后无 .tmp 残留");
+
+            const lsm::Status retried = db.CreateCheckpoint(ckpt.generic_string());
+            Check(retried.ok(), "case15 故障消耗后同一路径重试成功");
+        }
+        Check(fs::exists(ckpt / "CURRENT"), "case15 重试后目标目录一次性完整出现");
+        auto ro = lsm::DB::OpenReadOnly(OptFor(ckpt));
+        Check(ro != nullptr, "case15 重试检查点可独立打开");
+        if (ro) CheckKeys(*ro, 8, "case15 重试检查点全键一致");
+        ro.reset();
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+    }
+
+    // ------------------------------------------------------------------------
+    // case16: 残留 "<dir>.tmp" fail-closed——可能是上次崩溃留下的未知数据，
+    // 拒绝创建且不得改动残留；人工清理后同一路径可重试成功。
+    // ------------------------------------------------------------------------
+    void Case16() {
+        Step("case16: stale temporary directory fail-closed");
+        const fs::path dir = Root() / "case16_db";
+        const fs::path ckpt = Root() / "case16_ckpt";
+        const fs::path stale = fs::path(ckpt.generic_string() + ".tmp");
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+        fs::remove_all(stale);
+        MakeFlushedDb(dir, 6);
+
+        // 预置崩溃残留: tmp 目录内放一个内容已知的文件。
+        fs::create_directories(stale);
+        { std::ofstream(stale / "crash-leftover.bin") << "unknown-data"; }
+
+        {
+            lsm::DB db(OptFor(dir));
+            const lsm::Status refused = db.CreateCheckpoint(ckpt.generic_string());
+            Check(!refused.ok(), "case16 残留 .tmp 时拒绝创建检查点");
+            Check(refused.ToString().find("stale checkpoint temporary directory")
+                    != std::string::npos,
+                "case16 拒绝消息指明残留临时目录");
+            Check(fs::exists(stale / "crash-leftover.bin"),
+                "case16 fail-closed 不改动残留数据");
+            Check(!fs::exists(ckpt), "case16 拒绝后目标目录不被创建");
+
+            // 人工确认清理后重试成功。
+            fs::remove_all(stale);
+            const lsm::Status retried = db.CreateCheckpoint(ckpt.generic_string());
+            Check(retried.ok(), "case16 清理残留后同一路径重试成功");
+        }
+        auto ro = lsm::DB::OpenReadOnly(OptFor(ckpt));
+        Check(ro != nullptr, "case16 重试检查点可独立打开");
+        if (ro) CheckKeys(*ro, 6, "case16 重试检查点全键一致");
+        ro.reset();
+        fs::remove_all(dir);
+        fs::remove_all(ckpt);
+        fs::remove_all(stale);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -813,7 +946,7 @@ int main(int argc, char** argv) {
     struct CaseEntry { int id; void (*fn)(); };
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
-        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11}, {12, Case12}, {13, Case13}, {14, Case14},
+        {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8}, {9, Case9}, {10, Case10}, {11, Case11}, {12, Case12}, {13, Case13}, {14, Case14}, {15, Case15}, {16, Case16},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();

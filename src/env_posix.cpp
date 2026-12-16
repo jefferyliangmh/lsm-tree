@@ -5,7 +5,7 @@
 //
 // 关键实现要点：
 //   - PRead/PWrite 用 pread/pwrite（无 lseek，线程安全）
-//   - Sync 用 fdatasync（Linux）或 fsync（macOS），只刷数据不刷元数据
+//   - Sync 用 fdatasync（Linux）或 fcntl(F_FULLFSYNC)（macOS，穿透设备缓存）
 //   - RenameFile 用 rename(2)，POSIX 保证原子性（同一文件系统内）
 //   - SyncDir 用 open(O_DIRECTORY) + fsync，确保 rename 持久化
 //
@@ -124,12 +124,18 @@ public:
     // 功能: 强制数据落盘（持久化唯一入口；WAL sync_wal=true 每批一次）。
     // 原理: Linux 用 fdatasync——只刷数据与「取回数据所必需」的元数据
     //   （如文件长度），不刷 mtime 等无关元数据，比 fsync 少一次元数据
-    //   日志提交，追加写场景更快；macOS 无 fdatasync，用 fsync 等价兜底。
+    //   日志提交，追加写场景更快。
+    // PL-D5: macOS 的 fsync 只把数据交给设备，不保证穿透设备易失写缓存
+    //   （掉电可丢已确认写）；必须用 fcntl(F_FULLFSYNC) 强制设备刷缓存
+    //   （SQLite/PostgreSQL 同款实践）。失败一律 IOError，不静默回退普通
+    //   fsync——把弱持久化伪装成强持久化比报错更危险。
     // 注意: 此处的 __APPLE__ 分支属平台原语差异（与 port 层同类），
-    //   业务代码不得效仿写平台 #ifdef。
+    //   业务代码不得效仿写平台 #ifdef。本机（Windows）无法实测 macOS
+    //   路径，需在 macOS 目标上验证。
     Status Sync() override {
 #ifdef __APPLE__
-        if (::fsync(fd_) != 0) return Status::IOError(ErrnoMsg("fsync"));
+        if (::fcntl(fd_, F_FULLFSYNC) == -1)
+            return Status::IOError(ErrnoMsg("fcntl(F_FULLFSYNC)"));
 #else
         if (::fdatasync(fd_) != 0) return Status::IOError(ErrnoMsg("fdatasync"));
 #endif
@@ -267,11 +273,16 @@ public:
         return Status::OK();
     }
 
-    // 功能: 判断文件存在（access F_OK）。OK=存在，否则 NotFound。
+    // 功能: 判断文件存在（access F_OK）。OK=存在；NotFound=确定不存在；
+    //   其余失败（权限 EACCES、路径过长 ENAMETOOLONG、I/O 错误等）IOError。
+    // PL-D3: 不能把一切失败都当 NotFound——恢复路径会把权限/瞬时错误误判为
+    //   「文件丢失」，进而走重建/清理分支破坏数据；与 env_win 口径对齐。
     Status FileExists(const std::string& path) override {
-        return ::access(path.c_str(), F_OK) == 0
-                   ? Status::OK()
-                   : Status::NotFound(path);
+        if (::access(path.c_str(), F_OK) == 0) return Status::OK();
+        const int err = errno;
+        if (err == ENOENT || err == ENOTDIR) return Status::NotFound(path);
+        errno = err;
+        return Status::IOError(ErrnoMsg("access: " + path));
     }
 
     // 功能: 查询文件大小（字节），输出到 *size。
@@ -331,16 +342,28 @@ public:
         DIR* d = ::opendir(dir.c_str());
         if (!d) return Status::IOError(ErrnoMsg("opendir: " + dir));
         result->clear();
-        struct dirent* entry;
-        // 循环: readdir 逐项返回，nullptr＝枚举完毕即终止；跳过 "." / ".."。
-        while ((entry = ::readdir(d)) != nullptr) {
+        // PL-D4: readdir 返回 nullptr 既可能是枚举结束也可能是错误（EBADF/
+        //   EIO 等），必须用 errno 区分（POSIX 契约：调用前清零，返回 nullptr
+        //   后 errno 非零即错误）。吞错会把不完整列表当完整——恢复/清理路径
+        //   据此误判文件缺失。错误时清空输出，调用方不得消费部分列表。
+        Status st = Status::OK();
+        for (;;) {
+            errno = 0;
+            struct dirent* entry = ::readdir(d);
+            if (entry == nullptr) {
+                if (errno != 0) {
+                    st = Status::IOError(ErrnoMsg("readdir: " + dir));
+                    result->clear();
+                }
+                break;
+            }
             const char* name = entry->d_name;
             if (std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0)
                 continue;
             result->push_back(name);
         }
         ::closedir(d);
-        return Status::OK();
+        return st;
     }
 
     // 功能: 持久化目录元数据，确保 rename/mkdir 的目录项掉电不丢
@@ -358,8 +381,8 @@ public:
     }
 
     // 功能: 打开可追加文件（不存在则创建，保留现有内容）。
-    // 注意: 带 O_APPEND 但实际写入走 pwrite 显式偏移（O_APPEND 对 pwrite
-    //   的偏移语义在 Linux 上会被忽略追加定位），初始 offset_ 由 fstat 取得。
+    // 注意: 不带 O_APPEND（见函数体内说明）——写入走 pwrite 显式偏移，
+    //   AppendAt 承诺按给定偏移覆盖写；初始 offset_ 由 fstat 取得。
     Status NewAppendableFile(const std::string& path,
         std::unique_ptr<WritableFile>* result) override {
         // Do not use O_APPEND here: Linux pwrite() on an O_APPEND fd

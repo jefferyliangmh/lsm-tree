@@ -19,7 +19,8 @@
 //   - MANIFEST 只追加，记录数/字节数达阈值后重写全量快照，CURRENT 经
 //     tmp+Sync+Rename+SyncDir 原子切换；文件号批量预留摊薄元数据写。
 //   - Recover 在 map 上折叠 AddFile/DeleteFile 得最终文件集，OpenBatch
-//     并行打开 SST；缺失引用报 Corruption，孤儿 SST 清理。
+//     并行打开 SST；缺失引用报 Corruption，孤儿 SST 与孤儿 MANIFEST 清理
+//     （MF-D1：CURRENT 未指向的严格编号 MANIFEST 一并回收）。
 // 性能相关: 读路径取 Current() 指针后全程无锁；点查依赖 disjoint 标志
 //   与降序索引缓存避免每次排序；元数据 I/O 通过预留与截断摊薄。
 // 注意事项: MANIFEST 写失败即置 commit_state_uncertain_（单向标志），
@@ -534,7 +535,7 @@ namespace lsm {
     // 功能: 启动恢复——读 CURRENT 定位 MANIFEST → 整文件读入逐条回放
     //       VersionEdit（map 折叠 AddFile/DeleteFile 得最终有效文件集）→
     //       OpenBatch 并行打开 SST 装入 Version → 推进文件号 → 重开
-    //       MANIFEST 供追加 → 清理未被引用的孤儿 SST。
+    //       MANIFEST 供追加 → 清理未被引用的孤儿 SST 与孤儿 MANIFEST。
     // 原理: MANIFEST 是增量日志，同一文件可能先 Add 后 Delete；在 map 上
     //   折叠（Add 覆盖 / Delete 剔除）保证只打开当前有效文件。回放在
     //   内存一次完成，OpenBatch 把逐文件串行 open+read 变成批量并行 I/O。
@@ -732,12 +733,16 @@ namespace lsm {
                     return Status::Corruption(
                         "MANIFEST deletes the same SST file number more than once");
                 auto it = final_files.find(df.second);
-                if (it != final_files.end()) {
-                    if (it->second.level != df.first)
-                        return Status::Corruption(
-                            "MANIFEST delete level does not match the live SST");
-                    final_files.erase(it);
-                }
+                // MF-D3: 删除不存在的文件号必须拒绝，与运行期提交校验同口径。
+                // 静默忽略会让伪造/损坏的删除编辑通过回放，内存提交与重开
+                // 恢复分叉；fail-closed 拒开保留全部取证材料（严格模式不改字节）。
+                if (it == final_files.end())
+                    return Status::Corruption(
+                        "MANIFEST delete references a nonexistent SST file number");
+                if (it->second.level != df.first)
+                    return Status::Corruption(
+                        "MANIFEST delete level does not match the live SST");
+                final_files.erase(it);
             }
             // 一个文件号在同一时刻只能对应一张 live SST。合法 trivial move
             // 已先 Delete 旧层，再 Add 同号新层；除此之外重复 Add 必须拒绝。
@@ -839,13 +844,25 @@ namespace lsm {
                 if (readers[i]->FileNumber() != pending_metas[i].file_number ||
                     readers[i]->FileSize() != pending_metas[i].file_size)
                     return Status::Corruption(
-                        "MANIFEST SST number/size metadata does not match the actual file");
+                        "MANIFEST SST number/size metadata does not match the actual file: " +
+                        paths[i]);
+                // B16: replay above already folded every record's LastSequence
+                // into last_sequence_, so the sampled cross-check can run here.
+                // Legacy no-tag6 metas carry last_sequence=0 → per-file bound skipped.
                 Status range_st = readers[i]->ValidateKeyRange(
-                    pending_metas[i].smallest_ikey, pending_metas[i].largest_ikey);
+                    pending_metas[i].smallest_ikey, pending_metas[i].largest_ikey,
+                    last_sequence_, pending_metas[i].last_sequence);
                 if (!range_st.ok()) {
-                    if (range_st.IsCorruption()) return range_st;
+                    // 拒开语义不变（fail-closed），消息补充文件号与首块偏移，
+                    // 与 IntegrityReport 的 first_error_* 定位口径对齐，便于排障。
+                    const std::string where = " (SST " +
+                        std::to_string(pending_metas[i].file_number) +
+                        ", first data block offset " +
+                        std::to_string(readers[i]->FirstDataBlockOffset()) + ")";
+                    if (range_st.IsCorruption())
+                        return Status::Corruption(range_st.message() + where);
                     return Status::IOError(
-                        "cannot validate MANIFEST SST key range: " + range_st.ToString());
+                        "cannot validate MANIFEST SST key range: " + range_st.ToString() + where);
                 }
                 readers[i]->SetFilterTelemetry(filter_telemetry_);
                 const int lv = pending_metas[i].level;
@@ -893,9 +910,16 @@ namespace lsm {
         if (!st.ok()) return Status::IOError("cannot reopen MANIFEST for append");
 
         // ========================================================================
-        // 孤儿清理：仅删除当前 Version 未引用的严格编号 SST。
+        // 孤儿清理（MF-D1）：删除当前 Version 未引用的严格编号 SST，以及
+        // CURRENT 未指向的严格编号 MANIFEST。
         // 孤儿来源：崩溃发生在 SST 写完但 edit 未提交、或 compaction 提交
-        // 后旧文件删除未完成；这些文件不被任何版本引用，可安全回收。
+        // 后旧文件删除未完成；MANIFEST 孤儿来自快照切换成功但旧文件删除
+        // 失败/未完成（WriteSnapshotLocked 的回收兜底）。这些文件不被任何
+        // 版本或 CURRENT 引用，可安全回收。
+        // 安全前提：CURRENT 已完整回放且追加句柄已重开，唯一权威 MANIFEST
+        // 就是 manifest_number_；严格 "MANIFEST-纯数字" 匹配保证修复备份
+        // （MANIFEST-<n>.corrupt-bak）与其他非编号文件绝不被误删。文件号
+        // 游标已在 ScanNumberedFiles 按目录最大号推进，删除不会导致号复用。
         // ========================================================================
         std::set<uint64_t> live;  // 当前版本引用的全部文件号（存活集合）
         // 循环: 双层遍历所有层所有文件，收集存活文件号。
@@ -905,13 +929,17 @@ namespace lsm {
         std::vector<std::string> cleanup_children;
         st = fs->GetChildren(db_path_, &cleanup_children);
         if (!st.ok()) return st;
-        // 循环: 扫目录删孤儿。分支: 非严格 "数字.sst" 名字或仍被引用 → 跳过
+        // 循环: 扫目录删孤儿。分支: 非严格编号名字（"数字.sst" /
+        // "MANIFEST-纯数字"）或仍被引用（存活 SST / 当前 MANIFEST）→ 跳过
         // （绝不碰非编号文件与存活文件）；已不存在（NotFound）容忍继续。
         for (const auto& name : cleanup_children) {
             uint64_t number = 0;
-            if (!ParseNumberedFile(name, "", ".sst", &number) ||
-                live.count(number))
-                continue;
+            const bool orphan_sst =
+                ParseNumberedFile(name, "", ".sst", &number) && !live.count(number);
+            const bool orphan_manifest = !orphan_sst &&
+                ParseNumberedFile(name, "MANIFEST-", "", &number) &&
+                number != manifest_number_;
+            if (!orphan_sst && !orphan_manifest) continue;
             st = fs->DeleteFile(db_path_ + "/" + name);
             if (!st.ok() && !st.IsNotFound()) return st;
         }
@@ -957,6 +985,10 @@ namespace lsm {
         const auto valid_level = [this](int level) noexcept {
             return level >= 0 && level < opt_.max_levels;
         };
+        // B16: sequence upper bound this edit would commit (same expression as
+        // new_last_sequence below; a regress is still rejected there).
+        const uint64_t candidate_last_sequence = edit->HasLastSequence()
+            ? edit->LastSequence() : last_sequence_;
         for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
             const auto& added = edit->AddedFiles()[i];
             if (!valid_level(added.level))
@@ -969,7 +1001,8 @@ namespace lsm {
             // records in the already-built SST. Recovery repeats this validation,
             // but waiting until reopen would leave point reads incorrect meanwhile.
             Status range_st = readers[i]->ValidateKeyRange(
-                added.smallest_ikey, added.largest_ikey);
+                added.smallest_ikey, added.largest_ikey,
+                candidate_last_sequence, added.last_sequence);
             if (!range_st.ok()) {
                 if (range_st.IsCorruption()) return range_st;
                 return Status::IOError(
@@ -1010,7 +1043,13 @@ namespace lsm {
                         return Status::InvalidArgument(
                             "VersionEdit deletes the same SST file number more than once");
                     const auto current = current_levels.find(deleted.second);
-                    if (current != current_levels.end() && current->second != deleted.first)
+                    // MF-D3: 删除必须指向当前版本中真实存在的文件。不存在即
+                    // 拒绝（伪造/陈旧删除编辑不得进入 MANIFEST）；校验在
+                    // Append 之前，失败不触碰日志与当前 Version。
+                    if (current == current_levels.end())
+                        return Status::InvalidArgument(
+                            "delete references a nonexistent SST file number");
+                    if (current->second != deleted.first)
                         return Status::InvalidArgument(
                             "delete level does not match the live SST file");
                 }
@@ -1254,10 +1293,11 @@ namespace lsm {
         if (!st.ok()) return st;  // A failed Rename leaves the old CURRENT authoritative.
 
         // 内存状态切到新 MANIFEST；计数复位为 1 条快照记录。
+        // record 已含长度头和 CRC，字节数就是已 Sync 的文件长度。
         manifest_file_ = std::move(mf);
         manifest_number_ = new_manifest_number;
         manifest_records_ = 1;
-        manifest_bytes_ = record.size() + 2 * sizeof(uint32_t);  // +长度头+CRC 头各 4B
+        manifest_bytes_ = record.size();
         reserved_file_number_end_ = next_file_number_;  // 快照已含新预留上界
         for (auto it = wal_generations_.begin(); it != wal_generations_.end();) {
             if (it->second.obsolete) it = wal_generations_.erase(it);
@@ -1265,14 +1305,23 @@ namespace lsm {
         }
 
         // CURRENT 已指向新 MANIFEST，旧文件可以回收。删除失败不影响正确性
-        // （Recover 会清理孤儿 MANIFEST），只记日志。
+        // （MF-D1：Recover 的孤儿清理会回收 CURRENT 未指向的 MANIFEST），只记日志。
         // 分支: 仅在此前确有旧文件且号不同（非首次初始化）时尝试删除。
         if (had_manifest && previous_manifest != new_manifest_number) {
             Status del = fs->DeleteFile(db_path_ + "/MANIFEST-" +
                 std::to_string(previous_manifest));
-            if (!del.ok() && !del.IsNotFound())
+            if (!del.ok() && !del.IsNotFound()) {
                 std::fprintf(stderr, "[VersionSet] remove old MANIFEST-%llu failed: %s\n",
                     (unsigned long long)previous_manifest, del.ToString().c_str());
+            } else {
+                // PL-D6: 删除后 SyncDir 固化目录项，防止掉电复活旧 MANIFEST。
+                // 复活不破坏正确性（CURRENT 已指新文件，Recover 孤儿清理回收），
+                // 失败仅记日志，与删除失败同口径。
+                Status dir_sync = fs->SyncDir(db_path_);
+                if (!dir_sync.ok())
+                    std::fprintf(stderr, "[VersionSet] old MANIFEST directory sync failed: %s\n",
+                        dir_sync.ToString().c_str());
+            }
         }
         return Status::OK();
     }
@@ -1373,7 +1422,9 @@ namespace lsm {
         }
 
         ++manifest_records_;
-        manifest_bytes_ += record.size() + 2 * sizeof(uint32_t);
+        // record 已含长度头和 CRC。这里记的是已 Sync 的文件长度，供恢复锚点
+        // 和截断阈值使用；再加 8 会把活库误判成“MANIFEST 短于已提交长度”。
+        manifest_bytes_ += record.size();
         return Status::OK();
     }
 
@@ -1451,6 +1502,19 @@ namespace lsm {
     VersionSet::WalGenerationMap VersionSet::WalGenerations() const {
         std::lock_guard lk(mu_);
         return wal_generations_;
+    }
+
+    VersionSet::RecoveryAnchor VersionSet::GetRecoveryAnchor() const {
+        std::lock_guard lk(mu_);
+        RecoveryAnchor anchor;
+        anchor.manifest_number = manifest_number_;
+        anchor.manifest_bytes = manifest_bytes_;
+        anchor.last_sequence = last_sequence_;
+        anchor.log_number = log_number_;
+        anchor.wal_tracking_enabled = wal_tracking_enabled_;
+        anchor.wal_legacy_max_generation = wal_legacy_max_generation_;
+        anchor.wal_generations = wal_generations_;
+        return anchor;
     }
 
     // ============================================================================

@@ -18,6 +18,7 @@
 //           Consume）；目录锁 LockFile/UnlockFile 必须透传（见下方注释）。
 // ============================================================================
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -146,6 +147,23 @@ private:
 	std::_Exit(3);
 }
 
+// PL-D7: 注入夹具自身失败（撕裂写字节断言不成立 / 崩溃目标不存在）时的
+// 专用终止入口。退出码 5 与"按计划在注入点被杀"(3) 严格区分——驱动据此
+// 把结果归类为 FIXTURE_FAIL 而非产品缺陷，避免把夹具问题误判为引擎 bug。
+// 注意: 与 CrashNow 一样仅用于独立崩溃子进程，绝不在主测试进程调用。
+[[noreturn]] inline void CrashFixtureFail(const char* reason, const std::string& path) {
+	std::fprintf(stderr, "[crash-worker] fixture failure: %s path=%s\n",
+		reason, path.c_str());
+	std::_Exit(5);
+}
+
+// PL-D7: 目标存在预检——文件级崩溃动作（kKillBefore/kKillAfter/kKillPartial）
+// 必须作用于真实存在的目标；目标缺失说明装填/夹具布置错误，现场不可归因。
+// 返回 true=目标存在可继续；false=调用方应 CrashFixtureFail。
+inline bool CrashTargetPresent(lsm::FileSystem* base, const std::string& path) {
+	return base->FileExists(path).ok();
+}
+
 // FaultInjectingFileSystem: 文件系统装饰器。句柄级操作（Append/Sync/Read）
 // 由内部包装类拦截；文件级操作（Delete/Rename/SyncDir）在本类直接拦截；
 // 其余操作全部透传 base_，保证未注入时行为与真实文件系统一致。
@@ -192,6 +210,9 @@ public:
 	lsm::Status DeleteFile(const std::string& path) override {
 		lsm::Status status;
 		const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kDeleteFile, path);
+		// PL-D7: 目标存在预检——崩溃动作命中不存在的目标=夹具布置错误。
+		if (crash != FaultAction::kError && !CrashTargetPresent(base_, path))
+			CrashFixtureFail("crash target missing (DeleteFile)", path);
 		if (crash == FaultAction::kKillBefore) CrashNow("DeleteFile(before)", path);
 		if (plan_->Consume(FaultPoint::kDeleteFile, path, &status)) return status;
 		status = base_->DeleteFile(path);
@@ -208,6 +229,10 @@ public:
 		lsm::Status status;
 		const std::string match = src + " -> " + dst;
 		const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kRenameFile, match);
+		// PL-D7: 目标存在预检——重命名崩溃动作要求源真实存在（目录源同样适用，
+		// FileExists 两平台均覆盖目录）；目标缺失=夹具布置错误。
+		if (crash != FaultAction::kError && !CrashTargetPresent(base_, src))
+			CrashFixtureFail("crash target missing (RenameFile src)", src);
 		if (crash == FaultAction::kKillBefore) CrashNow("RenameFile(before)", match);
 		if (plan_->Consume(FaultPoint::kRenameFile, match, &status))
 			return status;
@@ -227,6 +252,9 @@ public:
 	lsm::Status SyncDir(const std::string& dir) override {
 		lsm::Status status;
 		const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kSyncDir, dir);
+		// PL-D7: 目标存在预检——崩溃动作命中的目录必须真实存在。
+		if (crash != FaultAction::kError && !CrashTargetPresent(base_, dir))
+			CrashFixtureFail("crash target missing (SyncDir)", dir);
 		if (crash == FaultAction::kKillBefore) CrashNow("SyncDir(before)", dir);
 		if (crash == FaultAction::kThrowException)
 			throw std::runtime_error("injected SyncDir exception");
@@ -269,8 +297,19 @@ private:
 				throw std::runtime_error("injected WritableFile::Append exception");
 			if (crash == FaultAction::kKillBefore) CrashNow("Append(before)", path_);
 			if (crash == FaultAction::kKillPartial) {
+				// PL-D7: 字节变化断言——部分写必须真实改变逻辑文件大小且
+				// 恰好写入一半；否则现场不是"撕裂写"，夹具失败(退出码5)。
+				const uint64_t before = file_->Size();
 				const size_t half = data.size() / 2;
-				(void)file_->Append(lsm::Slice(data.data(), half));  // 不 Sync
+				if (half == 0)
+					CrashFixtureFail("partial write payload too small", path_);
+				const lsm::Status partial =
+					file_->Append(lsm::Slice(data.data(), half));  // 不 Sync
+				if (!partial.ok())
+					CrashFixtureFail("partial Append failed", path_);
+				const uint64_t after = file_->Size();
+				if (after != before + half)
+					CrashFixtureFail("partial Append did not change size by half", path_);
 				CrashNow("Append(partial)", path_);
 			}
 			lsm::Status status = FailOr(FaultPoint::kAppend,
@@ -286,8 +325,19 @@ private:
 			const FaultAction crash = plan_->ConsumeCrash(FaultPoint::kAppendAt, path_);
 			if (crash == FaultAction::kKillBefore) CrashNow("AppendAt(before)", path_);
 			if (crash == FaultAction::kKillPartial) {
+				// PL-D7: 字节变化断言——定位写的逻辑末尾=max(旧末尾,偏移+半长)，
+				// 两平台 Size() 均按此语义推进（env_posix/env_win 已核实）。
+				const uint64_t before = file_->Size();
 				const size_t half = data.size() / 2;
-				(void)file_->AppendAt(lsm::Slice(data.data(), half), offset);
+				if (half == 0)
+					CrashFixtureFail("partial write payload too small", path_);
+				const lsm::Status partial =
+					file_->AppendAt(lsm::Slice(data.data(), half), offset);
+				if (!partial.ok())
+					CrashFixtureFail("partial AppendAt failed", path_);
+				const uint64_t after = file_->Size();
+				if (after != (std::max)(before, offset + half))
+					CrashFixtureFail("partial AppendAt size mismatch", path_);
 				CrashNow("AppendAt(partial)", path_);
 			}
 			lsm::Status status = FailOr(FaultPoint::kAppendAt,

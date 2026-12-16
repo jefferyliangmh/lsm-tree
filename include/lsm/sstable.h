@@ -313,20 +313,38 @@ namespace lsm {
         uint64_t FileSize() const noexcept { return file_size_; }      // 文件字节数
         uint64_t FileNumber() const noexcept { return file_number_; }  // 文件号（缓存键成分）
         const std::string& Path() const noexcept { return path_; }     // 文件路径
+        // 首个数据块的文件内偏移（无数据块时 0）。恢复期范围校验失败时用于
+        // 错误消息定位（与 IntegrityReport.first_error_offset 口径一致）。
+        uint64_t FirstDataBlockOffset() const noexcept {
+            return index_.empty() ? 0 : index_.front().handle.offset;
+        }
         // Expensive offline verifier: read every data block, verify its CRC, and
         // confirm that each on-disk index separator is the block's actual first key.
         // Intended for test_data_integrity / diagnostics, not the normal open path.
+        // B15: first_error_offset（可选）在失败时回填第一处物理错误的文件内
+        // 字节偏移（footer/index/Bloom/数据块/Meta 区段起点；无法定位时为 0）。
         Status ValidateFullIntegrity(std::string* smallest_ikey = nullptr,
             std::string* largest_ikey = nullptr,
             uint64_t* max_sequence = nullptr,
-            uint64_t* blocks_checked = nullptr);
+            uint64_t* blocks_checked = nullptr,
+            uint64_t* first_error_offset = nullptr);
 
         // Recovery-time lower-bound/upper-bound check. Reads only the first and
         // last data blocks plus the MetaBlock; wider MANIFEST ranges remain valid
         // for compatibility, but a range that excludes real data/meta keys is
         // rejected because Version candidate selection could otherwise hide them.
+        // B16: the same already-read blocks/meta also yield a *sampled* maximum
+        // record sequence (zero extra I/O). When manifest_last_sequence /
+        // file_last_sequence are nonzero, a sampled record above either bound is
+        // rejected as Corruption. 0 means "unknown/skip" (legacy records without
+        // tag6, empty database). This is a sampled guard, not full coverage:
+        // every-block enforcement lives in ValidateFullIntegrity /
+        // VerifyIntegrity(kLiveSst). Scanning all data blocks here would double
+        // open/commit I/O and is deliberately not done.
         Status ValidateKeyRange(const std::string& manifest_smallest_ikey,
-            const std::string& manifest_largest_ikey) const;
+            const std::string& manifest_largest_ikey,
+            uint64_t manifest_last_sequence = 0,
+            uint64_t file_last_sequence = 0) const;
 
         // Meta block 快路径: true = SST 含 range tombstone 或 Merge operand。
         bool HasMeta() const noexcept { return meta_off_ != 0; }
@@ -355,7 +373,8 @@ namespace lsm {
             std::unique_ptr<MetaBlockReader>* reader) const;
         // Full integrity scans must re-read the physical index block and compare
         // every parsed entry with the bytes captured at Open; index bytes have no CRC.
-        Status ValidateIndexOnDisk() const;
+        // B15: error_offset（可选）失败时回填索引区起点偏移。
+        Status ValidateIndexOnDisk(uint64_t* error_offset = nullptr) const;
         // Meta block 懒加载: 首次查询时读取并解析
         void EnsureMetaLoaded();
         // 索引项：块首键 + 块位置（与 TableBuilder::IndexEntry 对应）。
@@ -394,7 +413,9 @@ namespace lsm {
         // Validate invariants shared by single-file and batched SST open paths:
         // sorted internal-key separators and gap-free, ordered data block handles.
         bool ValidateIndexLayout() const;
-        Status ValidateFooterOnDisk() const;
+        // B15: error_offset（可选）失败时回填 Footer 区起点偏移（file_size_-44；
+        // 文件过小时为 0）。
+        Status ValidateFooterOnDisk(uint64_t* error_offset = nullptr) const;
 
         // 功能: 在索引上按 user key 二分，返回可能包含目标的块下标
         //   （最后一个首键 <= user_key 的块；目标小于全部首键时返回 0）。

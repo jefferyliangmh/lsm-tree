@@ -50,13 +50,19 @@ namespace lsm {
         virtual ~AsyncIOBackend() = default;
 
         // 功能: 批量提交读请求（非阻塞语义：入队即返回，不等 I/O 完成）。
-        // 参数: reqs 本批请求。返回: 提交是否成功（失败时本批未入队）。
+        // 参数: reqs 本批请求。返回: 提交是否成功。
+        // 失败语义: 实现必须在返回失败前排空全部已进内核的在飞请求
+        //   （WR-D2），因此 Submit 返回后调用方即可安全释放缓冲；
+        //   失败时 completed 结果不可用，调用方应放弃本批。
         // 线程安全: 同一实例须由调用方串行化 Submit/Wait。
         virtual Status Submit(const std::vector<Request>& reqs) = 0;
 
-        // 功能: 阻塞等待至少 n 笔完成，输出其 user_data 与各自 Status。
-        // 参数: n 期望收割笔数；completed 输出标签数组；statuses 输出对应
-        //   结果（读失败/短读在对应元素上报）。返回: 等待操作本身的状态。
+        // 功能: 阻塞等待本批完成，输出其 user_data 与各自 Status。
+        // 参数: n 期望收割笔数（实现以真实在飞数为准，多退少补不挂死）；
+        //   completed 输出标签数组；statuses 输出对应结果（读失败/短读在
+        //   对应元素上报）。返回: 等待操作本身的状态。
+        // 失败语义: 返回失败前同样排空全部在飞请求（WR-D2），返回后
+        //   调用方即可安全释放缓冲；本批结果不可用。
         // 线程安全: 同 Submit；completed/statuses 下标一一对应。
         virtual Status Wait(unsigned n,
             std::vector<uint64_t>* completed,

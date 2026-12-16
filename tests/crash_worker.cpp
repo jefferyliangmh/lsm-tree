@@ -7,7 +7,7 @@
 //       tests/test_crash.cpp 以子进程方式拉起，崩溃后驱动重开库校验。
 //
 // 用法: lsm_crash_worker <db_dir> <mode> <side_file>
-//   mode 取值（11 组合）:
+//   mode 取值（20 组合；二次崩溃 double_crash 由驱动串联既有模式编排）:
  //     wal_partial / wal_after
  //     sst_partial / sst_after
  //     manifest_partial / manifest_after
@@ -15,6 +15,19 @@
  //     seq_compact : compaction 提交时 memtable 仍有未刷盘键，崩溃后必须都能读回
  //     seq_rotate  : 异步轮转的 SyncDir 窗口内继续写入，崩溃后序号不得拒开、键不丢
  //   wal_budget_confirmed：CAS + 64KiB 用户态缓冲 + 预算同步，Put 返回后立即进程退出
+ //   B17 新增（checkpoint/Reset/MANIFEST 修复/compaction 输出真实 kill）:
+ //     checkpoint_tmp_partial / checkpoint_tmp_after : 检查点复制回退中途
+ //       （tmp 内 .sst 复制写一半/全量未 Sync 被杀；tmp 残留 fail-closed）
+ //     checkpoint_publish_before / checkpoint_publish_after : tmp→目标目录
+ //       原子发布 rename 前/后被杀（前=无目标仅 tmp；后=完整检查点已可见）
+ //     wal_reset_create_partial / wal_reset_create_after : 轮转新建 WAL 代际
+ //       kCreate 记录写一半/全量未 Sync 被杀（空段文件已 SyncDir 持久化，
+ //       恢复必须容忍未提交代际的孤儿空文件）
+ //     manifest_repair_backup_partial / manifest_repair_backup_sync :
+ //       kTruncateTail 修复窗口内 .corrupt-bak 备份写一半/备份 Sync 后被杀
+ //       （原 MANIFEST 尚未截断，重试修复必须成功）
+ //     compaction_output_partial : 前台 Compact 输出 SST 写一半被杀
+ //       （未提交输出成孤儿，输入表仍在 Version，确认键零丢失）
 //
 // 确认协议（关键）: 每次 Put 返回 OK 后，立刻把键号追加进 side_file（库目录
 //   之外）并 fflush——side_file 里的键 = "已向用户确认"的键。崩溃后驱动
@@ -32,7 +45,9 @@
 //   - current_* 模式：在第三组 Put 之前装填 Rename 故障；阈值 24 使第三次
 //     Flush 的最后一个 MANIFEST edit 触发快照切换，确保故障窗口已生效。
 // 退出码: 3=按计划在注入点被杀（预期）；0=未命中计划正常跑完（驱动判失败）；
-//         1=参数/写库错误；2=打开库异常。
+//         1=参数/写库错误；2=打开库异常；4=看门狗超时；
+//         5=PL-D7 注入夹具断言失败（撕裂写字节变化断言/崩溃目标存在预检，
+//           由 test_support.h CrashFixtureFail 终止——驱动归类 FIXTURE_FAIL）。
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/options.h"
@@ -42,6 +57,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <cstdlib>
@@ -346,6 +362,262 @@ namespace {
         std::_Exit(3);
     }
 
+    // B17: 检查点专用替身——在 FaultInjectingFileSystem 之上强制 LinkFile
+    // 失败，把 SST 物化压到基类通用 CopyFile 复制回退路径（读写原语可注入）。
+    // Windows 平台 CopyFile 被覆盖为 CopyFileW 系统调用（不经注入器），
+    // 因此复制中途注入点选 WAL 占位文件的 Sync（两平台都走注入器句柄）。
+    class NoLinkFs final : public test::FaultInjectingFileSystem {
+    public:
+        NoLinkFs(lsm::FileSystem* base, std::shared_ptr<test::FaultPlan> plan)
+            : test::FaultInjectingFileSystem(base, std::move(plan)) {}
+        lsm::Status LinkFile(const std::string& src, const std::string& dst) override {
+            (void)src; (void)dst;
+            return lsm::Status::IOError("injected hard link unavailable (crash fixture)");
+        }
+    };
+
+    // B17: checkpoint_tmp_partial / checkpoint_tmp_after——检查点构建中途。
+    // 布置: 先确认 3 键（仍在活动 WAL/memtable），装填后 CreateCheckpoint：
+    //   内部 Flush 把 3 键固化成 SST（未装填不受影响）；NoLinkFs 强制复制回退。
+    //   POSIX 注入 tmp 内首个复制 Append——按 SnapshotForCheckpoint 的写入
+    //   顺序，这是 MANIFEST 元数据整文件复制（先于 SST/WAL 物化），partial
+    //   即 MANIFEST 复制撕裂写；Windows 的 CopyFileW 不经注入器——改由 tmp
+    //   内 WAL 占位文件 Sync 命中（占位文件必然创建：Flush 后仍有活动空代际）。
+    //   两平台同一契约语义：tmp 内物化未完成即被杀。
+    // 崩溃现场: "<目标>.tmp" 残留半成品、目标目录不存在；主库不受影响。
+    [[noreturn]] void RunCheckpointTmp(const std::string& db_dir, std::FILE* side,
+        const std::string& mode, const std::string& checkpoint_dir) {
+        ArmWatchdog();
+        lsm::Options opt;
+        opt.db_path = db_dir;
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.file_number_reservation_size = 64;   // 检查点窗口内不追加预留记录
+        opt.level0_trigger = 1000;               // 冻结期内不触发后台归并
+        opt.write_buffer_bytes = 0;
+        auto plan = std::make_shared<test::FaultPlan>();
+        NoLinkFs fs(lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride override_fs(&fs);
+        auto db = std::make_unique<lsm::DB>(opt);
+        for (int i = 0; i < 3; ++i)
+            if (!PutConfirmed(*db, side, i).ok()) std::_Exit(1);
+        // 按平台选择唯一注入点（编译期分支，与 env_win/env_posix 是否覆盖
+        // CopyFile 的事实一致）：POSIX = tmp 内首个复制 Append（MANIFEST
+        // 元数据复制）；Windows = tmp 内 WAL 占位文件 Sync。
+#ifdef _WIN32
+        plan->Arm(test::FaultPoint::kSync, checkpoint_dir + ".tmp/WAL-",
+            mode == "checkpoint_tmp_partial" ? test::FaultAction::kKillBefore
+                                             : test::FaultAction::kKillAfter);
+#else
+        plan->Arm(test::FaultPoint::kAppend, checkpoint_dir + ".tmp/",
+            mode == "checkpoint_tmp_partial" ? test::FaultAction::kKillPartial
+                                             : test::FaultAction::kKillAfter);
+#endif
+        // 注意: Windows 的 partial 语义退化为占位 Sync 前被杀（占位文件已创建
+        // 未 Sync）——tmp 半成品的契约（fail-closed 残留）完全一致；POSIX 保持
+        // 真正的复制撕裂写。头注释已如实标注平台差异。
+        const lsm::Status cp = db->CreateCheckpoint(checkpoint_dir);
+        std::fprintf(stderr,
+            "[crash-worker] checkpoint tmp injection missed: cp=%s armed=%d\n",
+            cp.ToString().c_str(), plan->IsArmed() ? 1 : 0);
+        std::_Exit(0);
+    }
+
+    // B17: checkpoint_publish_before / checkpoint_publish_after——原子发布点。
+    // 布置: 确认 3 键 + 显式 Flush（检查点内部 Flush 成空操作，无额外 I/O），
+    // 装填 kRenameFile 且路径子串含目标目录名（tmp→dir 的发布 rename 是唯一
+    // 以目标目录为 dst 的重命名；SnapshotForCheckpoint 内部的 CURRENT.tmp→
+    // CURRENT 不含目标目录名，不会误命中）。
+    [[noreturn]] void RunCheckpointPublish(const std::string& db_dir, std::FILE* side,
+        const std::string& mode, const std::string& checkpoint_dir) {
+        ArmWatchdog();
+        lsm::Options opt;
+        opt.db_path = db_dir;
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.file_number_reservation_size = 64;
+        opt.level0_trigger = 1000;
+        opt.write_buffer_bytes = 0;
+        auto db = std::make_unique<lsm::DB>(opt);
+        for (int i = 0; i < 3; ++i)
+            if (!PutConfirmed(*db, side, i).ok()) std::_Exit(1);
+        if (!db->Flush().ok()) std::_Exit(1);
+        auto plan = std::make_shared<test::FaultPlan>();
+        // 发布 rename 的匹配串是 "src -> dst"；用 ".tmp -> <checkpoint_dir>"
+        // 精确锚定发布点（排除 CURRENT.tmp -> CURRENT）。
+        const std::string publish_match =
+            checkpoint_dir + ".tmp -> " + checkpoint_dir;
+        plan->Arm(test::FaultPoint::kRenameFile, publish_match,
+            mode == "checkpoint_publish_before" ? test::FaultAction::kKillBefore
+                                                : test::FaultAction::kKillAfter);
+        test::ScopedFileSystemOverride override_fs(
+            new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
+        const lsm::Status cp = db->CreateCheckpoint(checkpoint_dir);
+        std::fprintf(stderr,
+            "[crash-worker] checkpoint publish injection missed: cp=%s armed=%d\n",
+            cp.ToString().c_str(), plan->IsArmed() ? 1 : 0);
+        std::_Exit(0);
+    }
+
+    // B17: wal_reset_create_partial / wal_reset_create_after——事务化 Reset
+    // 的 kCreate 提交窗口。布置: 确认 3 键后装填 MANIFEST Append（跳过
+    // 取号预留记录 1 条，命中 generation kCreate 记录），Flush 触发
+    // RotateMemtable → CreateTrackedWalGeneration：空段 0 已 Sync+SyncDir
+    // 持久化，kCreate 记录写一半/全量未 Sync 时被杀。
+    // 崩溃现场: 目录里有一个 MANIFEST 未声明的空 WAL 代际文件——恢复必须
+    // 容忍剔除（db.cpp 未提交空代际分支），确认键零丢失。
+    [[noreturn]] void RunWalResetCreate(const std::string& db_dir, std::FILE* side,
+        const std::string& mode) {
+        ArmWatchdog();
+        lsm::Options opt;
+        opt.db_path = db_dir;
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.file_number_reservation_size = 1;   // 取号即追加预留记录（确定性）
+        opt.write_buffer_bytes = 0;
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride override_fs(&injected);
+        auto db = std::make_unique<lsm::DB>(opt);
+        for (int i = 0; i < 3; ++i)
+            if (!PutConfirmed(*db, side, i).ok()) std::_Exit(1);
+        // Flush 的 MANIFEST 追加序列: ①取号预留（reservation=1）②kCreate。
+        // 跳过第 1 条命中第 2 条。manifest_compaction_records 用库默认 1024，
+        // 本模式仅 ~12 条记录不会触发快照切换干扰。
+        plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 1,
+            mode == "wal_reset_create_partial" ? test::FaultAction::kKillPartial
+                                               : test::FaultAction::kKillAfter);
+        const lsm::Status flush_status = db->Flush();
+        std::fprintf(stderr,
+            "[crash-worker] wal reset create injection missed: flush=%s armed=%d remaining_skips=%zu\n",
+            flush_status.ToString().c_str(), plan->IsArmed() ? 1 : 0,
+            plan->RemainingSkipsForTesting());
+        std::_Exit(0);
+    }
+
+    // B17: manifest_repair_backup_partial / manifest_repair_backup_sync——
+    // kTruncateTail 修复窗口。两阶段: 第一阶段用与 manifest_partial 相同的
+    // 装填把 MANIFEST 尾部写成半记录后退出（复用 exit 3 语义由驱动第一次
+    // 拉起完成）；本函数是第二阶段——驱动以 kTruncateTail 重开，备份
+    // .corrupt-bak 的 Append/Sync 命中崩溃动作。原 MANIFEST 尚未截断，
+    // 重试修复必须成功（备份失败宁可拒开也不丢取证材料的契约）。
+    // 参数 stage2=true 时直接进入修复窗口装填。
+    [[noreturn]] void RunManifestRepair(const std::string& db_dir, std::FILE* side,
+        const std::string& mode) {
+        ArmWatchdog();
+        lsm::Options opt;
+        opt.db_path = db_dir;
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.file_number_reservation_size = 1;
+        opt.write_buffer_bytes = 0;
+        opt.manifest_recovery_mode = lsm::ManifestRecoveryMode::kTruncateTail;
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride override_fs(&injected);
+        // 第一阶段: 制造尾部半写（与 manifest_partial 完全同构）。
+        {
+            lsm::DB db(opt);
+            for (int i = 0; i < 3; ++i)
+                if (!PutConfirmed(db, side, i).ok()) std::_Exit(1);
+            plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 2,
+                test::FaultAction::kKillPartial);
+            const lsm::Status flush_status = db.Flush();
+            std::fprintf(stderr,
+                "[crash-worker] manifest repair stage1 missed: flush=%s armed=%d\n",
+                flush_status.ToString().c_str(), plan->IsArmed() ? 1 : 0);
+            std::_Exit(0);
+        }
+    }
+
+    // B17: manifest_repair 第二阶段入口（驱动第二次拉起，mode 后缀 _stage2）。
+    // 库已带尾部半写；kTruncateTail 重开进入修复：备份 Append 写一半
+    // （partial）或备份 Sync 完成后（sync）被杀。原 MANIFEST 未截断。
+    [[noreturn]] void RunManifestRepairStage2(const std::string& db_dir,
+        const std::string& mode) {
+        ArmWatchdog();
+        lsm::Options opt;
+        opt.db_path = db_dir;
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.file_number_reservation_size = 1;
+        opt.write_buffer_bytes = 0;
+        opt.manifest_recovery_mode = lsm::ManifestRecoveryMode::kTruncateTail;
+        auto plan = std::make_shared<test::FaultPlan>();
+        // 装填必须先于开库：修复发生在 Recover 内。备份文件名含
+        // ".corrupt-bak"，与 MANIFEST- 前缀区分（主 MANIFEST 的 Append
+        // 不会被误命中——修复窗口内主文件只有 TruncateFile/重新 Sync）。
+        if (mode == "manifest_repair_backup_partial") {
+            plan->Arm(test::FaultPoint::kAppend, ".corrupt-bak",
+                test::FaultAction::kKillPartial);
+        } else {
+            plan->Arm(test::FaultPoint::kSync, ".corrupt-bak",
+                test::FaultAction::kKillAfter);
+        }
+        test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride override_fs(&injected);
+        try {
+            lsm::DB db(opt);   // 预期在修复窗口内被杀，不会返回
+            std::fprintf(stderr,
+                "[crash-worker] manifest repair stage2 missed: opened armed=%d\n",
+                plan->IsArmed() ? 1 : 0);
+            std::_Exit(0);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr,
+                "[crash-worker] manifest repair stage2 open failed: %s\n", e.what());
+            std::_Exit(2);
+        }
+    }
+
+    // B17: compaction_output_partial——前台归并输出中途真实 kill。
+    // 布置: 两批各 3 键分别 Flush 成两张 L0 表，level0_trigger=2——第二次
+    // Flush 后后台归并条件已满足，但装填与前台 Compact() 紧随其后（后台
+    // 调度尚未运行；即便后台先跑，注入同样命中其输出建表，契约一致）。
+    // 装填 .sst AppendAt partial 后前台 Compact() 排空：归并输出建表首个
+    // 块写一半被杀。输出未提交成孤儿，输入表仍在 Version。
+    // 注意: trigger 不能设大（如 1000）——PickCompaction 只在 L0 文件数
+    // 达阈值时选任务，前台 drain 会因无任务直接返回 OK（注入未命中）。
+    [[noreturn]] void RunCompactionOutputPartial(const std::string& db_dir,
+        std::FILE* side) {
+        ArmWatchdog();
+        lsm::Options opt;
+        opt.db_path = db_dir;
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        opt.file_number_reservation_size = 64;
+        opt.level0_trigger = 2;
+        opt.write_buffer_bytes = 0;
+        auto db = std::make_unique<lsm::DB>(opt);
+        for (int i = 0; i < 3; ++i)
+            if (!PutConfirmed(*db, side, i).ok()) std::_Exit(1);
+        if (!db->Flush().ok()) std::_Exit(1);
+        // 装填必须先于第二张 L0 落盘：trigger=2 时第二次 Flush 会立刻唤醒
+        // 后台归并，装填晚于它就永远赶不上（实测后台先跑完、前台无任务）。
+        // 文件号推导（reservation=64，取号不追加预留记录）：bootstrap
+        // MANIFEST-1/WAL-2 → flush1 轮转 WAL-3+SST-4 → flush2 轮转 WAL-5+
+        // SST-6 → 归并输出 SST-7。子串 "/7.sst" 只命中归并输出建表，
+        // flush 的 4.sst/6.sst 与 WAL 均不匹配；后台或前台谁先建 7.sst
+        // 都在首块写一半时被杀，无竞态。
+        auto plan = std::make_shared<test::FaultPlan>();
+        plan->Arm(test::FaultPoint::kAppendAt, "/7.sst", test::FaultAction::kKillPartial);
+        test::ScopedFileSystemOverride override_fs(
+            new test::FaultInjectingFileSystem(lsm::FileSystem::Default(), plan));
+        for (int i = 3; i < 6; ++i)
+            if (!PutConfirmed(*db, side, i).ok()) std::_Exit(1);
+        if (!db->Flush().ok()) std::_Exit(1);
+        const lsm::Status compact_status = db->Compact();
+        std::fprintf(stderr,
+            "[crash-worker] compaction output injection missed: compact=%s armed=%d\n",
+            compact_status.ToString().c_str(), plan->IsArmed() ? 1 : 0);
+        std::_Exit(0);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -410,6 +682,29 @@ int main(int argc, char** argv) {
 
         if (mode == "seq_compact") RunSeqCompact(db_dir, side);
         if (mode == "seq_rotate") RunSeqRotate(db_dir, side);
+
+        // B17: 检查点 / WAL Reset kCreate / MANIFEST 修复 / 前台归并输出。
+        // 各函数自带 Options 与 DB 构造（注入器必须先于开库），不走下方
+        // 通用 `lsm::DB db(opt)` 路径。checkpoint 目录与库目录同父同卷，
+        // 保证发布 rename 是同一文件系统内的原子操作。
+        if (mode == "checkpoint_tmp_partial" || mode == "checkpoint_tmp_after" ||
+            mode == "checkpoint_publish_before" || mode == "checkpoint_publish_after") {
+            const std::string checkpoint_dir = db_dir + "-ckpt";
+            if (mode == "checkpoint_tmp_partial" || mode == "checkpoint_tmp_after")
+                RunCheckpointTmp(db_dir, side, mode, checkpoint_dir);
+            RunCheckpointPublish(db_dir, side, mode, checkpoint_dir);
+        }
+        if (mode == "wal_reset_create_partial" || mode == "wal_reset_create_after")
+            RunWalResetCreate(db_dir, side, mode);
+        if (mode == "manifest_repair_backup_partial" || mode == "manifest_repair_backup_sync")
+            RunManifestRepair(db_dir, side, mode);
+        // 阶段二由驱动第二次拉起：mode 带 _stage2 后缀，库内已有尾部半写。
+        if (mode == "manifest_repair_backup_partial_stage2")
+            RunManifestRepairStage2(db_dir, "manifest_repair_backup_partial");
+        if (mode == "manifest_repair_backup_sync_stage2")
+            RunManifestRepairStage2(db_dir, "manifest_repair_backup_sync");
+        if (mode == "compaction_output_partial")
+            RunCompactionOutputPartial(db_dir, side);
 
         if (mode == "manifest_partial" || mode == "manifest_after") {
             // MANIFEST Append is a handle-level operation: VersionSet keeps its

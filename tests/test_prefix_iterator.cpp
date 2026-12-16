@@ -58,6 +58,36 @@ int main() {
         it2->Seek(std::string("user_2_"));
         CHECK(!it2->Valid(), "Seek 越界前缀后 Valid=false");
 
+        // 回归（WR-D1 定位的产品缺陷）：库内存在排序小于前缀的异前缀键时，
+        // SeekToFirst 必须跳过它们并遍历到前缀内的全部键，而不是直接空。
+        // 覆盖 memtable 与 Flush/Compact 后的 SST 两条源路径。
+        CHECK(db.Put("aaa-before", "v0").ok(), "写排序更小的异前缀键 aaa-before");
+        for (int round = 0; round < 3; ++round) {
+            if (round == 1) CHECK(db.Flush().ok(), "Flush 后重验 SeekToFirst");
+            if (round == 2) CHECK(db.Compact().ok(), "Compact 后重验 SeekToFirst");
+            auto it3 = db.NewPrefixIterator("user_1_");
+            it3->SeekToFirst();
+            std::vector<std::string> k3;
+            while (it3->Valid()) {
+                k3.push_back(std::string(it3->Key().data(), it3->Key().size()));
+                it3->Next();
+            }
+            CHECK(it3->status().ok(), "SeekToFirst 迭代无错误");
+            CHECK(k3.size() == 3, "存在更小异前缀键时 SeekToFirst 仍遍历前缀内 3 键");
+            if (k3.size() == 3) {
+                CHECK(k3[0] == "user_1_a" && k3[1] == "user_1_b" && k3[2] == "user_1_c",
+                    "SeekToFirst 跳过更小异前缀键且升序无越界");
+            }
+        }
+        // Seek 到前缀之前的键：同样应落在前缀首键，而非空迭代器。
+        {
+            auto it4 = db.NewPrefixIterator("user_1_");
+            it4->Seek(std::string("aaa"));
+            CHECK(it4->Valid() &&
+                std::string(it4->Key().data(), it4->Key().size()) == "user_1_a",
+                "Seek(前缀之前的键) 落在前缀首键");
+        }
+
         fs::remove_all(root, ec);
         if (g_failures) {
             std::printf("\n[FAIL] %d check(s) failed\n", g_failures);

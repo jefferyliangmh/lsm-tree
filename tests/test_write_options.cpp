@@ -24,10 +24,21 @@
 //   case7: 预算刷盘模式下 wo.sync=true 显式要求不被降级（Sync 故障被
 //          本批消耗，失败批不进 memtable）——B.2 契约在预算模式下成立。
 //   case8: 预算模式默认写不逐批 fsync（故障不被消耗），关闭后重开可恢复。
-// 注意事项: 可传 argv[1]=1..8 单跑某个 case；默认全跑。故障注入只命中
+//   case9: Merge 的 sync 重载触发 fsync（A9）；失败批 operand 不进 memtable
+//          （基础值原样）、粘滞拒写；重开重放 operand 后 sync Merge 续接；
+//          再重开整链完整；未设 MergeOperator 时 sync 重载 InvalidArgument
+//          且不消耗 Sync 故障（校验先于写 WAL）。
+//   case10: DeleteRange 的 sync 重载触发 fsync（A9）；失败后区间键值原样、
+//           粘滞拒写；重开后 sync DeleteRange 成功（[begin,end) 语义验证），
+//           再重开区间删除持久生效、区间外键不受影响。
+//   case11: Merge/DeleteRange 旧签名与显式 WriteOptions{} 默认写零 fsync
+//           （故障不被消耗）；不 Flush 直接重开，merge 链与区间删除全部
+//           可恢复（kMerge/kRangeDeletion 的 WAL 重放覆盖）。
+// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。故障注入只命中
 //           WAL 文件（路径含 ".log"），SST/MANIFEST 的 Sync 不受影响。
 // ============================================================================
 #include "lsm/db.h"
+#include "lsm/merge_operator.h"
 #include "lsm/options.h"
 #include "lsm/write_options.h"
 #include "test_support.h"
@@ -414,6 +425,179 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case9 (A9): Merge 的 sync 重载与 Put/Delete/Write 同契约——真实 fsync、
+    //        失败批 operand 不进 memtable、WAL 粘滞拒写、重开重放可恢复。
+    //        另守护：未设 MergeOperator 时校验先于写路径（不消耗 Sync 故障）。
+    // ------------------------------------------------------------------------
+    void TestMergeSync() {
+        const fs::path dir = Root() / "merge_sync";
+        fs::remove_all(dir);
+        auto plan = std::make_shared<test::FaultPlan>();
+        auto real = lsm::FileSystem::Default();
+        test::FaultInjectingFileSystem injected(real, plan);
+        {
+            test::ScopedFileSystemOverride guard(&injected);
+            lsm::DB db(BaseOptions(dir));
+            // 前置校验：未设算子的 sync Merge 必须 InvalidArgument 且不触发 fsync。
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
+            lsm::WriteOptions wo;
+            wo.sync = true;
+            auto pre = db.Merge("m", "a", wo);
+            Check(!pre.ok() && pre.code() == lsm::Code::kInvalidArgument,
+                "case9 未设算子的 sync Merge 返回 InvalidArgument");
+            Check(plan->IsArmed(), "case9 前置校验失败不消耗 Sync 故障（未写 WAL）");
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            Check(db.Put("m", "base").ok(), "case9 预置 merge 基础值成功");
+            // sync Merge：注入 Sync 故障证明 operand 批也走 fsync。
+            auto st = db.Merge("m", "a", wo);
+            Check(!st.ok() && st.code() == lsm::Code::kIOError,
+                "case9 sync Merge 触发 fsync 且错误传播");
+            Check(!plan->IsArmed(), "case9 Merge 路径 Sync 故障已消耗");
+            std::string got;
+            Check(db.Get("m", &got).ok() && got == "base",
+                "case9 Merge 失败后基础值原样（operand 未进 memtable）");
+            Check(db.GetStats().write_path.wal_sync_ns > 0,
+                "case9 Merge 路径发生 fsync");
+            auto after = db.Put(Key(9), Val(9));
+            Check(!after.ok() && after.code() == lsm::Code::kIOError,
+                "case9 WAL 写失败后粘滞拒写（既有契约）");
+        }
+        // 重开：失败批字节已在 WAL（Append 先于 Sync），operand 重放可见属
+        // 既有语义（该批从未向用户确认）。重设算子后 sync Merge 续接成功。
+        {
+            lsm::DB db(BaseOptions(dir));
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            std::string got;
+            Check(db.Get("m", &got).ok() && got == "basea",
+                "case9 重开后未确认批 operand 按既有语义重放");
+            lsm::WriteOptions wo;
+            wo.sync = true;
+            Check(db.Merge("m", "b", wo).ok(), "case9 重开后 sync Merge 续接成功");
+            Check(db.Get("m", &got).ok() && got == "baseab",
+                "case9 sync Merge 后读己之写立即成立");
+        }
+        {
+            lsm::DB db(BaseOptions(dir));
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            std::string got;
+            Check(db.Get("m", &got).ok() && got == "baseab",
+                "case9 merge 链再次重启后完整（kMerge WAL 重放）");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case10 (A9): DeleteRange 的 sync 重载同契约——真实 fsync、失败后区间
+    //        键值原样（range tombstone 未进 memtable）、粘滞拒写；重开后
+    //        sync DeleteRange 成功且 [begin,end) 语义正确，再重开持久生效。
+    // ------------------------------------------------------------------------
+    void TestDeleteRangeSync() {
+        const fs::path dir = Root() / "range_sync";
+        fs::remove_all(dir);
+        auto plan = std::make_shared<test::FaultPlan>();
+        auto real = lsm::FileSystem::Default();
+        test::FaultInjectingFileSystem injected(real, plan);
+        {
+            test::ScopedFileSystemOverride guard(&injected);
+            lsm::DB db(BaseOptions(dir));
+            bool seeded = true;
+            for (int i = 0; i < 8; ++i)
+                if (!db.Put(Key(i), Val(i)).ok()) { seeded = false; break; }
+            Check(seeded, "case10 预置区间键值成功");
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
+            lsm::WriteOptions wo;
+            wo.sync = true;
+            auto st = db.DeleteRange(Key(2), Key(6), wo);
+            Check(!st.ok() && st.code() == lsm::Code::kIOError,
+                "case10 sync DeleteRange 触发 fsync 且错误传播");
+            Check(!plan->IsArmed(), "case10 DeleteRange 路径 Sync 故障已消耗");
+            bool intact = true;
+            std::string got;
+            for (int i = 2; i < 6; ++i) {
+                auto s = db.Get(Key(i), &got);
+                if (!s.ok() || got != Val(i)) { intact = false; break; }
+            }
+            Check(intact, "case10 DeleteRange 失败后区间键值原样（墓碑未进 memtable）");
+            Check(db.GetStats().write_path.wal_sync_ns > 0,
+                "case10 DeleteRange 路径发生 fsync");
+            auto after = db.Put(Key(9), Val(9));
+            Check(!after.ok() && after.code() == lsm::Code::kIOError,
+                "case10 WAL 写失败后粘滞拒写（既有契约）");
+        }
+        // 重开后 sync DeleteRange：区间 [2,6) 删除、边界与区间外不受影响。
+        {
+            lsm::DB db(BaseOptions(dir));
+            lsm::WriteOptions wo;
+            wo.sync = true;
+            Check(db.DeleteRange(Key(2), Key(6), wo).ok(),
+                "case10 重开后 sync DeleteRange 成功");
+            std::string got;
+            bool gone = true;
+            for (int i = 2; i < 6; ++i)
+                if (!db.Get(Key(i), &got).IsNotFound()) { gone = false; break; }
+            Check(gone, "case10 区间内键全部删除");
+            Check(db.Get(Key(1), &got).ok() && got == Val(1)
+                && db.Get(Key(6), &got).ok() && got == Val(6)
+                && db.Get(Key(7), &got).ok() && got == Val(7),
+                "case10 [begin,end) 边界与区间外键不受影响");
+        }
+        {
+            lsm::DB db(BaseOptions(dir));
+            std::string got;
+            bool gone = true;
+            for (int i = 2; i < 6; ++i)
+                if (!db.Get(Key(i), &got).IsNotFound()) { gone = false; break; }
+            Check(gone && db.Get(Key(6), &got).ok() && got == Val(6),
+                "case10 区间删除再次重启后持久生效（kRangeDeletion WAL 重放）");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case11 (A9): Merge/DeleteRange 旧签名与显式 WriteOptions{} 默认写零
+    //        fsync（装填故障不被消耗）；不 Flush 直接重开，merge 链与区间
+    //        删除全部可恢复——默认行为不变 + 重放覆盖双守护。
+    // ------------------------------------------------------------------------
+    void TestMergeRangeDefaultNoFsync() {
+        const fs::path dir = Root() / "merge_range_default";
+        fs::remove_all(dir);
+        auto plan = std::make_shared<test::FaultPlan>();
+        auto real = lsm::FileSystem::Default();
+        test::FaultInjectingFileSystem injected(real, plan);
+        {
+            test::ScopedFileSystemOverride guard(&injected);
+            lsm::DB db(BaseOptions(dir));
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            plan->Arm(test::FaultPoint::kSync, BaseWalFilter(dir));
+            bool ok = db.Put("m", "base").ok()
+                && db.Merge("m", "a").ok()                              // 旧签名
+                && db.Merge("m", "b", lsm::WriteOptions{}).ok();        // 显式默认
+            for (int i = 0; i < 4 && ok; ++i) ok = db.Put(Key(i), Val(i)).ok();
+            ok = ok && db.DeleteRange(Key(1), Key(3)).ok()              // 旧签名
+                && db.DeleteRange(Key(3), Key(4), lsm::WriteOptions{}).ok();
+            Check(ok, "case11 Merge/DeleteRange 默认写全部成功");
+            Check(plan->IsArmed(), "case11 Sync 故障未被消耗（默认路径零 fsync）");
+            Check(db.GetStats().write_path.wal_sync_ns == 0,
+                "case11 wal_sync_ns 为 0（默认路径无 fsync 耗时）");
+            // 不 Flush 直接析构：数据只在 WAL，重开须完整重放。
+        }
+        {
+            lsm::DB db(BaseOptions(dir));
+            db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+            std::string got;
+            Check(db.Get("m", &got).ok() && got == "baseab",
+                "case11 不 Flush 重开后 merge 链完整");
+            Check(db.Get(Key(0), &got).ok() && got == Val(0),
+                "case11 区间外键重开后可读");
+            bool gone = true;
+            for (int i = 1; i < 4; ++i)
+                if (!db.Get(Key(i), &got).IsNotFound()) { gone = false; break; }
+            Check(gone, "case11 不 Flush 重开后区间删除全部生效");
+        }
+        fs::remove_all(dir);
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -426,6 +610,9 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 6) TestSyncWithWriteBuffer();
     if (only == 0 || only == 7) TestBudgetExplicitSyncHonored();
     if (only == 0 || only == 8) TestBudgetDefaultNoPerBatchSync();
+    if (only == 0 || only == 9) TestMergeSync();
+    if (only == 0 || only == 10) TestDeleteRangeSync();
+    if (only == 0 || only == 11) TestMergeRangeDefaultNoFsync();
     if (g_failures == 0) {
         std::printf("write_options tests: all passed\n");
         return 0;

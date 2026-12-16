@@ -27,7 +27,9 @@
 //          seq_ 取最大完成者，快照覆盖在途较小号段 → 先 NotFound 后可见）。
 //   case10: C0.1 水位不回退——并发单条写下快照序号单调、静止后全可见。
 //   case11: skiplist FindGE 在并发插入目标键之前的新节点时，不能返回小于目标的后继。
-// 注意事项: 可传 argv[1]=1..11 单跑某个 case；默认全跑。大 memtable 避免自动
+//   case12: WR-D1 默认强读己之写——并发乱序完成下同线程写后 Get/MultiGet/
+//          迭代器/前缀迭代器/新建快照恒见己写；跨线程水位语义不变。
+// 注意事项: 可传 argv[1]=1..12 单跑某个 case；默认全跑。大 memtable 避免自动
 //           轮转干扰；level0_trigger=1 保证单次 Flush 后 Compact 必触发
 //           L0→L1 归并（默认 4 时单文件 Flush 选不出任务，测不到 SST 路径）。
 // ============================================================================
@@ -704,10 +706,12 @@ namespace {
     // ------------------------------------------------------------------------
     // case10: C0.1 水位不回退——并发单条写下快照序号单调、静止后全可见。
     //   8 线程各写 500 键；主线程反复取快照断言序号单调不回退。
-    //   注意: 连续水位语义下，乱序完成的批若前方仍有在途空洞，快照保守
-    //   地不包含它（设计内行为，不是缺陷）；因此「已完成写入必可见」只
-    //   在静止后断言——全部写者结束后水位必须追平，终快照 4000 键全可见
-    //   （守护水位停滞/区间漏吸收）。
+    //   注意: 跨线程仍为连续水位语义——乱序完成的批若前方仍有在途空洞，
+    //   其它线程的快照保守地不包含它（设计内行为，不是缺陷）；因此
+    //   「他线程已完成写入必可见」只在静止后断言——全部写者结束后水位
+    //   必须追平，终快照 4000 键全可见（守护水位停滞/区间漏吸收）。
+    //   WR-D1 后同线程例外：写者自己的已确认写对其后续读/快照立即可见
+    //   （case12 专项守护），本 case 的快照由主线程创建，语义不变。
     // ------------------------------------------------------------------------
     void Case10() {
         Step("case10: 并发单条写水位单调与静止后全可见");
@@ -821,6 +825,92 @@ namespace {
             "case11 target remains visible after all concurrent inserts");
     }
 
+    // ------------------------------------------------------------------------
+    // case12: WR-D1 默认强读己之写——同线程已确认写立即可见。
+    //   8 写者线程各写 600 键，每次 Put 返回 OK 后立即用 Get / MultiGet /
+    //   NewIterator / NewPrefixIterator / GetSnapshot+快照Get 五种入口读己写。
+    //   并发批乱序完成时连续水位可能暂时落后于本线程已确认序号；旧实现
+    //   （直接采水位）会偶发 NotFound，新实现等待水位追平后恒可见。
+    //   跨线程语义不变（case9/10 继续守护水位边界），此处只断言同线程。
+    // ------------------------------------------------------------------------
+    void Case12() {
+        Step("case12: WR-D1 same-thread read-your-writes under concurrent writers");
+        const fs::path dir = Root() / "case12";
+        fs::remove_all(dir);
+        lsm::DB db(OptFor(dir));
+        constexpr int kWriters = 8;
+        constexpr int kPerWriter = 600;
+        constexpr int kTotal = kWriters * kPerWriter;
+        std::atomic<int> violations{ 0 };
+        std::atomic<int> write_errors{ 0 };
+        std::vector<std::thread> writers;
+        for (int w = 0; w < kWriters; ++w) {
+            writers.emplace_back([&db, &violations, &write_errors, w]() {
+                const int base = w * kPerWriter;
+                for (int i = 0; i < kPerWriter; ++i) {
+                    const int id = base + i;
+                    const std::string key = Key(id);
+                    const std::string val = Val(id);
+                    if (!db.Put(key, val).ok()) {
+                        write_errors.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    // ① 隐式点查
+                    std::string got;
+                    auto st = db.Get(key, &got);
+                    if (!st.ok() || got != val)
+                        violations.fetch_add(1, std::memory_order_relaxed);
+                    // ② MultiGet
+                    auto multi = db.MultiGet(std::vector<std::string>{ key });
+                    if (multi.size() != 1 || !multi[0].first.ok() ||
+                        multi[0].second != val)
+                        violations.fetch_add(1, std::memory_order_relaxed);
+                    // ③ 全库迭代器 Seek 到己键
+                    {
+                        auto it = db.NewIterator();
+                        it->Seek(key);
+                        if (!it->Valid() || it->Key().ToString() != key ||
+                            it->Value().ToString() != val)
+                            violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // ④ 前缀迭代器（每 16 次抽查一次，控制开销）
+                    if ((i % 16) == 0) {
+                        auto pit = db.NewPrefixIterator(key.substr(0, 7));
+                        bool found = false;
+                        for (pit->SeekToFirst(); pit->Valid(); pit->Next()) {
+                            if (pit->Key().ToString() == key) {
+                                found = pit->Value().ToString() == val;
+                                break;
+                            }
+                        }
+                        if (!found)
+                            violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // ⑤ 新建快照必须覆盖己写（每 16 次抽查一次）
+                    if ((i % 16) == 0) {
+                        auto snap = db.GetSnapshot();
+                        std::string sv;
+                        auto sst = db.Get(key, &sv, snap.get());
+                        if (!sst.ok() || sv != val)
+                            violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& t : writers) t.join();
+        Check(write_errors.load() == 0, "case12 并发写全部成功");
+        Check(violations.load() == 0,
+            "case12 同线程写后五种读入口恒见己写（乱序完成下无偶发 NotFound）");
+        // 静止后全库可见（水位追平守护，不受 WR-D1 影响）。
+        bool all_visible = true;
+        for (int i = 0; i < kTotal; ++i) {
+            std::string got;
+            auto st = db.Get(Key(i), &got);
+            if (!st.ok() || got != Val(i)) all_visible = false;
+        }
+        Check(all_visible, "case12 静止后 4800 键全可见");
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -829,7 +919,7 @@ int main(int argc, char** argv) {
     const CaseEntry cases[] = {
         {1, Case1}, {2, Case2}, {3, Case3}, {4, Case4},
         {5, Case5}, {6, Case6}, {7, Case7}, {8, Case8},
-        {9, Case9}, {10, Case10}, {11, Case11},
+        {9, Case9}, {10, Case10}, {11, Case11}, {12, Case12},
     };
     for (const auto& c : cases) {
         if (only == 0 || only == c.id) c.fn();

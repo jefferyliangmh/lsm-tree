@@ -49,13 +49,24 @@
 //   case33: WAL metadata VersionEdit tags round-trip and reject malformed encodings.
 //   case34: WAL generation state machine survives MANIFEST snapshot rewrite/recovery.
 //   case35-38: tracked WAL high-water, orphan numbering, legacy cutoff and file-number snapshot cases.
-//   case39: A legacy WAL-only directory without CURRENT still replays acknowledged data.
+//   case39: A legacy WAL-only directory without CURRENT still replays acknowledged data
+//           via the explicit migration API (ordinary Open is fail-closed, WAL-D2).
 //   case40-43: WAL snapshot/base-image position and replay-floor transition invariants.
 //   case44: Durable sequence boundaries strictly increase across segments and generations.
 //   case45: Out-of-order Sync callbacks remain valid when the resulting replay order is monotonic.
 //   case46: WAL high-water and durable boundary survive a failed CURRENT rename during snapshot rewrite.
 //   case47: WAL metadata survives CURRENT rename followed by an uncertain directory Sync.
-// 注意事项: 可传 argv[1]=1..47 单跑某个 case；默认全跑。MANIFEST v2 常量与
+//   case48: WAL-D2 legacy migration matrix: ordinary Open refuses, read-only rescues,
+//           explicit migration preserves data, ordinary reopen works after migration.
+//   case49: Migration API is idempotent on an already-tracked database.
+//   case50: MF-D1 orphan MANIFEST cleanup on reopen; current MANIFEST and
+//           .corrupt-bak repair backups are never deleted; orphan SST cleanup intact.
+//   case51: MF-D3 DeleteFile of a nonexistent SST number is rejected by both
+//           MANIFEST replay folding and runtime LogAndApply (fail-closed).
+//   case52: B16 sampled open/commit-time sequence cross-check: tag6 below an
+//           on-disk record or MANIFEST LastSequence below a sampled record is
+//           rejected; consistent metadata opens and runtime commit agrees.
+// 注意事项: 可传 argv[1]=1..52 单跑某个 case；默认全跑。MANIFEST v2 常量与
 //           version_set.cpp 保持一致（测试侧独立编码，验证恢复解析鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -64,6 +75,7 @@
 #include "lsm/options_json.h"
 #include "lsm/version_edit.h"
 #include "lsm/crc32c.h"
+#include "lsm/sstable.h"
 #include "lsm/version.h"
 #include "lsm/version_set.h"
 #include "lsm/wal.h"
@@ -2389,6 +2401,8 @@ namespace {
     // ------------------------------------------------------------------------
     // case39: A legacy WAL-only directory without CURRENT must be replayed,
     // not mistaken for an empty database and silently abandoned.
+    // WAL-D2: legacy 数据目录的升级必须走显式迁移入口；迁移完成后普通
+    // Open 应能直接重开（tracking 已启用，不再是 legacy）。
     // ------------------------------------------------------------------------
     void TestLegacyWalOnlyDirectoryWithoutCurrentRecoversData() {
         const fs::path dir = Root() / "legacy_wal_only_without_current";
@@ -2417,11 +2431,32 @@ namespace {
             lsm::Options opt;
             opt.db_path = dir.generic_string();
             opt.memtable_bytes = 64ull * 1024 * 1024;
+            // WAL-D2: 普通 Open 对 legacy 数据目录必须 fail-closed 拒开。
+            bool refused = false;
+            try {
+                lsm::DB db(opt);
+            }
+            catch (const std::exception& e) {
+                refused = std::string(e.what()).find("legacy WAL") != std::string::npos;
+            }
+            Check(refused,
+                "case39 ordinary Open refuses legacy WAL-only directory (fail-closed)");
+            auto db = lsm::DB::MigrateLegacyWalTracking(opt);
+            std::string value;
+            const auto st = db->Get("recovered-key", &value);
+            Check(st.ok() && value == "recovered-value",
+                "case39 explicit migration replays and preserves acknowledged value");
+        }
+        {
+            // 迁移已持久化 tracking 元数据：普通 Open 直接重开且数据完整。
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
             lsm::DB db(opt);
             std::string value;
             const auto st = db.Get("recovered-key", &value);
             Check(st.ok() && value == "recovered-value",
-                "case39 opening WAL-only directory replays and preserves acknowledged value");
+                "case39 ordinary Open succeeds after explicit migration");
         }
         fs::remove_all(dir);
     }
@@ -2611,10 +2646,476 @@ namespace {
         fs::remove_all(dir);
     }
 
+    // ------------------------------------------------------------------------
+    // case48: WAL-D2 legacy 迁移矩阵——含数据的 legacy MANIFEST+wal.log 目录：
+    //   普通 Open fail-closed 拒开（消息含 migration 提示）；
+    //   只读打开可抢救数据（不受迁移闸门限制）；
+    //   显式迁移成功且数据完整、可继续写；
+    //   迁移后普通 Open 直接重开且全部数据可读。
+    // ------------------------------------------------------------------------
+    void TestLegacyDatabaseExplicitMigrationMatrix() {
+        const fs::path dir = Root() / "legacy_explicit_migration_matrix";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+
+        // 夹具：legacy MANIFEST（无 tracking 标记）+ 已确认的 wal.log 数据。
+        {
+            lsm::VersionSet legacy_versions(dir.generic_string(), opt, nullptr);
+            Check(legacy_versions.Recover().ok(),
+                "case48 initialize legacy MANIFEST without WAL tracking");
+            Check(!legacy_versions.WalTrackingEnabled(),
+                "case48 fixture retains legacy replay-floor semantics");
+        }
+        {
+            lsm::WAL wal((dir / "wal.log").generic_string(), true, 1);
+            Check(wal.OpenStatus().ok(), "case48 create legacy WAL");
+            uint64_t seq = 0;
+            Check(wal.Append("legacy-key-1", "value-1",
+                lsm::RecordType::kValue, &seq, true).ok() && seq == 1,
+                "case48 append first acknowledged legacy record");
+            Check(wal.Append("legacy-key-2", "value-2",
+                lsm::RecordType::kValue, &seq, true).ok() && seq == 2,
+                "case48 append second acknowledged legacy record");
+            Check(wal.StopAndSync().ok(), "case48 legacy WAL final sync");
+        }
+
+        // 普通 Open：fail-closed 拒开，且消息指向显式迁移入口。
+        {
+            bool refused = false;
+            std::string message;
+            try {
+                lsm::DB db(opt);
+            }
+            catch (const std::exception& e) {
+                refused = true;
+                message = e.what();
+            }
+            Check(refused &&
+                message.find("legacy WAL") != std::string::npos &&
+                message.find("MigrateLegacyWalTracking") != std::string::npos,
+                "case48 ordinary Open refuses legacy database with migration hint");
+        }
+
+        // 只读打开：不受迁移闸门限制，legacy 数据可抢救。
+        {
+            auto ro = lsm::DB::OpenReadOnly(opt);
+            std::string value;
+            Check(ro->Get("legacy-key-1", &value).ok() && value == "value-1",
+                "case48 read-only open rescues legacy data without migration");
+        }
+
+        // 显式迁移：数据完整且可继续写。
+        {
+            auto db = lsm::DB::MigrateLegacyWalTracking(opt);
+            std::string value;
+            Check(db->Get("legacy-key-1", &value).ok() && value == "value-1" &&
+                db->Get("legacy-key-2", &value).ok() && value == "value-2",
+                "case48 explicit migration preserves all acknowledged legacy data");
+            Check(db->Put("post-migration-key", "post-migration-value",
+                lsm::WriteOptions{true}).ok(),
+                "case48 migrated database accepts new synchronous writes");
+        }
+
+        // 迁移已持久化：普通 Open 重开，legacy 与新写数据全部可读。
+        {
+            lsm::DB db(opt);
+            std::string value;
+            Check(db.Get("legacy-key-1", &value).ok() && value == "value-1" &&
+                db.Get("legacy-key-2", &value).ok() && value == "value-2" &&
+                db.Get("post-migration-key", &value).ok() &&
+                value == "post-migration-value",
+                "case48 ordinary reopen after migration preserves all data");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case49: WAL-D2 迁移幂等——对已 tracking 的库调用 MigrateLegacyWalTracking
+    // 等价于普通 Open：成功打开、数据完整、可继续写、再普通重开正常。
+    // ------------------------------------------------------------------------
+    void TestMigrationApiIdempotentOnTrackedDatabase() {
+        const fs::path dir = Root() / "migration_api_idempotent_tracked";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        {
+            lsm::DB db(opt);
+            Check(db.Put("tracked-key", "tracked-value",
+                lsm::WriteOptions{true}).ok(),
+                "case49 fresh database writes synchronously (auto tracking)");
+        }
+        {
+            auto db = lsm::DB::MigrateLegacyWalTracking(opt);
+            std::string value;
+            Check(db->Get("tracked-key", &value).ok() && value == "tracked-value",
+                "case49 migration API on tracked database behaves like ordinary Open");
+            Check(db->Put("second-key", "second-value",
+                lsm::WriteOptions{true}).ok(),
+                "case49 idempotent migration instance accepts new writes");
+        }
+        {
+            lsm::DB db(opt);
+            std::string value;
+            Check(db.Get("tracked-key", &value).ok() && value == "tracked-value" &&
+                db.Get("second-key", &value).ok() && value == "second-value",
+                "case49 ordinary reopen after idempotent migration preserves data");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case50: MF-D1 孤儿 MANIFEST 清理——CURRENT 未指向的严格编号 MANIFEST
+    // 在读写打开时回收（兑现 WriteSnapshotLocked 的回收兜底注释）；当前
+    // MANIFEST 与修复备份（.corrupt-bak）绝不误删；孤儿 SST 清理不回退；
+    // 数据完整且可续写、再重开可读。
+    // ------------------------------------------------------------------------
+    void TestRecoverCleansOrphanManifestButKeepsBackup() {
+        const fs::path dir = Root() / "orphan_manifest_cleanup";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.memtable_bytes = 64ull * 1024 * 1024;
+        {
+            lsm::DB db(opt);
+            for (int i = 0; i < 8; ++i)
+                Check(db.Put(Key(i), Val(i), lsm::WriteOptions{true}).ok(),
+                    "case50 initial synchronous writes");
+            Check(db.Flush().ok(), "case50 flush creates durable SST");
+        }
+
+        // 读 CURRENT 定位当前 MANIFEST 号（剥尾部换行，与 Recover 同口径）。
+        std::string current_name;
+        {
+            std::ifstream in((dir / "CURRENT").generic_string(), std::ios::binary);
+            Check(in.good(), "case50 CURRENT exists after close");
+            std::getline(in, current_name);
+            while (!current_name.empty() &&
+                (current_name.back() == '\n' || current_name.back() == '\r'))
+                current_name.pop_back();
+        }
+        Check(current_name.rfind("MANIFEST-", 0) == 0,
+            "case50 CURRENT names a MANIFEST");
+        const uint64_t current_number =
+            std::strtoull(current_name.c_str() + 9, nullptr, 10);
+
+        // 布置三类文件：孤儿 MANIFEST（模拟快照切换后旧文件删除失败/崩溃
+        // 残留）、当前 MANIFEST 的修复备份（严格编号匹配必须跳过）、孤儿 SST。
+        const fs::path orphan_manifest =
+            dir / ("MANIFEST-" + std::to_string(current_number + 1000));
+        const fs::path backup =
+            fs::path((dir / current_name).generic_string() + ".corrupt-bak");
+        const fs::path orphan_sst =
+            dir / (std::to_string(current_number + 2000) + ".sst");
+        {
+            std::ofstream(orphan_manifest.generic_string(), std::ios::binary)
+                << "orphan-manifest";
+            std::ofstream(backup.generic_string(), std::ios::binary)
+                << "backup-bytes";
+            std::ofstream(orphan_sst.generic_string(), std::ios::binary)
+                << "orphan-sst";
+        }
+
+        {
+            lsm::DB db(opt);
+            Check(!fs::exists(orphan_manifest),
+                "case50 orphan MANIFEST reclaimed on reopen");
+            Check(!fs::exists(orphan_sst),
+                "case50 orphan SST still reclaimed on reopen");
+            Check(fs::exists(backup),
+                "case50 repair backup (.corrupt-bak) preserved");
+            Check(fs::exists(dir / current_name),
+                "case50 current MANIFEST preserved");
+            std::string value;
+            bool all = true;
+            for (int i = 0; i < 8; ++i)
+                all = all && db.Get(Key(i), &value).ok() && value == Val(i);
+            Check(all, "case50 all acknowledged data readable after orphan cleanup");
+            Check(db.Put("post-cleanup-key", "post-cleanup-value",
+                lsm::WriteOptions{true}).ok(),
+                "case50 writes continue after orphan cleanup");
+            Check(db.Flush().ok(), "case50 flush after cleanup");
+        }
+        {
+            lsm::DB db(opt);
+            std::string value;
+            bool all = true;
+            for (int i = 0; i < 8; ++i)
+                all = all && db.Get(Key(i), &value).ok() && value == Val(i);
+            Check(all && db.Get("post-cleanup-key", &value).ok() &&
+                value == "post-cleanup-value",
+                "case50 second reopen preserves all data");
+            Check(fs::exists(backup),
+                "case50 backup still preserved on second reopen");
+        }
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
+    // case51: MF-D3 删除不存在的 SST 文件号必须拒绝——回放折叠与运行期提交
+    // 同口径 fail-closed：伪造/损坏的删除编辑不得静默通过（否则内存提交与
+    // 重开恢复分叉）。严格拒开不改 MANIFEST 字节；运行期拒绝不追加日志、
+    // 不动当前 Version；恢复原始字节后数据完整可读。
+    // ------------------------------------------------------------------------
+    void TestDeleteNonexistentSstRejected() {
+        // ---- 回放侧: CRC 合法的删除编辑指向从未存在的文件号 ----
+        {
+            const fs::path dir = Root() / "delete_nonexistent_sst_replay";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t max_number = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() != ".sst") continue;
+                try {
+                    max_number = std::max(max_number,
+                        std::stoull(entry.path().stem().string()));
+                } catch (...) {}
+            }
+            Check(max_number != 0, "case51 locate live SST numbers");
+            const fs::path manifest = ManifestPath(dir);
+            const std::string original = ReadBytes(manifest);
+            lsm::VersionEdit forged;
+            forged.DeleteFile(0, max_number + 1000);  // 从未分配过的文件号
+            AppendBytes(manifest, EncodeRecord(forged));
+            const std::string corrupted = ReadBytes(manifest);
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                "case51 replay rejects DeleteFile of a nonexistent SST number");
+            Check(ReadBytes(manifest) == corrupted && corrupted.size() > original.size(),
+                "case51 strict rejection leaves MANIFEST bytes untouched");
+            {
+                std::ofstream out(manifest, std::ios::binary | std::ios::trunc);
+                out.write(original.data(), static_cast<std::streamsize>(original.size()));
+            }
+            {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                opt.memtable_bytes = 64ull * 1024 * 1024;
+                lsm::DB db(opt);
+                CheckKeys(db, 5, "case51 original data readable after restoring MANIFEST");
+            }
+            fs::remove_all(dir);
+        }
+        // ---- 回放侧: 先合法删除再重复删除（折叠后已不存在） ----
+        {
+            const fs::path dir = Root() / "delete_already_removed_sst_replay";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t file_number = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() == ".sst") {
+                    file_number = std::stoull(entry.path().stem().string());
+                    break;
+                }
+            }
+            Check(file_number != 0, "case51 locate the live SST for double delete");
+            lsm::VersionEdit first_delete;
+            first_delete.DeleteFile(0, file_number);
+            AppendBytes(ManifestPath(dir), EncodeRecord(first_delete));
+            lsm::VersionEdit second_delete;
+            second_delete.DeleteFile(0, file_number);
+            AppendBytes(ManifestPath(dir), EncodeRecord(second_delete));
+            Check(!TryOpen(dir, lsm::ManifestRecoveryMode::kStrict),
+                "case51 replay rejects deleting an already-removed SST number");
+            fs::remove_all(dir);
+        }
+        // ---- 运行期: LogAndApply 拒绝不存在文件号，日志与版本不动 ----
+        {
+            const fs::path dir = Root() / "delete_nonexistent_sst_runtime";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            const lsm::Status recovered = versions.Recover();
+            Check(recovered.ok(), "case51 recover VersionSet fixture for runtime check");
+            if (!recovered.ok()) {
+                fs::remove_all(dir);
+                return;
+            }
+            uint64_t max_number = 0;
+            size_t live_files = 0;
+            for (const auto& level : versions.Current()->levels) {
+                live_files += level.size();
+                for (const auto& f : level)
+                    max_number = std::max(max_number, f.number);
+            }
+            lsm::VersionEdit forged;
+            forged.DeleteFile(0, max_number + 1000);
+            const std::string manifest_before = ReadBytes(ManifestPath(dir));
+            const lsm::Status status = versions.LogAndApply(&forged, {});
+            Check(!status.ok(),
+                "case51 runtime LogAndApply rejects deleting a nonexistent SST number");
+            size_t live_after = 0;
+            for (const auto& level : versions.Current()->levels)
+                live_after += level.size();
+            Check(live_after == live_files,
+                "case51 rejected delete leaves current Version unchanged");
+            Check(ReadBytes(ManifestPath(dir)) == manifest_before,
+                "case51 rejected delete is not appended to MANIFEST");
+            fs::remove_all(dir);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // case52: B16 开库/提交期抽样 max-seq 交叉校验。伪造 SST 携带 seq=100 的
+    // 记录：tag6 last_sequence 低于真实记录 → 拒开；MANIFEST LastSequence 低于
+    // 真实记录 → 拒开；正确元数据 → 可开可读；运行期 LogAndApply 同口径拒绝
+    // 且不追加 MANIFEST。抽样口径=首/末数据块+Meta（ValidateKeyRange 顺带，
+    // 零额外 I/O）；全量覆盖由 VerifyIntegrity(kLiveSst) 提供。
+    // ------------------------------------------------------------------------
+    void TestOpenTimeSequenceCrossCheck() {
+        // 功能: 在已建库目录直接构建一张伪造 SST（seq=100），返回文件号与大小。
+        const auto build_forged_sst = [](const fs::path& dir,
+                uint64_t* number_out, uint64_t* size_out) {
+            uint64_t max_number = 0;
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                if (entry.path().extension() != ".sst") continue;
+                try {
+                    max_number = std::max(max_number,
+                        std::stoull(entry.path().stem().string()));
+                } catch (...) {}
+            }
+            const uint64_t forged_number = max_number + 1;
+            lsm::Options bopt;
+            bopt.db_path = dir.generic_string();
+            const fs::path sst_path = dir / (std::to_string(forged_number) + ".sst");
+            {
+                lsm::TableBuilder builder(sst_path.generic_string(), bopt);
+                builder.Add(lsm::Slice(lsm::MakeInternalKey(
+                        "zzz-key", 100, lsm::ValueType::kValue)),
+                    lsm::Slice("forged-value"));
+                Check(builder.Finish().ok(), "case52 forged SST build succeeds");
+            }
+            *number_out = forged_number;
+            *size_out = fs::file_size(sst_path);
+        };
+        // 功能: 宽 bounds（覆盖 zzz-key，合法 internal-key 域）。
+        const std::string wide_smallest = lsm::MakeInternalKey(
+            "zzz-key", lsm::kMaxAssignableSequenceNumber, lsm::ValueType::kValue);
+        const std::string wide_largest = lsm::MakeInternalKey(
+            "zzz-key", 0, lsm::ValueType::kDeletion);
+
+        // ---- 场景一: tag6 last_sequence=1 低于盘上记录 seq=100 → 拒开 ----
+        {
+            const fs::path dir = Root() / "open_seq_cross_file_bound";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t number = 0, size = 0;
+            build_forged_sst(dir, &number, &size);
+            lsm::VersionEdit edit;
+            // MANIFEST LastSequence 抬到 100，保证只触发每文件判据。
+            edit.SetLastSequence(100);
+            edit.AddFile(0, number, wide_smallest, wide_largest, size,
+                /*last_sequence=*/1);
+            AppendBytes(ManifestPath(dir), EncodeRecord(edit));
+            bool rejected = false;
+            try {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                opt.memtable_bytes = 64ull * 1024 * 1024;
+                lsm::DB db(opt);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find(
+                    "SST last_sequence is below an on-disk record") != std::string::npos;
+            }
+            Check(rejected,
+                "case52 open rejects tag6 last_sequence below on-disk record sequence");
+            fs::remove_all(dir);
+        }
+        // ---- 场景二: MANIFEST LastSequence=50 低于盘上记录 seq=100 → 拒开 ----
+        {
+            const fs::path dir = Root() / "open_seq_cross_manifest_bound";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t number = 0, size = 0;
+            build_forged_sst(dir, &number, &size);
+            lsm::VersionEdit edit;
+            edit.SetLastSequence(50);  // 5 → 50 合法推进，但低于伪造记录
+            edit.AddFile(0, number, wide_smallest, wide_largest, size,
+                /*last_sequence=*/100);
+            AppendBytes(ManifestPath(dir), EncodeRecord(edit));
+            bool rejected = false;
+            try {
+                lsm::Options opt;
+                opt.db_path = dir.generic_string();
+                opt.memtable_bytes = 64ull * 1024 * 1024;
+                lsm::DB db(opt);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find(
+                    "SST record sequence exceeds MANIFEST LastSequence") != std::string::npos;
+            }
+            Check(rejected,
+                "case52 open rejects record sequence above MANIFEST LastSequence");
+            fs::remove_all(dir);
+        }
+        // ---- 场景三: 正确元数据（LastSequence=100 + tag6=100）→ 可开可读 ----
+        {
+            const fs::path dir = Root() / "open_seq_cross_consistent";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            uint64_t number = 0, size = 0;
+            build_forged_sst(dir, &number, &size);
+            lsm::VersionEdit edit;
+            edit.SetLastSequence(100);
+            edit.AddFile(0, number, wide_smallest, wide_largest, size,
+                /*last_sequence=*/100);
+            AppendBytes(ManifestPath(dir), EncodeRecord(edit));
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            lsm::DB db(opt);
+            CheckKeys(db, 5, "case52 consistent sequence metadata keeps original data");
+            std::string got;
+            const auto st = db.Get("zzz-key", &got);
+            Check(st.ok() && got == "forged-value",
+                "case52 consistent sequence metadata exposes the new SST record");
+            fs::remove_all(dir);
+        }
+        // ---- 场景四: 运行期 LogAndApply 伪造低 tag6 → 拒绝且 MANIFEST 不变 ----
+        {
+            const fs::path dir = Root() / "open_seq_cross_runtime";
+            fs::remove_all(dir);
+            MakeFlushedDb(dir, 5);
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            opt.memtable_bytes = 64ull * 1024 * 1024;
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            const lsm::Status recovered = versions.Recover();
+            Check(recovered.ok(), "case52 recover VersionSet fixture for runtime check");
+            if (recovered.ok()) {
+                // Recover 的孤儿清理（MF-D1）会删除 MANIFEST 未引用的 SST——
+                // 伪造文件必须在 Recover 之后构建，才能留到运行期提交校验。
+                uint64_t number = 0, size = 0;
+                build_forged_sst(dir, &number, &size);
+                const auto reader = lsm::TableReader::Open(
+                    (dir / (std::to_string(number) + ".sst")).generic_string(), nullptr);
+                Check(reader != nullptr, "case52 open forged SST reader for runtime check");
+                lsm::VersionEdit edit;
+                edit.SetLastSequence(100);
+                edit.AddFile(0, number, wide_smallest, wide_largest, size,
+                    /*last_sequence=*/1);
+                const std::string manifest_before = ReadBytes(ManifestPath(dir));
+                const lsm::Status status = versions.LogAndApply(&edit, { reader });
+                Check(status.IsCorruption() && status.ToString().find(
+                        "SST last_sequence is below an on-disk record") != std::string::npos,
+                    "case52 runtime LogAndApply rejects forged tag6 below on-disk records");
+                Check(ReadBytes(ManifestPath(dir)) == manifest_before,
+                    "case52 rejected sequence metadata is not appended to MANIFEST");
+            }
+            fs::remove_all(dir);
+        }
+    }
+
 } // namespace
 
 int main(int argc, char** argv) {
-    // 可传 argv[1]=1..46 单跑某个 case；默认全跑。
+    // 可传 argv[1]=1..52 单跑某个 case；默认全跑。
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     struct Entry { int id; const char* name; void (*fn)(); };
     const Entry entries[] = {
@@ -2665,6 +3166,11 @@ int main(int argc, char** argv) {
         { 45, "case45 不同封口段 durable boundary 回调可乱序提交", TestWalDurableBoundaryCallbacksMayCommitOutOfOrder },
         { 46, "case46 WAL 元数据在快照 CURRENT Rename 失败后保留", TestWalMetadataSurvivesSnapshotCurrentRenameFailure },
         { 47, "case47 WAL 元数据在快照 CURRENT SyncDir 失败后保留", TestWalMetadataSurvivesSnapshotCurrentSyncDirFailure },
+        { 48, "case48 legacy 库显式迁移矩阵（拒开/只读/迁移/重开）", TestLegacyDatabaseExplicitMigrationMatrix },
+        { 49, "case49 迁移 API 对已 tracking 库幂等", TestMigrationApiIdempotentOnTrackedDatabase },
+        { 50, "case50 孤儿 MANIFEST 回收且备份保留", TestRecoverCleansOrphanManifestButKeepsBackup },
+        { 51, "case51 拒绝删除不存在的 SST 文件号（回放+运行期）", TestDeleteNonexistentSstRejected },
+        { 52, "case52 开库/提交期抽样序列号交叉校验（B16）", TestOpenTimeSequenceCrossCheck },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

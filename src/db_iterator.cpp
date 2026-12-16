@@ -248,8 +248,27 @@ namespace lsm {
                 cur_key = min_buf;
             }
             const Slice min_uk(cur_key);
-            // 前缀模式：min_uk 越过前缀范围（key 升序，一旦越过不会回来）→ 终止。
-            if (!InPrefix(min_uk)) return;
+            // 前缀模式三分支：
+            //   ① min_uk < prefix_：尚未进入前缀范围（如 SeekToFirst 时库里
+            //      存在排序更小的异前缀键）——跳过该 key 继续前进，不能终止，
+            //      否则前缀内数据被静默漏读；
+            //   ② min_uk 以 prefix_ 开头：正常处理；
+            //   ③ min_uk > 前缀上界（key 升序，一旦越过不会回来）→ 终止。
+            if (!prefix_.empty() && !InPrefix(min_uk)) {
+                if (CompareUserKeys(min_uk, Slice(prefix_)) < 0) {
+                    // 把所有源与 meta 游标推进过该 key（与下方正常路径同口径）。
+                    for (auto& s : sources_) {
+                        while (s->Valid() && CompareUserKeys(UserKeyOf(s->IKey()), min_uk) == 0)
+                            s->Next();
+                        if (!s->Err().ok()) { status_ = s->Err(); return; }
+                    }
+                    while (meta_keys_idx_ < meta_keys_.size() &&
+                        CompareUserKeys(Slice(meta_keys_[meta_keys_idx_]), min_uk) <= 0)
+                        ++meta_keys_idx_;
+                    continue;
+                }
+                return;
+            }
 
             // 纯 operand key（数据区无该 key 记录）：收集 operand + FullMerge 输出。
             if (from_meta) {
@@ -336,7 +355,9 @@ namespace lsm {
             tombstone = !resolved.found;
 
             // 数据区 key 处理完：推进 meta 区游标（若 meta 区同 key 已被处理）。
-            if (has_meta && meta_keys_[meta_keys_idx_] == cur_key) ++meta_keys_idx_;
+            // 必须复查下标——from_meta 分支已把游标推过 cur_key，可能已到末尾。
+            if (meta_keys_idx_ < meta_keys_.size() &&
+                meta_keys_[meta_keys_idx_] == cur_key) ++meta_keys_idx_;
 
             if (found_value) { valid_ = true; return; }
             // 墓碑或全超快照：继续下一 user key。

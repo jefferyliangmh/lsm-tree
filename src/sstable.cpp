@@ -1861,16 +1861,22 @@ private:
         return expected_offset == data_end_;
     }
 
-    Status TableReader::ValidateIndexOnDisk() const {
+    Status TableReader::ValidateIndexOnDisk(uint64_t* error_offset) const {
+        // B15: 失败偏移定位到索引区内出错位置（区起点 + 已解析字节数）。
+        const auto fail = [&](Status st, uint64_t parsed_bytes = 0) {
+            if (error_offset) *error_offset = index_off_ + parsed_bytes;
+            return st;
+        };
         if (!file_)
-            return Status::IOError("SST index file is not open: " + path_);
+            return fail(Status::IOError("SST index file is not open: " + path_));
         if (index_size_ > static_cast<uint64_t>(
                 (std::numeric_limits<size_t>::max)()) ||
             !InRange(index_off_, index_size_, file_size_))
-            return Status::Corruption("SST index block is out of range: " + path_);
+            return fail(Status::Corruption("SST index block is out of range: " + path_));
         if (index_size_ == 0) {
             if (!index_.empty())
-                return Status::Corruption("SST in-memory index has no on-disk bytes: " + path_);
+                return fail(Status::Corruption(
+                    "SST in-memory index has no on-disk bytes: " + path_));
             return Status::OK();
         }
 
@@ -1881,17 +1887,19 @@ private:
         Slice result;
         Status st = file_->Read(index_off_, static_cast<size_t>(index_size_),
             &result, index_data.data());
-        if (!st.ok()) return st;
+        if (!st.ok()) return fail(std::move(st));
         if (result.size() != index_size_)
-            return Status::Corruption("short SST index read: " + path_);
+            return fail(Status::Corruption("short SST index read: " + path_));
         if (result.data() != index_data.data())
             std::memcpy(index_data.data(), result.data(), static_cast<size_t>(index_size_));
 
         const char* p = index_data.data();
         const char* const limit = p + index_data.size();
         for (const auto& expected : index_) {
+            const uint64_t parsed = static_cast<uint64_t>(p - index_data.data());
             if (limit - p < 20)
-                return Status::Corruption("SST index entry disappeared on disk: " + path_);
+                return fail(Status::Corruption(
+                    "SST index entry disappeared on disk: " + path_), parsed);
             uint32_t key_size = 0;
             BlockHandle handle;
             std::memcpy(&key_size, p, sizeof(key_size));
@@ -1900,36 +1908,46 @@ private:
             p += 20;
             if (static_cast<uint64_t>(key_size) >
                 static_cast<uint64_t>(limit - p))
-                return Status::Corruption("truncated SST index key on disk: " + path_);
+                return fail(Status::Corruption(
+                    "truncated SST index key on disk: " + path_), parsed);
             if (key_size != expected.ikey.size() ||
                 handle.offset != expected.handle.offset ||
                 handle.size != expected.handle.size ||
                 (key_size != 0 &&
                     std::memcmp(p, expected.ikey.data(), key_size) != 0))
-                return Status::Corruption("SST index bytes changed since open: " + path_);
+                return fail(Status::Corruption(
+                    "SST index bytes changed since open: " + path_), parsed);
             p += key_size;
         }
         if (p != limit)
-            return Status::Corruption("SST index has unparsed on-disk entries: " + path_);
+            return fail(Status::Corruption(
+                "SST index has unparsed on-disk entries: " + path_),
+                static_cast<uint64_t>(p - index_data.data()));
         return Status::OK();
     }
 
-    Status TableReader::ValidateFooterOnDisk() const {
+    Status TableReader::ValidateFooterOnDisk(uint64_t* error_offset) const {
+        // B15: 失败偏移定位到 Footer 区起点；文件不足 44B 时定位到文件头。
+        const uint64_t footer_off = file_size_ >= 44 ? file_size_ - 44 : 0;
+        const auto fail = [&](Status st) {
+            if (error_offset) *error_offset = footer_off;
+            return st;
+        };
         if (!file_ || file_size_ < 44)
-            return Status::Corruption("SST footer is unavailable: " + path_);
+            return fail(Status::Corruption("SST footer is unavailable: " + path_));
 
         uint64_t current_size = 0;
         Status size_status = FileSystem::Default()->GetFileSize(path_, &current_size);
-        if (!size_status.ok()) return size_status;
+        if (!size_status.ok()) return fail(std::move(size_status));
         if (current_size != file_size_)
-            return Status::Corruption("SST file size changed since open: " + path_);
+            return fail(Status::Corruption("SST file size changed since open: " + path_));
 
         char footer[44];
         Slice result;
         Status st = file_->Read(file_size_ - 44, sizeof(footer), &result, footer);
-        if (!st.ok()) return st;
+        if (!st.ok()) return fail(std::move(st));
         if (result.size() != sizeof(footer))
-            return Status::Corruption("short SST footer read: " + path_);
+            return fail(Status::Corruption("short SST footer read: " + path_));
 
         uint64_t index_off = 0, index_size = 0, bloom_off = 0, bloom_size = 0;
         uint32_t magic = 0, meta_off = 0, meta_size = 0;
@@ -1944,25 +1962,32 @@ private:
             index_size != index_size_ || bloom_off != bloom_off_ ||
             bloom_size != bloom_size_ || meta_off != meta_off_ ||
             meta_size != meta_size_)
-            return Status::Corruption("SST footer changed since open: " + path_);
+            return fail(Status::Corruption("SST footer changed since open: " + path_));
         return Status::OK();
     }
 
     Status TableReader::ValidateFullIntegrity(std::string* smallest_ikey,
         std::string* largest_ikey, uint64_t* max_sequence,
-        uint64_t* blocks_checked) {
+        uint64_t* blocks_checked, uint64_t* first_error_offset) {
         if (smallest_ikey) smallest_ikey->clear();
         if (largest_ikey) largest_ikey->clear();
         if (max_sequence) *max_sequence = 0;
         if (blocks_checked) *blocks_checked = 0;
-        Status footer_status = ValidateFooterOnDisk();
-        if (!footer_status.ok()) return footer_status;
-        Status index_status = ValidateIndexOnDisk();
-        if (!index_status.ok()) return index_status;
+        // B15: 第一处物理错误的文件内偏移（区段起点）。
+        const auto fail = [&](Status st, uint64_t offset) {
+            if (first_error_offset) *first_error_offset = offset;
+            return st;
+        };
+        uint64_t footer_error_offset = 0;
+        Status footer_status = ValidateFooterOnDisk(&footer_error_offset);
+        if (!footer_status.ok()) return fail(std::move(footer_status), footer_error_offset);
+        uint64_t index_error_offset = 0;
+        Status index_status = ValidateIndexOnDisk(&index_error_offset);
+        if (!index_status.ok()) return fail(std::move(index_status), index_error_offset);
         EnsureMetaLoaded();
-        if (!meta_status_.ok()) return meta_status_;
+        if (!meta_status_.ok()) return fail(meta_status_, meta_off_);
         if (!ValidateIndexLayout())
-            return Status::Corruption("invalid SST index layout: " + path_);
+            return fail(Status::Corruption("invalid SST index layout: " + path_), index_off_);
 
         // Re-read Bloom bytes instead of trusting the copy loaded by Open. A
         // structurally plausible bit flip can clear a required bit and create a
@@ -1971,14 +1996,16 @@ private:
         if (bloom_size_ != 0) {
             if (!file_ || !InRange(bloom_off_, bloom_size_, file_size_) ||
                 bloom_size_ > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()))
-                return Status::Corruption("SST Bloom block is out of range: " + path_);
+                return fail(Status::Corruption(
+                    "SST Bloom block is out of range: " + path_), bloom_off_);
             std::string bloom_bytes(static_cast<size_t>(bloom_size_), '\0');
             Slice bloom_result;
             Status bloom_st = file_->Read(bloom_off_, static_cast<size_t>(bloom_size_),
                 &bloom_result, bloom_bytes.data());
-            if (!bloom_st.ok()) return bloom_st;
+            if (!bloom_st.ok()) return fail(std::move(bloom_st), bloom_off_);
             if (bloom_result.size() != bloom_size_)
-                return Status::Corruption("short SST Bloom block read: " + path_);
+                return fail(Status::Corruption(
+                    "short SST Bloom block read: " + path_), bloom_off_);
             if (bloom_result.data() != bloom_bytes.data())
                 std::memcpy(bloom_bytes.data(), bloom_result.data(),
                     static_cast<size_t>(bloom_size_));
@@ -2009,28 +2036,36 @@ private:
             // Integrity scans must verify current on-disk bytes, not a possibly
             // stale cached Block retained from before external file damage.
             Status st = ReadBlock(entry.handle, &block, /*bypass_cache=*/true);
-            if (!st.ok()) return st;
-            if (!block) return Status::Corruption("SST data block is unavailable: " + path_);
+            if (!st.ok()) return fail(std::move(st), entry.handle.offset);
+            if (!block)
+                return fail(Status::Corruption(
+                    "SST data block is unavailable: " + path_), entry.handle.offset);
 
             std::string first_key, last_key;
             uint64_t block_max_sequence = 0;
             if (!block->ValidateStructure(&first_key, &last_key, &block_max_sequence,
                 validate_bloom_key, &bloom_context)) {
                 if (bloom_context.false_negative)
-                    return Status::Corruption("SST Bloom filter has a false negative: " + path_);
-                return Status::Corruption("invalid SST data block entry/restart structure: " + path_);
+                    return fail(Status::Corruption(
+                        "SST Bloom filter has a false negative: " + path_),
+                        entry.handle.offset);
+                return fail(Status::Corruption(
+                    "invalid SST data block entry/restart structure: " + path_),
+                    entry.handle.offset);
             }
             if (CompareInternal(Slice(first_key), Slice(entry.ikey)) != 0) {
-                return Status::Corruption(
-                    "SST index separator does not match its data block: " + path_);
+                return fail(Status::Corruption(
+                    "SST index separator does not match its data block: " + path_),
+                    entry.handle.offset);
             }
             // Per-block ordering is not sufficient: if a previous block ends
             // after the next block begins, index binary search can route a key
             // into the later block and silently hide the copy in the earlier one.
             if (have_previous_block &&
                 CompareInternal(Slice(previous_block_last), Slice(first_key)) >= 0) {
-                return Status::Corruption(
-                    "SST data blocks overlap or regress in internal-key order: " + path_);
+                return fail(Status::Corruption(
+                    "SST data blocks overlap or regress in internal-key order: " + path_),
+                    entry.handle.offset);
             }
             if (!have_previous_block) actual_smallest = first_key;
             previous_block_last = std::move(last_key);
@@ -2066,12 +2101,13 @@ private:
         std::unique_ptr<MetaBlockReader> verified_meta_reader;
         Status meta_st = ReadMetaBlockFromDisk(
             &verified_meta_payload, &verified_meta_reader);
-        if (!meta_st.ok()) return meta_st;
+        if (!meta_st.ok()) return fail(std::move(meta_st), meta_off_);
         // The normal read path uses meta_reader_ backed by meta_buf_. A fresh
         // on-disk payload can be CRC-valid yet differ from that cached view;
         // report the divergence instead of validating one view while serving another.
         if (verified_meta_payload != meta_buf_)
-            return Status::Corruption("SST Meta bytes changed since open: " + path_);
+            return fail(Status::Corruption(
+                "SST Meta bytes changed since open: " + path_), meta_off_);
         if (verified_meta_reader) {
             for (const auto& rt : verified_meta_reader->RangeTombstones()) {
                 include_meta_key(rt.begin_key);
@@ -2096,7 +2132,8 @@ private:
     // remains compatible with older writers; a narrower one can make Version
     // candidate selection skip real records.
     Status TableReader::ValidateKeyRange(const std::string& manifest_smallest_ikey,
-        const std::string& manifest_largest_ikey) const {
+        const std::string& manifest_largest_ikey,
+        uint64_t manifest_last_sequence, uint64_t file_last_sequence) const {
         if (!ValidateIndexLayout())
             return Status::Corruption("invalid SST index layout while validating MANIFEST range: " + path_);
 
@@ -2122,6 +2159,10 @@ private:
         std::string actual_smallest_user;
         std::string actual_largest_user;
         bool have_actual_key = false;
+        // B16: sampled maximum record sequence from the blocks/meta already read
+        // below (first/last data blocks + MetaBlock). See header for the sampling
+        // contract; full coverage is ValidateFullIntegrity's job.
+        uint64_t sampled_max_sequence = 0;
 
         if (!index_.empty()) {
             std::shared_ptr<Block> first_block;
@@ -2132,9 +2173,12 @@ private:
                 return Status::Corruption("SST first data block is unavailable: " + path_);
 
             std::string first_internal, first_last;
-            if (!first_block->ValidateStructure(&first_internal, &first_last) ||
+            uint64_t first_max_sequence = 0;
+            if (!first_block->ValidateStructure(&first_internal, &first_last,
+                    &first_max_sequence) ||
                 CompareInternal(Slice(first_internal), Slice(index_.front().ikey)) != 0)
                 return Status::Corruption("SST first block disagrees with its index: " + path_);
+            sampled_max_sequence = first_max_sequence;
 
             const Slice first_user = UserKeyOf(Slice(first_internal));
             actual_smallest_user.assign(first_user.data(), first_user.size());
@@ -2153,9 +2197,13 @@ private:
                     return Status::Corruption("SST last data block is unavailable: " + path_);
 
                 std::string last_first, last_internal;
-                if (!last_block->ValidateStructure(&last_first, &last_internal) ||
+                uint64_t last_max_sequence = 0;
+                if (!last_block->ValidateStructure(&last_first, &last_internal,
+                        &last_max_sequence) ||
                     CompareInternal(Slice(last_first), Slice(index_.back().ikey)) != 0)
                     return Status::Corruption("SST last block disagrees with its index: " + path_);
+                if (last_max_sequence > sampled_max_sequence)
+                    sampled_max_sequence = last_max_sequence;
                 const Slice last_user = UserKeyOf(Slice(last_internal));
                 actual_largest_user.assign(last_user.data(), last_user.size());
             }
@@ -2185,9 +2233,14 @@ private:
             for (const auto& tombstone : meta_reader->RangeTombstones()) {
                 include_meta_key(tombstone.begin_key);
                 include_meta_key(tombstone.end_key);
+                if (tombstone.seq > sampled_max_sequence)
+                    sampled_max_sequence = tombstone.seq;
             }
-            for (const auto& operand : meta_reader->MergeOperands())
+            for (const auto& operand : meta_reader->MergeOperands()) {
                 include_meta_key(operand.user_key);
+                if (operand.seq > sampled_max_sequence)
+                    sampled_max_sequence = operand.seq;
+            }
         }
 
         if (!have_actual_key)
@@ -2200,6 +2253,19 @@ private:
             return Status::Corruption("MANIFEST SST smallest key excludes on-disk data/meta: " + path_);
         if (CompareUserKeys(manifest_largest_user, Slice(actual_largest_user)) < 0)
             return Status::Corruption("MANIFEST SST largest key excludes on-disk data/meta: " + path_);
+
+        // B16: sampled sequence cross-check (same error texts as the full scan in
+        // VerifyIntegrity(kLiveSst), so diagnostics stay consistent). A record
+        // newer than the file's own last_sequence means tag6 metadata lies about
+        // the file; a record newer than MANIFEST LastSequence means the Version
+        // would expose writes the recovery anchor does not cover. 0 = unknown
+        // (legacy no-tag6 records / empty database) and skips that bound.
+        if (file_last_sequence != 0 && sampled_max_sequence > file_last_sequence)
+            return Status::Corruption(
+                "SST last_sequence is below an on-disk record: " + path_);
+        if (manifest_last_sequence != 0 && sampled_max_sequence > manifest_last_sequence)
+            return Status::Corruption(
+                "SST record sequence exceeds MANIFEST LastSequence: " + path_);
         return Status::OK();
     }
 
