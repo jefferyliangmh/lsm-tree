@@ -4060,8 +4060,9 @@ namespace lsm {
     // 锁序: checkpoint_serial_mu_ → write_mu_ → checkpoint_gate_mu_；
     //   随后释放 write_mu_ 执行 Flush；布局锁顺序 compaction_mu_ → flush_mu_；
     //   SnapshotForCheckpoint 内部短暂持 versions_.mu_。
-    // 失败语义: 任一步失败 best-effort 删除已建文件（NotFound 容忍），
-    //   目录保留，错误如实上抛；主库状态全程不受影响。
+    // 失败语义: 任一步失败 best-effort 删除已建文件并 SyncDir（NotFound 容忍），
+    //   目录保留，错误如实上抛；若清理同步也失败，目标目录可能残留不完整产物，
+    //   调用方必须视为不可用并清理后再重试；主库状态全程不受影响。
     Status DB::CreateCheckpoint(const std::string& dir) {
         bool owns_output_directory = false;
         try {
