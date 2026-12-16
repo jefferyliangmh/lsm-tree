@@ -887,8 +887,14 @@ namespace lsm {
                 // flush 固化进 SST，跳过即可——重复重放不会重复插入。
                 if (record.sequence <= manifest_sequence) continue;
                 // 跨代际必须严格递增；否则说明 WAL 被拼接/损坏，拒绝打开。
-                if (record.sequence <= recovered_sequence)
-                    throw std::runtime_error("WAL generations contain duplicate or unordered sequences");
+                // WAL 写入分配的是连续全局序列区间。已落入 MANIFEST/SST 的旧记录
+                // 可以跳过，但从 replay floor 之后开始，每条未固化记录必须恰好
+                // 接续前一条；仅检查单调递增会把缺失的 WAL record 当成合法空洞，
+                // 从而静默隐藏已确认写入。
+                if (recovered_sequence >= kMaxAssignableSequenceNumber ||
+                    record.sequence != recovered_sequence + 1)
+                    throw std::runtime_error(
+                        "WAL sequence gap, duplicate, or unordered sequence detected during recovery");
                 // 委托写原语应用记录（唯一实现数据区 + meta 区联动）。
                 detail::ApplyWrite(impl_->mutable_mem_.get(), record.type,
                     record.key, record.value, record.sequence);
