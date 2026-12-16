@@ -2643,7 +2643,7 @@ namespace {
     // obsoletes/deletes the old generation prematurely.
     // ------------------------------------------------------------------------
     void TestTransactionalWalResetUsesManifestGenerationAnchor() {
-        const auto run_case = [](const std::string& suffix, bool factory_fails) {
+        const auto run_case = [](const std::string& suffix, bool factory_fails, bool cas_leader) {
             const fs::path dir = Root() / suffix;
             fs::remove_all(dir);
             fs::create_directories(dir);
@@ -2678,7 +2678,7 @@ namespace {
 
             const auto create_generation = [&](uint64_t initial_sequence,
                 std::unique_ptr<lsm::WAL>* out, uint64_t* generation,
-                bool initial) -> lsm::Status {
+                bool initial, bool use_cas_leader) -> lsm::Status {
                 uint64_t number = 0;
                 lsm::Status st = versions.NewFileNumber(&number);
                 if (!st.ok()) return st;
@@ -2701,9 +2701,10 @@ namespace {
                 st = versions.LogAndApply(&edit, {});
                 if (!st.ok()) return st;
 
-                auto created = std::make_unique<lsm::WAL>(path, true,
-                    initial_sequence, false, lsm::WAL::Tuning{}, false,
-                    callbacks_for(number));
+                lsm::WAL::Tuning tuning;
+                tuning.cas_leader = use_cas_leader;
+                auto created = std::make_unique<lsm::WAL>(path, false,
+                    initial_sequence, false, tuning, false, callbacks_for(number));
                 if (!created->OpenStatus().ok()) return created->OpenStatus();
                 *generation = number;
                 *out = std::move(created);
@@ -2712,11 +2713,50 @@ namespace {
 
             std::unique_ptr<lsm::WAL> old_wal;
             uint64_t old_generation = 0;
-            Check(create_generation(1, &old_wal, &old_generation, true).ok(),
+            Check(create_generation(1, &old_wal, &old_generation, true, cas_leader).ok(),
                 suffix + " create initial tracked generation");
             Check(old_wal && old_wal->Append("before-reset", "durable",
                 lsm::RecordType::kValue, nullptr, true).ok(),
                 suffix + " append old-generation data");
+
+            std::vector<uint64_t> old_sequences;
+            std::mutex old_sequences_mu;
+            std::atomic<int> writers_ready{ 0 };
+            std::atomic<int> first_writes_done{ 0 };
+            std::atomic<bool> release_writers{ false };
+            std::vector<std::thread> writers;
+            if (!factory_fails) {
+                constexpr int kWriterCount = 6;
+                constexpr int kWritesPerWriter = 64;
+                writers.reserve(kWriterCount);
+                for (int writer = 0; writer < kWriterCount; ++writer) {
+                    writers.emplace_back([&, writer] {
+                        const std::string value(4096, static_cast<char>('a' + writer));
+                        writers_ready.fetch_add(1, std::memory_order_release);
+                        while (!release_writers.load(std::memory_order_acquire))
+                            std::this_thread::yield();
+                        for (int i = 0; i < kWritesPerWriter; ++i) {
+                            uint64_t sequence = 0;
+                            const auto status = old_wal->Append(
+                                "reset-race-" + std::to_string(writer) + "-" +
+                                    std::to_string(i),
+                                value, lsm::RecordType::kValue, &sequence, false);
+                            if (!status.ok()) break;
+                            {
+                                std::lock_guard<std::mutex> lock(old_sequences_mu);
+                                old_sequences.push_back(sequence);
+                            }
+                            if (i == 0)
+                                first_writes_done.fetch_add(1, std::memory_order_release);
+                        }
+                    });
+                }
+                while (writers_ready.load(std::memory_order_acquire) != kWriterCount)
+                    std::this_thread::yield();
+                release_writers.store(true, std::memory_order_release);
+                while (first_writes_done.load(std::memory_order_acquire) != kWriterCount)
+                    std::this_thread::yield();
+            }
 
             std::unique_ptr<lsm::WAL> replacement;
             uint64_t retired_generation = 0;
@@ -2724,10 +2764,11 @@ namespace {
                 std::unique_ptr<lsm::WAL>* out, uint64_t* new_generation) {
                 if (factory_fails)
                     return lsm::Status::IOError("injected generation factory failure");
-                return create_generation(initial_sequence, out, new_generation, false);
+                return create_generation(initial_sequence, out, new_generation, false, cas_leader);
             };
             const lsm::Status reset = old_wal->Reset(
                 factory, &replacement, &retired_generation);
+            for (auto& writer : writers) writer.join();
             if (factory_fails) {
                 Check(!reset.ok() && !replacement && retired_generation == 0,
                     suffix + " failed factory does not publish replacement");
@@ -2753,10 +2794,21 @@ namespace {
                 Check(!old_wal->Append("stale-writer", "must-fail",
                     lsm::RecordType::kValue).ok(),
                     suffix + " stopped old WAL rejects writes after Reset");
+                uint64_t max_old_sequence = 1;
+                {
+                    std::lock_guard<std::mutex> lock(old_sequences_mu);
+                    for (const auto sequence : old_sequences)
+                        max_old_sequence = (std::max)(max_old_sequence, sequence);
+                    std::sort(old_sequences.begin(), old_sequences.end());
+                    Check(std::adjacent_find(old_sequences.begin(), old_sequences.end()) ==
+                        old_sequences.end(),
+                        suffix + " concurrent old-generation writers receive unique sequences");
+                }
                 uint64_t sequence = 0;
                 Check(replacement->Append("after-reset", "new-generation",
-                    lsm::RecordType::kValue, &sequence, true).ok() && sequence == 2,
-                    suffix + " replacement continues the global sequence");
+                    lsm::RecordType::kValue, &sequence, true).ok() &&
+                    sequence == max_old_sequence + 1,
+                    suffix + " replacement continues after every admitted old-generation sequence");
                 Check(replacement->StopAndSync().ok(),
                     suffix + " replacement StopAndSync succeeds");
                 old_wal.reset();
@@ -2777,8 +2829,10 @@ namespace {
                     const auto recovered = reader.Recover(0, &records,
                         lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
                         boundary->second.durable_size, boundary->second.last_sequence);
-                    Check(recovered.ok() && records.size() == 1,
-                        suffix + " each generation independently recovers its durable record");
+                    const size_t expected_records = generation == old_generation
+                        ? old_sequences.size() + 1 : 1;
+                    Check(recovered.ok() && records.size() == expected_records,
+                        suffix + " each generation independently recovers every acknowledged record");
                 }
 
                 lsm::VersionEdit obsolete;
@@ -2795,8 +2849,9 @@ namespace {
             }
             fs::remove_all(dir);
         };
-        run_case("transactional_wal_reset_success", false);
-        run_case("transactional_wal_reset_factory_failure", true);
+        run_case("transactional_wal_reset_legacy_concurrent", false, false);
+        run_case("transactional_wal_reset_cas_concurrent", false, true);
+        run_case("transactional_wal_reset_factory_failure", true, false);
     }
 
     // ------------------------------------------------------------------------
