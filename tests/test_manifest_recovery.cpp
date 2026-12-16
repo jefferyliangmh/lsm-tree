@@ -2118,9 +2118,12 @@ namespace {
             Check(wal.StopAndSync().ok(),
                 "case39 WAL final sync succeeds before simulated metadata absence");
         }
-        Check(!fs::exists(dir / "CURRENT") &&
-            !fs::exists(dir / "MANIFEST-0"),
-            "case39 fixture contains WAL only and no CURRENT/MANIFEST");
+        bool only_legacy_wal = true;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().filename() != "wal.log") only_legacy_wal = false;
+        }
+        Check(!fs::exists(dir / "CURRENT") && only_legacy_wal,
+            "case39 fixture contains exactly wal.log and no CURRENT/MANIFEST");
 
         {
             lsm::Options opt;
