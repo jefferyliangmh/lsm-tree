@@ -56,7 +56,8 @@
 //   case48: Crash after replacement kCreate but before old-generation retirement; reopen replays both generations.
 //   case49: Flush commits SST/replay floor/obsolete metadata before old-WAL deletion; failed deletion leaves a harmless orphan.
 //   case50: Flush MANIFEST commit failure preserves the old replay floor and WAL recovery source.
-// 注意事项: 可传 argv[1]=1..50 单跑某个 case；默认全跑。磁盘格式常量与
+//   case51: Recovery rejects a missing highest MANIFEST-published WAL segment.
+// 注意事项: 可传 argv[1]=1..51 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -2013,6 +2014,98 @@ namespace {
         }
         fs::remove_all(dir);
     }
+
+    // ------------------------------------------------------------------------
+    // case51: Losing the highest MANIFEST-published WAL segment is corruption,
+    // even when every lower segment is present and sequence numbers are monotonic.
+    // ------------------------------------------------------------------------
+    void TestDbRejectsMissingHighestWalSegment() {
+        const fs::path dir = Root() / "missing_highest_wal_segment";
+        fs::remove_all(dir);
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.wal_sync_interval_us = 0;
+        opt.wal_bytes_per_sync = 1;
+        opt.write_buffer_bytes = 0;
+        opt.memtable_entries = 100000;
+        opt.memtable_bytes = 1024ull * 1024 * 1024;
+        opt.immutable_stop_threshold = 8;
+        opt.level0_trigger = 100000;
+        opt.bg_interval_ms = 60000;
+        {
+            lsm::DB db(opt);
+            Check(db.Put("seed", "seed-value").ok(),
+                "case51 seed initial WAL generation");
+            Check(db.Flush().ok(),
+                "case51 flush seed and establish MANIFEST replay floor");
+        }
+
+        uint64_t generation = 0;
+        std::vector<uint64_t> durable_sizes;
+        std::vector<std::string> segment_bytes(2);
+        EncodeV2(&segment_bytes[0], 2, lsm::ValueType::kValue,
+            "highest-segment-0", "value-0");
+        EncodeV2(&segment_bytes[1], 3, lsm::ValueType::kValue,
+            "highest-segment-1", "value-1");
+        {
+            lsm::VersionSet versions(opt.db_path, opt, nullptr);
+            Check(versions.Recover().ok() && versions.WalTrackingEnabled(),
+                "case51 recover tracked MANIFEST before WAL segment injection");
+            const lsm::Status created = CreateTrackedWalSegmentsForTest(
+                versions, dir, segment_bytes, {2, 3}, &generation, &durable_sizes);
+            Check(created.ok() && generation != 0 && durable_sizes.size() == 2,
+                "case51 create two contiguous MANIFEST-tracked durable WAL segments");
+            if (created.ok()) {
+                const auto states = versions.WalGenerations();
+                const auto found = states.find(generation);
+                Check(found != states.end() && !found->second.obsolete &&
+                    found->second.highest_segment == 1,
+                    "case51 MANIFEST high-water mark includes the highest segment");
+            }
+        }
+
+        const fs::path active_base =
+            dir / ("WAL-" + std::to_string(generation) + ".log");
+        const fs::path highest = dir /
+            ("WAL-" + std::to_string(generation) + "_1.log");
+        std::error_code size_error;
+        const bool fixture_ok = fs::exists(active_base) && fs::exists(highest) &&
+            fs::file_size(active_base, size_error) > 0 && !size_error &&
+            fs::file_size(highest, size_error) > 0 && !size_error;
+        Check(fixture_ok,
+            "case51 fixture contains nonempty segments 0 and highest segment 1");
+
+        if (fixture_ok) {
+            lsm::WAL reader(highest.generic_string(), false, 1,
+                false, lsm::WAL::Tuning{}, true);
+            std::vector<lsm::WAL::Record> records;
+            const auto read = reader.Recover(0, &records,
+                lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true);
+            Check(read.ok() && records.size() == 1 &&
+                records.front().sequence == 3 &&
+                fs::file_size(highest) == durable_sizes[1],
+                "case51 highest segment contains one complete MANIFEST-durable record");
+
+            const auto removed =
+                lsm::FileSystem::Default()->DeleteFile(highest.generic_string());
+            Check(removed.ok(), "case51 remove only the highest published WAL segment");
+
+            bool rejected = false;
+            std::string message;
+            try {
+                lsm::DB reopened(opt);
+            }
+            catch (const std::exception& e) {
+                rejected = true;
+                message = e.what();
+            }
+            Check(rejected && message.find("published segment") != std::string::npos,
+                "case51 recovery rejects a missing highest MANIFEST-published segment");
+        }
+        fs::remove_all(dir);
+    }
+
 
     // ------------------------------------------------------------------------
     // case33: a tail tear is tolerable only in the final nonempty WAL file.
@@ -4593,6 +4686,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 48) { Step("case48 Reset crash before old generation retirement"); TestResetCrashBeforeOldGenerationRetirement(); }
     if (only == 0 || only == 49) { Step("case49 Flush obsolete WAL deletion failure survives reopen"); TestFlushObsoleteWalDeleteFailureSurvivesReopen(); }
     if (only == 0 || only == 50) { Step("case50 Flush MANIFEST commit failure keeps old WAL authoritative"); TestFlushManifestCommitFailureKeepsOldWalAuthoritative(); }
+    if (only == 0 || only == 51) { Step("case51 reject missing highest published WAL segment"); TestDbRejectsMissingHighestWalSegment(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
