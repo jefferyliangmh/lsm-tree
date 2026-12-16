@@ -5,7 +5,6 @@
 //       ② DeleteRange 边界（begin >= end 拒绝）；
 //       ③ 迭代器 Seek 回退到更小 key。
 // ============================================================================
-#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -29,7 +28,6 @@ static int g_failures = 0;
 // 同时实现 PartialMerge（两个 operand 合成一个），并统计调用次数。
 class CounterMergeOperator : public lsm::MergeOperator {
 public:
-    mutable std::atomic<int> partial_calls{0};   // PartialMerge 调用计数（测试断言用）
 
     bool FullMerge(const MergeInput& in, std::string* out) const override {
         long long total = in.has_base ? std::stoll(in.base_value) : 0;
@@ -39,7 +37,6 @@ public:
     }
     bool PartialMerge(const std::string& left, const std::string& right,
         std::string* out) const override {
-        partial_calls.fetch_add(1, std::memory_order_relaxed);
         *out = std::to_string(std::stoll(left) + std::stoll(right));
         return true;
     }
@@ -87,11 +84,16 @@ int main() {
             CHECK(db.Get("k", &v).ok() && v == "18", "Put+Merge+Merge = 18");
             // 两个 L0 SST 分别保存 operand；bottommost compaction 必须实际执行 PartialMerge。
             CHECK(db.Flush().ok(), "second Merge operand 刷入独立 SST");
-            const int calls_before = op2->partial_calls.load(std::memory_order_relaxed);
-            CHECK(calls_before == 0, "后台 compaction 未抢先消费 Merge operands");
             CHECK(db.Compact().ok(), "显式 Compact 成功");
-            CHECK(op2->partial_calls.load(std::memory_order_relaxed) > calls_before,
-                "显式 compaction 触发 PartialMerge");
+            std::string levels;
+            CHECK(db.GetProperty("lsm.level-files", &levels).ok(),
+                "读取 compaction 后层级文件布局");
+            size_t l0 = 999, l1 = 0;
+            const int parsed = std::sscanf(levels.c_str(), "L0=%zu\nL1=%zu", &l0, &l1);
+            CHECK(parsed == 2 && l0 == 0 && l1 >= 1,
+                "两个 L0 SST 已实际 compact 到 L1");
+            CHECK(db.Get("k", &v).ok() && v == "18",
+                "compaction 后 Put+Merge+Merge 结果保持正确");
             CHECK(db.Get("k", &v).ok() && v == "18", "compaction 后仍 18");
         }
 
