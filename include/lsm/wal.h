@@ -77,6 +77,16 @@ namespace lsm {
             std::function<Status(uint32_t segment, uint64_t durable_size, uint64_t last_sequence)> durable_boundary;
 
             MetadataCallbacks() noexcept : generation(0) {}
+            // Preserve the original two-callback brace-initialization form.
+            MetadataCallbacks(
+                const std::function<Status(uint32_t, uint32_t)>& publish,
+                const std::function<Status(uint32_t, uint64_t, uint64_t)>& boundary)
+                : generation(0), publish_segments(publish), durable_boundary(boundary) {}
+            MetadataCallbacks(uint64_t generation_id,
+                const std::function<Status(uint32_t, uint32_t)>& publish,
+                const std::function<Status(uint32_t, uint64_t, uint64_t)>& boundary)
+                : generation(generation_id), publish_segments(publish),
+                  durable_boundary(boundary) {}
         };
 
         // The factory must durably create segment 0, sync its directory entry,
