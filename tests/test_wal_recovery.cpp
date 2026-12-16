@@ -54,8 +54,8 @@
 //           retains every MANIFEST-published segment, and continues the global sequence.
 //   case47: WAL Sync succeeds but MANIFEST durable-boundary Sync fails; reopen checks the committed prefix.
 //   case48: Crash after replacement kCreate but before old-generation retirement; reopen replays both generations.
-//   case49: Flush commits SST/replay floor/obsolete metadata before old-WAL deletion; failed deletion leaves a harmless orphan.
-// 注意事项: 可传 argv[1]=1..49 单跑某个 case；默认全跑。磁盘格式常量与
+//   case49: Flush commits SST/replay floor/obsolete metadata before old-WAL deletion; failed deletion leaves a harmless orphan.\n//   case50: Flush MANIFEST commit failure preserves the old replay floor and WAL recovery source.
+// 注意事项: 可传 argv[1]=1..50 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -4440,6 +4440,106 @@ namespace {
     }
 
 
+    // ------------------------------------------------------------------------
+    // case50: Flush must not advance the replay floor when the MANIFEST commit
+    // fails after the replacement WAL generation has been created. The old WAL
+    // remains authoritative and must recover the acknowledged value on reopen.
+    // ------------------------------------------------------------------------
+    void TestFlushManifestCommitFailureKeepsOldWalAuthoritative() {
+        const fs::path dir = Root() / "flush_manifest_commit_failure";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        auto plan = std::make_shared<test::FaultPlan>();
+        test::FaultInjectingFileSystem injected(
+            lsm::FileSystem::Default(), plan);
+        test::ScopedFileSystemOverride fs_override(&injected);
+
+        lsm::Options opt;
+        opt.db_path = dir.generic_string();
+        opt.sync_wal = true;
+        opt.memtable_entries = 10000;
+        opt.memtable_bytes = 4 * 1024 * 1024;
+        opt.max_wal_bytes = 0;
+
+        std::string old_wal_path;
+        {
+            lsm::DB db(opt);
+            Check(db.Put("flush-manifest-failure-key", "durable-in-old-wal").ok(),
+                "case50 seed acknowledged value");
+            std::vector<std::string> children;
+            Check(lsm::FileSystem::Default()->GetChildren(dir.generic_string(),
+                &children).ok(), "case50 enumerate old WAL before Flush");
+            for (const auto& child : children) {
+                if (child.rfind("WAL-", 0) == 0 &&
+                    child.find('_') == std::string::npos &&
+                    child.size() > 8 &&
+                    child.compare(child.size() - 4, 4, ".log") == 0) {
+                    old_wal_path = (dir / child).generic_string();
+                    break;
+                }
+            }
+            Check(!old_wal_path.empty(), "case50 locate authoritative old WAL");
+
+            // Flush first commits the replacement generation's kCreate while
+            // rotating the memtable. Skip that one MANIFEST append and fail the
+            // subsequent flush VersionEdit append.
+            plan->ArmAfter(test::FaultPoint::kAppend, "MANIFEST-", 1,
+                test::FaultAction::kError);
+            const lsm::Status flushed = db.Flush();
+            Check(!flushed.ok(),
+                "case50 Flush reports MANIFEST append failure before replay-floor commit");
+            Check(!plan->IsArmed(),
+                "case50 targeted flush MANIFEST append fault was consumed");
+            Check(flushed.ToString().find("injected filesystem failure") != std::string::npos,
+                "case50 failure is the injected MANIFEST append error");
+            if (!old_wal_path.empty())
+                Check(lsm::FileSystem::Default()->FileExists(old_wal_path).ok(),
+                    "case50 old WAL remains present after failed flush commit");
+        }
+
+        {
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case50 recover MANIFEST after failed flush commit");
+            Check(!old_wal_path.empty() &&
+                versions.LogNumber() == std::stoull(
+                    old_wal_path.substr(old_wal_path.find("WAL-") + 4,
+                        old_wal_path.find(".log") -
+                        (old_wal_path.find("WAL-") + 4))),
+                "case50 replay floor remains at the old WAL generation");
+            bool old_active = false;
+            for (const auto& [generation, state] : versions.WalGenerations()) {
+                if (!old_wal_path.empty() &&
+                    old_wal_path.find("WAL-" + std::to_string(generation) + ".log") !=
+                        std::string::npos && !state.obsolete)
+                    old_active = true;
+            }
+            Check(old_active,
+                "case50 MANIFEST keeps the old generation active after failed flush commit");
+        }
+
+        {
+            std::unique_ptr<lsm::DB> reopened;
+            bool open_ok = true;
+            try {
+                reopened = std::make_unique<lsm::DB>(opt);
+            } catch (const std::exception& e) {
+                open_ok = false;
+                Check(false, std::string("case50 reopen after failed flush commit: ") + e.what());
+            }
+            Check(open_ok && reopened != nullptr,
+                "case50 database reopens with the old WAL authoritative");
+            if (reopened) {
+                std::string value;
+                const auto read = reopened->Get("flush-manifest-failure-key", &value);
+                Check(read.ok() && value == "durable-in-old-wal",
+                    "case50 acknowledged value is recovered from the old WAL");
+            }
+        }
+        fs::remove_all(dir);
+    }
+
+
 int main(int argc, char** argv) {
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     if (only == 0 || only == 1) { Step("case1 clean all modes"); TestCleanAllModes(); }
@@ -4490,7 +4590,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 46) { Step("case46 transactional Reset waits for background segment preparation"); TestTransactionalWalResetWaitsForBackgroundSegmentPreparation(); }
     if (only == 0 || only == 47) { Step("case47 WAL Sync then MANIFEST boundary Sync failure"); TestWalSyncThenManifestBoundarySyncFailure(); }
     if (only == 0 || only == 48) { Step("case48 Reset crash before old generation retirement"); TestResetCrashBeforeOldGenerationRetirement(); }
-    if (only == 0 || only == 49) { Step("case49 Flush obsolete WAL deletion failure survives reopen"); TestFlushObsoleteWalDeleteFailureSurvivesReopen(); }
+    if (only == 0 || only == 49) { Step("case49 Flush obsolete WAL deletion failure survives reopen"); TestFlushObsoleteWalDeleteFailureSurvivesReopen(); }\n    if (only == 0 || only == 50) { Step("case50 Flush MANIFEST commit failure keeps old WAL authoritative"); TestFlushManifestCommitFailureKeepsOldWalAuthoritative(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
