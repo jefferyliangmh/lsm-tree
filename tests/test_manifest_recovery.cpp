@@ -2099,6 +2099,47 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
+    // case40: kSnapshot is a MANIFEST base-image operation and must not appear
+    // in an appended transition record.
+    // ------------------------------------------------------------------------
+    void TestWalGenerationSnapshotOnlyAllowedInInitialManifestRecord() {
+        const fs::path dir = Root() / "wal_snapshot_only_initial_record";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        uint64_t first_generation = 0;
+        uint64_t forged_generation = 0;
+        {
+            lsm::Options opt;
+            opt.db_path = dir.generic_string();
+            lsm::VersionSet versions(dir.generic_string(), opt, nullptr);
+            Check(versions.Recover().ok(),
+                "case40 initialize MANIFEST with its base snapshot record");
+            Check(versions.NewFileNumber(&first_generation).ok() && first_generation != 0,
+                "case40 reserve first generation number");
+            lsm::VersionEdit create;
+            create.EnableWalTracking(0);
+            create.AddWalGeneration(
+                lsm::VersionEdit::WalGenerationAction::kCreate, first_generation, 0);
+            Check(versions.LogAndApply(&create, {}).ok(),
+                "case40 append legal WAL generation create transition");
+            Check(versions.NewFileNumber(&forged_generation).ok() &&
+                forged_generation > first_generation,
+                "case40 reserve a later generation number for forged snapshot event");
+        }
+        lsm::VersionEdit forged;
+        forged.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kSnapshot, forged_generation, 0);
+        AppendBytes(ManifestPath(dir), EncodeRecord(forged));
+        lsm::Options reopen_options;
+        reopen_options.db_path = dir.generic_string();
+        lsm::VersionSet reopened(dir.generic_string(), reopen_options, nullptr);
+        const lsm::Status recovered = reopened.Recover();
+        Check(recovered.IsCorruption(),
+            "case40 appended kSnapshot event is rejected as invalid MANIFEST transition");
+        fs::remove_all(dir);
+    }
+
+    // ------------------------------------------------------------------------
     // case39: A legacy WAL-only directory without CURRENT must be replayed,
     // not mistaken for an empty database and silently abandoned.
     // ------------------------------------------------------------------------
@@ -2183,6 +2224,7 @@ int main(int argc, char** argv) {
         { 37, "case37 DB 拒绝 legacy cutoff 之后的未跟踪 WAL", TestDbRejectsUntrackedWalAboveLegacyCutoff },
         { 38, "case38 文件号预留触发快照不抢占调用方号码", TestFileNumberReservationSnapshotDoesNotConsumeAllocatedWalNumber },
         { 39, "case39 无 CURRENT 的 legacy WAL-only 目录仍恢复数据", TestLegacyWalOnlyDirectoryWithoutCurrentRecoversData },
+        { 40, "case40 WAL Snapshot 事件仅允许出现在 MANIFEST 首记录", TestWalGenerationSnapshotOnlyAllowedInInitialManifestRecord },
     };
     for (const auto& e : entries) {
         if (only != 0 && only != e.id) continue;

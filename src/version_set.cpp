@@ -676,9 +676,15 @@ namespace lsm {
             if (edit.HasNextFileNumber())
                 next_file_number_ = std::max(next_file_number_, edit.NextFileNumber());
 
+            // A kSnapshot generation event is a checkpoint image, not an
+            // ordinary transition. It is legal only in the first complete
+            // record of the MANIFEST; later records must use create/publish/
+            // obsolete transitions so replay cannot silently replace history.
+            const bool is_initial_manifest_record = (decoded == 1);
             Status wal_metadata_status = ApplyWalMetadataEdits(edit,
                 &wal_generations_, &wal_tracking_enabled_,
-                &wal_legacy_max_generation_, log_number_, next_file_number_, true, true);
+                &wal_legacy_max_generation_, log_number_, next_file_number_,
+                true, is_initial_manifest_record);
             if (!wal_metadata_status.ok()) return wal_metadata_status;
 
             // 关键: Delete 的 level 是磁盘语义的一部分，必须与当前文件
