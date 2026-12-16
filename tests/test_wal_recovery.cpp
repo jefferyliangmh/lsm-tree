@@ -1426,7 +1426,7 @@ namespace {
         }
         catch (const std::exception& e) {
             rejected = std::string(e.what()).find(
-                "WAL generations contain duplicate or unordered sequences") != std::string::npos;
+                "WAL sequence gap, duplicate, or unordered sequence detected during recovery") != std::string::npos;
         }
         Check(rejected,
             "case17 DB rejects cross-generation sequence regression with a recovery error");
