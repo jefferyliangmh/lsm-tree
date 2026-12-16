@@ -353,6 +353,9 @@ namespace lsm {
         // 读取并校验当前文件中的 MetaBlock；reader 引用 payload，二者须同寿命。
         Status ReadMetaBlockFromDisk(std::string* payload,
             std::unique_ptr<MetaBlockReader>* reader) const;
+        // Full integrity scans must re-read the physical index block and compare
+        // every parsed entry with the bytes captured at Open; index bytes have no CRC.
+        Status ValidateIndexOnDisk() const;
         // Meta block 懒加载: 首次查询时读取并解析
         void EnsureMetaLoaded();
         // 索引项：块首键 + 块位置（与 TableBuilder::IndexEntry 对应）。
