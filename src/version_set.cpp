@@ -171,10 +171,17 @@ namespace lsm {
                     boundary.durable_size == 0)
                     return fail("MANIFEST WAL durable boundary references an unpublished segment");
                 auto& segment = generation->second.durable_segments[boundary.segment];
-                if (segment.has_durable_boundary &&
-                    (boundary.durable_size <= segment.durable_size ||
-                        boundary.last_sequence <= segment.last_sequence))
-                    return fail("MANIFEST WAL durable size/sequence boundary did not advance together");
+                if (segment.has_durable_boundary) {
+                    // Replaying or retrying the exact same stable prefix is idempotent.
+                    // A one-sided advance or any regression is still invalid: byte and
+                    // sequence boundaries must describe the same complete record prefix.
+                    if (boundary.durable_size == segment.durable_size &&
+                        boundary.last_sequence == segment.last_sequence)
+                        continue;
+                    if (boundary.durable_size <= segment.durable_size ||
+                        boundary.last_sequence <= segment.last_sequence)
+                        return fail("MANIFEST WAL durable size/sequence boundary did not advance together");
+                }
                 segment.has_durable_boundary = true;
                 segment.durable_size = boundary.durable_size;
                 segment.last_sequence = boundary.last_sequence;

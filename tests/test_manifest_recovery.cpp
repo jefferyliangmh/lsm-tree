@@ -1832,6 +1832,17 @@ namespace {
                 found->second.durable_segments.at(1).last_sequence == 17,
                 "case34 runtime state contains published high-water and durable boundary");
 
+            lsm::VersionEdit duplicate_boundary;
+            duplicate_boundary.AddWalDurableBoundary(first_generation, 1, 256, 17);
+            Check(versions.LogAndApply(&duplicate_boundary, {}).ok(),
+                "case34 exact duplicate durable boundary is idempotent");
+            const auto duplicate_state = versions.WalGenerations();
+            const auto duplicate_generation = duplicate_state.find(first_generation);
+            Check(duplicate_generation != duplicate_state.end() &&
+                duplicate_generation->second.durable_segments.at(1).durable_size == 256 &&
+                duplicate_generation->second.durable_segments.at(1).last_sequence == 17,
+                "case34 duplicate boundary leaves the stable prefix unchanged");
+
             const std::string manifest_before = ReadBytes(ManifestPath(dir));
             lsm::VersionEdit regressed;
             regressed.AddWalDurableBoundary(first_generation, 1, 128, 16);
