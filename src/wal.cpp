@@ -1924,12 +1924,14 @@ namespace lsm {
 
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [this] {
+            const bool queues_drained = !last_error_.ok() ||
+                (pending_.empty() && active_buf_.empty() && pending_records_ == 0 &&
+                    (tuning_.cas_leader ||
+                        append_ticket_.load(std::memory_order_acquire) == next_ticket_));
             return (writer_admission_state_.load(std::memory_order_acquire) &
                     kWriterAdmissionCountMask) == 0 &&
                 cas_writers_inflight_ == 0 && !leader_active_ && !gathering_ &&
-                pending_.empty() && pending_records_ == 0 &&
-                (tuning_.cas_leader ||
-                    append_ticket_.load(std::memory_order_acquire) == next_ticket_);
+                queues_drained;
         });
 
         const uint64_t initial_sequence = tuning_.cas_leader
