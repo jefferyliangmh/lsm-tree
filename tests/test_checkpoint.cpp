@@ -411,7 +411,11 @@ namespace {
         lsm::Status LinkFile(const std::string&, const std::string&) override {
             return lsm::Status::IOError("hard link disabled by test");
         }
-        // CopyFile 不覆盖: 基类通用复制经由本替身读写原语（透传），真实落盘。
+        // 将复制委托给真实平台实现：POSIX 走写文件 Sync，Windows 走
+        // CopyFileW + FlushFileBuffers，确保回退路径也验证平台持久化契约。
+        lsm::Status CopyFile(const std::string& src, const std::string& dst) override {
+            return base_->CopyFile(src, dst);
+        }
         lsm::Status NewWritableFile(const std::string& p,
             std::unique_ptr<lsm::WritableFile>* r) override { return base_->NewWritableFile(p, r); }
         lsm::Status NewRandomAccessFile(const std::string& p,
