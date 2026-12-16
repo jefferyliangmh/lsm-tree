@@ -2,7 +2,7 @@
 # 文件: .github/workflows/ci.yml
 # 用途: GitHub Actions CI 流水线（Windows MSVC + Linux GCC + Linux TSan）。
 # 门禁: 编译 → 全部 CTest 回归（含磁盘格式、数据完整性）→ lsm_tune quick；
-#       Linux 另跑多轮 RocksDB A/B 与 MPSC/并发写/DB 数据完整性 TSan 冒烟。
+#       Linux 另跑多轮 RocksDB A/B 与 MPSC/并发写/DB 数据完整性/事务化 WAL Reset TSan 冒烟。
 #       任一步失败均使对应平台 job 失败；MinGW/wine64 目前未纳入必需矩阵。
 # ============================================================================
 name: ci
@@ -93,6 +93,7 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 23
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 31
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 32
+          TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 39
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 33
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 28
           TSAN_OPTIONS=halt_on_error=1 ./build-tsan/lsm_wal_recovery_test 29
