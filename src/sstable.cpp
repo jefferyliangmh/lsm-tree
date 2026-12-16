@@ -1861,6 +1861,59 @@ private:
         return expected_offset == data_end_;
     }
 
+    Status TableReader::ValidateIndexOnDisk() const {
+        if (!file_)
+            return Status::IOError("SST index file is not open: " + path_);
+        if (index_size_ > static_cast<uint64_t>(
+                (std::numeric_limits<size_t>::max)()) ||
+            !InRange(index_off_, index_size_, file_size_))
+            return Status::Corruption("SST index block is out of range: " + path_);
+        if (index_size_ == 0) {
+            if (!index_.empty())
+                return Status::Corruption("SST in-memory index has no on-disk bytes: " + path_);
+            return Status::OK();
+        }
+
+        // The index block has no checksum. ParseMeta validated and retained its
+        // entries at Open, but an integrity scan must not mistake that cached
+        // copy for proof that the current file still contains the same index.
+        std::string index_data(static_cast<size_t>(index_size_), '\0');
+        Slice result;
+        Status st = file_->Read(index_off_, static_cast<size_t>(index_size_),
+            &result, index_data.data());
+        if (!st.ok()) return st;
+        if (result.size() != index_size_)
+            return Status::Corruption("short SST index read: " + path_);
+        if (result.data() != index_data.data())
+            std::memcpy(index_data.data(), result.data(), static_cast<size_t>(index_size_));
+
+        const char* p = index_data.data();
+        const char* const limit = p + index_data.size();
+        for (const auto& expected : index_) {
+            if (limit - p < 20)
+                return Status::Corruption("SST index entry disappeared on disk: " + path_);
+            uint32_t key_size = 0;
+            BlockHandle handle;
+            std::memcpy(&key_size, p, sizeof(key_size));
+            std::memcpy(&handle.offset, p + 4, sizeof(handle.offset));
+            std::memcpy(&handle.size, p + 12, sizeof(handle.size));
+            p += 20;
+            if (static_cast<uint64_t>(key_size) >
+                static_cast<uint64_t>(limit - p))
+                return Status::Corruption("truncated SST index key on disk: " + path_);
+            if (key_size != expected.ikey.size() ||
+                handle.offset != expected.handle.offset ||
+                handle.size != expected.handle.size ||
+                (key_size != 0 &&
+                    std::memcmp(p, expected.ikey.data(), key_size) != 0))
+                return Status::Corruption("SST index bytes changed since open: " + path_);
+            p += key_size;
+        }
+        if (p != limit)
+            return Status::Corruption("SST index has unparsed on-disk entries: " + path_);
+        return Status::OK();
+    }
+
     Status TableReader::ValidateFooterOnDisk() const {
         if (!file_ || file_size_ < 44)
             return Status::Corruption("SST footer is unavailable: " + path_);
@@ -1904,6 +1957,8 @@ private:
         if (blocks_checked) *blocks_checked = 0;
         Status footer_status = ValidateFooterOnDisk();
         if (!footer_status.ok()) return footer_status;
+        Status index_status = ValidateIndexOnDisk();
+        if (!index_status.ok()) return index_status;
         EnsureMetaLoaded();
         if (!meta_status_.ok()) return meta_status_;
         if (!ValidateIndexLayout())
