@@ -15,6 +15,7 @@
 //   #4 DeleteRange 多轮 compaction → 删除持久不复活
 //   #5 迭代器 seq 过滤正向验证（取号后未插入的精确空洞窗口留待二期）
 //   #6 SST Footer / Meta / DataBlock / Index 结构损坏注入 → 拒绝损坏而非静默漏读
+//   #7 子进程异常退出（绕过 DB 析构）→ WAL 重放与独立逻辑模型交叉验证
 // ============================================================================
 #include <atomic>
 #include <chrono>
@@ -48,6 +49,7 @@ namespace fs = std::filesystem;
 // ---------------- 输出与判定 ----------------
 // 结果计数：PASS 数 / BUG 数（检测到数据完整性缺陷，必须阻塞）/ FAIL 数。
 static int g_pass = 0, g_bug = 0, g_fail = 0;
+static std::string g_executable_path;
 
 // 常规断言：期望正确行为成立。不成立 = FAIL（测试程序自身逻辑错或回归）。
 #define CHECK(cond, what) do { \
@@ -2266,6 +2268,94 @@ static void TestMultiRestart() {
     }
 }
 
+// ---------------- WAL crash/reopen 与独立逻辑模型交叉验证 ----------------
+static bool ApplyCrashRecoveryWorkload(lsm::DB& db) {
+    if (!db.Put("crash-a", "base").ok()) return false;
+    if (!db.Merge("crash-a", "-m1").ok()) return false;
+    if (!db.Put("crash-b", "old").ok()) return false;
+
+    lsm::WriteBatch batch;
+    batch.Put("crash-b", "new");
+    batch.entries.push_back({ lsm::RecordType::kMerge, "crash-a", "-batch" });
+    batch.Delete("crash-c");
+    if (!db.Write(batch).ok()) return false;
+
+    if (!db.Put("crash-r10", "before").ok()) return false;
+    if (!db.Put("crash-r50", "deleted").ok()) return false;
+    if (!db.DeleteRange("crash-r00", "crash-r99").ok()) return false;
+    if (!db.Put("crash-r50", "after").ok()) return false;
+    if (!db.Merge("crash-r50", "-range").ok()) return false;
+    if (!db.Merge("crash-only", "orphan").ok()) return false;
+    if (!db.Put("", "empty-value").ok()) return false;
+    return true;
+}
+
+static int RunCrashRecoveryChild(const std::string& path) {
+    lsm::Options opt;
+    opt.db_path = path;
+    opt.sync_wal = true;                 // 每个已确认操作都必须有强持久化边界。
+    opt.wal_sync_interval_us = 0;
+    opt.memtable_entries = 100000;       // 确保本 workload 留在 WAL/MemTable。
+    opt.memtable_bytes = 64ull * 1024 * 1024;
+    opt.level0_trigger = 100;
+    opt.bg_interval_ms = 60000;          // 避免后台周期在子进程退出前触发 Flush。
+    lsm::DB db(opt);
+    db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+    if (!ApplyCrashRecoveryWorkload(db)) return 3;
+
+    // Deliberately bypass DB::~DB: the parent must recover the acknowledged
+    // WAL prefix into a fresh MemTable instead of observing a final Flush.
+    std::_Exit(0);
+}
+
+static void TestProcessCrashRecoveryAgainstModel() {
+    std::printf("=== Process crash: WAL replay vs independent logical model ===\n");
+    TmpDir dir("lsm_integrity_process_crash_recovery");
+    CHECK(!g_executable_path.empty(), "crash recovery test knows its executable path");
+    if (g_executable_path.empty()) return;
+
+    const std::string executable = fs::absolute(g_executable_path).string();
+    const std::string command = "\"" + executable +
+        "\" --crash-child \"" + dir.Str() + "\"";
+    const int child_status = std::system(command.c_str());
+    CHECK(child_status == 0, "child exits without running DB destructor after durable WAL writes");
+    if (child_status != 0) return;
+
+    bool has_sst = false;
+    for (const auto& entry : fs::directory_iterator(dir.p))
+        if (entry.path().extension() == ".sst") has_sst = true;
+    CHECK(!has_sst, "crash fixture contains no SST: recovery must replay WAL into MemTable");
+
+    Model expected;
+    expected.Put("crash-a", "base");
+    expected.Merge("crash-a", "-m1");
+    expected.Put("crash-b", "old");
+    expected.Put("crash-b", "new");
+    expected.Merge("crash-a", "-batch");
+    expected.Delete("crash-c");
+    expected.Put("crash-r10", "before");
+    expected.Put("crash-r50", "deleted");
+    expected.DeleteRange("crash-r00", "crash-r99");
+    expected.Put("crash-r50", "after");
+    expected.Merge("crash-r50", "-range");
+    expected.Merge("crash-only", "orphan");
+    expected.Put("", "empty-value");
+
+    lsm::Options opt;
+    opt.db_path = dir.Str();
+    opt.sync_wal = true;
+    opt.wal_sync_interval_us = 0;
+    opt.memtable_entries = 100000;
+    opt.memtable_bytes = 64ull * 1024 * 1024;
+    opt.level0_trigger = 100;
+    opt.bg_interval_ms = 60000;
+    lsm::DB reopened(opt);
+    reopened.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+    const int bad = VerifyAll(reopened, expected, "process-crash WAL replay");
+    CHECK(bad == 0,
+        "all acknowledged Put/Delete/WriteBatch/Merge/DeleteRange records match the model after process crash");
+}
+
 // ---------------- 补充 1: 快照与 DeleteRange/Merge 组合（MVCC 旧值完整性） ----------------
 // 快照读必须返回「创建时点」的旧值，后续 Put/Delete/DeleteRange/Merge 不得
 // 影响已创建快照的读。
@@ -2533,6 +2623,8 @@ static int VerifyExistingDatabase(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--crash-child")
+        return RunCrashRecoveryChild(argv[2]);
     if (argc == 3 && std::string(argv[1]) == "--db")
         return VerifyExistingDatabase(argv[2]);
     if (argc == 2 && (std::string(argv[1]) == "--help" ||
@@ -2546,6 +2638,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: test_data_integrity [--db PATH]\n");
         return 2;
     }
+    g_executable_path = argv[0];
 
     TestWalSyncFailureThreeFacts();
     TestCompletionWatermarkFailureRecovery();
@@ -2577,6 +2670,7 @@ int main(int argc, char** argv) {
     TestIteratorOwnsMergeOperator();
     TestConfigDifferential();
     TestMultiRestart();
+    TestProcessCrashRecoveryAgainstModel();
     TestSnapshotCombo();
     TestSpecialValues();
     TestSingleKeyChain();
