@@ -103,6 +103,10 @@ namespace lsm {
             uint64_t seq) {
             std::lock_guard<std::mutex> lk(meta_mu_);
             meta_range_tombstones_.push_back({ begin, end, seq });
+            // meta 统计计入轮转阈值：纯 DeleteRange 表也受 memtable_entries/
+            // memtable_bytes 约束（见 size_/bytes_ 旁注释）。
+            meta_entries_.fetch_add(1, std::memory_order_relaxed);
+            meta_bytes_.fetch_add(begin.size() + end.size(), std::memory_order_relaxed);
         }
         void AddMergeOperand(const std::string& key, const std::string& operand,
             uint64_t seq) {
@@ -111,6 +115,10 @@ namespace lsm {
             // supersede them by sequence number; reclamation is deferred until
             // the memtable is no longer reachable by any pinned read view.
             meta_merge_operands_.push_back({ key, operand, seq });
+            // meta 统计计入轮转阈值：纯 Merge 表也受 memtable_entries/
+            // memtable_bytes 约束。
+            meta_entries_.fetch_add(1, std::memory_order_relaxed);
+            meta_bytes_.fetch_add(key.size() + operand.size(), std::memory_order_relaxed);
         }
         // 返回覆盖 key 的最大 seq <= snap_seq 的 range tombstone 序列号（0 = 无覆盖）
         uint64_t MetaIsCoveredByRangeTombstone(const Slice& key,
@@ -358,14 +366,16 @@ namespace lsm {
         Iterator NewIterator() const { return Iterator(this); }
 
         // 条目数（条），用于轮转阈值判断；relaxed 读，瞬时近似值。
+        // 计点记录 + meta（range tombstone / merge operand），纯 meta 表也能触发轮转。
         size_t Size() const noexcept {
-            if (flat_) return flat_->Size();
-            return size_.load(std::memory_order_relaxed);
+            const size_t base = flat_ ? flat_->Size() : size_.load(std::memory_order_relaxed);
+            return base + meta_entries_.load(std::memory_order_relaxed);
         }
         // internal key + value 逻辑字节数，用于 memtable_bytes 轮转阈值。
+        // 计点记录 + meta user 字节之和。
         size_t Bytes() const noexcept {
-            if (flat_) return flat_->Bytes();
-            return bytes_.load(std::memory_order_relaxed);
+            const size_t base = flat_ ? flat_->Bytes() : bytes_.load(std::memory_order_relaxed);
+            return base + meta_bytes_.load(std::memory_order_relaxed);
         }
         // 实际占用内存（字节）：跳表路径累加各分片 Arena 已分配块；
         // 含节点头/指针/块内碎片，通常大于 Bytes()。用于内存核算。
@@ -406,6 +416,11 @@ namespace lsm {
         std::array<std::mutex, kMaxShards> shard_mu_;              // 分片写锁：同分片写者串行化的唯一互斥点
         std::atomic<size_t> size_{ 0 };                            // 条目数（条）；relaxed 统计
         std::atomic<size_t> bytes_{ 0 };                           // 逻辑字节数；relaxed 统计
+        // meta 区统计（range tombstone + merge operand）：与点记录同口径计入
+        // Size()/Bytes()，使纯 Merge/DeleteRange 表也能触发 memtable_entries/
+        // memtable_bytes 自动轮转（否则 max_wal_bytes=0 时永不封存）。
+        std::atomic<size_t> meta_entries_{ 0 };                    // meta 条数；relaxed 统计
+        std::atomic<size_t> meta_bytes_{ 0 };                      // meta 逻辑字节数（user 字节之和）
         std::unique_ptr<AppendOnlySimdTable> flat_;                // flat 实现；非空即走 flat 路径，写需上层串行化
     };
 

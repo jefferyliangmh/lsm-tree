@@ -914,6 +914,62 @@ static void TestMergeOnlySstAndGlobalOperandOrder() {
     }
 }
 
+// ---------------- 专项：meta-only 表自动轮转（修复「Merge/DeleteRange 不推动自动轮转」）----------------
+// 验证：max_wal_bytes=0 时，纯 Merge / 纯 DeleteRange 表仍能靠 memtable_entries 阈值
+// 自动轮转固化（此前 Size()/Bytes() 只计点记录，纯 meta 表永不触发，只能靠 WAL 字节兜底）。
+static void TestMetaOnlyAutoRotation() {
+    std::printf("=== meta-only 表自动轮转（max_wal_bytes=0）===\n");
+    // ① 纯 Merge 表
+    {
+        TmpDir dir("lsm_meta_merge_autorotate");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        opt.memtable_entries = 2;
+        opt.memtable_bytes = 1ull << 40;   // 只测条数阈值，字节阈值放宽
+        opt.max_wal_bytes = 0;             // 禁用 WAL 字节兜底
+        opt.sync_wal = false;
+        lsm::DB db(opt);
+        db.SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
+        CHECK(db.Merge("k", "a").ok(), "纯 Merge 表：写入 operand 1");
+        CHECK(db.Merge("k", "b").ok(), "纯 Merge 表：写入 operand 2");
+        bool flushed = false;
+        for (int i = 0; i < 500 && !flushed; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            flushed = db.GetStats().flushes > 0;
+        }
+        CHECK(flushed, "纯 Merge 表靠 memtable_entries 自动轮转（flushes>0）");
+        std::string v;
+        lsm::Status s = db.Get("k", &v);
+        CHECK(s.ok() && v == "ab", "纯 Merge 表自动轮转后结果正确");
+    }
+    // ② 纯 DeleteRange 表
+    {
+        TmpDir dir("lsm_meta_delrange_autorotate");
+        lsm::Options opt;
+        opt.db_path = dir.Str();
+        opt.memtable_entries = 2;
+        opt.memtable_bytes = 1ull << 40;
+        opt.max_wal_bytes = 0;
+        opt.sync_wal = false;
+        lsm::DB db(opt);
+        // 先固化一个点键，再用纯 DeleteRange 覆盖它。
+        CHECK(db.Put("k", "v").ok(), "纯 DeleteRange 表：base 写入");
+        CHECK(db.Flush().ok(), "纯 DeleteRange 表：base 固化（此时 meta 空）");
+        const uint64_t flushes_before = db.GetStats().flushes;
+        CHECK(db.DeleteRange("a", "z").ok(), "纯 DeleteRange 表：tombstone 1");
+        CHECK(db.DeleteRange("m", "n").ok(), "纯 DeleteRange 表：tombstone 2");
+        bool flushed = false;
+        for (int i = 0; i < 500 && !flushed; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            flushed = db.GetStats().flushes > flushes_before;
+        }
+        CHECK(flushed, "纯 DeleteRange 表靠 memtable_entries 自动轮转（flushes 增加）");
+        std::string v;
+        lsm::Status s = db.Get("k", &v);
+        CHECK(s.IsNotFound(), "纯 DeleteRange 表自动轮转后 tombstone 生效（k 被遮蔽）");
+    }
+}
+
 // ---------------- 专项 2c-1: 空 user key 作为 Subcompaction pivot ----------------
 static void TestSubcompactionEmptyKeyBoundary() {
     std::printf("=== Subcompaction empty-key pivot boundary ===\n");
@@ -3697,6 +3753,7 @@ int main(int argc, char** argv) {
     TestMergeGetPressure();
     TestMergeOperandRetentionDuringImplicitReads();
     TestMergeOnlySstAndGlobalOperandOrder();
+    TestMetaOnlyAutoRotation();
     TestSubcompactionEmptyKeyBoundary();
     TestSubcompactionMergeMetadataUnique();
     TestSubcompactionRangeTombstoneBoundary();
