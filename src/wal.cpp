@@ -2,8 +2,10 @@
 // 文件：wal.cpp —— 预写日志实现：v2 磁盘格式 + leader/follower 组提交
 //
 // 运行逻辑总览：
-//   写者持 mu_ 领取票号 → 小记录在锁内编码，大记录在锁外编码后按
-//   append_ticket_ 顺序接进批缓冲 → 无 leader 时自己成为 leader，swap 走整批，
+//   写者持 mu_ 领取票号 → direct_encode 开启时全部记录在锁外编码
+//   （kParallelEncodeBytes=0 使阈值分支覆盖所有记录），关闭时 legacy 路径
+//   全部在锁内编码 → 按 append_ticket_ 顺序接进批缓冲 →
+//   无 leader 时自己成为 leader，swap 走整批，
 //   释放 mu_ 做一次 Append(+Sync) → 回锁推进 flushed/failed 水位并发布 →
 //   等待者按票号判定成败返回。协议细节与两条等待路径见 wal.h 类前注释。
 //
@@ -186,15 +188,15 @@ namespace lsm {
                 tuning_.write_buffer_bytes);
         if (file_ && tuning_.preallocate_bytes > 0)
             file_->SetPreallocation(tuning_.preallocate_bytes);
-        // Perform every potentially throwing buffer allocation before starting
-        // sync_thread_. If construction unwound after the thread started, the
-        // jthread destructor would request its stop_token, but SyncLoop waits on
-        // stop_sync_ + sync_cv_ and would not observe that token.
+        // 在启动 sync_thread_ 之前完成所有可能抛异常的缓冲分配。
+        // 若线程启动后构造过程发生异常展开，jthread 析构函数会请求其 stop_token，
+        // 但 SyncLoop 等待的是 stop_sync_ + sync_cv_，
+        // 不会观察该 token。
         pending_.reserve(64);
         batch_scratch_.reserve(64);
         budget_mode_ = tuning_.sync_interval_us > 0 || tuning_.bytes_per_sync > 0;
-        // A failed active-file open must not start segment preparation: it could
-        // create WAL-<generation>_1.log without segment zero and poison recovery.
+        // 活动文件打开失败时不得启动段准备：否则可能在缺少 0 号段时
+        // 就创建 WAL-<generation>_1.log，污染恢复过程。
         if (budget_mode_ && file_)
             // 异常兜底：线程函数逃逸异常会直接 std::terminate。记粘性错误
             //（后续 FlushBatch/Sync 会上报）并停线程，写路径退化为报错而非崩溃。
@@ -219,9 +221,9 @@ namespace lsm {
                     stop_sync_.store(true, std::memory_order_release);
                     sync_cv_.notify_all();
                 }
-                // Finalization must run even when SyncLoop exits by exception.
-                // Otherwise budget-mode writes may not reach stable storage on
-                // an orderly close after the background thread has failed.
+                // 即使 SyncLoop 因异常退出，也必须执行收尾。
+                // 否则后台线程失败后，预算模式写入在正常关闭时
+                // 可能无法到达稳定存储。
                 try { FinalSync(); }
                 catch (...) {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -236,8 +238,8 @@ namespace lsm {
             sync_cv_.notify_all();
             sync_thread_.join();
         }
-        // Budget workers finalize on exit; strict/no-background WALs do not have
-        // that exit hook. FinalSync is idempotent, so both paths share one contract.
+        // 预算模式的工作线程在退出时执行最终同步；严格模式/无后台线程的 WAL
+        // 没有这个退出钩子。FinalSync 幂等，因此两条路径共享同一契约。
         try {
             FinalSync();
         }
@@ -250,8 +252,8 @@ namespace lsm {
     }
 
     WAL::~WAL() {
-        // Destructors cannot propagate a durability error. Callers that retire a
-        // live WAL generation must use StopAndSync() and inspect its result first.
+        // 析构函数无法向上传播持久化错误。需要淘汰活跃 WAL 代际的调用方
+        // 必须先调用 StopAndSync() 并检查其结果。
         try { (void)StopAndSync(); }
         catch (...) {}
 
@@ -422,7 +424,7 @@ namespace lsm {
             node = new MpscQueue<CasNode>::Node();
         }
         catch (...) {
-            // No sequence has been reserved, so this is a retryable admission failure.
+            // 尚未预留任何序列号，因此这是可重试的准入失败。
             return Status(Code::kIOError);
         }
         node->value.sync = sync;
@@ -662,10 +664,10 @@ namespace lsm {
                 ? Slice(*direct_record) : Slice(buf);
             const size_t write_size = write_slice.size();
 
-            // Once an I/O failure is sticky, never append later sequence ranges:
-            // a failed/partial write may have left a torn tail that recovery can
-            // truncate, but appending more records behind it would turn that tail
-            // corruption into interior corruption.
+            // I/O 失败一旦成为粘性错误，绝不能再追加后续序列号区间：
+            // 失败或部分写入可能留下恢复时可截断的残缺尾部，
+            // 但若在其后继续追加记录，就会把这种尾部损坏
+            // 变成文件内部损坏。
             bool sticky_error = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -709,11 +711,11 @@ namespace lsm {
                                 if (st.ok() && budget_mode_)
                                     unsynced_bytes_.store(0, std::memory_order_relaxed);
                             } else if (budget_mode_) {
-                                // CAS leader must uphold the same budget-mode contract as
-                                // FlushBatch: Append may only copy into BufferedWritableFile's
-                                // userspace buffer. A successful Put must drain those bytes to
-                                // the OS before it is acknowledged; the background thread owns
-                                // the later fsync (power-loss durability), not this userspace drain.
+                                // CAS leader 必须遵守与 FlushBatch 相同的预算模式约定：
+                                // Append 只能把数据拷入 BufferedWritableFile 的用户态缓冲。
+                                // 一次成功的 Put 必须在确认前将这些字节排空到操作系统；
+                                // 后续的 fsync（掉电持久性）由后台线程负责，
+                                // 而不是这次用户态排空。
                                 st = file_->Flush();
                                 if (st.ok()) {
                                     unsynced_bytes_.fetch_add(write_size, std::memory_order_relaxed);
@@ -726,10 +728,10 @@ namespace lsm {
                         if (st.ok()) bytes_.fetch_add(write_size, std::memory_order_relaxed);
                     }
                 } catch (...) {
-                    // WritableFile is specified to report Status, but adapters may
-                    // throw (including while constructing an error Status under
-                    // memory pressure). Convert that into an allocation-free sticky
-                    // error so this leader still completes every queued node.
+                    // WritableFile 的规范要求以 Status 报告错误，但适配器可能抛出异常
+                    // （包括在内存压力下构造错误 Status 时）。需将其转换为
+                    // 不分配内存的粘性错误，
+                    // 使 leader 仍能完成所有排队节点。
                     st = Status(Code::kIOError);
                 }
             }
@@ -1069,8 +1071,8 @@ namespace lsm {
                         tuning_.direct_encode ? &direct : nullptr, batch_sync,
                         batch_last_sequence);
                 } catch (...) {
-                    // A throwing WritableFile adapter or batch-buffer allocation
-                    // must not strand leader_active_ or its ticket followers.
+                    // 抛异常的 WritableFile 适配器或批缓冲分配失败
+                    // 不得让 leader_active_ 或等待该票号的跟随者卡住。
                     st = Status(Code::kIOError);
                 }
                 if (tuning_.direct_encode) {
@@ -1290,8 +1292,8 @@ namespace lsm {
                         tuning_.direct_encode ? &direct : nullptr, batch_sync,
                         batch_last_sequence);
                 } catch (...) {
-                    // A throwing WritableFile adapter or batch-buffer allocation
-                    // must not strand leader_active_ or its ticket followers.
+                    // 抛异常的 WritableFile 适配器或批缓冲分配失败
+                    // 不得让 leader_active_ 或等待该票号的跟随者卡住。
                     st = Status(Code::kIOError);
                 }
                 if (tuning_.direct_encode) {
@@ -1333,9 +1335,9 @@ namespace lsm {
         }
     }
 
-    // mu_ held: an append/sync failure may leave a torn WAL tail. Fail every
-    // ticket already reserved, discard later queued bytes, and reject future
-    // appends so no record can be written behind that possibly torn tail.
+    // 调用时持有 mu_：追加/同步失败可能留下残缺的 WAL 尾部。令所有
+    // 已预留的票号失败，丢弃之后排队的字节，并拒绝后续追加，
+    // 从而不会有记录写入这个可能残缺的尾部之后。
     void WAL::FailLegacyQueueLocked(Status* error) {
         if (last_error_.ok()) last_error_ = std::move(*error);
         if (failed_ticket_ < next_ticket_) failed_ticket_ = next_ticket_;
@@ -1345,15 +1347,15 @@ namespace lsm {
         pending_sync_ = false;
     }
 
-    // mu_ held and append_ticket_ == my_ticket: fail this producer ticket
-    // in order, then wake the next encoder. This closes a ticket hole without
-    // skipping tickets whose direct encoders are still running.
+    // 调用时持有 mu_ 且 append_ticket_ == my_ticket：按顺序让当前生产者的
+    // 票号失败，然后唤醒下一个编码者。这样可堵上票号空洞，且不会跳过
+    // 仍在运行的直接编码者的票号。
     Status WAL::FailLegacyTicketLocked(uint64_t my_ticket, Status* error) {
         FailLegacyQueueLocked(error);
         append_ticket_.store(my_ticket + 1, std::memory_order_release);
         PublishProgress();
-        // Keep this recovery return allocation-free even if the original sticky
-        // error carries a dynamically allocated message.
+        // 即使原始粘性错误带有动态分配的消息，也要保持这条恢复返回路径
+        // 不分配内存。
         return Status(Code::kIOError);
     }
 
@@ -1433,10 +1435,10 @@ namespace lsm {
     }
 
     void WAL::DiscardReadySegments() {
-        // Once the DB metadata callback has committed the generation high-water
-        // mark, every prepared segment is part of the authoritative replay set.
-        // Close its handle but retain the file: deleting it here would make a
-        // successful MANIFEST publication look like data loss on the next Open.
+        // DB 元数据回调一旦提交了 generation 高水位标记，所有已准备的段
+        // 都属于权威重放集合。关闭其句柄但保留文件：若在此删除它们，
+        // 成功的 MANIFEST 发布会在下次 Open 时
+        // 看起来像数据丢失。
         if (metadata_callbacks_.publish_segments) {
             next_.reset();
             for (auto& seg : segment_pool_) seg.file.reset();
@@ -1445,8 +1447,8 @@ namespace lsm {
             next_index_ = 0;
             return;
         }
-        // Standalone/legacy WAL has no external publication anchor. Close every
-        // prepared handle before deleting any path, from highest index downward.
+        // 独立/旧版 WAL 没有外部发布锚点。删除任何路径前先关闭所有
+        // 已准备的句柄，并从最高段号向下删除。
         const std::string first_prepared = next_path_;
         next_.reset();
         for (auto& seg : segment_pool_) seg.file.reset();
@@ -1531,9 +1533,9 @@ namespace lsm {
 
     Status WAL::PrepareNextSegment() {
         if (!segment_switch_) return Status::OK();
-        // File creation happens outside io_mu_ so appends can continue. Keep a
-        // separate gate across that interval: Reset must not enumerate/delete
-        // segment paths while a preparation is creating or publishing them.
+        // 文件创建发生在 io_mu_ 之外，因此追加可以继续进行。用一把
+        // 独立闸门覆盖这段时间，串行化段的预创建与发布流程。
+        // Reset 当前不获取该锁，也不在此处枚举或删除段路径。
         std::lock_guard<std::mutex> prepare(segment_prepare_mu_);
         constexpr int kPool = 8;
         uint32_t begin = 0;
@@ -1549,16 +1551,16 @@ namespace lsm {
             const uint64_t max_index = (std::numeric_limits<uint32_t>::max)();
             if (first > max_index)
                 return Status::IOError("WAL segment index space exhausted");
-            // Use the remaining representable indices rather than wrapping the
-            // uint32 segment counter back to zero (the base WAL filename).
+            // 使用剩余的可表示索引，而不是让 uint32 段计数器
+            // 回绕到零（即基础 WAL 文件名）。
             const uint64_t available = max_index - first + 1;
             if (available < static_cast<uint64_t>(need))
                 need = static_cast<int>(available);
             begin = static_cast<uint32_t>(first);
 
-            // Reserve publication capacity before creating any files. The
-            // final segment_pool_.push_back() calls must not allocate after
-            // next_ or any segment handle has begun publication.
+            // 在创建任何文件之前预留发布容量。接下来对 segment_pool_ 的
+            // push_back() 绝不能在 next_ 或任一段句柄开始发布之后
+            // 再分配内存。
             try {
                 segment_pool_.reserve(segment_pool_.size() +
                     static_cast<size_t>(need));
@@ -1591,9 +1593,9 @@ namespace lsm {
             // 残留完整记录会在重开时按序重放；尾部半写由 tolerate 恢复截断。
             Status st = FileSystem::Default()->NewAppendableFile(seg.path, &raw);
             if (!st.ok()) {
-                // Remove a failed precreation suffix from highest index down.
-                // Stop at the first deletion error so any leftovers remain a
-                // contiguous prefix after the active segment and can be reused.
+                // 预创建失败后，从最高段号向下删除已生成的后缀段。
+                // 遇到首个删除错误即停止，使剩余文件仍是活动段之后的
+                // 连续前缀，可以继续复用。
                 for (auto& item : made) item.file.reset();
                 for (auto it = made.rbegin(); it != made.rend(); ++it) {
                     const Status removed = FileSystem::Default()->DeleteFile(it->path);
@@ -1644,7 +1646,7 @@ namespace lsm {
         if (!metadata_status.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
             if (last_error_.ok()) last_error_ = metadata_status;
-            return metadata_status; // preserve files: MANIFEST commit may be uncertain
+            return metadata_status; // 保留文件：MANIFEST 提交结果可能不确定
         }
         std::lock_guard<std::mutex> io(io_mu_);
         const int have = (next_ ? 1 : 0) + static_cast<int>(segment_pool_.size());
@@ -1656,7 +1658,7 @@ namespace lsm {
                 std::lock_guard<std::mutex> lk(mu_);
                 if (last_error_.ok()) last_error_ = mismatch;
             }
-            return mismatch; // files are MANIFEST-referenced; never delete them here
+            return mismatch; // 这些文件已被 MANIFEST 引用；绝不可在此删除
         }
         for (auto& seg : made) {
             if (!next_) {
@@ -1715,17 +1717,17 @@ namespace lsm {
         SyncFileInPlace();
         std::lock_guard<std::mutex> io(io_mu_);
         if (metadata_callbacks_.publish_segments) {
-            // Every prepared segment has already crossed the MANIFEST high-water
-            // commit before its handle was published. Deleting these files here
-            // would leave durable metadata pointing at missing segments after a
-            // normal shutdown or an aborted DB rotation. Close handles, but retain
-            // the committed empty segment files for recovery/reopen.
+            // 每个已准备的段在句柄发布之前，都已跨过 MANIFEST 高水位
+            // 提交点。若在此删除这些文件，正常关闭或中止 DB 轮转后，
+            // 持久化元数据将指向缺失的段。
+            // 因此只关闭句柄，但保留这些已提交的空段文件，
+            // 供恢复/重新打开使用。
             next_.reset();
             for (auto& segment : segment_pool_) segment.file.reset();
         }
         else {
-            // Standalone/legacy WALs without an authoritative metadata owner may
-            // still discard speculative prebuild files during final shutdown.
+            // 没有权威元数据所有者的独立/旧版 WAL，
+            // 在最终关闭时仍可丢弃推测性预建的文件。
             DiscardReadySegments();
         }
     }
@@ -1755,7 +1757,8 @@ namespace lsm {
         // mu_ 必须包住指针替换。Append 在 mu_ 下读 file_，而
         // sealed = move(file_); file_ = move(next_); 中间 file_ 为空。
         // 只拿 io_mu_ 时写线程会读到空句柄，返回 "WAL not open"。
-        // 锁顺序与 Reset 一致：先 mu_ 再 io_mu_。落盘在两把锁之外。
+        // 本路径的锁序为先 mu_ 再 io_mu_（Reset 不组合持有这两把锁：
+        // 它在 2043 行释放 mu_ 后才 StopAndSync）。落盘在两把锁之外。
         Status failed;
         std::unique_ptr<WritableFile> sealed;
         uint32_t sealed_segment_index = 0;
@@ -1992,9 +1995,9 @@ namespace lsm {
         }
     }
 
-    // Transactional generation reset. The old object is never reused: this avoids
-    // resetting the MPSC dummy/head/ref chain, ticket watermarks and worker thread in
-    // place. The owner must replace its unique_ptr under the external write-path lock.
+    // 事务化 generation Reset。旧对象从不复用：这样可以避免就地重置
+    // MPSC 的 dummy/head/ref 链、票号水位和工作线程。
+    // 所有者必须在外部写路径锁的保护下替换其 unique_ptr。
     Status WAL::Reset(const GenerationFactory& factory,
         std::unique_ptr<WAL>* replacement, uint64_t* retired_generation) {
         if (!factory || !replacement || !retired_generation)
@@ -2052,8 +2055,8 @@ namespace lsm {
             return last_error_;
         };
 
-        // StopAndSync joins the budget worker and performs FinalSync itself,
-        // including for strict/no-background WALs.
+        // StopAndSync 会 join 预算模式工作线程并自行执行 FinalSync，
+        // 严格模式/无后台线程的 WAL 也一样。
         Status st;
         try {
             st = StopAndSync();
@@ -2110,8 +2113,8 @@ namespace lsm {
         return Status::OK();
     }
 
-    // The legacy no-argument operation remains disabled: it has no authoritative
-    // generation factory and cannot safely publish a new MANIFEST identity.
+    // 旧版无参操作保持禁用：它没有权威的 generation 工厂，
+    // 也无法安全地发布新的 MANIFEST 身份。
     Status WAL::Reset() {
         return Status::InvalidArgument(
             "WAL::Reset requires a new generation and an authoritative commit anchor");

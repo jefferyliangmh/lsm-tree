@@ -117,10 +117,10 @@ namespace lsm {
                 return fail("MANIFEST WAL metadata appears without tracking schema marker");
 
             for (const auto& event : edit.WalGenerationEdits()) {
-                // The first MANIFEST record is a base image, never a transition.
-                // Empty databases may have no generation events in that record;
-                // once WAL tracking is present, its generation events must all be
-                // kSnapshot entries emitted by WriteSnapshotLocked.
+                // 第一条 MANIFEST 记录是基线镜像，而非状态转换。
+                // 空数据库在该记录中可以没有 generation 事件；
+                // 一旦启用 WAL 跟踪，其中的 generation 事件必须全部是
+                // 由 WriteSnapshotLocked 输出的 kSnapshot 条目。
                 if (allow_snapshot &&
                     event.action != VersionEdit::WalGenerationAction::kSnapshot)
                     return fail("initial MANIFEST record contains a WAL transition instead of a snapshot");
@@ -171,10 +171,10 @@ namespace lsm {
                 }
             }
 
-            // LogNumber is the replay floor for the entire resulting state,
-            // not just for kObsolete events. Advancing it past a still-active
-            // generation would leave an impossible MANIFEST state that only DB
-            // open-time cross-validation could detect.
+            // LogNumber 是整个结果状态的重放下界，
+            // 而不仅是 kObsolete 事件的约束。若把它推进到仍活跃的
+            // generation 之上，就会留下不可能成立的 MANIFEST 状态，
+            // 而这种状态原本只有打开数据库时的交叉校验才能发现。
             for (const auto& [generation, state] : *generations) {
                 if (!state.obsolete && generation < log_number)
                     return fail("MANIFEST retains an active WAL generation below replay floor");
@@ -191,9 +191,9 @@ namespace lsm {
                     return fail("MANIFEST WAL durable boundary references an unpublished segment");
                 auto& segment = generation->second.durable_segments[boundary.segment];
                 if (segment.has_durable_boundary) {
-                    // Replaying or retrying the exact same stable prefix is idempotent.
-                    // A one-sided advance or any regression is still invalid: byte and
-                    // sequence boundaries must describe the same complete record prefix.
+                    // 重放或重试完全相同的稳定前缀是幂等的。
+                    // 仅单侧推进或任何回退仍然非法：字节边界和
+                    // 序列号边界必须描述同一个完整记录前缀。
                     if (boundary.durable_size == segment.durable_size &&
                         boundary.last_sequence == segment.last_sequence)
                         continue;
@@ -206,12 +206,12 @@ namespace lsm {
                 segment.last_sequence = boundary.last_sequence;
             }
 
-            // WAL sequence numbers are global across segments and generations.
-            // Sync callbacks may commit out of order for different sealed segments,
-            // so validate the resulting ordered state rather than MANIFEST event order.
-            // Every recorded non-empty durable prefix must advance strictly as its
-            // (generation, segment) identity advances; otherwise recovery could
-            // replay a later WAL file and silently move the sequence frontier backward.
+            // WAL 序列号在所有 segment 和 generation 之间全局有序。
+            // 不同已封存 segment 的 Sync 回调可能乱序提交，
+            // 因此要校验最终的有序状态，而不是 MANIFEST 事件顺序。
+            // 每条已记录的非空持久化前缀都必须随其
+            // (generation, segment) 标识的递增而严格推进；否则恢复时可能
+            // 重放较晚的 WAL 文件，并悄悄把序列号前沿向后移动。
             uint64_t previous_durable_sequence = 0;
             for (const auto& [generation_number, generation_state] : *generations) {
                 (void)generation_number;
@@ -359,7 +359,7 @@ namespace lsm {
 
     // 功能: 从指定层移除文件号匹配的 SST（compaction 淘汰输入文件），
     //       并 RefreshLevelLayout 同步布局标志与索引缓存。
-    // 参数: level 层号（越界为无操作）；number 目标文件号。
+    // 参数: level 层号（level < 0 抛 std::invalid_argument；level >= levels.size() 为无操作）；number 目标文件号。
     // 原理: erase-remove 惯用法一次线性扫完成删除，保持其余文件相对顺序。
     // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
     void Version::RemoveFile(int level, uint64_t number) {
@@ -368,7 +368,8 @@ namespace lsm {
     }
 
     // 功能: 批量登记第一步——只从层容器移除文件号匹配的 SST，不刷新布局
-    //       缓存；批末必须逐受影响层 SortAndRefreshLayout。层号越界为无操作。
+    //       缓存；批末必须逐受影响层 SortAndRefreshLayout。level >= levels.size()
+    //       为无操作，level < 0 抛 std::invalid_argument。
     // 原理: erase-remove 惯用法一次线性扫完成删除，保持其余文件相对顺序
     //   （删除不破坏既有序，批末排序只是幂等重排）。
     // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
@@ -474,7 +475,7 @@ namespace lsm {
     //   持 shared_ptr<const Version> 保活即可安全使用。
     //   区间相交判定：file.largest >= smallest && file.smallest <= largest，
     //   全部按 user key 直接比 Slice（5.3，无 ToString 堆分配）。
-    // 参数: level 层号（越界返回空）；smallest/largest 内部键（内部取 UserKeyOf）。
+    // 参数: level 层号（level >= levels.size() 返回空；负层号未检查）；smallest/largest 内部键（内部取 UserKeyOf）。
     // 返回: 相交文件指针列表（保持该层存储顺序，可能为空）。
     // 线程安全: const 只读，可并发。
     std::vector<const Version::FileMeta*> Version::Overlapping(
@@ -713,10 +714,10 @@ namespace lsm {
             if (edit.HasNextFileNumber())
                 next_file_number_ = std::max(next_file_number_, edit.NextFileNumber());
 
-            // A kSnapshot generation event is a checkpoint image, not an
-            // ordinary transition. It is legal only in the first complete
-            // record of the MANIFEST; later records must use create/publish/
-            // obsolete transitions so replay cannot silently replace history.
+            // kSnapshot generation 事件是检查点镜像，而非
+            // 普通的状态转换。它只能出现在 MANIFEST 的第一条
+            // 完整记录中；后续记录必须使用 create/publish/
+            // obsolete 转换，避免回放静默替换历史。
             const bool is_initial_manifest_record = (decoded == 1);
             Status wal_metadata_status = ApplyWalMetadataEdits(edit,
                 &wal_generations_, &wal_tracking_enabled_,
@@ -766,16 +767,16 @@ namespace lsm {
             if (!st.ok())
                 return Status::IOError(
                     "cannot back up MANIFEST before tail repair: " + st.ToString());
-            // The backup file contents alone are not enough: persist its directory
-            // entry before truncating the only original MANIFEST copy.
+            // 仅备份文件内容还不够：在截断唯一的原始 MANIFEST 副本之前，
+            // 必须先把该备份的目录项持久化。
             st = fs->SyncDir(db_path_);
             if (!st.ok())
                 return Status::IOError(
                     "cannot persist MANIFEST backup before tail repair: " + st.ToString());
             st = fs->TruncateFile(manifest_path, record_start);
             if (!st.ok()) return st;
-            // POSIX ftruncate is not durable until the file is synced. Reopen and
-            // Sync before continuing recovery or allowing later MANIFEST appends.
+            // POSIX ftruncate 在文件 Sync 之前并不持久。必须重新打开并
+            // Sync，然后才能继续恢复或允许后续向 MANIFEST 追加。
             std::unique_ptr<WritableFile> repaired_manifest;
             st = fs->NewAppendableFile(manifest_path, &repaired_manifest);
             if (!st.ok()) return st;
@@ -816,7 +817,7 @@ namespace lsm {
         }
 
         // ========================================================================
-        // OpenBatch 并行打开最终 SST（只有 6 个，不再有 28 个 SKIP）
+        // OpenBatch 并行打开最终 SST
         // ========================================================================
         std::vector<VersionEdit::FileMeta> missing_metas;  // 打开失败（缺失）的引用
 
@@ -846,9 +847,9 @@ namespace lsm {
                     return Status::Corruption(
                         "MANIFEST SST number/size metadata does not match the actual file: " +
                         paths[i]);
-                // B16: replay above already folded every record's LastSequence
-                // into last_sequence_, so the sampled cross-check can run here.
-                // Legacy no-tag6 metas carry last_sequence=0 → per-file bound skipped.
+                // B16：上面的回放已把每条记录的 LastSequence 折叠进
+                // last_sequence_，因此可以在这里做采样交叉校验。
+                // 不含 tag6 的旧元数据 last_sequence=0 → 跳过逐文件上界。
                 Status range_st = readers[i]->ValidateKeyRange(
                     pending_metas[i].smallest_ikey, pending_metas[i].largest_ikey,
                     last_sequence_, pending_metas[i].last_sequence);
@@ -919,7 +920,7 @@ namespace lsm {
         // 安全前提：CURRENT 已完整回放且追加句柄已重开，唯一权威 MANIFEST
         // 就是 manifest_number_；严格 "MANIFEST-纯数字" 匹配保证修复备份
         // （MANIFEST-<n>.corrupt-bak）与其他非编号文件绝不被误删。文件号
-        // 游标已在 ScanNumberedFiles 按目录最大号推进，删除不会导致号复用。
+        // 游标已在 Recover 的 UpdateNextFileNumber 按目录最大号推进，删除不会导致号复用。
         // ========================================================================
         std::set<uint64_t> live;  // 当前版本引用的全部文件号（存活集合）
         // 循环: 双层遍历所有层所有文件，收集存活文件号。
@@ -963,12 +964,14 @@ namespace lsm {
     // ============================================================================
     // LogAndApplyLocked：无锁实现，调用者已持有 mu_
     // ============================================================================
-    // 功能: 提交核心——先写日志后装版本：
-    //   ① AppendEditLocked 把 edit 追加进 MANIFEST 并 Sync（持久化成功
-    //     是提交的前提）；② 拷贝 current_ 生成新 Version，应用删/增文件；
-    //   ③ 更新元数据字段后整体替换 current_ 发布；④ 视阈值截断 MANIFEST。
-    //   ④ 失败且提交状态仍确定时返回 OK：编辑已经在旧 MANIFEST 里，调用方
-    //   不得据此删掉刚登记的 SST。仅 commit_state_uncertain_ 时把错误上抛。
+    // 功能: 提交核心——先构建候选版本，再写日志，后发布：
+    //   ① 在写日志之前拷贝 current_ 生成候选 Version，应用删/增文件并刷新布局
+    //     （候选构建失败则不触碰 MANIFEST）；
+    //   ② AppendEditLocked 把 edit 追加进 MANIFEST 并 Sync（持久化是提交前提）；
+    //   ③ 更新元数据字段并整体替换 current_，发布预先构建好的版本；
+    //   ④ 视阈值截断 MANIFEST（提交后尽力而为）：失败且提交状态仍确定时返回 OK，
+    //     编辑已在旧 MANIFEST 里，调用方不得据此删掉刚登记的 SST。
+    //   仅 commit_state_uncertain_ 时把错误上抛。
     // 原理: 关键: 顺序不可颠倒——日志失败则内存状态分毫不动（崩溃回放
     //   与内存状态始终一致）；若先改内存后写日志，日志失败会留下磁盘上
     //   不存在的版本。copy-on-write 让在途读者继续用旧 Version（shared_ptr
@@ -985,8 +988,8 @@ namespace lsm {
         const auto valid_level = [this](int level) noexcept {
             return level >= 0 && level < opt_.max_levels;
         };
-        // B16: sequence upper bound this edit would commit (same expression as
-        // new_last_sequence below; a regress is still rejected there).
+        // B16：本次 edit 将提交的序列号上界（与下面的
+        // new_last_sequence 使用同一表达式；回退仍会在那里被拒绝）。
         const uint64_t candidate_last_sequence = edit->HasLastSequence()
             ? edit->LastSequence() : last_sequence_;
         for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
@@ -997,9 +1000,9 @@ namespace lsm {
                 readers[i]->FileSize() != added.file_size)
                 return Status::InvalidArgument(
                     "added SST reader number/size does not match VersionEdit metadata");
-            // Do not durably publish a Version whose MANIFEST interval could hide
-            // records in the already-built SST. Recovery repeats this validation,
-            // but waiting until reopen would leave point reads incorrect meanwhile.
+            // 不得持久化发布这样的 Version：其 MANIFEST 区间可能隐藏
+            // 已构建 SST 中的记录。恢复时会重复这项校验，
+            // 但等到重开才做会让此间的点查结果不正确。
             Status range_st = readers[i]->ValidateKeyRange(
                 added.smallest_ikey, added.largest_ikey,
                 candidate_last_sequence, added.last_sequence);
@@ -1012,9 +1015,9 @@ namespace lsm {
         if (commit_state_uncertain_)
             return Status::IOError("MANIFEST commit state is uncertain; reopen database");
 
-        // Validate file identity semantics before preparing a candidate. A file
-        // number is globally unique in a Version; DeleteFile is keyed by both
-        // level and number at runtime, so MANIFEST recovery must use the same rule.
+        // 构建候选版本之前先校验文件身份语义。文件号在
+        // 一个 Version 内全局唯一；运行期 DeleteFile 同时按 level
+        // 和 number 定位，因此 MANIFEST 恢复必须采用同一规则。
         if (!edit->DeletedFiles().empty() || !edit->AddedFiles().empty()) {
             try {
                 std::unordered_map<uint64_t, int> current_levels;
@@ -1084,8 +1087,8 @@ namespace lsm {
             }
         }
 
-        // Build the complete successor before the durable commit. No allocation,
-        // sorting or layout refresh may remain after Append+Sync succeeds.
+        // 在持久化提交之前构建完整的后继版本。Append+Sync 成功后，
+        // 版本发布路径上不得再进行任何内存分配、排序或布局刷新。
         std::shared_ptr<Version> new_version;
         const uint64_t new_last_sequence = edit->HasLastSequence()
             ? edit->LastSequence() : last_sequence_;
@@ -1135,15 +1138,15 @@ namespace lsm {
                     new_version->SortAndRefreshLayout(static_cast<int>(lv));
             }
 
-            // Telemetry attachment is non-durable; do it only after candidate
-            // construction succeeds and before the MANIFEST commit.
+            // 遥测挂接不落盘；仅在候选版本构建成功之后、
+            // MANIFEST 提交之前执行。
             for (size_t i = 0; i < edit->AddedFiles().size(); ++i) {
                 if (readers[i]) readers[i]->SetFilterTelemetry(filter_telemetry_);
             }
         }
         catch (const std::exception& e) {
-            // Nothing has been appended to MANIFEST yet. Keep the old Version
-            // authoritative and return an allocation-free error for retry.
+            // 此时尚未向 MANIFEST 追加任何内容。保持旧 Version
+            // 仍是权威状态，并返回不分配内存的错误以供重试。
             std::fprintf(stderr, "[VersionSet] candidate Version preparation failed: %s\n",
                 e.what());
             return Status(Code::kIOError);
@@ -1156,7 +1159,7 @@ namespace lsm {
         Status st = AppendEditLocked(*edit);
         if (!st.ok()) return st;
 
-        // Append+Sync committed. Publish only prebuilt state from here onward.
+        // Append+Sync 已提交成功。此后只发布预先构建好的状态。
         current_ = std::move(new_version);
         last_sequence_ = new_last_sequence;
         log_number_ = new_log_number;
@@ -1165,9 +1168,9 @@ namespace lsm {
         wal_tracking_enabled_ = new_wal_tracking_enabled;
         wal_legacy_max_generation_ = new_wal_legacy_max_generation;
 
-        // Snapshot compaction is best-effort post-commit maintenance. It must
-        // never report a durable edit as failed, since callers may then delete
-        // SSTs that the MANIFEST already references.
+        // 快照压缩是提交后尽力而为的维护操作。提交状态仍确定时，
+        // 不得把已持久化的编辑报告为失败，否则调用方可能删除
+        // MANIFEST 已经引用的 SST。
         try {
             st = MaybeCompactManifestLocked();
             if (!st.ok()) {
@@ -1221,8 +1224,10 @@ namespace lsm {
     //   空库初始化（Recover）与运行期截断共用这条路径。
     // 原理: 关键: 崩溃安全靠顺序——新 MANIFEST 先完整落盘（Append+Sync+
     //   SyncDir），CURRENT 经 tmp+Rename 原子切换成功之后，才把内存里的
-    //   追加句柄换成新文件。切换失败则继续往旧 MANIFEST 追加。任何时刻崩溃，
-    //   CURRENT 要么指旧文件（新文件成孤儿被清理）要么指新文件（完整）。
+    //   追加句柄换成新文件。Rename 失败时 CURRENT 不变（可继续向旧 MANIFEST
+    //   追加）；Rename 成功后 SyncDir 失败则置 commit_state_uncertain_ 并
+    //   拒绝后续提交。任何时刻崩溃，CURRENT 要么指旧文件（新文件成孤儿被
+    //   清理）要么指新文件（完整）。
     // 返回: OK 或 I/O 错误。线程安全: 调用者已持 mu_。
     // 注意: 快照必须含全部 AddFile（见下方 ★）；旧文件删除失败仅记日志。
     Status VersionSet::WriteSnapshotLocked() {
@@ -1290,7 +1295,7 @@ namespace lsm {
         // CURRENT 持久化成功后才把追加句柄换到新文件。若先换再切换失败，
         // 后续提交会写进恢复时打不开的 MANIFEST，已确认的编辑全部丢失。
         st = SetCurrentFileLocked(new_manifest_number);
-        if (!st.ok()) return st;  // A failed Rename leaves the old CURRENT authoritative.
+        if (!st.ok()) return st;  // Rename 失败时，旧 CURRENT 仍保持权威。
 
         // 内存状态切到新 MANIFEST；计数复位为 1 条快照记录。
         // record 已含长度头和 CRC，字节数就是已 Sync 的文件长度。
@@ -1351,14 +1356,14 @@ namespace lsm {
         if (!st.ok()) return st;
         f.reset();  // Windows 上打开中的文件无法改名，必须先关闭句柄。
 
-        // A failed Rename leaves CURRENT unchanged; the old MANIFEST remains
-        // authoritative and later edits can safely continue appending there.
+        // Rename 失败时 CURRENT 保持不变；旧 MANIFEST 仍是
+        // 权威文件，后续编辑可以安全地继续向它追加。
         st = fs->RenameFile(tmp, dst);
         if (!st.ok()) return st;
 
-        // Once Rename succeeds, CURRENT may name the new MANIFEST. If directory
-        // sync then fails, either name may survive a crash, so the caller must
-        // stop further commits and reopen to resolve the durable state.
+        // Rename 成功后，CURRENT 可能已指向新 MANIFEST。若随后的目录
+        // Sync 失败，崩溃后任一文件名都可能保留，因此调用方必须
+        // 停止后续提交并重新打开数据库，以确定持久化状态。
         st = fs->SyncDir(db_path_);
         if (!st.ok()) {
             commit_state_uncertain_ = true;
@@ -1377,8 +1382,8 @@ namespace lsm {
     Status VersionSet::AppendEditLocked(const VersionEdit& edit) {
         if (!manifest_file_) return Status::IOError("MANIFEST not open");
 
-        // Encoding is memory-only: if it fails, no MANIFEST bytes have been
-        // attempted and the current commit state remains trustworthy.
+        // 编码只涉及内存：若编码失败，尚未尝试写入任何 MANIFEST 字节，
+        // 当前提交状态仍然可信。
         std::string record;
         Status st;
         try {
@@ -1394,9 +1399,9 @@ namespace lsm {
             commit_state_uncertain_atomic_.store(true, std::memory_order_release);
         };
 
-        // Once Append is entered, an exception may represent a partial write.
-        // Treat both thrown exceptions and returned I/O errors as uncertain;
-        // never append another edit until recovery has inspected the log.
+        // 一旦进入 Append，异常可能意味着只写入了部分内容。
+        // 抛出的异常和返回的 I/O 错误都按状态不确定处理；
+        // 在恢复流程检查完日志之前，绝不再追加任何 edit。
         try {
             st = manifest_file_->Append(Slice(record));
         }

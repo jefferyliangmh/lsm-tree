@@ -70,14 +70,14 @@ namespace lsm {
         };
 
         struct MetadataCallbacks {
-            // Zero denotes a legacy/untracked WAL. Transactional Reset requires a
-            // nonzero identity owned by an authoritative MANIFEST.
+            // 0 表示旧版/未跟踪的 WAL。事务化 Reset 需要
+            // 由权威 MANIFEST 拥有的非零身份。
             uint64_t generation;
             std::function<Status(uint32_t first_segment, uint32_t last_segment)> publish_segments;
             std::function<Status(uint32_t segment, uint64_t durable_size, uint64_t last_sequence)> durable_boundary;
 
             MetadataCallbacks() noexcept : generation(0) {}
-            // Preserve the original two-callback brace-initialization form.
+            // 保留原有的双回调花括号初始化形式。
             MetadataCallbacks(
                 const std::function<Status(uint32_t, uint32_t)>& publish,
                 const std::function<Status(uint32_t, uint64_t, uint64_t)>& boundary)
@@ -89,9 +89,9 @@ namespace lsm {
                   durable_boundary(boundary) {}
         };
 
-        // The factory must durably create segment 0, sync its directory entry,
-        // commit MANIFEST kCreate, then return a fully opened WAL for initial_sequence.
-        // It must preserve any files if its MANIFEST commit outcome is uncertain.
+        // 工厂必须持久地创建 0 号段、同步其目录项、提交 MANIFEST kCreate，
+        // 然后返回一个已针对 initial_sequence 完全打开的 WAL。
+        // 若 MANIFEST 提交结果不确定，必须保留所有文件。
         using GenerationFactory = std::function<Status(uint64_t initial_sequence,
             std::unique_ptr<WAL>* replacement, uint64_t* new_generation)>;
 
@@ -190,10 +190,10 @@ namespace lsm {
             std::unique_ptr<WAL>* replacement, uint64_t* retired_generation);
         // 无参 Reset 缺少 generation 身份与权威提交锚点，永久 fail-closed。
         Status Reset();
-        // Stop the background budget-sync worker, wait for its final Sync, and
-        // return the sticky I/O status. DB rotation must check this before it
-        // retires the old WAL generation; the destructor cannot report errors.
-        // Idempotent after the worker has joined.
+        // 停止后台预算同步工作线程，等待其最终 Sync，
+        // 并返回粘性 I/O 状态。DB 轮转在淘汰旧 WAL 代际之前
+        // 必须检查该结果；析构函数无法报告错误。
+        // 工作线程完成 join 后，该操作是幂等的。
         Status StopAndSync();
 
         // 测试钩子：注入后台同步线程异常，验证异常退出仍执行最终 Sync。
@@ -300,9 +300,9 @@ namespace lsm {
             ~CasWriterGuard() { owner->EndCasWrite(); }
         };
         // 在 mu_ 内把刷盘/失败水位发布到原子镜像，并唤醒等待者。
-        // mu_ held: make a failed legacy batch sticky and fail every ticket
-        // reserved before the error. Later direct encoders advance their own
-        // append_ticket_ turn after observing last_error_.
+        // 调用时持有 mu_：让失败的 legacy 批次变为粘性错误，并令错误之前
+        // 预留的每个票号都失败。后续直接编码者在观察到 last_error_ 后，
+        // 会推进各自的 append_ticket_ 轮次。
         void FailLegacyQueueLocked(Status* error);
         Status FailLegacyTicketLocked(uint64_t my_ticket, Status* error);
         void PublishProgress();
@@ -317,8 +317,8 @@ namespace lsm {
         std::unique_ptr<WritableFile> file_;  // 追加写句柄（可套缓冲装饰器）
         mutable std::mutex mu_;               // 组提交锁：保护队列/票号/水位
         std::condition_variable cv_;          // cv 等待路径 + Reset 排空等待
-        // High bit closes admission; lower bits count every admitted write call,
-        // including callers that have not acquired mu_ yet.
+        // 最高位关闭准入；低位统计每个已准入的写调用，
+        // 包括尚未获取 mu_ 的调用者。
         static constexpr uint64_t kWriterAdmissionClosed = uint64_t{ 1 } << 63;
         static constexpr uint64_t kWriterAdmissionCountMask = ~kWriterAdmissionClosed;
         std::atomic<uint64_t> writer_admission_state_{ 0 };
@@ -388,17 +388,17 @@ namespace lsm {
         Status      open_status_;            // 打开文件错误
         std::atomic<uint64_t> next_sequence_{ 1 };  // 下一条记录的全局序列号（legacy cv 路径分配；CAS 路径由 cas_queue_ 带序号 tail 分配，此字段仅 cv 路径与轮转基线使用）
 
-        // Reset() 在等 cv_ 时计数，PublishProgress 据此广播（cv 路径恒广播，
-        // 此计数保留用于 Reset 排空等待的唤醒语义）。
+        // 保留的计数（当前未使用）：PublishProgress 无条件 cv_.notify_all()，
+        // Reset 用谓词等待，不依赖此计数。
         std::atomic<int>      reset_waiters_{ 0 };
 
         // 预算刷盘：与组提交锁分开，避免 fsync 期间堵住入队。
         // 编号 WAL（WAL-<代际>.log）在预算模式下换段：写者继续往新文件追加，
         // FlushFileBuffers 只作用在已经封口的旧文件上，两者不再抢同一把文件锁。
         // wal.log / 其它名字保持原文件内刷盘（旧行为）。严格模式不换段。
-        // Serializes lock-free file creation with Reset's directory cleanup.
-        // Lock order: Reset holds mu_ -> segment_prepare_mu_ -> io_mu_;
-        // preparation holds segment_prepare_mu_ -> io_mu_ and never takes mu_.
+        // 串行化段准备流程；流程持有此锁期间可先获取 io_mu_，再获取 mu_
+        // （元数据提交失败时也会直接获取 mu_）。
+        // Reset 本身不获取此锁，也不在此处执行目录清理。
         std::mutex              segment_prepare_mu_;
         std::mutex              io_mu_;
         std::mutex              sync_mu_;

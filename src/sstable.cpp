@@ -9,8 +9,8 @@
 //     DataBlock 与新格式 Meta block 尾随 kBlockTrailerSize=5 字节 trailer：
 //     1B 压缩类型（0=不压缩,1=LZ4,2=Zstd）+ 4B crc32c（小端）。
 //     Index 每项: u32 klen | u64 block_offset | u64 block_size | ikey。
-//     Footer 44B: u64 index_off | index_size | bloom_off | bloom_size |
-//     u32 kSSTMagic=0x4c534d53（ASCII "LSMS" 小端）| 8B 保留区（写端清零）。
+//     Footer 44B：u64 index_off | index_size | bloom_off | bloom_size |
+//     u32 kSSTMagic=0x4c534d53（ASCII "LSMS" 小端）| u32 meta_off | u32 meta_size（原 8B 保留区）。
 //   - 构建: BlockBuilder 块缓冲攒到 block_size 才落盘；P1-1 用户态写缓冲
 //     （BufferedWritableFile）把块体+trailer 的小写聚合，减少系统调用。
 //   - 读取: ReadBlock 先查分片 LRU cache，命中免 I/O；未命中读盘校验 CRC 后
@@ -41,8 +41,8 @@
 
 // ============================================================================
 // mmap 随机访问文件——跨平台实现
-// Windows: CreateFileMapping + MapViewOfFile
-// Linux/POSIX: mmap + madvise(MADV_RANDOM)
+// Windows：CreateFileMapping + MapViewOfFile
+// Linux/POSIX：mmap + madvise(MADV_RANDOM)
 // 用途: SST 文件内存映射读取，OS page cache 自动管理，访问无系统调用开销。
 // ============================================================================
 #if defined(_WIN32)
@@ -91,7 +91,7 @@ public:
             map_handle_ = nullptr;
         }
 #else
-        // Linux/POSIX: open → fstat → mmap
+        // Linux/POSIX：open → fstat → mmap
         fd_ = ::open(path.c_str(), O_RDONLY);
         if (fd_ < 0) { fd_ = -1; return; }
         if (file_size == 0) {
@@ -165,7 +165,7 @@ private:
 };
 
 // Direct I/O 随机访问文件——绕过 OS page cache。
-// Windows: FILE_FLAG_NO_BUFFERING；Linux: O_DIRECT。
+// Windows：FILE_FLAG_NO_BUFFERING；Linux：O_DIRECT。
 // 读按扇区对齐（kAlign=4096）：偏移向下对齐、大小向上对齐，读后拷贝到 scratch。
 // 打开失败或对齐缓冲分配失败时 Valid()=false，调用方回退普通 pread/ReadFile。
 class DirectIORandomAccessFile : public RandomAccessFile {
@@ -300,7 +300,7 @@ private:
     }
 
     // ============================================================================
-    // TableBuilder
+    // TableBuilder（SST 构建器）
     // ============================================================================
 
     // 功能: 创建目标 SST 文件并初始化块缓冲与 Bloom 构建器。
@@ -480,7 +480,7 @@ private:
         Status st = FlushDataBlock();
         if (!st.ok()) return st;
 
-        // Bloom
+        // Bloom（布隆过滤器区）
         // 分支: kLearnedBloom 才需要把累积的 key 副本批量哈希（LRNB 包装
         //   输入）；standard/adaptive 已在 Add 里逐 key 哈希（bloom_.Add）。
         if (opt_.use_bloom && opt_.filter_kind == FilterKind::kLearnedBloom &&
@@ -519,10 +519,9 @@ private:
         if (!meta_.Empty()) {
             std::string meta_data = meta_.Finish();
             if (offset_ == 0) {
-                // Footer reserves meta_off=0 to mean "no meta". A memtable
-                // containing only Merge/DeleteRange records has no data block,
-                // so reserve one unreferenced byte to keep the real meta offset
-                // non-zero without changing any data-block encoding.
+                // Footer 以 meta_off=0 表示「无 meta」。只含 Merge/DeleteRange 记录的 memtable
+                // 没有数据块，因此预留一个未被引用的字节，使真实 meta 偏移非零，
+                // 且不改动任何数据块编码。
                 const char prefix = 0;
                 st = file_->AppendAt(Slice(&prefix, 1), offset_);
                 if (!st.ok()) return st;
@@ -538,9 +537,9 @@ private:
             if (!st.ok()) return st;
             offset_ += meta_data.size();
 
-            // The Footer remains 44 bytes. New meta blocks reuse the standard
-            // 5-byte type/CRC trailer immediately before bloom_off. Legacy files
-            // are identified by meta_end == bloom_off.
+            // Footer 仍为 44 字节。新格式 meta block 复用标准 5 字节
+            // type/CRC trailer，紧邻 bloom_off 之前。旧格式文件
+            // 通过 meta_end == bloom_off 识别。
             char trailer[kBlockTrailerSize] = {};
             trailer[0] = static_cast<char>(CompressionType::kNone);
             const uint32_t crc = CRC32C::Compute(meta_data.data(), meta_data.size());
@@ -559,7 +558,7 @@ private:
             offset_ += bloom_data.size();
         }
 
-        // Index
+        // Index（索引区）
         uint64_t index_off = offset_;
         // 循环: 逐项拼接索引记录：u32 klen | u64 offset | u64 size | ikey
         // （磁盘格式，禁止改动，test_p1 逐字节守护；本机小端 memcpy）。
@@ -585,7 +584,7 @@ private:
 
         // Footer（44B，磁盘格式，禁止改动，test_p1 逐字节守护）
         // kSSTMagic=0x4c534d53：文件身份魔数，读端据此识别/拒损。
-        // [0..35]  index_off(8) | index_size(8) | bloom_off(8) | bloom_size(8) | magic(4)
+        // [0..35] 字段偏移：index_off(8) | index_size(8) | bloom_off(8) | bloom_size(8) | magic(4)
         // [36..43] 保留区: meta_off(4) + meta_size(4)
         //           旧文件全零 → meta_off=0 = 无 meta block（向后兼容）
         uint32_t magic = kSSTMagic;
@@ -632,7 +631,7 @@ private:
     }
 
     // ============================================================================
-    // TableReader
+    // TableReader（SST 读取器）
     // ============================================================================
 
     TableReader::~TableReader() = default;
@@ -686,8 +685,9 @@ private:
     // 功能: 解析尾部 44B footer，校验 magic 与区间合法性，加载 bloom 与
     //       index 区到内存（数据块不读）。
     // 原理: footer 布局固定（磁盘格式，禁止改动，test_p1 逐字节守护）：
-    //   4 个 u64（index/bloom 的 off/size）+ u32 magic + 8B 保留区；
-    //   只解析前 36 字节。所有偏移用 InRange 防回绕校验，损坏即拒绝。
+    //   4 个 u64（index/bloom 的 off/size）+ u32 magic + u32 meta_off + u32 meta_size；
+    //   44 字节全部解析（meta_off/meta_size 占用原 8B 保留区）。
+    //   所有偏移用 InRange 防回绕校验，损坏即拒绝。
     // 返回: true 元数据完整；false=截断/magic 不符/越界/索引未精确消费完
     //   （文件不可用）。索引区按记录精确铺满，klen 越界或尾部零头都是损坏，
     //   不能截断后当正常索引打开。
@@ -727,7 +727,7 @@ private:
             if (!InRange(meta_off_, meta_size_, file_size_)) return false;
             const uint64_t meta_end = static_cast<uint64_t>(meta_off_) + meta_size_;
             if (meta_end == bloom_off) {
-                meta_crc_present_ = false; // legacy file
+                meta_crc_present_ = false; // 旧格式文件
             }
             else if (meta_end + kBlockTrailerSize == bloom_off) {
                 meta_crc_present_ = true;
@@ -749,10 +749,9 @@ private:
             bloom_off > index_off ||
             bloom_size != index_off - bloom_off)
             return false;
-        // A legacy Meta block has no 5-byte CRC trailer. Preserve the existing
-        // compatibility layout that may retain up to that removed trailer's
-        // bytes as padding immediately before Footer; all other layouts require
-        // Index to end exactly at Footer.
+        // 旧格式 Meta block 没有 5 字节 CRC trailer。保留既有兼容布局：
+        // 可能把被移除 trailer 长度的字节作为 padding 留在 Footer 之前；
+        // 其余布局要求 Index 恰好终止于 Footer。
         const uint64_t index_padding = footer_offset - index_off - index_size;
         if (index_padding != 0 &&
             (meta_off_ == 0 || meta_crc_present_ ||
@@ -768,7 +767,7 @@ private:
         bloom_off_ = bloom_off;
         bloom_size_ = bloom_size;
         // data_end_: 数据区上界 = bloom 区起点（数据块必须在其之前）。
-        // Data blocks end before metadata, not merely before Bloom.
+        // 数据块的结束位置早于元数据起点，而不仅仅是早于 Bloom。
         data_end_ = meta_off_ != 0 ? meta_off_ : bloom_off;
         if (data_end_ > file_size_) data_end_ = file_size_;
 
@@ -995,8 +994,8 @@ private:
                 std::memcpy(probe_data, user_key.data(), user_key.size());
             EncodeFixed64BE(probe_data + user_key.size(), probe_tag);
         } else {
-            // Long-key fallback preserves the old reserve+append behavior instead
-            // of zero-filling the entire overflow buffer with resize().
+            // 长 key 回退路径保留旧的 reserve+append 行为，
+            // 而不是用 resize() 把整个溢出缓冲清零。
             probe_overflow.reserve(probe_size);
             if (!user_key.empty())
                 probe_overflow.append(user_key.data(), user_key.size());
@@ -1204,7 +1203,7 @@ private:
     }
 
     // ============================================================================
-    // TableReader::Iterator
+    // TableReader::Iterator（SST 迭代器）
     // ============================================================================
 
     // 功能: 构造顺序扫描迭代器并定位到全文件第一条记录。
@@ -1440,7 +1439,7 @@ private:
     }
 
     // ============================================================================
-    // TableReader::OpenBatch
+    // TableReader::OpenBatch（批量打开）
     //
     // 缺失的 SST 引用在结果中置 nullptr，交由恢复流程修复处理；
     // I/O 失败与损坏 SST 返回非 OK 状态，保留 MANIFEST 不动。
@@ -1455,7 +1454,7 @@ private:
     // ============================================================================
 
     // ============================================================================
-// TableReader::OpenBatch
+// TableReader::OpenBatch（批量打开）
 //
 // 缺失的 SST 引用跳过；I/O 失败与损坏文件按错误处理。
 // Footer 与 index/bloom 数据分两批重叠并行读取。
@@ -1660,7 +1659,7 @@ private:
                     const uint64_t meta_end =
                         static_cast<uint64_t>(ctxs[i].meta_off) + ctxs[i].meta_size;
                     if (meta_end == ctxs[i].bloom_off) {
-                        ctxs[i].meta_crc_present = false; // legacy file
+                        ctxs[i].meta_crc_present = false; // 旧格式文件
                     }
                     else if (meta_end + kBlockTrailerSize == ctxs[i].bloom_off) {
                         ctxs[i].meta_crc_present = true;
@@ -1755,7 +1754,7 @@ private:
     }
 
     // ============================================================================
-    // TableReader::InitFromPayload
+    // TableReader::InitFromPayload（从已读缓冲初始化）
     //
     // payload_buf 是 [payload_start, payload_start + payload_buf.size())
     // 的内容；bloom 和 index 是其中的子区间，按绝对偏移 - payload_start 定位。
@@ -1821,13 +1820,13 @@ private:
         return ValidateIndexLayout();
     }
 
-    // Validate the same index invariants after both ParseMeta and OpenBatch parsing.
-    // A sorted separator array and a gap-free handle sequence are prerequisites for
-    // binary-search point reads and sequential iteration to cover every data block.
+    // 在 ParseMeta 与 OpenBatch 解析后校验同一套索引不变量。
+    // 有序的 separator 数组与无空洞的 handle 序列，是二分点查与
+    // 顺序迭代覆盖每个数据块的前提。
     bool TableReader::ValidateIndexLayout() const {
         if (index_.empty()) {
-            // A normal empty SST has no data region. A metadata-only SST reserves
-            // exactly one prefix byte because Footer uses meta_off==0 as "no meta".
+            // 普通空 SST 没有数据区。仅含 meta 的 SST 预留恰好 1 个前缀字节，
+            // 因为 Footer 以 meta_off==0 表示「无 meta」。
             return meta_off_ == 0 ? data_end_ == 0 : data_end_ == 1;
         }
 
@@ -1880,9 +1879,8 @@ private:
             return Status::OK();
         }
 
-        // The index block has no checksum. ParseMeta validated and retained its
-        // entries at Open, but an integrity scan must not mistake that cached
-        // copy for proof that the current file still contains the same index.
+        // index 块没有校验和。ParseMeta 在打开时已校验并保留条目，
+        // 但完整性扫描不能把这份缓存副本当作「当前文件仍是同一索引」的证据。
         std::string index_data(static_cast<size_t>(index_size_), '\0');
         Slice result;
         Status st = file_->Read(index_off_, static_cast<size_t>(index_size_),
@@ -1989,9 +1987,9 @@ private:
         if (!ValidateIndexLayout())
             return fail(Status::Corruption("invalid SST index layout: " + path_), index_off_);
 
-        // Re-read Bloom bytes instead of trusting the copy loaded by Open. A
-        // structurally plausible bit flip can clear a required bit and create a
-        // false negative, which would hide a real key before its data block is read.
+        // 重读磁盘上的 Bloom 字节，而不是信任打开时载入的副本。
+        // 一次结构上看似合理的位翻转可能清除必需位，造成假阴性，
+        // 从而在读取数据块之前就隐藏真实 key。
         BloomFilter verified_bloom;
         if (bloom_size_ != 0) {
             if (!file_ || !InRange(bloom_off_, bloom_size_, file_size_) ||
@@ -2025,16 +2023,16 @@ private:
             return true;
         };
 
-        // Validate each block's first/last key and Bloom membership in the same
-        // structural scan, then prove the complete SST is globally ordered.
+        // 在同一次结构扫描中校验每个块的首/末 key 与 Bloom 成员关系，
+        // 然后证明整个 SST 全局有序。
         std::string actual_smallest, previous_block_last;
         uint64_t actual_max_sequence = 0;
         uint64_t actual_blocks = 0;
         bool have_previous_block = false;
         for (const auto& entry : index_) {
             std::shared_ptr<Block> block;
-            // Integrity scans must verify current on-disk bytes, not a possibly
-            // stale cached Block retained from before external file damage.
+            // 完整性扫描必须校验当前磁盘字节，
+            // 而不是外部损坏之前可能残留的过时缓存 Block。
             Status st = ReadBlock(entry.handle, &block, /*bypass_cache=*/true);
             if (!st.ok()) return fail(std::move(st), entry.handle.offset);
             if (!block)
@@ -2058,9 +2056,8 @@ private:
                     "SST index separator does not match its data block: " + path_),
                     entry.handle.offset);
             }
-            // Per-block ordering is not sufficient: if a previous block ends
-            // after the next block begins, index binary search can route a key
-            // into the later block and silently hide the copy in the earlier one.
+            // 仅靠块内有序不够：若前一块的末尾 key 晚于下一块的首 key，
+            // 索引二分可能把 key 路由到后面的块，从而静默隐藏前一处的副本。
             if (have_previous_block &&
                 CompareInternal(Slice(previous_block_last), Slice(first_key)) >= 0) {
                 return fail(Status::Corruption(
@@ -2076,8 +2073,8 @@ private:
         }
         std::string actual_largest = previous_block_last;
 
-        // Meta-only SSTs and tombstones/operands outside the point-key range
-        // participate in Version file overlap bounds just like data records.
+        // 仅含 meta 的 SST，以及位于点键范围之外的 tombstone/operand，
+        // 与数据记录一样参与 Version 的文件重叠边界。
         auto include_meta_key = [&](const std::string& key) {
             const std::string low = MakeInternalKey(
                 key, kMaxSequenceNumber, ValueType::kValue);
@@ -2094,17 +2091,17 @@ private:
                     actual_largest = high;
             }
         };
-        // Do not reuse EnsureMetaLoaded's call_once cache here. An ordinary read
-        // may have parsed MetaBlock before an external disk fault; an integrity
-        // scan must checksum and parse the current on-disk bytes independently.
+        // 这里不要复用 EnsureMetaLoaded 的 call_once 缓存。普通读
+        // 可能在外部磁盘故障前已解析过 MetaBlock；完整性扫描必须
+        // 独立校验和解析当前磁盘字节。
         std::string verified_meta_payload;
         std::unique_ptr<MetaBlockReader> verified_meta_reader;
         Status meta_st = ReadMetaBlockFromDisk(
             &verified_meta_payload, &verified_meta_reader);
         if (!meta_st.ok()) return fail(std::move(meta_st), meta_off_);
-        // The normal read path uses meta_reader_ backed by meta_buf_. A fresh
-        // on-disk payload can be CRC-valid yet differ from that cached view;
-        // report the divergence instead of validating one view while serving another.
+        // 正常读路径使用由 meta_buf_ 支撑的 meta_reader_。新从磁盘读出的
+        // payload 即使 CRC 有效也可能与缓存视图不同；应报告这一差异，
+        // 而不是校验一个视图却服务另一个。
         if (verified_meta_payload != meta_buf_)
             return fail(Status::Corruption(
                 "SST Meta bytes changed since open: " + path_), meta_off_);
@@ -2127,21 +2124,19 @@ private:
         return Status::OK();
     }
 
-    // Recovery only needs to prove that the MANIFEST interval covers every
-    // user key represented by this SST. A wider interval is conservative and
-    // remains compatible with older writers; a narrower one can make Version
-    // candidate selection skip real records.
+    // 恢复只需证明 MANIFEST 区间覆盖此 SST 表示的所有 user key。
+    // 更宽的区间是保守的并兼容旧写入端；更窄的区间可能使 Version
+    // 候选选择跳过真实记录。
     Status TableReader::ValidateKeyRange(const std::string& manifest_smallest_ikey,
         const std::string& manifest_largest_ikey,
         uint64_t manifest_last_sequence, uint64_t file_last_sequence) const {
         if (!ValidateIndexLayout())
             return Status::Corruption("invalid SST index layout while validating MANIFEST range: " + path_);
 
-        // MANIFEST stores internal-key bounds, not arbitrary byte strings. The
-        // sequence field is 56 bits by construction; endpoint sentinels (seq=0
-        // and kMaxSequenceNumber) are intentionally allowed for conservative
-        // metadata-only ranges, but the type byte and total ordering must remain
-        // in the internal-key domain.
+        // MANIFEST 存的是 internal-key 边界，而不是任意字节串。
+        // sequence 字段按构造是 56 位；为保守的仅 meta 区间有意允许
+        // 端点哨兵（seq=0 与 kMaxSequenceNumber），但 type 字节
+        // 与全序必须仍在 internal-key 域内。
         const Slice manifest_smallest(manifest_smallest_ikey);
         const Slice manifest_largest(manifest_largest_ikey);
         const auto valid_boundary = [](const Slice& key) noexcept {
@@ -2159,9 +2154,8 @@ private:
         std::string actual_smallest_user;
         std::string actual_largest_user;
         bool have_actual_key = false;
-        // B16: sampled maximum record sequence from the blocks/meta already read
-        // below (first/last data blocks + MetaBlock). See header for the sampling
-        // contract; full coverage is ValidateFullIntegrity's job.
+        // B16：从下面已读的块/meta（首/末数据块 + MetaBlock）采样
+        // 最大记录序号。采样契约见头文件；全量覆盖由 ValidateFullIntegrity 负责。
         uint64_t sampled_max_sequence = 0;
 
         if (!index_.empty()) {
@@ -2209,9 +2203,9 @@ private:
             }
         }
 
-        // Verify the current on-disk MetaBlock rather than trusting a possibly
-        // previously cached parse. Range endpoints and merge-only keys enlarge
-        // the Version interval even when they have no point record in data blocks.
+        // 校验当前磁盘上的 MetaBlock，而不是信任可能先前缓存的解析结果。
+        // range 端点与仅 merge 的 key 即使没有数据块中的点记录，
+        // 也会扩大 Version 区间。
         std::string meta_payload;
         std::unique_ptr<MetaBlockReader> meta_reader;
         Status meta_st = ReadMetaBlockFromDisk(&meta_payload, &meta_reader);
@@ -2254,12 +2248,11 @@ private:
         if (CompareUserKeys(manifest_largest_user, Slice(actual_largest_user)) < 0)
             return Status::Corruption("MANIFEST SST largest key excludes on-disk data/meta: " + path_);
 
-        // B16: sampled sequence cross-check (same error texts as the full scan in
-        // VerifyIntegrity(kLiveSst), so diagnostics stay consistent). A record
-        // newer than the file's own last_sequence means tag6 metadata lies about
-        // the file; a record newer than MANIFEST LastSequence means the Version
-        // would expose writes the recovery anchor does not cover. 0 = unknown
-        // (legacy no-tag6 records / empty database) and skips that bound.
+        // B16：采样的序号交叉校验（错误文案与 VerifyIntegrity(kLiveSst)
+        // 的全量扫描一致，以保持诊断一致）。记录比文件自身的 last_sequence
+        // 更新，说明 tag6 元数据对文件撒谎；记录比 MANIFEST LastSequence
+        // 更新，说明 Version 会暴露恢复锚点未覆盖的写入。
+        // 0 = 未知（无 tag6 的旧记录 / 空库），跳过该边界。
         if (file_last_sequence != 0 && sampled_max_sequence > file_last_sequence)
             return Status::Corruption(
                 "SST last_sequence is below an on-disk record: " + path_);
@@ -2269,8 +2262,8 @@ private:
         return Status::OK();
     }
 
-    // Read and validate a fresh on-disk MetaBlock. The returned reader stores
-    // parsed strings independently; payload remains alive for its Slice view.
+    // 读取并校验一份新的磁盘 MetaBlock。返回的 reader 独立保存
+    // 解析出的字符串；payload 保持存活以支撑其 Slice 视图。
     Status TableReader::ReadMetaBlockFromDisk(std::string* payload,
         std::unique_ptr<MetaBlockReader>* reader) const {
         if (!payload || !reader)

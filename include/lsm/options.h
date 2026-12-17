@@ -357,7 +357,7 @@ namespace lsm {
         // 堆路径输出逐字节一致，故转默认开。LSM_HEAP_MERGE=0 可显式关做 A/B 回退。
         bool        compaction_heap_merge = true;
 
-        // --- memtable / filter ---
+        // --- memtable / 过滤器 ---
         // memtable 实现类型。默认 kSkipList（分片写无锁竞争，实测 memtable_lock 恒 0）。
         MemTableType memtable_type = MemTableType::kSkipList;
         // 过滤器实现类型。默认 kStandardBloom（固定位宽，Tune 空操作）。

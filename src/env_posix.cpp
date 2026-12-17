@@ -385,10 +385,10 @@ public:
     //   AppendAt 承诺按给定偏移覆盖写；初始 offset_ 由 fstat 取得。
     Status NewAppendableFile(const std::string& path,
         std::unique_ptr<WritableFile>* result) override {
-        // Do not use O_APPEND here: Linux pwrite() on an O_APPEND fd
-        // appends at EOF even when an explicit offset is supplied. WritableFile
-        // promises AppendAt(offset) overwrite semantics; upper layers serialize
-        // Append on a shared appendable handle and maintain offset_ themselves.
+        // 此处不要使用 O_APPEND：在 Linux 上，对以 O_APPEND 打开的 fd
+        // 调用 pwrite() 时，即使显式传入偏移，数据也会追加到 EOF。
+        // WritableFile 承诺 AppendAt(offset) 的覆盖写语义；上层会串行化
+        // 共享可追加句柄上的 Append，并自行维护 offset_。
         int fd = ::open(path.c_str(),
             port::kOpenReadWriteCreate,
             port::kDefaultFileMode);

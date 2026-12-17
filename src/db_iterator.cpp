@@ -35,9 +35,9 @@ namespace lsm {
         std::shared_ptr<const MergeOperator> merge_op)
         : sv_(sv), snapshot_seq_(snapshot_seq), prefix_(std::move(prefix)),
           merge_op_(std::move(merge_op)) {
-        // Construction owns the caller's SuperVersion reference from entry.
-        // If building source vectors or the initial seek allocates unsuccessfully,
-        // return a valid error iterator so the caller can inspect status().
+        // 构造入口即接管调用方持有的 SuperVersion 引用。
+        // 若构建源向量或初始 seek 时内存分配失败，
+        // 仍返回处于错误状态的迭代器对象，供调用方检查 status()。
         try {
             BuildSources();
             SeekInternal(Slice());
@@ -49,10 +49,10 @@ namespace lsm {
     }
 
     DBIterator::~DBIterator() {
-        // Source iterators retain raw pointers to their MemTable/TableReader
-        // hosts. Those hosts are owned by sv_; destroy every child iterator
-        // before dropping the final SuperVersion reference, otherwise an RCU
-        // purge may reclaim the hosts while sources_ is still being destroyed.
+        // 各源迭代器持有其 MemTable/TableReader 宿主的裸指针。
+        // 这些宿主由 sv_ 持有；必须先销毁全部子迭代器，再释放最后的
+        // SuperVersion 引用，否则 RCU 回收可能在 sources_ 尚未析构完时
+        // 释放宿主。
         sources_.clear();
         meta_keys_.clear();
         if (sv_) {
@@ -389,9 +389,9 @@ namespace lsm {
     }
 
     void DBIterator::Seek(const Slice& target) {
-        // status() is the first-error channel and remains sticky. Once a source
-        // or allocation failed, a later Seek must not revive an iterator whose
-        // source cursor state may already have been partially advanced.
+        // status() 是首个错误通道且保持粘滞。一旦某个源或内存分配失败，
+        // 后续 Seek 不得复活迭代器：其源游标状态
+        // 可能已经部分推进。
         if (!status_.ok()) {
             valid_ = false;
             return;

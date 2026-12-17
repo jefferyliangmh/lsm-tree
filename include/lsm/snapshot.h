@@ -48,11 +48,11 @@ namespace lsm {
                 count_.fetch_sub(1, std::memory_order_relaxed);
             }
         }
-        // 功能: 当前活跃快照数。线程安全: 持锁。
+        // 功能: 当前活跃快照数。线程安全: 无锁（relaxed 原子读）。
         size_t Count() const noexcept {
-            // Writers only need a conservative "any snapshot is active?" test.
-            // Avoid taking the registry mutex on every WriteInternal batch;
-            // Sorted() keeps using mu_ for the exact compaction snapshot list.
+            // 调用方（GetStats）只需保守的活跃快照计数，无需精确列表。
+            // Count() 因此直接原子读取 count_，不获取注册表互斥锁；
+            // Sorted() 仍使用 mu_ 获取精确的 compaction 快照列表。
             return count_.load(std::memory_order_relaxed);
         }
         // 功能: 升序导出全部活跃快照序列号（compaction 保留判定用）。

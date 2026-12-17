@@ -160,9 +160,9 @@ namespace lsm {
             uint64_t max_seq = 0;
             for (size_t i = lo; i > 0; --i) {
                 const size_t index = i - 1;
-                // Every earlier tombstone has begin_key <= key. If the maximum
-                // end key in this prefix is <= key, no earlier interval can
-                // cover key, so the backward scan can stop safely.
+                // 更早的每个 tombstone 都有 begin_key <= key。若该前缀中
+                // 最大的 end key <= key，则任何更早的区间都不可能
+                // 覆盖 key，反向扫描可以安全结束。
                 const size_t max_end_index = prefix_max_end_indices_[index];
                 if (Slice(range_tombstones_[max_end_index].end_key).compare(key) <= 0)
                     break;
@@ -214,9 +214,9 @@ namespace lsm {
                 if (!DecodeU64(p, end, rt.seq)) return false;
                 if (rt.seq == 0 || rt.seq > kMaxAssignableSequenceNumber)
                     return false;
-                // Lookup uses binary search by begin_key and relies on valid
-                // half-open intervals. Reject malformed ordering instead of
-                // silently returning incomplete coverage results.
+                // 查找按 begin_key 二分，依赖区间均为合法的
+                // 半开区间。遇到非法顺序应直接拒绝，
+                // 不能静默返回不完整的覆盖结果。
                 if (Slice(rt.begin_key).compare(Slice(rt.end_key)) >= 0)
                     return false;
                 if (!range_tombstones_.empty() &&
@@ -242,10 +242,10 @@ namespace lsm {
                 if (!DecodeU64(p, end, mo.seq)) return false;
                 if (mo.seq == 0 || mo.seq > kMaxAssignableSequenceNumber)
                     return false;
-                // CollectMergeOperands binary-searches user_key and expects
-                // strictly descending sequence order within each key. A global
-                // write sequence identifies one operation, so equal sequences
-                // would duplicate a merge operand and must be rejected.
+                // CollectMergeOperands 按 user_key 二分查找，并要求同一 key
+                // 内的 sequence 严格降序。全局写入 sequence 唯一标识一次操作，
+                // 所以 sequence 相等就意味着同一个 merge operand 被重复记录，
+                // 必须拒绝。
                 if (!merge_operands_.empty()) {
                     const auto& previous = merge_operands_.back();
                     const int key_order = Slice(previous.user_key).compare(
@@ -288,7 +288,7 @@ namespace lsm {
         Slice data_;
         bool valid_ = false;
         std::vector<RangeTombstone> range_tombstones_;
-        // Index of the maximum end key in each prefix; avoids per-entry string copies.
+        // 记录每个前缀中最大 end key 的下标；避免逐条复制字符串。
         std::vector<size_t> prefix_max_end_indices_;
         std::vector<MergeOperand>   merge_operands_;
     };

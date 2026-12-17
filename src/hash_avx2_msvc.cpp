@@ -34,7 +34,7 @@ namespace lsm {
 // 返回: true=可走 AVX2。线程安全: 纯查询，上层 magic static 只调一次。
 bool BloomHash::AVX2Probe() noexcept {
     int regs[4] = {0, 0, 0, 0};   // CPUID 输出：EAX/EBX/ECX/EDX
-    // CPUID leaf 7, subleaf 0: EBX bit 5 = AVX2
+    // CPUID leaf 7、subleaf 0：EBX 第 5 位 = AVX2
     __cpuidex(regs, 7, 0);
     if ((regs[1] & (1 << 5)) == 0) return false;
     // OS 必须启用 XSAVE 且保存 YMM 状态（XCR0 bits 1/2），否则 AVX 指令会 #UD。

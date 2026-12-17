@@ -132,11 +132,11 @@ namespace lsm {
                             record.sequence >= kMaxSequenceNumber ||
                             (last_record_sequence != 0 &&
                                 record.sequence <= last_record_sequence)) {
-                            // Sequence zero is reserved as the "no assigned sequence"
-                            // sentinel by the writer/recovery state. Reject it explicitly:
-                            // using last_record_sequence==0 alone as the "first record"
-                            // marker would otherwise accept one or more zero-sequence
-                            // records before the monotonicity check becomes active.
+                            // 序列号 0 被写入/恢复状态保留为“未分配序列号”的
+                            // 哨兵值。必须显式拒绝它：
+                            // 若仅用 last_record_sequence==0 作为“首条记录”标记，
+                            // 就会在单调性检查生效之前，
+                            // 接受一条或多条序列号为 0 的记录。
                             parse_error = Status::Corruption("WAL sequence is outside the 56-bit domain or not increasing");
                         } else {
                             last_record_sequence = record.sequence;
@@ -240,9 +240,9 @@ namespace lsm {
                         last_error_ = open_status_;
                         return open_status_;
                     }
-                    // POSIX ftruncate changes file length in cache but does not
-                    // make that metadata durable. Sync the reopened WAL before
-                    // accepting new appends, or a crash can resurrect the corrupt tail.
+                    // POSIX ftruncate 只在缓存中改变文件长度，并不会
+                    // 使该元数据持久化。接收新追加前先 Sync 重新打开的 WAL，
+                    // 否则崩溃可能让损坏的尾部重新出现。
                     st = file_->Sync();
                     if (!st.ok()) {
                         last_error_ = st;

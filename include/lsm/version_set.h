@@ -86,7 +86,7 @@ namespace lsm {
         // 线程安全: 仅构建期由持 VersionSet::mu_ 的提交线程调用。
         void AddFile(int level, const VersionEdit::FileMeta& f,
             std::shared_ptr<TableReader> reader);
-        // 功能: 从指定层移除文件号匹配的 SST 并 RefreshLevelLayout；层号越界为无操作。
+        // 功能: 从指定层移除文件号匹配的 SST 并 RefreshLevelLayout；level >= levels.size() 为无操作，level < 0 抛。
         // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
         void RemoveFile(int level, uint64_t number);
 
@@ -97,8 +97,9 @@ namespace lsm {
         // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
         void AddFileDeferred(int level, const VersionEdit::FileMeta& f,
             std::shared_ptr<TableReader> reader);
-        // 功能: 只从指定层容器移除文件号匹配的 SST，不刷新布局缓存；层号越界为
-        //   无操作。与 AddFileDeferred 配套，批末统一 SortAndRefreshLayout。
+        // 功能: 只从指定层容器移除文件号匹配的 SST，不刷新布局缓存；
+        //   level >= levels.size() 为无操作，level < 0 抛。与 AddFileDeferred
+        //   配套，批末统一 SortAndRefreshLayout。
         // 线程安全: 仅构建期由持 mu_ 的提交线程调用。
         void RemoveFileDeferred(int level, uint64_t number);
         // 功能: 对指定层做一次排序（L0 按文件号降序 / Ln 按 smallest 升序）+
@@ -137,7 +138,8 @@ namespace lsm {
     };
 
     // 全库元数据管理者：MANIFEST 持久化 + 版本发布 + 文件号分配。
-    // 线程安全: 公开方法内部持 mu_（除无锁快路径），可多线程并发调用。
+    // 线程安全: 公开方法内部持 mu_（除无锁快路径），可多线程并发调用；
+    //   启动期钩子 SetFilterTelemetry 不取锁。
     class VersionSet {
     public:
         struct WalSegmentState {
@@ -197,8 +199,8 @@ namespace lsm {
         Status LogAndApply(VersionEdit* edit,
             const std::vector<std::shared_ptr<TableReader>>& readers);
 
-        // Deterministic test hook: fail before candidate Version construction,
-        // i.e. before any MANIFEST bytes are appended.
+        // 确定性测试钩子：在构建候选 Version 之前失败，
+        // 即在追加任何 MANIFEST 字节之前。
         static void FailNextCandidatePreparationForTesting() noexcept {
             fail_next_candidate_preparation_for_testing_.store(true,
                 std::memory_order_release);
@@ -287,7 +289,7 @@ namespace lsm {
         Options opt_;                               // 配置副本（构造后不变）
         std::shared_ptr<ShardedLRUCache> cache_;    // 全库共享 block cache（构造后不变）
 
-        mutable std::mutex mu_;          // 保护以下全部可变状态（const 读也要持锁）
+        mutable std::mutex mu_;          // 保护以下全部可变状态（const 读也要持锁；filter_telemetry_ 除外）
         std::shared_ptr<Version> current_;  // 当前版本；替换即发布，旧版本靠引用存活
         uint64_t last_sequence_ = 0;     // 已提交最大序列号（条数语义，单调递增）
         uint64_t log_number_ = 0;        // 当前 WAL 文件号

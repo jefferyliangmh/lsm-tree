@@ -111,9 +111,9 @@ namespace lsm {
         void AddMergeOperand(const std::string& key, const std::string& operand,
             uint64_t seq) {
             std::lock_guard<std::mutex> lk(meta_mu_);
-            // Historical operands are immutable after publication. Put/Delete
-            // supersede them by sequence number; reclamation is deferred until
-            // the memtable is no longer reachable by any pinned read view.
+            // 历史 operand 发布后不可变。Put/Delete
+            // 会按序列号覆盖它们；回收推迟到该 memtable
+            // 不再被任何固定读视图可达之后。
             meta_merge_operands_.push_back({ key, operand, seq });
             // meta 统计计入轮转阈值：纯 Merge 表也受 memtable_entries/
             // memtable_bytes 约束。

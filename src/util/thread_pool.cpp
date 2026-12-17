@@ -20,11 +20,11 @@ namespace util {
                 threads_.emplace_back([this] { Worker(); });
         }
         catch (...) {
-            // A partially constructed pool already owns worker threads. They
-            // wait on cv_ and do not observe jthread stop tokens, so merely
-            // unwinding threads_ would deadlock while joining them. Publish the
-            // normal shutdown condition, wake every worker, and join explicitly
-            // before rethrowing the original construction failure.
+            // 部分构造完成的线程池已经拥有工作线程。它们
+            // 等待 cv_，且不观察 jthread 的 stop token，因此仅让 threads_
+            // 展开析构就会在 join 这些线程时死锁。应发布
+            // 正常关闭条件，唤醒每个工作线程，并在重新抛出
+            // 原始构造异常之前显式 join。
             {
                 std::lock_guard lk(mu_);
                 stopping_ = true;

@@ -168,9 +168,9 @@ namespace lsm {
             data_.size() - 4 - num_restarts_ * 4);
     }
 
-    // Expensive verifier used by TableReader::ValidateFullIntegrity(). The normal
-    // read path keeps Block construction O(1); this scan proves the restart array
-    // points to real entry boundaries and that all prefix-compressed keys are ordered.
+    // TableReader::ValidateFullIntegrity() 使用的昂贵校验器。正常
+    // 读路径保持 Block 构造为 O(1)；本次扫描证明 restart 数组指向
+    // 真实的 entry 边界，且所有前缀压缩 key 均有序。
     bool Block::ValidateStructure(std::string* first_key_out,
         std::string* last_key_out, uint64_t* max_sequence_out,
         EntryValidator entry_validator, void* validator_context) const {

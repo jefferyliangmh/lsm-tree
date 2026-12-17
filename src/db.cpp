@@ -73,7 +73,7 @@ namespace lsm {
             const auto parsed = std::from_chars(begin, end, generation);
             if (parsed.ec != std::errc{} || parsed.ptr == begin ||
                 std::to_string(generation) != std::string(begin, parsed.ptr))
-                return false;  // Reject aliases such as WAL-01.log.
+                return false;  // 拒绝 WAL-01.log 这类别名。
             uint32_t segment = 0;
             if (parsed.ptr != end) {
                 if (*parsed.ptr != '_') return false;
@@ -82,7 +82,7 @@ namespace lsm {
                 if (segment_parsed.ec != std::errc{} || segment_parsed.ptr != end ||
                     segment == 0 ||
                     std::to_string(segment) != std::string(segment_begin, end))
-                    return false;  // Reject aliases such as WAL-1_01.log.
+                    return false;  // 拒绝 WAL-1_01.log 这类别名。
             }
             out->generation = generation;
             out->segment = segment;
@@ -154,17 +154,16 @@ namespace lsm {
         // 同时重放 WAL、同时追加 MANIFEST。这里补齐这一层。
         std::mutex g_open_dirs_mu;
         std::map<std::string, int> g_open_dirs;
-        // One-shot fault hook for the narrow interval after a sequence-completion
-        // reservation is consumed but before the contiguous watermark is published.
+        // 一次性故障钩子：序列完成预约已被消费、但连续水位尚未发布之间的
+        // 短暂窗口。
         std::atomic<bool> g_fail_next_completion_after_slot_release{ false };
-        // One-shot deterministic fault for read-path exception handling tests.
+        // 读路径异常处理测试用的一次性确定性故障。
         std::atomic<bool> g_fail_next_point_read_for_testing{ false };
-        // WR-D1 test hook: pause the next CompleteSequenceRange at entry (WAL
-        // already durable, MemTable applied, WAL internal locks released) until
-        // the test releases it. This deterministically lags the contiguous
-        // watermark behind a later batch that completes on another thread.
-        // The paused writer still holds write_mu_ shared, so tests must not
-        // request exclusive-write operations (Flush/rotation) while paused.
+        // WR-D1 测试钩子：在下一个 CompleteSequenceRange 入口暂停（此时 WAL
+        // 已持久化、MemTable 已应用、WAL 内部锁已释放），直到测试释放。
+        // 这能让连续水位确定性地落后于另一线程上完成的较晚批次。
+        // 被暂停的写者仍持有 write_mu_ 共享锁，故暂停期间测试不得
+        // 请求独占写操作（Flush/轮转）。
         std::atomic<bool> g_pause_next_completion{ false };
         std::atomic<bool> g_completion_pause_entered{ false };
         std::atomic<bool> g_completion_pause_release{ false };
@@ -206,9 +205,9 @@ namespace lsm {
             bool dismissed = false;
             ~CtorLockGuard() noexcept {
                 if (dismissed) return;
-                // Release the OS lock before removing the process-local reservation.
-                // Otherwise another same-process opener could pass the registry while
-                // the previous constructor still owns the inter-process lock.
+                // 先释放 OS 锁，再移除进程内预占。
+                // 否则同一进程的另一个打开者可能穿过注册表，
+                // 而前一个构造函数仍持有跨进程锁。
                 if (handle && *handle) {
                     void* owned = *handle;
                     *handle = nullptr;
@@ -244,43 +243,35 @@ namespace lsm {
         std::mutex watermark_mu_;
         uint64_t next_expected_ = 1;
         std::vector<std::pair<uint64_t, uint64_t>> completed_ranges_;
-        // Number of WAL-reserved writes that may still need one out-of-order
-        // completion interval. Capacity is reserved before WAL sequence allocation,
-        // so CompleteSequenceRange never allocates after data has been published.
+        // 已预约 WAL 的写入数量：它们可能仍需要一个乱序完成区间。
+        // 容量在 WAL 分配序列号之前预约，因此 CompleteSequenceRange
+        // 在数据发布之后不再分配内存。
         size_t completion_slots_inflight_ = 0;
-        // WR-D1 (read-your-own-writes, default-on): per-thread upper bound of
-        // the last write this DB acknowledged on that thread. Implicit reads
-        // and new snapshots wait until the contiguous completed watermark has
-        // caught up with the calling thread's own acknowledged sequence, so a
-        // successful Put/Write is immediately visible to the same thread even
-        // when concurrent batches complete out of order and the watermark lags.
-        // Cross-thread visibility keeps the contiguous-watermark semantics.
-        // Entries are created before WAL sequence allocation (retryable failure
-        // zone); updates after completion are allocation-free find+assign.
-        // Thread-id reuse is harmless: the watermark is monotonic, so a stale
-        // bound left by an exited thread is either already satisfied or the DB
-        // is frozen (the wait predicate exits fail-closed).
+        // WR-D1（读己之写，默认开启）：每线程在该线程上最后一次被本 DB 确认的
+        // 写入序号上界。隐式读与新快照会等到连续完成水位追上调用线程自己
+        // 已确认的序号，因此即使并发批次乱序完成、水位滞后，成功的 Put/Write
+        // 对同线程也立即可见。跨线程可见性仍保持连续水位语义。
+        // 条目在 WAL 分配序列号之前创建（可重试失败区）；完成后的更新是无分配的
+        // find+assign。线程 id 复用无害：水位单调，已退出线程留下的旧上界
+        // 要么已满足，要么 DB 已冻结（等待谓词 fail-closed 退出）。
         std::mutex ryw_mu_;
         std::unordered_map<std::thread::id, uint64_t> ryw_seq_;
-        // Notified by CompleteSequenceRange whenever the watermark advances.
-        // Waiters hold watermark_mu_ and use this cv; the predicate also exits
-        // on the sticky freeze flags and shutdown so no read can hang forever.
+        // 每当水位推进，CompleteSequenceRange 都 notify。
+        // 等待者持有 watermark_mu_ 并使用此 cv；谓词在粘滞冻结标志与
+        // shutdown 时也会退出，故读不会永久挂起。
         std::condition_variable ryw_cv_;
-        // A WAL-backed write failed in a way that may leave the active generation
-        // uncertain (partial MemTable apply or an escaped Append exception). Keep
-        // the active WAL as the recovery source and forbid rotation/flush until reopen.
+        // 一次 WAL 写入失败可能使活动代际处于不确定状态（MemTable 部分应用
+        // 或 Append 异常外泄）。保留活动 WAL 作为恢复源，并禁止轮转/flush
+        // 直到重开。
         std::atomic<bool> memtable_apply_failed_{ false };
-        // A durable metadata change may outlive a failed read-view publication.
-        // Preserve the prior SuperVersion and reject mutations until reopen.
+        // 已持久化的元数据变更可能在读视图发布失败后仍然存在。
+        // 保留此前的 SuperVersion，并拒绝所有变更直到重开。
         std::atomic<bool> superversion_publish_failed_{ false };
-        // WR-D6: sticky background maintenance failure. Set when a background
-        // flush/compaction worker fails on SST I/O (or throws) and when a
-        // foreground flush fails after the data was already durable. The WAL
-        // still holds every acknowledged write, so the failure is recoverable
-        // by reopening; until then the instance refuses new writes instead of
-        // growing memory/WAL behind maintenance that cannot persist data.
-        // Cleared only by a successful full flush drain (foreground recovery
-        // after a transient fault) or implicitly by reopening the database.
+        // WR-D6：粘滞的后台维护失败。后台 flush/compaction 工作者在 SST I/O
+        // 失败（或抛异常）时置位，数据已持久化后前台 flush 失败时也置位。
+        // WAL 仍保有每条已确认写入，因此重开即可恢复；在此之前实例拒绝新写入，
+        // 而不是在无法落盘的维护之后继续增长内存/WAL。只有成功的完整 flush
+        // 排空（瞬时故障后的前台恢复）或重开数据库才清除。
         std::atomic<bool> bg_error_{ false };
         std::shared_ptr<SnapshotRegistry> snapshots_ = std::make_shared<SnapshotRegistry>();
         mutable std::mutex memtable_mu_;
@@ -294,14 +285,13 @@ namespace lsm {
         std::atomic<size_t> l0_file_count_{ 0 };
         uint64_t mutable_log_number_ = 0;
         uint64_t current_wal_number_ = 0;
-        // Snapshot registration excludes compaction for the entire compaction
-        // transaction, including periods where compaction_mu_ is temporarily released
-        // for parallel Run workers. This prevents a new snapshot from appearing after
-        // the active-snapshot list was captured but before a CompactionFilter drops data.
+        // 快照注册在整个 compaction 事务期间排除 compaction，包括为并行 Run
+        // 工作者临时释放 compaction_mu_ 的时段。这防止新快照在活跃快照列表
+        // 捕获之后、CompactionFilter 丢弃数据之前出现。
         mutable std::shared_mutex snapshot_compaction_mu_;
         mutable std::shared_mutex write_mu_;
-        // Checkpoint gate: writers take the atomic fast path after acquiring
-        // write_mu_; checkpoint activation first drains that shared-lock cohort.
+        // 检查点闸门：写者取得 write_mu_ 后走原子快路径；
+        // 检查点激活先排空持有该共享锁的一批写者。
         std::atomic<bool> checkpoint_active_{ false };
         std::mutex checkpoint_serial_mu_;
         std::mutex checkpoint_gate_mu_;
@@ -309,14 +299,14 @@ namespace lsm {
         std::mutex rotate_mu_;
         std::mutex flush_mu_;
         std::mutex file_number_mu_;
-        // Serializes WAL MANIFEST metadata callbacks with flush replay-floor edits.
-        // Lock order when combined with memtable_mu_ is memtable_mu_ -> wal_metadata_mu_.
+        // 将 WAL 的 MANIFEST 元数据回调与 flush 的 replay-floor 编辑串行化。
+        // 与 memtable_mu_ 组合时锁序为 memtable_mu_ -> wal_metadata_mu_。
         std::mutex wal_metadata_mu_;
         std::condition_variable memtable_cv_;
         std::shared_ptr<ShardedLRUCache> block_cache_;
         VersionSet versions_;
-        // VersionSet must outlive WAL: WAL::~WAL may commit a final durable boundary
-        // through MetadataCallbacks while stopping its background Sync thread.
+        // VersionSet 必须比 WAL 晚析构：WAL::~WAL 在停止其后端 Sync 线程时，
+        // 可能经 MetadataCallbacks 提交最后一个 durable boundary。
         std::unique_ptr<WAL> wal_;
         VersionManager version_mgr_;
         std::unique_ptr<CompactionPolicy> policy_;
@@ -403,9 +393,9 @@ namespace lsm {
                     const uint64_t old_size = old->second.durable_size;
                     const uint64_t old_sequence = old->second.last_sequence;
                     if (durable_size < old_size && last_sequence <= old_sequence)
-                        return Status::OK(); // an older Sync callback arrived after a newer one
+                        return Status::OK(); // 较旧的 Sync 回调晚于较新的回调到达
                     if (durable_size == old_size && last_sequence == old_sequence)
-                        return Status::OK(); // duplicate Sync of the same stable prefix
+                        return Status::OK(); // 同一稳定前缀的重复 Sync
                     if (durable_size <= old_size || last_sequence <= old_sequence)
                         return Status::Corruption(
                             "WAL durable size/sequence boundary did not advance together");
@@ -580,9 +570,9 @@ namespace lsm {
             impl_->lock_key_ = CanonicalDbPath(impl_->opt_.db_path);
         }
 
-        // Install rollback before reserving the in-process key or opening LOCK.
-        // POSIX fcntl locks are process-associated: opening a second fd and then
-        // unlocking it can release the first DB instance's lock in this process.
+        // 在预留进程内 key 或打开 LOCK 之前安装回滚。
+        // POSIX fcntl 锁与进程关联：打开第二个 fd 再解锁，可能释放本进程中
+        // 第一个 DB 实例的锁。
         CtorLockGuard ctor_lock_guard{
             &impl_->lock_handle_, &impl_->lock_registered_, &impl_->lock_key_ };
         if (!impl_->read_only_) {
@@ -594,8 +584,8 @@ namespace lsm {
                 g_open_dirs.emplace(impl_->lock_key_, 1);
                 impl_->lock_registered_ = true;
             }
-            // Reserve locally before LockFile: a same-process second open must be
-            // rejected before it can open/close another fd for the same fcntl lock.
+            // 在 LockFile 之前先做进程内预占：同进程的第二次打开必须被拒绝，
+            // 不能让它为同一个 fcntl 锁再打开/关闭一个 fd。
             Status st_lock = FileSystem::Default()->LockFile(impl_->opt_.db_path + "/LOCK",
                 &impl_->lock_handle_);
             if (!st_lock.ok())
@@ -681,8 +671,8 @@ namespace lsm {
             }
             else if (child.rfind("WAL-", 0) == 0 && child.size() >= 8 &&
                 child.compare(child.size() - 4, 4, ".log") == 0) {
-                // A malformed file using the reserved WAL namespace must not be
-                // silently ignored: it may contain the only copy of acknowledged data.
+                // 占用保留 WAL 命名空间但格式不正确的文件不能被静默忽略：
+                // 它可能含有已确认数据的唯一副本。
                 throw std::runtime_error("malformed WAL segment filename: " + child);
             }
         }
@@ -703,10 +693,9 @@ namespace lsm {
         // 必须拒绝打开而不是静默丢数据。同一代际的任意一段都算该代际还在。
         const uint64_t minimum_log = impl_->versions_.LogNumber();
 
-        // If MANIFEST tracking is enabled, it is authoritative for every new-format
-        // generation still in the replay range. Directory enumeration may find
-        // empty prebuild orphans, but it must never reconstruct a missing high-water
-        // mark or silently accept a missing published segment.
+        // 启用 MANIFEST tracking 时，它对回放范围内每个新格式代际都是权威。
+        // 目录枚举可能发现空 prebuild 孤儿，但绝不能重建缺失的高水位，
+        // 也不能静默接受缺失的已发布段。
         const bool wal_tracking_enabled = impl_->versions_.WalTrackingEnabled();
         const auto tracked_wal_generations = impl_->versions_.WalGenerations();
         if (wal_tracking_enabled) {
@@ -768,10 +757,9 @@ namespace lsm {
                 throw std::runtime_error(
                     "MANIFEST enables WAL tracking but has no active replay generation");
 
-            // A segment above the MANIFEST high-water mark or a newer generation
-            // absent from MANIFEST may be an empty prebuild/aborted-create orphan.
-            // A nonempty such file could contain data that was never committed to
-            // the authoritative WAL set, so refuse to guess.
+            // 高于 MANIFEST 高水位的段，或 MANIFEST 中不存在的新代际，
+            // 可能是空的 prebuild/创建中止孤儿。此类文件若非空，可能含有
+            // 从未提交进权威 WAL 集合的数据，因此拒绝猜测。
             wal_generations.erase(std::remove_if(wal_generations.begin(),
                 wal_generations.end(), [&](const WalRef& entry) {
                     const auto tracked = tracked_wal_generations.find(entry.generation);
@@ -781,11 +769,9 @@ namespace lsm {
                         uncommitted = entry.segment > tracked->second.highest_segment;
                     }
                     else {
-                        // A generation above the legacy cutoff is suspicious only
-                        // while it remains in the replay range. After the durable
-                        // replay floor advances, snapshot compaction may omit its
-                        // obsolete event while delayed file reclamation leaves the
-                        // old WAL files on disk.
+                        // 高于 legacy cutoff 的代际只有在回放范围内才可疑。
+                        // durable replay floor 前进之后，快照 compaction 可能省略
+                        // 其过期事件，而延迟的文件回收仍把旧 WAL 文件留在磁盘上。
                         uncommitted = entry.generation > legacy_max_generation &&
                             entry.generation >= minimum_log;
                     }
@@ -797,11 +783,9 @@ namespace lsm {
                 }), wal_generations.end());
         }
 
-        // Segment indices are allocated consecutively within a WAL generation.
-        // A missing middle segment must not be silently skipped: later segments
-        // can still have increasing sequence numbers, so sequence validation
-        // alone cannot reveal the lost records. Older generations below the
-        // MANIFEST replay floor are already obsolete and need not be checked.
+        // 段索引在一个 WAL 代际内连续分配。缺失的中间段不得静默跳过：
+        // 后续段仍可能有递增序列号，仅靠序列号校验发现不了丢失的记录。
+        // 低于 MANIFEST replay floor 的旧代际已过期，无需检查。
         for (size_t first = 0; first < wal_generations.size();) {
             size_t last = first + 1;
             while (last < wal_generations.size() &&
@@ -824,12 +808,10 @@ namespace lsm {
                 return entry.generation == minimum_log;
             }))
             throw std::runtime_error("MANIFEST references a missing WAL generation");
-        // A zero replay floor means the legacy wal.log is still the oldest
-        // required generation. The presence of a newer numbered generation does
-        // not replace it: the legacy file may contain acknowledged records from
-        // the immutable table that was rotated before the first flush committed.
-        // Replaying only later WALs would accept a sequence gap and silently lose
-        // those earlier records.
+        // replay floor 为 0 表示 legacy wal.log 仍是最老的必需代际。
+        // 存在更新的编号代际并不取代它：legacy 文件可能含有首个 flush 提交前
+        // 轮转的 immutable 表中已确认的记录。只回放后续 WAL 会接受序列空洞
+        // 并静默丢掉这些更早的记录。
         if (minimum_log == 0 && !legacy_wal_exists &&
             (!wal_generations.empty() || manifest_sequence != 0))
             throw std::runtime_error(
@@ -851,21 +833,19 @@ namespace lsm {
                 wal_inputs.push_back({ entry.generation, entry.segment,
                     impl_->opt_.db_path + "/" + entry.name });
         }
-        // A brand-new empty database has no WAL records to replay. Do not
-        // invent a wal.log input before it exists: the active WAL is created
-        // below, after recovery. Missing WALs referenced by a non-empty
-        // MANIFEST were rejected above and are never treated as synthetic.
-        // Probe logical WAL sizes once. Precreated future segments are legitimate
-        // zero-length files; only a nonempty later file proves that an earlier
-        // segment was sealed and followed by acknowledged data. If such a later
-        // file exists, a torn tail in the current file is not a recoverable
-        // end-of-log condition and must be treated as corruption.
+        // 全新的空数据库没有可回放的 WAL 记录。不要在 wal.log 存在之前
+        // 虚构一个输入：活动 WAL 在恢复之后于下方创建。非空 MANIFEST 引用的
+        // 缺失 WAL 已在上方被拒绝，绝不会被当作合成的。
+        // 一次性探测 WAL 逻辑大小。预建的未来段是合法的零长度文件；
+        // 只有非空的后续文件才能证明前一段已封口并接续了已确认数据。
+        // 若存在这样的后续文件，当前文件中的撕裂尾部就不是可恢复的日志终态，
+        // 必须按损坏处理。
         std::vector<size_t> later_nonempty_wal_count(wal_inputs.size() + 1, 0);
         for (size_t i = 0; i < wal_inputs.size(); ++i) {
             std::unique_ptr<RandomAccessFile> probe;
             const Status probe_status =
                 FileSystem::Default()->NewRandomAccessFile(wal_inputs[i].path, &probe);
-            if (probe_status.IsNotFound()) continue; // Synthetic empty wal.log on a new DB.
+            if (probe_status.IsNotFound()) continue; // 新库上的合成空 wal.log。
             if (!probe_status.ok())
                 throw std::runtime_error("probe WAL size " + wal_inputs[i].path +
                     ": " + probe_status.ToString());
@@ -906,10 +886,8 @@ namespace lsm {
             WalRecoveryMode recovery_mode = impl_->opt_.wal_recovery_mode;
             if (recovery_mode == WalRecoveryMode::kTolerateCorruptedTail &&
                 later_nonempty_wal_count[wi + 1] != 0) {
-                // A torn tail is tolerable only at the end of the nonempty WAL
-                // stream. An earlier segment was sealed before later data could
-                // be appended; truncating it and replaying a later segment would
-                // silently skip acknowledged records.
+                // 撕裂尾部只能出现在非空 WAL 流的末尾。较早的段在任何后续数据
+                // 追加之前就已封口；截断它并回放后续段会静默跳过已确认的记录。
                 recovery_mode = WalRecoveryMode::kAbsoluteConsistency;
             }
             uint64_t durable_size = 0;
@@ -963,10 +941,9 @@ namespace lsm {
                 break;
             }
         }
-        // For MANIFEST-tracked WALs, point-in-time recovery may truncate only an
-        // unconfirmed tail when every later published segment is empty. Nonempty
-        // later segments would need a transactional high-water rollback, so fail
-        // closed rather than deleting files that MANIFEST still declares.
+        // 对 MANIFEST tracking 的 WAL，只有在后续每个已发布段都为空时，
+        // 时间点恢复才可以截断未确认的尾部。非空的后续段需要事务性回滚高水位，
+        // 因此 fail-closed，而不是删除 MANIFEST 仍声明的文件。
         if (pit_stopped && wal_tracking_enabled &&
             later_nonempty_wal_count[pit_replayed_count] != 0)
             throw std::runtime_error(
@@ -977,9 +954,8 @@ namespace lsm {
         // 保证下次打开不会重放一致点之后的不可信数据。删除失败则拒绝打开
         //（宁可报错，不能留下"半恢复"状态）。此为该模式的显式语义，非默认行为。
         if (pit_stopped && !wal_tracking_enabled) {
-            // Legacy WAL has no MANIFEST high-water to preserve. Keep the historic
-            // point-in-time behavior: delete the untrusted suffix for writable opens
-            // and hide it from this read-only instance.
+            // legacy WAL 没有需要保留的 MANIFEST 高水位。保持历史时间点行为：
+            // 可写打开删除不可信后缀，只读实例则将其隐藏。
             if (!impl_->read_only_) {
                 for (size_t wi = pit_replayed_count; wi < wal_inputs.size(); ++wi) {
                     Status del = FileSystem::Default()->DeleteFile(wal_inputs[wi].path);
@@ -1043,9 +1019,9 @@ namespace lsm {
             impl_->wal_->SetNextSequence(recovered_sequence + 1);
         }
         else {
-            // Legacy WALs are replayed above and retained. A fresh tracked
-            // generation is committed only after its empty segment 0 and directory
-            // entry are durable; future segment/Sync metadata uses the callbacks.
+            // legacy WAL 已在上方回放并保留。新的 tracked 代际只有在其空的
+            // segment 0 与目录项都持久化之后才提交；后续的 segment/Sync 元数据
+            // 走回调。
             const uint64_t legacy_max_generation = wal_generations.empty()
                 ? 0 : wal_generations.back().generation;
             const bool fresh_database = wal_inputs.empty() &&
@@ -1096,8 +1072,8 @@ namespace lsm {
         if (!impl_->read_only_) {
             impl_->scheduler_ = std::make_unique<BackgroundScheduler>(
                 impl_->opt_.flush_threads, impl_->opt_.compaction_threads);
-            // Any failure here unwinds through CtorLockGuard, which releases both
-            // the OS lock and the process-local reservation in the correct order.
+            // 此处任何失败都经 CtorLockGuard 回滚，它按正确顺序释放 OS 锁
+            // 与进程内预占。
             impl_->bg_ = std::jthread([this] { BackgroundLoop(); });
         }
         // 构造成功：解除栈上守卫，锁所有权交还 impl_->lock_handle_ 成员，由 ~DB 释放。
@@ -1113,14 +1089,13 @@ namespace lsm {
     //       各等待路径以 acquire 读取后退出。
     // 注意: 目录锁用栈上 RAII 释放，覆盖下面多条提前 return 路径。
     DB::~DB() {
-        // Keep the process-local reservation until teardown and the OS unlock
-        // have both completed. Releasing it at destructor entry permits a second
-        // same-process DB to race the still-running flush/compaction shutdown.
+        // 保持进程内预占，直到收尾与 OS 解锁都完成。在析构入口就释放它，
+        // 会让同进程的第二个 DB 与仍在运行的 flush/compaction 收尾竞争。
         impl_->shutdown_.store(true, std::memory_order_release);
         impl_->background_cv_.notify_all();
         impl_->memtable_cv_.notify_all();
-        // WR-D1: implicit readers waiting for their own writes must observe
-        // shutdown and exit fail-closed instead of hanging in teardown.
+        // WR-D1：等待自己写入的隐式读者必须观察到 shutdown 并 fail-closed
+        // 退出，而不是在析构中挂起。
         {
             std::lock_guard lk(impl_->watermark_mu_);
             impl_->ryw_cv_.notify_all();
@@ -1146,8 +1121,8 @@ namespace lsm {
                         std::fprintf(stderr, "[DB::~DB] unlock raised an exception\n");
                     }
                 }
-                // Unlock first; the process-local reservation prevents another
-                // same-process open from entering during the fcntl unlock window.
+                // 先解锁；进程内预占可防止同进程的另一打开者在 fcntl 解锁窗口
+                // 期间进入。
                 if (registered && *registered && key) {
                     try {
                         std::lock_guard lk(g_open_dirs_mu);
@@ -1185,9 +1160,8 @@ namespace lsm {
                 return;
             }
 
-            // A partially applied WAL batch must remain in the active WAL; final
-            // Flush/Compaction would otherwise persist only its memtable prefix
-            // and may delete the complete recovery record.
+            // 部分应用于 MemTable 的 WAL 批次必须留在活动 WAL 中；否则收尾的
+            // Flush/Compaction 只固化其 memtable 前缀，并可能删掉完整的恢复记录。
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire)) {
                 std::fprintf(stderr,
                     "[DB::~DB] write path recovery required; preserving active WAL for recovery\n");
@@ -1198,9 +1172,8 @@ namespace lsm {
                     "[DB::~DB] SuperVersion publication failed; skipping final flush/compaction\n");
                 return;
             }
-            // WR-D6: background maintenance already failed on this instance;
-            // a final flush would very likely fail the same way and add noise.
-            // Every acknowledged write is still in the WAL; reopen recovers.
+            // WR-D6：本实例的后台维护已经失败；收尾 flush 很可能同样失败并
+            // 增加噪声。每条已确认写入仍在 WAL 中；重开可恢复。
             if (impl_->bg_error_.load(std::memory_order_acquire)) {
                 std::fprintf(stderr,
                     "[DB::~DB] background maintenance failed; preserving WAL for recovery\n");
@@ -1256,8 +1229,8 @@ namespace lsm {
             return true;
         }
         catch (const std::exception& e) {
-            // Candidate construction and RCU retirement reservation happen
-            // before exchange. A throw therefore leaves the previous view intact.
+            // 候选视图构造与 RCU 退役预约都在 exchange 之前完成。
+            // 因此抛异常时旧视图保持不变。
             impl_->superversion_publish_failed_.store(true, std::memory_order_release);
             impl_->memtable_cv_.notify_all();
             impl_->background_cv_.notify_all();
@@ -1288,9 +1261,8 @@ namespace lsm {
     void DB::InstallSuperVersionLocked(
         const std::shared_ptr<MemTable>& mutable_mem,
         const std::vector<std::shared_ptr<MemTable>>& immutable_mems) {
-        // Keep ownership until Install has completed. Building the view or
-        // reserving the RCU retirement slot may throw; neither failure may leak
-        // the candidate SuperVersion.
+        // 保持所有权直到 Install 完成。构造视图或预约 RCU 退役槽都可能抛异常；
+        // 两种失败都不得泄漏候选 SuperVersion。
         auto sv_owner = std::make_unique<SuperVersion>();
         auto* sv = sv_owner.get();
         sv->mutable_mem = mutable_mem;
@@ -1301,9 +1273,9 @@ namespace lsm {
         if (sv->version) {
             if (!sv->version->levels.empty())
                 l0_files = sv->version->levels[0].size();
-            // Count each meta source by its actual payload type. Treating every
-            // meta-only SST as both types forced Merge-only databases to scan all
-            // meta blocks for range tombstones on every point lookup (and vice versa).
+            // 按实际载荷类型统计每个 meta 源。把每个仅含 meta 的 SST 同时当作
+            // 两种类型，会迫使仅 Merge 的数据库在每次点查时扫描所有 meta 块的
+            // range tombstone（反之亦然）。
             for (const auto& level : sv->version->levels) {
                 for (const auto& f : level) {
                     if (!f.has_meta || !f.reader) continue;
@@ -1451,10 +1423,9 @@ namespace lsm {
     // 注意: 外层 while(true) 是背压重试循环——拿到共享锁后发现容量又满
     //       （其它写者抢先填满），放锁回到 ① 重新等待；正常路径一次即返回。
     Status DB::WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync) {
-        // Track the only interval for which WAL may have committed while the
-        // matching MemTable application/completion publication has not finished.
-        // An unexpected exception in that window must freeze the DB and leave the
-        // contiguous read watermark before the batch.
+        // 只跟踪这个区间：WAL 可能已提交，而对应的 MemTable 应用/完成发布
+        // 尚未结束。该窗口内的意外异常必须冻结 DB，并让连续读水位停留在
+        // 该批之前。
         uint64_t wal_range_pending_apply = 0;
         bool batch_completed = false;
         // B.6: 只读实例拒绝一切写入（Put/Delete/Write 全重载在此统一拦截），
@@ -1463,8 +1434,8 @@ namespace lsm {
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status(Code::kIOError);
-        // WR-D6: sticky background maintenance failure refuses new writes;
-        // acknowledged data stays in the WAL and a reopen recovers the instance.
+        // WR-D6：粘滞的后台维护失败拒绝新写入；已确认数据留在 WAL 中，
+        // 重开即可恢复实例。
         if (impl_->bg_error_.load(std::memory_order_acquire))
             return Status::IOError("background maintenance failed; reopen for recovery");
         if (entries.empty()) return Status::OK();
@@ -1489,10 +1460,9 @@ namespace lsm {
             // 直到函数返回（或轮转前主动 unlock）。轮转指针替换取独占端时，
             // 所有在途写者都已完成，保证 Add 与 shared_ptr 赋值不竞争。
             std::shared_lock write_lk(impl_->write_mu_);
-            // The exclusive write_mu_ acquisition used by CreateCheckpoint
-            // drains all earlier writers before publishing checkpoint_active_.
-            // A writer that arrives afterwards drops its shared lock before
-            // waiting, so it cannot block checkpoint Flush/rotation.
+            // CreateCheckpoint 使用独占 write_mu_ 获取，在发布 checkpoint_active_
+            // 之前排空所有更早的写者。之后到达的写者在等待前先放弃共享锁，
+            // 因此不会阻塞检查点的 Flush/轮转。
             if (impl_->checkpoint_active_.load(std::memory_order_acquire)) {
                 write_lk.unlock();
                 std::unique_lock gate_lock(impl_->checkpoint_gate_mu_);
@@ -1508,8 +1478,8 @@ namespace lsm {
                 return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 return Status::IOError("reopen required");
-            // WR-D6: re-check under the write lock; a background worker may
-            // have frozen maintenance between capacity wait and admission.
+            // WR-D6：在写锁内重新检查；后台工作者可能在容量等待与准入之间
+            // 冻结了维护。
             if (impl_->bg_error_.load(std::memory_order_acquire))
                 return Status::IOError("background maintenance failed; reopen for recovery");
             // 拿到锁后复核 stop 阈值（默认 4）：WaitForWriteCapacity 到这里
@@ -1545,9 +1515,8 @@ namespace lsm {
             // 在 sync=false 场景收益为负——WAL I/O 已足够快（连续 leader 优化已
             // 消除主要等待），两阶段调用增加的锁开销 > memtable insert 与 I/O
             // 重叠收益。因此该接口已完全删除，写路径统一走同步组提交。
-            // Reserve one completion-interval slot before WAL can allocate a
-            // sequence range. Concurrent writers account for both already queued
-            // intervals and all reservations that may later complete out of order.
+            // 在 WAL 分配序列区间之前预约一个完成区间槽。并发写者同时计入
+            // 已入队区间与此后可能乱序完成的全部预约。
             try {
                 std::lock_guard watermark_lk(impl_->watermark_mu_);
                 const size_t max_size = impl_->completed_ranges_.max_size();
@@ -1559,11 +1528,9 @@ namespace lsm {
                     impl_->completion_slots_inflight_ + 1;
                 if (impl_->completed_ranges_.capacity() < required)
                     impl_->completed_ranges_.reserve(required);
-                // WR-D1: register this thread's read-your-writes slot before
-                // any WAL sequence exists. A map allocation failure here is a
-                // retryable pre-sequence error handled by the catch below;
-                // the post-completion update is then an allocation-free
-                // find+assign and cannot fail after the write is durable.
+                // WR-D1：在任何 WAL 序列号存在之前登记本线程的读己之写槽。
+                // 这里的 map 分配失败是可重试的序列前错误，由下方 catch 处理；
+                // 完成后的更新则是无分配的 find+assign，在写入已持久化后不会失败。
                 {
                     std::lock_guard ryw_lk(impl_->ryw_mu_);
                     impl_->ryw_seq_.try_emplace(std::this_thread::get_id(), 0);
@@ -1571,9 +1538,8 @@ namespace lsm {
                 ++impl_->completion_slots_inflight_;
             }
             catch (...) {
-                // No WAL call has happened and no completion reservation was
-                // published. Capacity exhaustion or bad_alloc is a retryable
-                // pre-sequence failure, not a reason to poison the DB.
+                // 尚未发生 WAL 调用，也未发布完成预约。容量耗尽或 bad_alloc
+                // 是可重试的序列前失败，不是毒化 DB 的理由。
                 return Status(Code::kIOError);
             }
             struct CompletionSlotGuard {
@@ -1598,23 +1564,20 @@ namespace lsm {
                     : impl_->wal_->AppendBatch(entries, &s, sync);
             }
             catch (...) {
-                // WAL reports its assigned sequence through s immediately after
-                // reservation. If s is still zero, the exception happened before
-                // sequence allocation and no WAL tail/state can be uncertain.
+                // WAL 在预约之后立即通过 s 报告分配的序列号。若 s 仍为 0，
+                // 异常发生在序列分配之前，WAL 尾部/状态不可能处于不确定状态。
                 if (s == 0) {
                     completion_slot.Cancel();
                     return Status(Code::kIOError);
                 }
 
-                // Once a sequence was reserved, an escaped exception may have
-                // interrupted encoding/append after the WAL state changed. Do not
-                // apply the batch to MemTable; mark its range consumed for the
-                // watermark, preserve the active WAL, and require reopen.
+                // 一旦序列号已预约，外泄异常可能在 WAL 状态改变后打断编码/追加。
+                // 不要再把该批应用于 MemTable；把它的区间标记为已消费（对水位而言），
+                // 保留活动 WAL，并要求重开。
                 impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                 wal_range_pending_apply = s;
-                // CompleteSequenceRange owns the reserved-slot decrement once
-                // entered. Disarm the guard first so an exception after that
-                // decrement cannot make its destructor subtract the slot twice.
+                // 一旦进入 CompleteSequenceRange，预留槽的递减就归它负责。
+                // 先解除 guard，以免该递减之后的异常让析构再减一次槽。
                 completion_slot.Release();
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 wal_range_pending_apply = 0;
@@ -1629,13 +1592,11 @@ namespace lsm {
                 // 错误分支: WAL 已分配号段但写盘失败——数据不会进 memtable，
                 // 但号段必须记为已消耗，防止后续写入复用造成序列号冲突。
                 if (s != 0) {
-                    // A failed WAL append still consumes its assigned sequence
-                    // range. Freeze the DB exactly like the escaped-exception
-                    // path above (WAL-D1): the WAL may carry a sequence hole or
-                    // a torn tail, so later writes must not be acknowledged on
-                    // this generation; recovery after reopen decides the truth.
-                    // If publishing that gap itself throws, the outer boundary
-                    // freezes the DB rather than reusing the sequence.
+                    // 失败的 WAL append 仍会消费其已分配的序列区间。与上方异常
+                    // 外泄路径完全一样地冻结 DB（WAL-D1）：WAL 可能带序列空洞
+                    // 或撕裂尾部，因此后续写入不得在此代际被确认；重开后的恢复
+                    // 决定真相。若发布该空洞本身抛异常，外层边界会冻结 DB，
+                    // 而不是复用该序列号。
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     wal_range_pending_apply = s;
                     completion_slot.Release();
@@ -1647,9 +1608,8 @@ namespace lsm {
                 }
                 return st;
             }
-            // From this point WAL acknowledged a complete batch. Until MemTable
-            // apply and completed watermark publication both finish, an exception
-            // must make this generation recovery-only.
+            // 从此刻起 WAL 已确认一个完整批次。在 MemTable 应用与完成水位发布
+            // 都结束之前，发生异常都必须让此代际只能恢复。
             wal_range_pending_apply = s;
 
             bool need_flush = false;
@@ -1660,10 +1620,9 @@ namespace lsm {
             // SkipList 分片自带锁，可并发 Add；AppendOnly 表必须整体串行。
             const auto add_started = impl_->opt_.collect_write_path_stats
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            // Merge operands are retained for the lifetime of this memtable.
-            // Snapshot count is insufficient for reclamation: implicit Get and
-            // MultiGet readers pin a SuperVersion and completed_seq without
-            // registering in SnapshotRegistry.
+            // Merge operand 保留到此 memtable 的生命周期结束。快照计数不足以
+            // 作为回收判据：隐式 Get 与 MultiGet 读者会 pin 住 SuperVersion
+            // 和 completed_seq，但不登记到 SnapshotRegistry。
 
             if (impl_->mutable_mem_->IsThreadSafeAdd()) {
                 // 快路径（SkipList 分片表）: 不抢 impl_->memtable_mu_，分片内部锁
@@ -1695,9 +1654,8 @@ namespace lsm {
                 // C0.1: 批内插入全部完成 → 登记区间 [s, last]：推进 impl_->seq_
                 //（只前进不后退，release 与读侧 acquire 配对 5.5）并把连续
                 // 完成前缀吸收进快照水位（乱序批由挂起集合补发）。
-                // Transfer the reservation to CompleteSequenceRange before
-                // entering it; the guard must not decrement a slot that the
-                // completion path may already have consumed if it throws.
+                // 在进入 CompleteSequenceRange 之前把预约转移给它；guard 不得
+                // 递减完成后路径可能已经消费过的槽（如果它抛异常）。
                 completion_slot.Release();
                 CompleteSequenceRange(s, s + entries.size() - 1);
                 wal_range_pending_apply = 0;
@@ -1720,8 +1678,8 @@ namespace lsm {
                     impl_->stats_.memtable_lock_wait_ns.fetch_add(ElapsedNanos(lock_started),
                         std::memory_order_relaxed);
                 uint64_t seq = s;
-                // WAL contains the complete batch but MemTable may contain only
-                // its prefix. Freeze this generation and preserve WAL for replay.
+                // WAL 含有完整批次，而 MemTable 可能只含其前缀。
+                // 冻结此代际并保留 WAL 以供重放。
                 try {
                     for (const auto& e : entries) {
                         detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
@@ -1756,12 +1714,11 @@ namespace lsm {
                     (impl_->opt_.max_wal_bytes > 0 && impl_->wal_ &&
                         impl_->wal_->BytesWritten() >= impl_->opt_.max_wal_bytes);
             }
-            // WR-D1: publish this thread's acknowledged sequence bound. The
-            // entry was created in the pre-WAL reservation zone, so this is an
-            // allocation-free find+assign that cannot throw bad_alloc. Only
-            // successful writes (batch_completed) reach this point; failed
-            // writes never raise the bound. The catch-all below may still
-            // return OK for this write, and the bound is already recorded.
+            // WR-D1：发布本线程已确认的序列上界。条目已在 WAL 前的预约区
+            // 创建，因此这里是无分配的 find+assign，不会抛 bad_alloc。
+            // 只有成功的写入（batch_completed）才到达这里；失败的写入
+            // 绝不抬高上界。下方 catch-all 仍可能对该写入返回 OK，
+            // 而上界已记录。
             {
                 std::lock_guard ryw_lk(impl_->ryw_mu_);
                 auto ryw_it = impl_->ryw_seq_.find(std::this_thread::get_id());
@@ -1785,9 +1742,8 @@ namespace lsm {
                     rotate_status = RotateMemtable();
                 }
                 catch (...) {
-                    // This write is already durable in WAL and applied to MemTable.
-                    // Rotation is maintenance; resource exhaustion must not turn
-                    // an acknowledged write into an escaping exception.
+                    // 此写入已在 WAL 中持久化并应用到 MemTable。轮转只是维护；
+                    // 资源耗尽不得把已确认的写入变成外泄的异常。
                     rotate_status = Status(Code::kIOError);
                 }
                 if (impl_->opt_.collect_write_path_stats)
@@ -1800,8 +1756,8 @@ namespace lsm {
                     ScheduleFlush();
                 }
                 catch (...) {
-                    // BackgroundLoop also polls the immutable queue. A scheduling
-                    // allocation failure must not change the result of the write.
+                    // BackgroundLoop 也会轮询 immutable 队列。
+                    // 调度的分配失败不得改变写入结果。
                     std::fprintf(stderr, "[lsm] flush scheduling deferred after write\n");
                 }
             }
@@ -1810,17 +1766,15 @@ namespace lsm {
         }
         catch (...) {
             if (wal_range_pending_apply != 0) {
-                // WAL has acknowledged this sequence range but the matching
-                // MemTable completion was not published. Freeze the generation:
-                // even if a prefix was inserted, its sequence remains above the
-                // contiguous read watermark; reopen replays the complete WAL batch.
+                // WAL 已确认该序列区间，但对应的 MemTable 完成未发布。
+                // 冻结此代际：即使已插入前缀，其序列仍高于连续读水位；
+                // 重开将重放完整的 WAL 批次。
                 impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
             }
-            // Once the batch watermark is published, all remaining operations
-            // are optional statistics/rotation/scheduling. Do not report an
-            // acknowledged write as failed if one of those operations throws.
+            // 批次水位一旦发布，其余操作都是可选的统计/轮转/调度。
+            // 这些操作中任何一个抛异常，都不得把已确认写入报告为失败。
             return batch_completed ? Status::OK() : Status(Code::kIOError);
         }
     }
@@ -1838,11 +1792,10 @@ namespace lsm {
     //       GetSnapshot 的 acquire 配对。挂起表是按 first 排序的 vector，
     //       不用 map，避免并发完成时每条写入都做一次节点分配。
     void DB::CompleteSequenceRange(uint64_t first, uint64_t last) {
-        // WR-D1 test hook: deterministically hold this completion unpublished.
-        // Entered with no WAL locks held (Append/AppendBatch already returned)
-        // and before watermark_mu_, so other writers can reserve, append and
-        // complete higher ranges while this one lags. One-shot; released by
-        // ReleasePausedCompletionForTesting.
+        // WR-D1 测试钩子：确定性地让该完成保持不发布。进入时不持 WAL 锁
+        // （Append/AppendBatch 已返回），且在水位锁 watermark_mu_ 之前，
+        // 因此其他写者可以在它落后期间预约、追加并完成更高区间。
+        // 一次性；由 ReleasePausedCompletionForTesting 释放。
         if (g_pause_next_completion.exchange(false, std::memory_order_acq_rel)) {
             std::unique_lock pause_lk(g_completion_pause_mu);
             g_completion_pause_entered.store(true, std::memory_order_release);
@@ -1852,8 +1805,8 @@ namespace lsm {
             });
         }
         std::lock_guard lk(impl_->watermark_mu_);
-        // Every caller owns a pre-reserved slot. Decrement while holding the
-        // same mutex used by new reservations, preserving the capacity invariant.
+        // 每个调用方都持有一个预预约槽。在与新预约相同的 mutex 下递减，
+        // 以保持容量不变量。
         if (impl_->completion_slots_inflight_ > 0)
             --impl_->completion_slots_inflight_;
         if (g_fail_next_completion_after_slot_release.exchange(
@@ -1867,8 +1820,8 @@ namespace lsm {
             if (last + 1 > impl_->next_expected_) impl_->next_expected_ = last + 1;
         }
         else {
-            // Capacity was reserved before the corresponding WAL sequence range
-            // was issued. This insert shifts trivial pairs but cannot allocate.
+            // 容量在发出对应 WAL 序列区间之前就已预约。
+            // 这里的插入只移动 trivial pair，不会分配。
             auto it = impl_->completed_ranges_.begin();
             while (it != impl_->completed_ranges_.end() && it->first < first) ++it;
             impl_->completed_ranges_.insert(it, std::make_pair(first, last));
@@ -1881,9 +1834,8 @@ namespace lsm {
             impl_->completed_ranges_.erase(impl_->completed_ranges_.begin());
         }
         impl_->completed_seq_.store(impl_->next_expected_ - 1, std::memory_order_release);
-        // WR-D1: wake implicit readers waiting for the watermark to cover
-        // their own acknowledged writes. Notifying under watermark_mu_ is
-        // safe: waiters re-check the predicate under the same mutex.
+        // WR-D1：唤醒等待水位覆盖自身已确认写入的隐式读者。
+        // 在 watermark_mu_ 下 notify 是安全的：等待者会在同一 mutex 下重查谓词。
         impl_->ryw_cv_.notify_all();
     }
 
@@ -1915,10 +1867,9 @@ namespace lsm {
                     impl_->shutdown_.load(std::memory_order_acquire))
                     return Status::IOError(
                         "write path failed; reopen for recovery before implicit reads");
-                // Bounded wait as a liveness safety net: watermark advances
-                // notify ryw_cv_ for low latency, but not every freeze site
-                // notifies it. Re-checking every 10ms guarantees a frozen or
-                // closing DB exits this wait fail-closed instead of hanging.
+                // 用有界等待作为活性安全网：水位推进时会 notify ryw_cv_ 以降低延迟，
+                // 但并非每个冻结点都会 notify。每 10ms 重查一次，保证冻结或关闭中的
+                // DB 能 fail-closed 退出等待而不是挂起。
                 impl_->ryw_cv_.wait_for(lk, std::chrono::milliseconds(10));
             }
         }
@@ -1979,10 +1930,9 @@ namespace lsm {
     //       seq 降序，新值优先）；5.3 的 CompareUserKeys 在本函数共 7 处调用，
     //       全部直接比较 Slice，避免 ToString 堆分配拷贝。
     Status DB::Get(const std::string& key, std::string* value) {
-        // Use the contiguous completed prefix, not seq_'s greatest completed
-        // batch. Concurrent WriteBatch calls may finish out of order; seq_ can
-        // cross an unfinished lower range and expose only part of that batch.
-        // GetAtSequence pins the SuperVersion first, then samples this watermark.
+        // 使用连续已完成前缀，而不是 seq_ 的最大已完成批次。并发 WriteBatch
+        // 调用可能乱序完成；seq_ 可能越过未完成的下界区间，只暴露该批次的一部分。
+        // GetAtSequence 先 pin 住 SuperVersion，再采样该水位。
         try {
             return GetAtSequence(key, value, 0, true);
         }
@@ -2024,17 +1974,16 @@ namespace lsm {
         std::sort(order.begin(), order.end(),
             [&](size_t a, size_t b) { return keys[a] < keys[b]; });
 
-        // Pin the read view before sampling the implicit completed-prefix
-        // boundary, so the sequence and the retained mem/Version set agree.
+        // 先 pin 读视图，再采样隐式的 completed 前缀边界，
+        // 使序列号与保留的 mem/Version 集合一致。
         auto unref_view = [](SuperVersion* view) noexcept {
             if (view) view->Unref();
         };
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
         SuperVersion* sv = view_guard.get();
-        // WR-D1: implicit MultiGet waits for this thread's own acknowledged
-        // writes to be covered by the contiguous watermark (fail-closed on a
-        // frozen write path); the per-key Status channel carries the error.
+        // WR-D1：隐式 MultiGet 等待连续水位覆盖本线程自己的已确认写入
+        // （写路径冻结时 fail-closed）；错误经每 key 的 Status 通道传递。
         uint64_t implicit_watermark = 0;
         if (!snap) {
             Status ryw = AwaitReadYourWrites(&implicit_watermark);
@@ -2055,9 +2004,8 @@ namespace lsm {
                 MultiGetAtSequence(sv, keys[idx], &val, &st, snap_seq);
             }
             catch (...) {
-                // MultiGet has a per-key Status channel. Preserve the rest of the
-                // batch and translate a key-local allocation/read exception into
-                // an error for this key; view_guard still owns the shared pin.
+                // MultiGet 有每 key 的 Status 通道。保留该批其余结果，并把
+                // 单个 key 的分配/读取异常转成该 key 的错误；view_guard 仍持有共享 pin。
                 val.clear();
                 st = Status(Code::kIOError);
             }
@@ -2078,11 +2026,9 @@ namespace lsm {
     Status DB::GetAtSequence(const std::string& key, std::string* value,
         uint64_t snap_seq, bool use_completed_watermark) {
         if (!value) return Status::InvalidArgument("null value output");
-        // Pin the view first. A later compaction may discard history in its newly
-        // published Version, but this reference retains the exact older Version
-        // and memtables needed by the read. Sampling the boundary before pinning
-        // would let a concurrent flush+compaction publish a newer view that has
-        // already discarded versions needed by that older boundary.
+        // 先 pin 视图。之后的 compaction 可能在其新发布的 Version 中丢弃历史，
+        // 但该引用保留读所需的精确旧 Version 与 memtable。若先采样边界再 pin，
+        // 并发的 flush+compaction 可能已发布一个丢弃了该旧边界所需版本的新视图。
         auto unref_view = [](SuperVersion* view) noexcept {
             if (view) view->Unref();
         };
@@ -2092,11 +2038,10 @@ namespace lsm {
         if (g_fail_next_point_read_for_testing.exchange(
                 false, std::memory_order_acq_rel))
             throw std::bad_alloc();
-        // WR-D1: implicit reads wait (holding only the view pin, no write lock)
-        // until the contiguous completed watermark covers this thread's own
-        // acknowledged writes, then use that watermark. The pin precedes the
-        // sample, so every sequence <= the boundary remains visible in the
-        // pinned view. Explicit Snapshot reads keep their immutable sequence.
+        // WR-D1：隐式读等待（只持有视图 pin，无写锁），直到连续完成水位
+        // 覆盖本线程自己的已确认写入，然后使用该水位。pin 在采样之前，
+        // 因此 <= 边界的每个序列在 pinned 视图中仍然可见。显式 Snapshot 读
+        // 保持其不可变序列号。
         uint64_t implicit_watermark = 0;
         if (use_completed_watermark) {
             Status ryw = AwaitReadYourWrites(&implicit_watermark);
@@ -2496,19 +2441,17 @@ namespace lsm {
     // 「seq<=各活跃快照的边界版」，S 的可见版本必在其中；Run 期间新建
     // 快照的 seq 更大，其可见版本即最新版，无需与归并加锁耦合。
     std::shared_ptr<const Snapshot> DB::GetSnapshot() {
-        // Snapshot registration is serialized against both write-side operand
-        // pruning and compaction. Compaction holds snapshot_compaction_mu_ shared
-        // from snapshot capture through commit; exclusive acquisition here prevents
-        // a snapshot from being registered in the middle of a filter/compaction run.
+        // 快照注册与写侧 operand 裁剪及 compaction 串行化。compaction 从快照
+        // 采集到提交都持有 snapshot_compaction_mu_ 共享锁；这里的独占获取
+        // 防止快照在 filter/compaction 运行中途被注册。
         std::unique_lock compaction_gate(impl_->snapshot_compaction_mu_);
         std::unique_lock write_gate(impl_->write_mu_);
-        // WR-D1: a snapshot created after this thread's confirmed write must
-        // include that write. Wait for the contiguous watermark to cover the
-        // thread's acknowledged bound before fixing the snapshot sequence.
-        // Lock order is snapshot_compaction_mu_ -> write_mu_ -> watermark_mu_;
-        // CompleteSequenceRange only takes watermark_mu_, so the wait cannot
-        // deadlock. If the write path froze, throw fail-closed instead of
-        // handing out a snapshot that might miss the thread's own write.
+        // WR-D1：本线程确认写入之后创建的快照必须包含该写入。在确定快照序列号
+        // 之前，等待连续水位覆盖本线程已确认的上界。锁序为
+        // snapshot_compaction_mu_ -> write_mu_ -> watermark_mu_；
+        // CompleteSequenceRange 只取 watermark_mu_，故等待不会死锁。
+        // 若写路径已冻结，fail-closed 抛异常，而不是交出一个可能遗漏本线程
+        // 自身写入的快照。
         uint64_t snapshot_seq = 0;
         Status ryw = AwaitReadYourWrites(&snapshot_seq);
         if (!ryw.ok()) throw std::runtime_error(ryw.ToString());
@@ -2521,19 +2464,17 @@ namespace lsm {
     // 同源，保证「创建瞬间已提交」语义）。迭代器遍历期间 flush/compaction
     // 换版不回收本视图（引用保活）。
     std::unique_ptr<DBIterator> DB::NewIterator(const Snapshot* snap) {
-        // Pin the data view before sampling its sequence boundary. If the
-        // watermark were sampled first, a concurrent flush+compaction could
-        // publish a newer view that has already discarded versions needed by
-        // that older boundary. The pinned SuperVersion keeps the corresponding
-        // memtables and Version alive while the iterator is consumed.
+        // 先 pin 数据视图，再采样其序列边界。若先采样水位，并发的
+        // flush+compaction 可能发布已丢弃该旧边界所需版本的新视图。
+        // pinned SuperVersion 在迭代器消费期间保持对应 memtable 与 Version 存活。
         auto unref_view = [](SuperVersion* view) noexcept {
             if (view) view->Unref();
         };
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
-        // WR-D1: an iterator created after this thread's confirmed write must
-        // see that write. Wait for the watermark under the view pin only; a
-        // frozen write path throws fail-closed rather than yielding a stale scan.
+        // WR-D1：本线程确认写入之后创建的迭代器必须看到该写入。
+        // 只在视图 pin 下等待水位；写路径冻结时 fail-closed 抛异常，
+        // 而不是返回过时扫描。
         uint64_t implicit_watermark = 0;
         if (!snap) {
             Status ryw = AwaitReadYourWrites(&implicit_watermark);
@@ -2542,7 +2483,7 @@ namespace lsm {
         const uint64_t seq = snap ? snap->Sequence() : implicit_watermark;
         auto it = std::unique_ptr<DBIterator>(
             new DBIterator(view_guard.get(), seq, {}, impl_->merge_op_));
-        view_guard.release();  // DBIterator now owns the SuperVersion reference.
+        view_guard.release();  // DBIterator 现在持有 SuperVersion 引用。
         return it;
     }
 
@@ -2555,7 +2496,7 @@ namespace lsm {
         };
         std::unique_ptr<SuperVersion, decltype(unref_view)> view_guard(
             impl_->version_mgr_.GetReadView(), unref_view);
-        // WR-D1: same read-your-writes barrier as NewIterator.
+        // WR-D1：与 NewIterator 相同的读己之写屏障。
         uint64_t implicit_watermark = 0;
         if (!snap) {
             Status ryw = AwaitReadYourWrites(&implicit_watermark);
@@ -2564,7 +2505,7 @@ namespace lsm {
         const uint64_t seq = snap ? snap->Sequence() : implicit_watermark;
         auto it = std::unique_ptr<DBIterator>(
             new DBIterator(view_guard.get(), seq, prefix, impl_->merge_op_));
-        view_guard.release();  // DBIterator now owns the SuperVersion reference.
+        view_guard.release();  // DBIterator 现在持有 SuperVersion 引用。
         return it;
     }
 
@@ -2592,8 +2533,8 @@ namespace lsm {
             return Status::IOError("reopen required");
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
-        // WR-D6: a frozen background path must not let writers park in the
-        // capacity wait behind maintenance that will never drain the queue.
+        // WR-D6：冻结的后台路径不能让写者卡在容量等待中，
+        // 等一个永远不再排空队列的维护。
         if (impl_->bg_error_.load(std::memory_order_acquire))
             return Status::IOError("background maintenance failed; reopen for recovery");
         if (impl_->opt_.lock_free_backpressure) {
@@ -2846,9 +2787,8 @@ namespace lsm {
                 return Status::Corruption("sequence number space exhausted");
             new_wal->SetNextSequence(sealed_sequence + 1);
 
-            // Stage every potentially allocating object before changing the live
-            // memtable/WAL state. If view construction or RCU retirement reservation
-            // fails, the old mutable table and active WAL remain untouched.
+            // 在改动活动 memtable/WAL 状态之前，先准备好所有可能分配的对象。
+            // 若视图构造或 RCU 退役预约失败，旧 mutable 表与活动 WAL 保持不动。
             std::shared_ptr<MemTable> next_mutable;
             std::vector<std::shared_ptr<MemTable>> next_immutables;
             decltype(impl_->wal_->GetWriteStats()) old_wal_stats{};
@@ -2861,9 +2801,8 @@ namespace lsm {
                 for (const auto& immutable : impl_->immutable_mems_)
                     next_immutables.push_back(immutable.memtable);
                 next_immutables.push_back(old);
-                // Stop the old budget-sync worker and obtain its final Sync status
-                // before publishing the new view or retiring the old WAL object.
-                // A destructor cannot propagate a failed final Sync to the DB.
+                // 在发布新视图或退役旧 WAL 对象之前，先停止旧的 budget-sync 工作者
+                // 并取得其最终 Sync 状态。析构函数无法把失败的最终 Sync 传给 DB。
                 if (impl_->wal_) {
                     old_wal_sync_stopped = true;
                     st = impl_->wal_->StopAndSync();
@@ -2885,9 +2824,8 @@ namespace lsm {
                 if (impl_->opt_.collect_write_path_stats && impl_->wal_)
                     old_wal_stats = impl_->wal_->GetWriteStats();
 
-                // Publish the complete future read view first. Readers may observe
-                // it immediately; writers and maintenance are excluded by the
-                // write_mu_/memtable_mu_ locks until the no-throw state commit below.
+                // 先发布完整的未来读视图。读者可能立即观察到它；写者与维护
+                // 则被 write_mu_/memtable_mu_ 锁排除，直到下方无异常的状态提交。
                 InstallSuperVersionLocked(next_mutable, next_immutables);
             }
             catch (const std::exception& e) {
@@ -2920,9 +2858,8 @@ namespace lsm {
                 return Status(Code::kIOError);
             }
 
-            // No allocation is permitted below this point: queue capacity and the
-            // next mutable table were prepared above; shared_ptr/unique_ptr moves
-            // and scalar/atomic updates form the commit section.
+            // 此点以下不允许分配：队列容量与下一个 mutable 表已在上方准备好；
+            // shared_ptr/unique_ptr 移动与标量/原子更新构成提交区。
             impl_->immutable_mems_.push_back({ old, old_log_number, sealed_sequence,
                 impl_->opt_.collect_write_path_stats ? SteadyNowMs() : 0 });
             impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
@@ -2932,8 +2869,8 @@ namespace lsm {
             while (peak < queue_size && !impl_->stats_.immutable_memtables_peak.compare_exchange_weak(
                 peak, queue_size, std::memory_order_relaxed)) {
             }
-            // Transfer the pre-sampled old WAL statistics without invoking
-            // any potentially throwing operation after the view was published.
+            // 在视图发布之后，转移预采样的旧 WAL 统计，
+            // 不调用任何可能抛异常的操作。
             if (impl_->opt_.collect_write_path_stats && impl_->wal_) {
                 impl_->stats_.wal_mutex_wait_ns.fetch_add(old_wal_stats.mutex_wait_ns,
                     std::memory_order_relaxed);
@@ -2955,8 +2892,8 @@ namespace lsm {
             impl_->mutable_log_number_ = new_log_number;
             impl_->current_wal_number_ = new_log_number;
             impl_->wal_ = std::move(new_wal);
-            // The staged SuperVersion is already current; the live DB pointers
-            // now match it before either lock is released.
+            // 暂存的 SuperVersion 已是 current；在任一锁释放之前，
+            // 活动 DB 指针已与之匹配。
         }
         // 唤醒背压等待者重新评估（注意: 轮转使队列变长，等待者可能继续等，
         // 真正放行靠 flush 弹出后的 notify）。
@@ -3046,7 +2983,7 @@ namespace lsm {
             std::vector<RangeTombstone> rts;
             std::vector<MergeOperand> mos;
             pending.memtable->GetMetaForFlush(&rts, &mos);
-            // Meta-only SSTs still need a user-key interval in Version metadata.
+            // 仅含 meta 的 SST 仍需在 Version 元数据中有 user-key 区间。
             auto include_meta_key = [&](const std::string& key) {
                 const std::string low = MakeInternalKey(
                     key, kMaxSequenceNumber, ValueType::kValue);
@@ -3160,17 +3097,16 @@ namespace lsm {
         edit.SetLogNumber(next_log_number);
         bool version_committed = false;
         {
-            // Serialize the durable VersionEdit with the matching immutable-queue
-            // transition and SuperVersion publication. If compaction published
-            // between LogAndApply and queue removal, the same batch could appear
-            // both in the new SST Version and in the still-queued immutable view
-            // (Merge operands would then be applied twice).
+            // 将持久化的 VersionEdit 与对应 immutable 队列迁移及 SuperVersion
+            // 发布串行化。若 compaction 在 LogAndApply 与队列移除之间发布，
+            // 同一批数据可能同时出现在新 SST Version 与仍排队的 immutable 视图中
+            // （Merge operand 将被应用两次）。
             std::lock_guard lk(impl_->memtable_mu_);
             if (impl_->immutable_mems_.empty() ||
                 impl_->immutable_mems_.front().memtable != pending.memtable)
                 return Status::Corruption("immutable flush queue changed unexpectedly");
 
-            // Keep segment/Sync callbacks ordered with the replay-floor advance.
+            // 让 segment/Sync 回调与 replay-floor 前进保持有序。
             std::lock_guard<std::mutex> metadata_lock(impl_->wal_metadata_mu_);
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 st = Status::IOError("reopen required");
@@ -3334,9 +3270,8 @@ namespace lsm {
                         pool.emplace_back(build_worker);
                 }
                 catch (const std::exception& e) {
-                    // Thread creation is an optimization, not a correctness
-                    // requirement. Already-started workers keep running; the
-                    // calling thread helps drain the remaining jobs below.
+                    // 创建线程只是优化，不是正确性要求。已启动的工作者继续运行；
+                    // 调用线程在下方帮助排空剩余任务。
                     std::fprintf(stderr,
                         "[lsm] parallel flush worker creation failed; continuing with %zu workers: %s\n",
                         pool.size(), e.what());
@@ -3388,8 +3323,8 @@ namespace lsm {
                 edit.SetLogNumber(j.next_log_number);
                 Status st;
                 {
-                    // Keep compaction from publishing a view that contains both
-                    // this committed SST and the immutable table being retired.
+                    // 防止 compaction 发布一个同时包含该已提交 SST 与正在退役的
+                    // immutable 表的视图。
                     std::lock_guard lk(impl_->memtable_mu_);
                     if (impl_->immutable_mems_.empty() ||
                         impl_->immutable_mems_.front().memtable != j.pending.memtable)
@@ -3444,9 +3379,8 @@ namespace lsm {
                         Status st = j.builder->SyncAndClose();
                         j.builder.reset();
                         if (!st.ok()) {
-                            // Prior jobs in this adaptive serial loop may already
-                            // be committed and referenced by MANIFEST. Preserve them;
-                            // only this job and all later jobs are still uncommitted.
+                            // 这个自适应串行循环中更早的任务可能已提交并被 MANIFEST
+                            // 引用。保留它们；只有当前任务与所有后续任务仍未提交。
                             if (!impl_->versions_.CommitStateUncertain()) drop_built_files(i);
                             return st;
                         }
@@ -3515,8 +3449,8 @@ namespace lsm {
             edit.SetLogNumber(j.next_log_number);
             Status st;
             {
-                // The VersionSet commit and immutable retirement are one view
-                // transition with respect to compaction publication.
+                // 对 compaction 发布而言，VersionSet 提交与 immutable 退役
+                // 是一次视图迁移。
                 std::lock_guard lk(impl_->memtable_mu_);
                 if (impl_->immutable_mems_.empty() ||
                     impl_->immutable_mems_.front().memtable != j.pending.memtable)
@@ -3530,8 +3464,8 @@ namespace lsm {
                 }
                 if (st.ok()) version_committed = true;
                 if (!st.ok()) {
-                    // Keep the queue unchanged; the caller applies the existing
-                    // output cleanup policy after releasing memtable_mu_.
+                    // 保持队列不变；调用方在释放 memtable_mu_ 后应用既有的
+                    // 输出清理策略。
                 }
                 else {
                     if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
@@ -3582,8 +3516,8 @@ namespace lsm {
     void DB::ScheduleFlushWork() {
         if (impl_->shutdown_.load(std::memory_order_acquire) || !impl_->scheduler_ ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
-            // WR-D6: frozen maintenance stops scheduling; only a successful
-            // foreground drain (which clears bg_error_) or reopen resumes it.
+            // WR-D6：冻结的维护停止调度；只有成功的前台排空（清除 bg_error_）
+            // 或重开才恢复。
             impl_->bg_error_.load(std::memory_order_acquire)) return;
         const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -3613,8 +3547,8 @@ namespace lsm {
                 ok = FlushWorkerBody();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[lsm] flush worker exception: %s\n", e.what());
-                // WR-D6: an escaped exception may leave staging state partially
-                // built; freeze writes exactly like an I/O failure.
+                // WR-D6：外泄异常可能使 staging 状态只构建了一部分；
+                // 与 I/O 失败一样冻结写入。
                 impl_->bg_error_.store(true, std::memory_order_release);
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
@@ -3682,8 +3616,8 @@ namespace lsm {
             if (!st.ok()) {
                 std::fprintf(stderr, "[lsm] background rotation failed: %s\n",
                     st.ToString().c_str());
-                // WR-D6: rotation failure is part of the flush pipeline; freeze
-                // writes like any other background maintenance I/O failure.
+                // WR-D6：轮转失败属于 flush 流水线；与任何其他后台维护 I/O 失败
+                // 一样冻结写入。
                 impl_->bg_error_.store(true, std::memory_order_release);
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
@@ -3748,7 +3682,7 @@ namespace lsm {
     }
 
     // ============================================================================
-    // Compaction
+    // Compaction（归并）
     // ============================================================================
 
     // 功能: 请求 compaction：置 pending 标志并尝试投单（flush 完成后调用）。
@@ -3803,7 +3737,7 @@ namespace lsm {
                 CompactionWorkerBody();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[lsm] compaction worker exception: %s\n", e.what());
-                // WR-D6: freeze writes on escaped compaction exceptions too.
+                // WR-D6：compaction 异常外泄时也冻结写入。
                 impl_->bg_error_.store(true, std::memory_order_release);
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
@@ -3862,9 +3796,8 @@ namespace lsm {
         } running_guard{ impl_->compaction_running_ };
         if (impl_->flush_running_.load(std::memory_order_acquire) > 0)
             impl_->stats_.overlap_events.fetch_add(1, std::memory_order_relaxed);
-        // CompactLocked and its policy/temporary-job allocations may throw.
-        // The scheduler catches that exception, but the in-flight accounting
-        // must be released here on every exit so write backpressure cannot stick.
+        // CompactLocked 及其策略/临时任务分配可能抛异常。调度器会捕获该异常，
+        // 但 in-flight 记账必须在每条退出路径上释放，以免写背压卡住。
         Status st = CompactLocked(&lk, false);
         if (!st.ok()) {
             // WR-D6: 后台 compaction I/O 失败同样进入粘滞拒写态（输入文件仍
@@ -3944,8 +3877,8 @@ namespace lsm {
             return st;
         }
         catch (...) {
-            // Temporary readers, compaction jobs and table metadata allocate.
-            // RAII releases the lock and job-owned outputs remain recoverable.
+            // 临时 reader、compaction 任务与表元数据会分配内存。
+            // RAII 释放锁，任务所属的输出仍可恢复。
             return Status(Code::kIOError);
         }
     }
@@ -3990,9 +3923,9 @@ namespace lsm {
     Status DB::CompactLocked(TimedCompactionLock* owner, bool drain) {
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
-        // Keep the active-snapshot set stable from job preparation through commit.
-        // TimedCompactionLock may release compaction_mu_ while parallel workers run;
-        // this separate shared gate remains held and excludes GetSnapshot registration.
+        // 从任务准备到提交期间保持活跃快照集合稳定。TimedCompactionLock 在并行
+        // 工作者运行时可能释放 compaction_mu_；这个独立的共享闸门保持持有，
+        // 排除 GetSnapshot 注册。
         std::shared_lock snapshot_compaction_guard(impl_->snapshot_compaction_mu_);
         while (true) {
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
@@ -4068,10 +4001,9 @@ namespace lsm {
                         }
                     };
 
-                    // Resource exhaustion while creating helper threads must not
-                    // unwind through joinable std::thread objects (which terminates
-                    // the process). Already-started workers continue; the caller
-                    // executes this and all remaining jobs inline, then joins them.
+                    // 创建辅助线程时的资源耗绝不能经仍是 joinable 的 std::thread
+                    // 对象展开（那会终止进程）。已启动的工作者继续运行；调用线程
+                    // 内联执行当前及所有剩余任务，然后 join 它们。
                     size_t next_job = 0;
                     try {
                         for (; next_job < jobs.size(); ++next_job) {
@@ -4338,9 +4270,9 @@ namespace lsm {
             edit.AddFile(input.to_level, m.file_number,
                 m.smallest_ikey, m.largest_ikey, m.file_size, m.last_sequence);
         }
-        // Serialize the MANIFEST commit with flush's immutable-queue transition.
-        // A flush may publish this committed Version even before this compaction
-        // round reaches its final coalesced SuperVersion installation.
+        // 将 MANIFEST 提交与 flush 的 immutable 队列迁移串行化。flush 可能在
+        // 本轮 compaction 达到最终合并的 SuperVersion 安装之前就发布这个已提交
+        // 的 Version。
         {
             std::lock_guard lk(impl_->memtable_mu_);
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
@@ -4427,9 +4359,9 @@ namespace lsm {
             }
         }
         catch (...) {
-            // Flush can allocate while staging builders, versions or vectors.
-            // The commit paths preserve WAL/SSTs according to commit uncertainty;
-            // surface a Status rather than leaking bad_alloc through the API.
+            // Flush 在暂存 builder、version 或 vector 时会分配内存。
+            // 提交路径按提交不确定性保留 WAL/SST；应返回 Status，
+            // 而不是让 bad_alloc 经 API 外泄。
             return Status(Code::kIOError);
         }
     }
@@ -4468,9 +4400,8 @@ namespace lsm {
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (dir.empty()) return Status::InvalidArgument("empty checkpoint directory");
-        // Serialize before inspecting/creating the target directory. Otherwise two
-        // concurrent calls to the same empty path can both pass GetChildren before
-        // either publishes files, then the second call may overwrite the first.
+        // 在检查/创建目标目录之前先串行化。否则两个并发调用对同一空路径都可能在
+        // 任一方发布文件前通过 GetChildren，随后第二次调用可能覆盖第一次。
         std::unique_lock checkpoint_serial_lock(impl_->checkpoint_serial_mu_);
         // 分支: 目标与主库同目录（规范化比较，防 "./db" 与 "db" 别名绕过）。
         if (CanonicalDbPath(dir) == CanonicalDbPath(impl_->opt_.db_path))
@@ -4544,11 +4475,9 @@ namespace lsm {
                 if (!st.ok()) return st;
                 if (!preexisting) created_ancestors.push_back(*it);
             }
-            // Persist each newly-created path component in its containing
-            // directory. The final SyncDir(parent) after the publish rename
-            // persists the checkpoint directory entry itself; without syncing
-            // the ancestors, a successful return could still lose an
-            // intermediate directory name after a crash.
+            // 在各自所在目录中持久化每个新建路径分量。发布 rename 之后的
+            // 最终 SyncDir(parent) 持久化检查点目录项本身；若不同步祖先目录，
+            // 成功返回后仍可能在崩溃中丢失中间目录名。
             // 每个新建分量的父目录要么也是本次新建（其目录项在更上一层
             // 的 SyncDir 中持久化），要么是既有目录（分量创建后 SyncDir
             // 该既有目录即可）。根目录（"C:/" / "/"）永不新建、永不刷盘。
@@ -4594,8 +4523,8 @@ namespace lsm {
                     "[Checkpoint] stale temporary directory retained: %s (%s); "
                     "later calls fail closed until it is removed\n",
                     tmp.c_str(), ec.message().c_str());
-            // Persist best-effort cleanup. If this also fails, the caller
-            // must treat "<dir>.tmp" as unusable and remove it before retry.
+            // 尽力持久化清理。若这也失败，调用方必须把 "<dir>.tmp" 视为不可用，
+            // 并在重试前将其移除。
             Status cleanup_sync = fs->SyncDir(parent_dir);
             if (!cleanup_sync.ok())
                 std::fprintf(stderr, "[Checkpoint] cleanup directory sync failed: %s\n",
@@ -4603,9 +4532,8 @@ namespace lsm {
             return err;
         };
 
-        // Close write admission at a shared-mutex boundary. Existing writers drain
-        // before checkpoint_active_ is published; later writers release their
-        // shared lock and wait until the checkpoint has a complete durable image.
+        // 在共享 mutex 边界关闭写入准入。已有写者在 checkpoint_active_ 发布前
+        // 排空；之后的写者释放共享锁并等待，直到检查点拥有完整的持久化映像。
         {
             std::unique_lock write_lock(impl_->write_mu_);
             std::lock_guard gate_lock(impl_->checkpoint_gate_mu_);
@@ -4622,8 +4550,8 @@ namespace lsm {
             }
         } checkpoint_gate_release{ impl_.get() };
 
-        // Flush after closing admission: all writes completed before the gate
-        // are now in SSTs; no later write can mutate the WAL inventory copied below.
+        // 关闭准入后执行 Flush：闸门之前完成的写入现在都在 SST 中；
+        // 后续写者不能改动下方复制的 WAL 清单。
         Status st = Flush();
         if (!st.ok()) return fail(st);
 
@@ -4688,7 +4616,7 @@ namespace lsm {
             }
         }
         else {
-            // Legacy checkpoint: keep the historical single-WAL placeholder.
+            // Legacy 检查点：保留历史的单 WAL 占位符。
             std::string wal_name;
             if (log_number != 0)
                 wal_name = "WAL-" + std::to_string(log_number) + ".log";
@@ -4779,10 +4707,9 @@ namespace lsm {
                 catch (...) {}
             }
             else if (owns_tmp_directory) {
-                // Best-effort, allocation-contained cleanup of the temporary
-                // directory created by this attempt. The published target is
-                // never touched here (owns_tmp_directory is cleared before the
-                // parent sync); a pre-existing empty target dir is retained.
+                // 尽力而为、不分配内存地清理本次尝试创建的临时目录。
+                // 已发布的目标在此从不触碰（父目录同步前 owns_tmp_directory 已清除）；
+                // 预先存在的空目标目录予以保留。
                 try {
                     auto cleanup_fs = FileSystem::Default();
                     std::vector<std::string> children;
@@ -4854,9 +4781,8 @@ namespace lsm {
 
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
                 impl_->bg_error_.load(std::memory_order_acquire)) {
-                // WR-D6: frozen maintenance keeps RCU reclamation alive (readers
-                // may still hold retired views) but stops flush/compaction ticks
-                // until a foreground drain clears the freeze or the DB reopens.
+                // WR-D6：冻结的维护仍让 RCU 回收继续（读者可能仍持有退役视图），
+                // 但停止 flush/compaction 巡检，直到前台排空清除冻结或 DB 重开。
                 impl_->version_mgr_.PurgeObsolete();
                 continue;
             }
@@ -4927,9 +4853,8 @@ namespace lsm {
             RetuneFilter();
             }
             catch (...) {
-                // The maintenance loop allocates while probing compaction policies
-                // and scheduling work. Memory pressure must not escape the jthread;
-                // the next timed iteration retries from the currently committed state.
+                // 维护循环在探测 compaction 策略与调度工作时会分配内存。
+                // 内存压力不得从 jthread 逃逸；下一次定时迭代从当前已提交状态重试。
                 std::fprintf(stderr,
                     "[lsm] background maintenance iteration failed; retrying later\n");
             }
@@ -5530,11 +5455,10 @@ namespace lsm {
 
     }  // namespace
 
-    // Explicit live-SST scan of one immutable Version snapshot. Shared TableReader
-    // ownership keeps its OS file handle/mapping alive if concurrent compaction
-    // removes the pathname. Requested modes that do not complete are not reported
-    // as proven. Obsolete WAL, an isolated MemTable oracle and an external
-    // reference model stay explicitly unchecked.
+    // 对一个不可变 Version 快照的显式 live-SST 扫描。共享 TableReader 所有权
+    // 在并发 compaction 移除路径名时保持其 OS 文件句柄/映射存活。未完成的
+    // 请求模式不报告为已证明。过期 WAL、隔离的 MemTable oracle 与外部参考模型
+    // 明确保持未检查。
     Status DB::VerifyIntegrity(IntegrityReport* report) {
         return VerifyIntegrity(IntegrityMode::kLiveSst, report);
     }
@@ -5631,8 +5555,8 @@ namespace lsm {
                             "empty or invalid live SST key bounds: " +
                             std::to_string(meta.number)));
 
-                    // MANIFEST bounds may conservatively include a wider range, but
-                    // must never exclude a point key, range-tombstone endpoint or merge key.
+                    // MANIFEST 边界可以保守地包含更宽的范围，
+                    // 但绝不能排除任何点键、range tombstone 端点或 merge key。
                     if (CompareUserKeys(UserKeyOf(Slice(meta.smallest_ikey)),
                             UserKeyOf(Slice(actual_smallest))) > 0 ||
                         CompareUserKeys(UserKeyOf(Slice(meta.largest_ikey)),
@@ -5833,7 +5757,7 @@ namespace lsm {
                 impl_->opt_.background_error_handler(st);
         }
         catch (...) {
-            // User-supplied observers must never unwind through a pool worker.
+            // 用户提供的观察者绝不能经线程池工作者展开异常。
             std::fprintf(stderr, "[lsm] background error handler threw\n");
         }
     }
@@ -5947,7 +5871,7 @@ namespace lsm {
         s.prefetch_blocks = EngineCounters::prefetch_blocks.load(std::memory_order_relaxed);
         s.prefetch_bytes = EngineCounters::prefetch_bytes.load(std::memory_order_relaxed);
         s.io_overlap_events = impl_->stats_.overlap_events.load(std::memory_order_relaxed);
-        // B.3: 活跃快照数（注册表持锁计数）；长期不降 = 快照泄漏信号。
+        // B.3: 活跃快照数（无锁原子计数）；长期不降 = 快照泄漏信号。
         s.active_snapshots = impl_->snapshots_->Count();
         s.tuned_bloom_bits = TunedBloomBits();
         s.memtable_type = lsm::MemTableTypeName(impl_->opt_.memtable_type);

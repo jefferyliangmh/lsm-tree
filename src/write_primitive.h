@@ -37,13 +37,13 @@ namespace lsm {
                 mem->AddMergeOperand(key, value, seq);
                 break;
             case RecordType::kDeletion:
-                // Keep old meta immutable: implicit Get/MultiGet readers pin a
-                // SuperVersion and completed watermark without registering a Snapshot.
+                // 保持旧 meta 不变：隐式 Get/MultiGet 读者会固定
+                // SuperVersion 与 completed watermark，且不会注册 Snapshot。
                 mem->Add(seq, key, value, ValueType::kDeletion);
                 break;
             default:  // RecordType::kValue（Put）
-                // The new base seq excludes older operands in the read path.
-                // Reclaiming them here would race readers pinned to the old seq.
+                // 新的 base seq 会在读路径中排除更早的 operand。
+                // 在此回收它们会与固定在旧 seq 上的读者产生竞态。
                 mem->Add(seq, key, value, ValueType::kValue);
                 break;
             }

@@ -36,7 +36,7 @@ namespace lsm {
 bool CRC32C::HardwareProbe() noexcept {
     int regs[4] = {0, 0, 0, 0};   // CPUID 输出：EAX/EBX/ECX/EDX
     __cpuid(regs, 1);
-    // ECX bit 20 = SSE4.2
+    // ECX 第 20 位 = SSE4.2
     return (regs[2] & (1 << 20)) != 0;
 }
 

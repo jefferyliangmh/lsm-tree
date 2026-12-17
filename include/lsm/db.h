@@ -631,8 +631,8 @@ namespace lsm {
         // version_mgr_（旧视图延迟到无读者时释放）。
         // 线程安全: 名字中 Locked 指调用方须持 memtable_mu_（构造后/轮转/flush 路径）。
         bool   PublishSuperVersionLocked();
-        // Install a precomputed read view for a staged memtable layout. The caller
-        // holds memtable_mu_; this lets rotation publish before its noexcept commit.
+        // 为暂存的 memtable 布局安装预构建的读视图。调用方
+        // 须持有 memtable_mu_；这样轮转可在其 noexcept 提交之前先发布视图。
         void   InstallSuperVersionLocked(const std::shared_ptr<MemTable>& mutable_mem,
             const std::vector<std::shared_ptr<MemTable>>& immutable_mems);
         // C0.1 功能: 登记一个批的序列号区间 [first, last] 完成（memtable 插入
@@ -665,8 +665,8 @@ namespace lsm {
         static void ReleasePausedCompletionForTesting() noexcept;
         // 测试钩子：让下一次点查路径抛出 bad_alloc，验证 Get/MultiGet 错误边界与 RAII。
         static void FailNextPointReadForTesting() noexcept;
-        // Test-only: make the currently active WAL's background sync loop exit
-        // with an error so RotateMemtable must observe the old WAL final status.
+        // 仅测试用：让当前活跃 WAL 的后台同步循环以错误退出，
+        // 从而使 RotateMemtable 必须检查旧 WAL 的最终状态。
         void FailActiveWalSyncLoopForTesting() noexcept;
 
         // 功能: immutable 已达 slowdown 阈值时，是否还要短睡。

@@ -313,7 +313,7 @@ namespace lsm {
                 value_ = ValueOf(merged_[pos_]);
             }
 
-            std::shared_ptr<const Snapshot> snap_;  // 持有快照引用，保证迭代期间 chunk/索引不被释放
+            std::shared_ptr<const Snapshot> snap_;  // 持有快照引用，保证迭代期间 KeyArray 索引不被释放（chunk 内存由表对象 chunks_ 保活）
             std::vector<const char*> merged_;       // 预归并的全局有序记录指针数组
             size_t pos_ = 0;                        // 当前游标下标
             Slice key_{};                           // 当前 internal key 缓存视图

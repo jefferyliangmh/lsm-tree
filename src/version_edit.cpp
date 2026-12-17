@@ -131,7 +131,7 @@ std::string VersionEdit::Encode() const {
     }
     if (has_wal_tracking_marker_) {
         PutU32(out, 9);
-        PutU32(out, 2);  // schema v2 adds explicit legacy-generation cutoff
+        PutU32(out, 2);  // schema v2 新增显式的 legacy generation 截止值
         PutU64(out, wal_legacy_max_generation_);
     }
     return out;
@@ -149,7 +149,7 @@ std::string VersionEdit::Encode() const {
 bool VersionEdit::Decode(const char* data, size_t size) {
     if (!data && size != 0) return false;
     static const char kEmpty = 0;
-    if (!data) data = &kEmpty;   // Avoid null-pointer arithmetic for an empty payload.
+    if (!data) data = &kEmpty;   // 避免对空载荷做空指针算术。
     const char* p = data;        // 解码游标（记录内当前字节位置）
     const char* lim = data + size;  // 记录末尾（不含），所有读取的上界
     *this = VersionEdit{};       // 清空旧内容，保证解码结果只来自本条记录
@@ -178,8 +178,8 @@ bool VersionEdit::Decode(const char* data, size_t size) {
             seen_next_file_number = true;
             has_next_file_number_ = true;
         } else if (tag == 3) {
-            // Each list tag is emitted once; duplicates are malformed rather than
-            // an implicit append operation with ambiguous canonical encoding.
+            // 每个列表 tag 只输出一次；重复出现属于格式错误，
+            // 而不是编码有歧义的隐式追加操作。
             if (seen_deleted_files) return false;
             seen_deleted_files = true;
             // 分支: tag 3 删除文件列表——u32 条数 + 逐条 (level, number)。
@@ -214,7 +214,7 @@ bool VersionEdit::Decode(const char* data, size_t size) {
                 added_files_.push_back(std::move(f));
             }
         } else if (tag == 6) {
-            // C3 tag6 is only meaningful after the single tag4 file list.
+            // C3 tag6 只有在唯一的 tag4 文件列表之后才有意义。
             if (!seen_added_files) return false;
             // C3 tag6：每文件末序号，位于 tag4 列表之后；每条携带文件
             // 下标（u32）+ 末序号（u64），按下标精确回填。下标越界或
@@ -256,7 +256,7 @@ bool VersionEdit::Decode(const char* data, size_t size) {
             if (has_wal_tracking_marker_ || !GetU32(p, lim, version))
                 return false;
             if (version == 1) {
-                // Earlier in-branch schema: no legacy cutoff, therefore zero.
+                // 早期分支内 schema：没有 legacy 截止值，因此按 0 处理。
                 wal_legacy_max_generation_ = 0;
             }
             else if (version == 2) {

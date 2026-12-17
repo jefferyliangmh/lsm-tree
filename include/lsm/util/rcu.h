@@ -81,16 +81,16 @@ namespace util {
         RcuManager(const RcuManager&) = delete;
         RcuManager& operator=(const RcuManager&) = delete;
 
-        // Deterministic allocation-failure hook for the DB integrity regression.
-        // The next Install throws before taking ownership or exchanging current_.
-        // It is deliberately one-shot and type-specific.
+        // 供 DB 完整性回归测试使用的确定性分配失败钩子。
+        // 下一次 Install 在接管所有权或交换 current_ 之前抛出异常。
+        // 该钩子为一次性，且仅作用于当前类型。
         static void FailNextInstallForTesting() noexcept {
             FailInstallAfterForTesting(0);
         }
 
-        // Allow a fixed number of successful installs, then fail exactly one.
-        // This lets DB tests pass the staged rotation publication and target the
-        // later flush/compaction publication after its durable metadata commit.
+        // 允许固定次数的成功 Install，随后恰好失败一次。
+        // 这样 DB 测试可以先通过分阶段的轮换发布，再把失败目标对准
+        // 元数据持久化提交之后的 flush/compaction 发布。
         static void FailInstallAfterForTesting(uint64_t successful_installs) noexcept {
             fail_after_successful_installs_.store(successful_installs,
                 std::memory_order_release);
@@ -106,8 +106,8 @@ namespace util {
                 (std::numeric_limits<uint64_t>::max)();
         }
 
-        // Inject a one-shot failure while registering this thread's hazard slot.
-        // GetReadView must fall back to the mutex-protected Ref path.
+        // 在登记当前线程的 hazard 槽时注入一次性失败。
+        // GetReadView 必须回退到由互斥量保护的 Ref 路径。
         static void FailNextSlotRegistrationForTesting() noexcept {
             fail_next_slot_registration_for_testing_.store(true,
                 std::memory_order_release);
@@ -165,19 +165,19 @@ namespace util {
         // 原理: 先给新视图加 owner 引用，再 seq_cst 换指针，最后才 Unref 旧视图。
         //       不在这里 delete——读者可能刚 load 到旧指针、还没 Ref。
         void Install(T* new_view) {
-            // Prepare every potentially-throwing resource before consuming the
-            // successful-install failpoint budget. In particular, reserve may
-            // throw std::bad_alloc; that must not count as a successful install.
-            // Holding mu_ also serializes publication within this manager.
+            // 在消耗成功 Install 的故障注入预算之前，先准备好所有可能
+            // 抛异常的资源。尤其 reserve 可能抛出 std::bad_alloc；
+            // 这不能算作一次成功 Install。持有 mu_ 同时也会串行化
+            // 本管理器内的发布。
             std::unique_lock<std::mutex> lk(mu_);
             if (pending_free_.size() == pending_free_.max_size())
                 throw std::length_error("RCU retirement queue is full");
             pending_free_.reserve(pending_free_.size() + 1);
 
-            // From this point onward publication is a no-throw sequence:
-            // Ref/exchange/version increment/Unref/push_back cannot throw.
-            // Keep the CAS loop so concurrent managers sharing this type-specific
-            // test hook still consume the global budget exactly once per install.
+            // 从此刻起，发布过程是一个不抛异常的序列：
+            // Ref/exchange/版本号递增/Unref/push_back 均不能抛异常。
+            // 保留 CAS 循环，使共享该类型专属测试钩子的并发管理器
+            // 每次 Install 仍恰好消耗一次全局预算。
             uint64_t remaining = fail_after_successful_installs_.load(std::memory_order_acquire);
             while (remaining != (std::numeric_limits<uint64_t>::max)()) {
                 if (remaining == 0) {
@@ -198,7 +198,7 @@ namespace util {
             version_.fetch_add(1, std::memory_order_seq_cst);
             if (old) {
                 old->Unref();
-                // Capacity is already reserved and T* insertion is noexcept.
+                // 容量已预先预留，且插入 T* 不会抛异常。
                 pending_free_.push_back(old);
             }
         }
@@ -212,9 +212,9 @@ namespace util {
             try {
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    // Build both lists completely before mutating pending_free_.
-                    // reserve failures or an unexpected exception from T's
-                    // reclamation predicates leave the original queue untouched.
+                    // 先完整构建两个列表，再修改 pending_free_。
+                    // reserve 失败，或 T 的回收判定抛出意外异常时，
+                    // 原队列保持不变。
                     if (fail_next_purge_preparation_for_testing_.exchange(
                             false, std::memory_order_acq_rel))
                         throw std::bad_alloc();
@@ -228,13 +228,13 @@ namespace util {
                         else
                             drop.push_back(sv);
                     }
-                    // All operations after the classification loop are noexcept.
+                    // 分类循环之后的所有操作均不抛异常。
                     pending_free_.swap(keep);
                 }
             }
             catch (...) {
-                // Reclamation is best-effort. Never let transient memory pressure
-                // terminate the background thread; every pointer remains queued.
+                // 回收采用尽力而为策略。绝不能让临时的内存压力
+                // 终止后台线程；所有指针仍留在待回收队列中。
                 return;
             }
             for (T* sv : drop) delete sv;
@@ -293,9 +293,9 @@ namespace util {
         // 快路径只读线程私有链表，不碰 mu_。槽地址在登记时记下：vector
         // 日后 push_back 会搬迁 unique_ptr，但 atomic 对象本身地址不变。
         std::atomic<T*>* AcquireSlot() {
-            // Remove registrations whose manager has already been destroyed.
-            // This keeps the per-thread chain bounded when DB objects are opened
-            // and closed repeatedly on long-lived worker threads.
+            // 移除所属管理器已经销毁的登记项。
+            // 当长生命周期的工作线程反复打开和关闭 DB 对象时，
+            // 可让每线程链表保持有界。
             TlsNode** link = &tls_.head;
             while (*link) {
                 TlsNode* n = *link;
@@ -313,10 +313,10 @@ namespace util {
             if (!domain_->alive.load(std::memory_order_relaxed)) return nullptr;
             if (static_cast<int>(domain_->slots.size()) >= kMaxSlots) return nullptr;
 
-            // Allocate both objects before publishing either one. If any allocation
-            // fails, return nullptr so GetReadView uses its existing mutex/Ref
-            // fallback. This avoids leaking an unused slot when TLS-node allocation
-            // fails after the slot was already inserted into Domain::slots.
+            // 先分配好两个对象，再发布其中任何一个。若任一分配失败，
+            // 返回 nullptr，让 GetReadView 使用现有的互斥量/Ref 回退路径。
+            // 这样可避免槽位已插入 Domain::slots 后、TLS 节点分配失败时
+            // 泄漏一个未使用的槽位。
             try {
                 if (fail_next_slot_registration_for_testing_.exchange(
                         false, std::memory_order_acq_rel))

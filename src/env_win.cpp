@@ -663,11 +663,11 @@ namespace lsm {
                     OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS,
                     nullptr);
-                // FlushFileBuffers requires a handle granted GENERIC_WRITE.
-                // A read-only fallback can never prove a successful directory flush;
-                // treating its expected ERROR_ACCESS_DENIED as "unsupported" would
-                // silently turn an access failure into a durability success.
-                // Fail closed if a writable directory handle cannot be obtained.
+                // FlushFileBuffers 要求句柄已获得 GENERIC_WRITE 权限。
+                // 只读回退句柄永远无法证明目录已成功刷盘；
+                // 若将其预期的 ERROR_ACCESS_DENIED 当作“不支持”，
+                // 就会悄悄把访问失败变成持久化成功。
+                // 若无法取得可写目录句柄，必须按失败处理（fail closed）。
                 if (h == INVALID_HANDLE_VALUE)
                     return Status::IOError(WinErrorMsg("CreateFile(dir, write): " + dir));
 
@@ -676,11 +676,11 @@ namespace lsm {
                 ::CloseHandle(h);
                 if (ok) return Status::OK();
 
-                // Only explicit unsupported-operation errors are best-effort.
-                // ERROR_ACCESS_DENIED is not equivalent: it may indicate an ACL or
-                // access-rights failure and must never be reported as durable success.
-                // MOVEFILE_WRITE_THROUGH remains an additional rename guarantee,
-                // not a substitute for a successful SyncDir call in every operation.
+                // 只有明确的“不支持该操作”错误才按尽力而为处理。
+                // ERROR_ACCESS_DENIED 并不等同于此：它可能表示 ACL 或
+                // 访问权限故障，绝不能报告为持久化成功。
+                // MOVEFILE_WRITE_THROUGH 仍是重命名额外的持久化保证，
+                // 不能代替每次操作中成功调用 SyncDir。
                 if (err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED)
                     return Status::OK();
                 ::SetLastError(err);

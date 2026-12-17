@@ -198,11 +198,11 @@ namespace lsm {
                     nx = x->Next(i).load(std::memory_order_acquire);
                 }
                 if (i == 0) {
-                    // Return the successor that was actually compared with target.
-                    // Reloading x->Next(0) here is incorrect: a concurrent writer can
-                    // insert a new predecessor after the comparison and before the
-                    // reload, causing FindGE to return a key < target and MemTable::Get
-                    // to report a false NotFound for an already-published key.
+                    // 返回刚才实际与 target 比较过的后继节点。
+                    // 此处重新加载 x->Next(0) 是错误的：并发写者可能在
+                    // 完成比较之后、重新加载之前插入一个新的前驱，
+                    // 导致 FindGE 返回 key < target，并使 MemTable::Get
+                    // 对已发布的 key 误报 NotFound。
                     return nx;
                 }
             }

@@ -76,8 +76,8 @@ namespace lsm {
                 if (imm && imm->HasMergeOperands()) { mem_has_operands = true; break; }
             if (!sst_has_meta && !mem_has_operands) return false;
 
-            // Layer/file order is not a chronology guarantee. Keep seq until all
-            // sources are visited, then sort globally oldest-to-newest.
+            // 层/文件顺序并不能保证时间先后。先保留 seq，待所有
+            // 来源遍历完后，再按全局从旧到新排序。
             std::vector<MergeOperand> operands;
             if (sv->version) {
                 for (const auto& level_files : sv->version->levels) {
@@ -100,11 +100,11 @@ namespace lsm {
                     return a.seq < b.seq;
                 });
 
-            // Older versions could copy the same meta records to multiple
-            // output SSTs when compaction split its data output. Sequence numbers
-            // are globally unique per logical write, so equal-sequence records
-            // for this key are physical duplicates, not distinct Merge calls.
-            // Collapse them while opening legacy databases after the upgrade.
+            // 旧版本在 compaction 切分数据输出时，可能把相同的 meta 记录
+            // 复制到多个输出 SST。每次逻辑写入的 sequence 全局唯一，
+            // 因此同一 key 下 sequence 相等的记录只是物理重复，
+            // 并非不同的 Merge 调用。升级后打开旧数据库时，
+            // 在此将其合并去重。
             bool found = false;
             uint64_t previous_seq = 0;
             for (const auto& operand : operands) {

@@ -52,6 +52,7 @@ namespace lsm {
     //   [Index Block]      : 每项 u32 klen | u64 block_offset | u64 block_size | ikey
     //   [Footer 44B]       : u64 index_off | u64 index_size
     //                        u64 bloom_off | u64 bloom_size | u32 magic
+    //                        u32 meta_off | u32 meta_size（原 8B 保留区）
     //
     // 每个 DataBlock 尾部有 5 字节 trailer：
     //   u8 compression_type(0=不压缩,1=LZ4,2=Zstd) | u32 crc32c
@@ -60,15 +61,15 @@ namespace lsm {
     //   CRC 覆盖压缩后字节（trailer 保护的始终是落盘字节）。默认 kNone 时
     //   trailer[0]=0，与既有格式逐字节一致。旧文件 type=0 继续可读。
     //
-    // Footer 共 44 字节：前 36 字节为上述 4 个 u64 + magic，尾部 8 字节保留区
-    // （写入端显式清零保证字节可复现，读取端只解析前 36 字节）。
+    // Footer 共 44 字节：前 36 字节为上述 4 个 u64 + magic，尾部 8 字节
+    // [36..43] 为 u32 meta_off + u32 meta_size（旧文件全零，meta_off=0 表示无 Meta）。
     // 以上全部为磁盘格式，禁止改动（有逐字节回归守护）。
     // ============================================================================
 
-    // SST 魔数（footer 尾部 u32，小端字节序对应 "LSMS"）。
+    // SST 魔数（Footer 偏移 32 处的 u32，小端字节序对应 "LSMS"）。
     // 磁盘格式，禁止改动（有逐字节回归守护）。
     constexpr uint32_t kSSTMagic = 0x4c534d53u;
-    // 每数据块尾部 trailer 字节数 = 1B 压缩类型(恒 0) + 4B crc32c。
+    // 每数据块尾部 trailer 字节数 = 1B 压缩类型(0=不压缩,1=LZ4,2=Zstd) + 4B crc32c。
     // 磁盘格式，禁止改动（有逐字节回归守护）。
     constexpr size_t   kBlockTrailerSize = 5;
 
@@ -149,7 +150,7 @@ namespace lsm {
         std::string                   bloom_key_buffer_;   // 全部 user_key 连续字节
         std::vector<std::pair<size_t, size_t>> bloom_key_offsets_;  // 各 key 的 (偏移,长度)
 
-        MetaBlockBuilder              meta_;       // Meta block: range tombstone + merge operand
+        MetaBlockBuilder              meta_;       // Meta block：range tombstone 与 merge operand
 
         uint64_t                      offset_ = 0;     // 当前文件写偏移（字节）
         size_t                        entries_ = 0;    // 已写入条目数
@@ -318,9 +319,9 @@ namespace lsm {
         uint64_t FirstDataBlockOffset() const noexcept {
             return index_.empty() ? 0 : index_.front().handle.offset;
         }
-        // Expensive offline verifier: read every data block, verify its CRC, and
-        // confirm that each on-disk index separator is the block's actual first key.
-        // Intended for test_data_integrity / diagnostics, not the normal open path.
+        // 开销较大的离线校验器：读取每个数据块并校验其 CRC，同时确认磁盘上的
+        // 每个索引分隔键都是对应块的实际首键。
+        // 供 test_data_integrity / 诊断使用，不属于正常打开路径。
         // B15: first_error_offset（可选）在失败时回填第一处物理错误的文件内
         // 字节偏移（footer/index/Bloom/数据块/Meta 区段起点；无法定位时为 0）。
         Status ValidateFullIntegrity(std::string* smallest_ikey = nullptr,
@@ -329,18 +330,18 @@ namespace lsm {
             uint64_t* blocks_checked = nullptr,
             uint64_t* first_error_offset = nullptr);
 
-        // Recovery-time lower-bound/upper-bound check. Reads only the first and
-        // last data blocks plus the MetaBlock; wider MANIFEST ranges remain valid
-        // for compatibility, but a range that excludes real data/meta keys is
-        // rejected because Version candidate selection could otherwise hide them.
-        // B16: the same already-read blocks/meta also yield a *sampled* maximum
-        // record sequence (zero extra I/O). When manifest_last_sequence /
-        // file_last_sequence are nonzero, a sampled record above either bound is
-        // rejected as Corruption. 0 means "unknown/skip" (legacy records without
-        // tag6, empty database). This is a sampled guard, not full coverage:
-        // every-block enforcement lives in ValidateFullIntegrity /
-        // VerifyIntegrity(kLiveSst). Scanning all data blocks here would double
-        // open/commit I/O and is deliberately not done.
+        // 恢复期下界/上界校验。只读取首、末两个数据块以及 MetaBlock；
+        // 更宽的 MANIFEST 范围因兼容性仍视为有效，但若该范围排除了
+        // 真实的数据键/meta 键，则会被拒绝，否则 Version 的候选选择
+        // 可能把它们隐藏起来。
+        // B16：这些已经读取的块/meta 还会给出一个*采样*的最大记录序号
+        // （零额外 I/O）。当 manifest_last_sequence /
+        // file_last_sequence 非零时，采样到的记录若高于任一边界
+        // 即判为 Corruption。0 表示“未知/跳过”（没有 tag6 的旧记录、
+        // 空数据库）。这是采样守卫，并非全覆盖：
+        // 逐块强制校验位于 ValidateFullIntegrity /
+        // VerifyIntegrity(kLiveSst)。若在此扫描全部数据块，会让
+        // 打开/提交的 I/O 翻倍，因此有意不做。
         Status ValidateKeyRange(const std::string& manifest_smallest_ikey,
             const std::string& manifest_largest_ikey,
             uint64_t manifest_last_sequence = 0,
@@ -357,7 +358,7 @@ namespace lsm {
             return meta_reader_ && !meta_reader_->MergeOperands().empty();
         }
 
-        // Meta block 查询接口（懒加载，首次调用时读取并解析）
+        // Meta block 查询接口（Open/OpenBatch 已在发布前完成加载，此处只读）
         // 检查 key 是否被 seq <= snap_seq 的 range tombstone 覆盖
         uint64_t MetaIsCoveredByRangeTombstone(const Slice& key, uint64_t snap_seq);
         // 收集 user_key 的所有 min_seq < seq <= snap_seq 的 merge operand
@@ -371,11 +372,11 @@ namespace lsm {
         // 读取并校验当前文件中的 MetaBlock；reader 引用 payload，二者须同寿命。
         Status ReadMetaBlockFromDisk(std::string* payload,
             std::unique_ptr<MetaBlockReader>* reader) const;
-        // Full integrity scans must re-read the physical index block and compare
-        // every parsed entry with the bytes captured at Open; index bytes have no CRC.
+        // 全量完整性扫描必须重新读取磁盘上的索引块，并将每条解析出的索引项
+        // 与 Open 时捕获的字节逐一比对；索引字节本身没有 CRC。
         // B15: error_offset（可选）失败时回填索引区起点偏移。
         Status ValidateIndexOnDisk(uint64_t* error_offset = nullptr) const;
-        // Meta block 懒加载: 首次查询时读取并解析
+        // 一次性读取并解析 Meta block（Open/OpenBatch 提前调用，查询路径兜底）
         void EnsureMetaLoaded();
         // 索引项：块首键 + 块位置（与 TableBuilder::IndexEntry 对应）。
         struct IndexEntry {
@@ -410,8 +411,8 @@ namespace lsm {
             uint64_t payload_start,
             uint64_t bloom_off, uint64_t bloom_size,
             uint64_t index_off, uint64_t index_size);
-        // Validate invariants shared by single-file and batched SST open paths:
-        // sorted internal-key separators and gap-free, ordered data block handles.
+        // 校验单文件与批量 SST 打开路径共用的不变量：
+        // 内部键分隔符有序，且数据块句柄无间隙、按顺序排列。
         bool ValidateIndexLayout() const;
         // B15: error_offset（可选）失败时回填 Footer 区起点偏移（file_size_-44；
         // 文件过小时为 0）。
@@ -461,7 +462,7 @@ namespace lsm {
         std::once_flag          meta_load_once_;  // 并发首次加载只执行一次
         Status                  meta_status_;     // 损坏/I/O 不得伪装成无 meta
         std::string             meta_buf_;        // Meta block 原始载荷
-        std::unique_ptr<MetaBlockReader> meta_reader_;  // 解析后的 meta block（懒加载）
+        std::unique_ptr<MetaBlockReader> meta_reader_;  // 解析后的 meta block（Open/OpenBatch 发布前已加载）
     };
 
 } // namespace lsm

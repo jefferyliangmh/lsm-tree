@@ -134,7 +134,7 @@ namespace lsm {
     }
 
     // ============================================================================
-    // PickCompaction
+    // PickCompaction（归并任务挑选）
     // ============================================================================
 
     // 功能: 判断 (level, +∞) 各更深层是否存在与 [smallest, largest] 区间
@@ -808,7 +808,7 @@ namespace lsm {
                 last_data_uk.assign(uk.data(), uk.size());
             }
             {
-                // Expand Version key bounds to cover metadata as well as data.
+                // 扩展 Version 的键边界，使其同时覆盖元数据与数据。
                 auto include_meta_key = [&](const std::string& key, uint64_t seq) {
                     const std::string low = MakeInternalKey(
                         key, kMaxSequenceNumber, ValueType::kValue);
@@ -1106,9 +1106,9 @@ namespace lsm {
                         ++total_written;
                     }
                     else if (!input.is_bottommost || !snaps.empty()) {
-                        // A filter drop is a logical deletion. Keep a tombstone
-                        // unless all lower levels are part of this compaction,
-                        // otherwise an older value outside the inputs can reappear.
+                        // filter 丢弃属于逻辑删除。仅当本次归并位于最底层且没有
+                        // 活跃快照时才不保留墓碑；否则保留墓碑，
+                        // 以免输入之外的旧值重新出现。
                         const std::string tombstone_ikey = MakeInternalKey(
                             std::string(uk.data(), uk.size()), cur_seq,
                             ValueType::kDeletion);
@@ -1191,14 +1191,14 @@ namespace lsm {
             }
         }
         if (bounds.empty()) {
-            // Metadata-only SSTs have no data iterator keys, but still carry
-            // Merge operands / range tombstones. Serial finalization preserves them.
+            // 仅含元数据的 SST 在数据迭代器中没有键，但仍携带
+            // Merge operand / range tombstone；串行路径的收尾会保留它们。
             return Run(input, readers, output_dir, allocate_file_number,
                 opt, merge_op, outputs);
         }
-        // meta 预热：EnsureMetaLoaded uses call_once for safe concurrent first use.
-        // Warm the input meta before launching segment workers so they reuse the
-        // already parsed immutable vectors and do not contend on the first read.
+        // meta 预热：EnsureMetaLoaded 用 call_once 保证并发首次访问安全。
+        // 在启动各分段 worker 之前预热输入 meta，使其复用
+        // 已解析的不可变 vector，避免首次读取时争用。
         for (const auto& r : readers) {
             if (!r) continue;
             (void)r->MetaRangeTombstones();
@@ -1269,7 +1269,7 @@ namespace lsm {
             }
         }
         catch (...) {
-            // reserve failed before starting any worker; fall through to inline.
+            // reserve 在启动任何 worker 之前失败；继续回退到内联执行。
         }
 
         for (; next_segment < segs.size(); ++next_segment)
@@ -1360,10 +1360,10 @@ namespace lsm {
         size_t total_written = 0;
         std::map<std::string, uint64_t> dropped_tombstone_keys;
         std::map<std::string, uint64_t> latest_data_seq;
-        // CP-D4: operands are placed into the segment that owns their user key,
-        // not concentrated in the first segment. The oldest sequence is still
-        // global so every segment can retain a bottommost Delete when it must
-        // fence an older operand, regardless of which segment stores that operand.
+        // CP-D4: operand 归入其 user key 所属的分段，
+        // 不再集中放入首段。最老 sequence 仍按全局统计，
+        // 因此各段在需要阻断更早的 operand 时都能保留最底层的 Delete，
+        // 无论该 operand 存放在哪个分段。
         std::map<std::string, uint64_t> oldest_operand_seq_by_key;
         for (const auto& reader : readers) {
             if (!reader) continue;
@@ -1434,7 +1434,7 @@ namespace lsm {
                 last_data_uk.assign(uk.data(), uk.size());
             }
             {
-                // Expand Version key bounds to cover metadata as well as data.
+                // 扩展 Version 的键边界，使其同时覆盖元数据与数据。
                 auto include_meta_key = [&](const std::string& key, uint64_t seq) {
                     const std::string low = MakeInternalKey(
                         key, kMaxSequenceNumber, ValueType::kValue);
@@ -1635,9 +1635,9 @@ namespace lsm {
                         ++total_written;
                     }
                     else if (!input.is_bottommost || !snaps.empty()) {
-                        // A filter drop is a logical deletion. Keep a tombstone
-                        // unless all lower levels are part of this compaction,
-                        // otherwise an older value outside the inputs can reappear.
+                        // filter 丢弃属于逻辑删除。仅当本次归并位于最底层且没有
+                        // 活跃快照时才不保留墓碑；否则保留墓碑，
+                        // 以免输入之外的旧值重新出现。
                         const std::string tombstone_ikey = MakeInternalKey(
                             std::string(uk.data(), uk.size()), cur_seq,
                             ValueType::kDeletion);
@@ -1657,10 +1657,10 @@ namespace lsm {
                         older_operand != oldest_operand_seq_by_key.end() &&
                         older_operand->second < cur_seq;
                     if (!input.is_bottommost || !snaps.empty() || fences_older_operand) {
-                        // Preserve a bottommost Delete only when it is required by
-                        // snapshots or to keep an older Merge operand from being
-                        // replayed as a no-base FullMerge. Unrelated tombstones retain
-                        // the normal bottommost reclamation behavior.
+                        // 仅当快照需要，或为阻止更早的 Merge operand
+                        // 被当作无 base 的 FullMerge 重放时，才保留
+                        // 最底层的 Delete。其余墓碑仍按通常的最底层
+                        // 回收规则处理。
                         if (!out_has_entry) {
                             out_smallest.assign(c.Key().data(), c.Key().size());
                             out_has_entry = true;

@@ -120,8 +120,8 @@ public:
     // restart point 个数（≈ 条目数 / restart_interval，粗略规模指标，用于诊断）
     size_t NumRestarts() const { return num_restarts_; }
     size_t size() const { return data_.size(); }   // 块体字节数（不含 trailer）
-    // Slow structural verifier for diagnostics: validate restart offsets, every
-    // entry boundary/prefix, internal-key domain, and strict in-block key order.
+    // 诊断用的慢速结构校验器：校验各 restart 偏移、每个 entry 的边界/前缀、
+    // internal key 的合法取值域以及块内 key 的严格有序性。
     using EntryValidator = bool (*)(const Slice& internal_key, void* context);
     bool ValidateStructure(std::string* first_key = nullptr,
             std::string* last_key = nullptr,

@@ -43,7 +43,7 @@ namespace lsm {
         struct ResolvedValue {
             bool found = false;
             std::string value;
-            Status status;  // MergeOperator failure must reach Get/MultiGet/Iterator.
+            Status status;  // MergeOperator 失败必须传递给 Get/MultiGet/Iterator。
         };
 
         // 读原语：唯一实现「遮蔽不变量」+「operand 生命周期不变量」的地方。
