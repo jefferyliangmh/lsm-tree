@@ -135,8 +135,10 @@ namespace lsm {
         // 新建 WAL/SST、rename 之后必须调用；调用成功不代表两平台保证完全相同。
         virtual Status SyncDir(const std::string& dir) = 0;
 
-        // ★ 追加打开：不截断已有内容（OPEN_ALWAYS / O_APPEND），不存在则创建，
-        // 内部 offset 初始化为现有文件长度。用于 WAL 和 MANIFEST 追加。
+        // ★ 追加打开：不截断已有内容，不存在则创建，内部 offset 初始化为现有长度。
+        //   用于 WAL 和 MANIFEST 追加。POSIX 不使用 O_APPEND——Linux pwrite
+        //   在 O_APPEND fd 上会忽略显式偏移，破坏 AppendAt 覆盖语义；Windows
+        //   使用 OPEN_ALWAYS。写入偏移由调用方维护。
         virtual Status NewAppendableFile(const std::string& path,
             std::unique_ptr<WritableFile>* result) = 0;
 

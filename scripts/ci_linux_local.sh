@@ -41,6 +41,8 @@ echo "Build jobs: $BUILD_JOBS; CTest jobs: $CTEST_JOBS"
 
 # Full Release build and complete regression suite. data_integrity is registered
 # as a CTest test and is also run directly below to make its result unmistakable.
+# Rule 9: each compile starts from an empty build directory.
+rm -rf "$RELEASE_BUILD" "$TSAN_BUILD"
 run configure-release cmake -S "$ROOT" -B "$RELEASE_BUILD" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 run build-release cmake --build "$RELEASE_BUILD" --parallel "$BUILD_JOBS"

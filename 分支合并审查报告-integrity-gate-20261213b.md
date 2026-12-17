@@ -1,9 +1,29 @@
 # lsm-tree correctness/integrity-gate-20261213b 分支合并审查报告
 
-审查日期：2026-12-16（Asia/Shanghai）
-审查对象：本地仓库 `C:\Users\Home\Desktop\lsm-tree`，分支 `correctness/integrity-gate-20261213b`
+审查日期：2026-12-16（Asia/Shanghai）；修订：2026-12-17
+审查对象：分支 `correctness/integrity-gate-20261213b`
 对比基线：`master`（fd14bc012359b157b5461a36977422b2d6923af7）
-执行约束：《事务规则.txt》（2026-12-16 版，12 条，靠前优先）；全程只读审查，未修改任何代码、未提交、未合并。
+执行约束：《事务规则.txt》（靠前优先）
+
+## 修订（2026-12-17，覆盖下文 §1 / §8 的合并结论）
+
+下文主体是 2026-12-16 对 `af939bf` 的只读审查，行号与「HEAD = af939bf」表述**不再代表当前树**。当前有效结论以本节为准。
+
+当前历史：`af939bf` 与其改写提交 `f9b809a`（同一父提交 `f62bf47`，作者日期相同、内容不同）在 `5af33de` 合并；合并结果树等于 `f9b809a`。相对 `af939bf` 的实质增量就是第一阶段正确性修复（约 +5962/−469）。分支仍是 master 的快进后代（0 behind）。
+
+已在代码中落地并有测试的项（对照《正确性修复执行计划-20261217》）：A1–A9、B1–B18，以及 B19（operand 按 user key 分摊，range tombstone 仍集中首文件）。用户已裁决的口径（显式 legacy 迁移、检查点 tmp+rename、默认强读己之写、SST 格式本轮不改、WAL tracking 不降级）与代码一致。
+
+2026-12-17 远程 CI Run 1266（`5af33de`）**失败**，不是“本机曾全绿”可以代替的证据：
+- Linux GCC：`test_manifest_recovery.cpp` 两处 `std::max(uint64_t, stoull)` 在 LP64 上类型推导失败，整库编不过。
+- Windows：26/27 通过；`p1_write_path` case7 在 `TableReader::Open` 失败。根因是夹具把同 key 的 merge operand 按 seq **升序**写入，违反 meta 块「同 key 严格降序」契约，与 CP-D4 产品逻辑无关。
+
+本次修订已修这两处，并修正仍与实现矛盾的注释（`version_edit.h` 的 AddFile 覆盖、`env.h` 的 O_APPEND、`version_set.h` 的孤儿清理口径、`compaction.cpp` 里“operand 全写首段”的过时句）。`scripts/linux_sanitizers.sh` 去掉 `halt_on_error=0` 与 `|| true`；`scripts/ci_linux_local.sh` 每次从空构建目录开始。新增 `lsm_bench_dual_sync`（A11）：sync=true 对 WAL fsync + MANIFEST boundary，raw fsync 只是文件系统下限，不是引擎 WAL-only 模式。
+
+本沙箱 GCC 12.2 / 无 liburing / Release 全量清理重编译后 **ctest 27/27 通过**（14s 量级，临时文件系统）。`lsm_bench_dual_sync 80`：sync=true p50=0.126ms p99=0.288ms mean=0.140ms；sync=false p50=0.001ms；裸 pwrite+fsync p50=0.060ms。sync=true 约为一次裸 fsync 的 2.1 倍，与「WAL fsync + MANIFEST fsync」同数量级，但本沙箱 fsync 本身只有几十微秒到亚毫秒，**不能**当成用户 Windows 磁盘或掉电代价。io_uring 运行时、TSan/ASan 全量、掉电、Windows 复跑不在本沙箱证据内。
+
+仍未做、且不构成已知正确性缺陷的项：历史台账逐条改写（R-13/R-15 总表等长文档）、CI 新增 ASan/UBSan 作业、SST unique-id 格式变更（用户已否决本轮改格式）、WAL tracking 降级（用户已否决）。B19 的残留重叠只来自不可拆分的 range tombstone，读路径跨 has_meta 文件聚合，正确性不依赖 meta 落在哪个文件。
+
+**合并判断（修订后）**：P0 正确性缺陷与 Run 1266 的两处门禁失败已修；本地 Linux 回归全绿后可以推送并等待 CI 复跑。在 Run 1266 的后继运行于 Windows 与 Linux 都成功之前，不能把远程 CI 写成已通过。不在本修订中合并 master。
 
 ---
 

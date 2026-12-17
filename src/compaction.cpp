@@ -1360,9 +1360,10 @@ namespace lsm {
         size_t total_written = 0;
         std::map<std::string, uint64_t> dropped_tombstone_keys;
         std::map<std::string, uint64_t> latest_data_seq;
-        // All input merge operands are written to the first subcompaction segment.
-        // Precompute their oldest sequence so each segment can retain a bottommost
-        // Delete exactly when it is needed to fence an older operand in that metadata.
+        // CP-D4: operands are placed into the segment that owns their user key,
+        // not concentrated in the first segment. The oldest sequence is still
+        // global so every segment can retain a bottommost Delete when it must
+        // fence an older operand, regardless of which segment stores that operand.
         std::map<std::string, uint64_t> oldest_operand_seq_by_key;
         for (const auto& reader : readers) {
             if (!reader) continue;

@@ -268,8 +268,9 @@ namespace lsm {
         // 把 current_ 的全量状态写成一份新 MANIFEST，原子切换 CURRENT，
         // 再删除旧 MANIFEST。空库初始化与运行期截断共用这条路径。
         // 注意: 快照必须含全部 AddFile（只写元数据会抹掉所有 SST）；
-        //   旧 MANIFEST 删除失败不影响正确性（Recover 会清理），仅记日志。
-        //   调用者已持有 mu_。
+        //   旧 MANIFEST 删除失败不影响正确性（下次 Recover 会清理孤儿 SST 与
+        //   未被 CURRENT 指向的编号 MANIFEST；.corrupt-bak 因非纯数字名保留），
+        //   仅记日志。调用者已持有 mu_。
         Status WriteSnapshotLocked();
         // 功能: 写 CURRENT.tmp（内容 MANIFEST-号）→ Sync → 原子 Rename 为 CURRENT
         //   → SyncDir，保证崩溃后 CURRENT 要么旧要么新。调用者已持有 mu_。

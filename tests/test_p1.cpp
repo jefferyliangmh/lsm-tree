@@ -670,9 +670,11 @@ namespace {
                 builder.Add(lsm::Slice(ikey), lsm::Slice(val));
             }
             // operand 热点：key 为 20 的倍数且属于本文件步长域。
+            // MetaBlock 契约：同 key 的 operand 必须按 seq 严格降序写入，
+            // 否则 Open 的 meta 解析会拒绝（Linux/Windows 一致）。
             for (int i = f; i < kKeys; i += 4) {
                 if (i % 20 != 0) continue;
-                for (int k = 0; k < 3; ++k) {
+                for (int k = 2; k >= 0; --k) {
                     const uint64_t seq = static_cast<uint64_t>(5000 + f * 10 + k);
                     const std::string op = std::to_string(1 + k);
                     builder.AddMergeOperand(Key(i), op, seq);
@@ -681,9 +683,9 @@ namespace {
             }
             if (f == 0) {
                 // 宽 rt：跨多个输出文件（begin 在低 key 域、end 在高 key 域）。
-                // seq=1500 低于全部数据 seq（>=2000）：不遮蔽任何最新数据，
-                // 但高于部分 operand seq（5000+ 的除外）——构造上保证
-                // 「rt 遮蔽旧 operand」与「Put 覆盖旧 operand」两类丢弃都出现。
+                // seq=1500 低于全部数据 seq（>=2000）与全部 operand seq（>=5000），
+                // 因此不遮蔽任何 operand；本用例守护的是分摊与多重集守恒，
+                // bottommost 丢弃由既有 merge 回归覆盖。
                 builder.AddRangeTombstone(Key(100), Key(700), 1500);
                 ++input_rt_count;
             }

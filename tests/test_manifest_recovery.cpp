@@ -2873,7 +2873,8 @@ namespace {
                 if (entry.path().extension() != ".sst") continue;
                 try {
                     max_number = std::max(max_number,
-                        std::stoull(entry.path().stem().string()));
+                        static_cast<uint64_t>(std::stoull(
+                            entry.path().stem().string())));
                 } catch (...) {}
             }
             Check(max_number != 0, "case51 locate live SST numbers");
@@ -2978,7 +2979,8 @@ namespace {
                 if (entry.path().extension() != ".sst") continue;
                 try {
                     max_number = std::max(max_number,
-                        std::stoull(entry.path().stem().string()));
+                        static_cast<uint64_t>(std::stoull(
+                            entry.path().stem().string())));
                 } catch (...) {}
             }
             const uint64_t forged_number = max_number + 1;

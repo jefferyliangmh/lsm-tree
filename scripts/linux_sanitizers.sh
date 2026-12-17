@@ -10,9 +10,9 @@
 #       可加 -DCMAKE_EXE_LINKER_FLAGS="-no-pie"（视发行版而定）。
 # 注意: 约 4GiB 的主机不要用无上限 --parallel，cc1plus 会被 OOM 杀掉；
 #       本环境用 cmake --build --parallel 1。内存充足时可保持脚本默认。
-# 注意: ctest --output-on-failure 在用例通过时丢掉 stderr。TSan 设了
-#       halt_on_error=0 时，数据竞争不会让 ctest 失败，报告里会看不到
-#       WARNING。判定必须以直接运行测试二进制的 stderr 为准。
+# 注意: ctest --output-on-failure 在用例通过时丢掉 stderr。因此 TSan
+#       必须 halt_on_error=1，让数据竞争直接以非零退出码失败，而不是
+#       只写进被丢弃的 stderr。
 # ============================================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -42,11 +42,11 @@ cmake -S "$ROOT" -B "$ROOT/build-tsan" -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_CXX_FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g" \
     -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
 cmake --build "$ROOT/build-tsan" --parallel
-TSAN_OPTIONS="halt_on_error=0 second_deadlock_stack=1" \
+TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1" \
     run_suite "$ROOT/build-tsan" "tsan" "concurrent_write"
-# 小规模 write_contention 基准直跑（非 ctest 注册项）
-TSAN_OPTIONS="halt_on_error=0" "$ROOT/build-tsan/lsm_bench_write_contention" \
-    > "$OUT/tsan_write_contention.txt" 2>&1 || true
+# 小规模 write_contention 基准直跑（非 ctest 注册项）。失败必须上抛。
+TSAN_OPTIONS="halt_on_error=1" "$ROOT/build-tsan/lsm_bench_write_contention" \
+    > "$OUT/tsan_write_contention.txt" 2>&1
 
 echo "== 汇总 =="
 {

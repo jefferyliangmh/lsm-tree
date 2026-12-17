@@ -8,7 +8,9 @@
 //   - 可选字段用 has_* 标志区分「未设置」与「设置为 0」，回放时只覆盖出现的字段。
 //   - 编码为 tag(u32) + 载荷 的平铺序列：1=LastSequence 2=LogNumber
 //     5=NextFileNumber 3=DeletedFiles 4=AddedFiles；7=WAL generation 事件；8=WAL durable boundary；9=WAL tracking schema marker v2（含 legacy cutoff）。
-//   - MANIFEST 回放语义：AddFile 覆盖、DeleteFile 剔除，最终折叠出有效文件集。
+//   - MANIFEST 回放语义：AddFile 登记一个尚未 live 的文件号（重复登记同一
+//     live 号被拒绝，不覆盖）；DeleteFile 剔除已存在的文件号（删除不存在的
+//     号被拒绝）；最终折叠出有效文件集。
 // 性能相关: 记录只在版本提交/恢复时编解码，不在读写热路径上。
 // 注意事项: tag 编号与字段编码是磁盘格式，禁止改动（有逐字节回归守护）；
 //   Decode 遇未知 tag 或截断立即失败（拒绝半写记录）。
