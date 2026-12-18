@@ -574,6 +574,12 @@ add_executable(lsm_bench_flush_breakdown benchmarks/bench_flush_breakdown.cpp)
 target_link_libraries(lsm_bench_flush_breakdown PRIVATE lsm)
 set_platform_options(lsm_bench_flush_breakdown)
 
+# 轮转 I/O 原语微基准：隔离测量 create/durable/prealloc/syncdir/fsync/manifest
+# 各原语成本，对照参照产品技术实现，供「单独改一项」收益决策（先测后改）。
+add_executable(lsm_bench_rotation_primitives benchmarks/bench_rotation_primitives.cpp)
+target_link_libraries(lsm_bench_rotation_primitives PRIVATE lsm)
+set_platform_options(lsm_bench_rotation_primitives)
+
 # 慢态根因探测基准：连续大容量持久写逐窗口吞吐/Sync 耗时曲线，
 # 区分 SSD 缓存耗尽/GC 导致的设备慢态与软件缺陷。
 add_executable(lsm_bench_slow_state benchmarks/bench_slow_state.cpp)
