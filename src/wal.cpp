@@ -26,6 +26,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1690,7 +1691,9 @@ namespace lsm {
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
-            if (st.ok()) {
+            // —— 实验开关（perf/rotation-technique-bench）——
+            // 跳过 WAL fsync，量化「去掉 io_mu_ 持锁 + fsync」的收益。仅用于测量。
+            if (st.ok() && std::getenv("LSM_SKIP_WAL_FSYNC") == nullptr) {
                 if (collect_write_path_stats_)
                     sync_calls_.fetch_add(1, std::memory_order_relaxed);
                 st = file_->Sync();

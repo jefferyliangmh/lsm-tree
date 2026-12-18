@@ -38,6 +38,7 @@
 #include <charconv>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <limits>
 #include <map>
@@ -375,6 +376,13 @@ namespace lsm {
 
         Status CommitWalDurableBoundary(uint64_t generation,
             uint32_t segment, uint64_t durable_size, uint64_t last_sequence) {
+            // —— 实验开关（perf/rotation-technique-bench）——
+            // 跳过每次 WAL 同步的 MANIFEST durable-boundary 写，量化「去掉
+            // wal_metadata_mu_ 持锁 + MANIFEST append/fsync」的收益。仅用于测量：
+            // 跳过后恢复不再有 durable boundary 锚点，需靠 WAL 记录 CRC 定位
+            // 截断（与 RocksDB 一致）；生产语义待正确性论证后再定。
+            if (std::getenv("LSM_SKIP_DURABLE_BOUNDARY") != nullptr)
+                return Status::OK();
             if (durable_size == 0) return last_sequence == 0
                 ? Status::OK() : Status::InvalidArgument("empty WAL boundary has a sequence");
             if (last_sequence == 0 || last_sequence > kMaxAssignableSequenceNumber)
