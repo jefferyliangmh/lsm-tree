@@ -26,7 +26,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1691,16 +1690,20 @@ namespace lsm {
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
-            // —— 实验开关（perf/rotation-technique-bench）——
-            // 跳过 WAL fsync，量化「去掉 io_mu_ 持锁 + fsync」的收益。仅用于测量。
-            if (st.ok() && std::getenv("LSM_SKIP_WAL_FSYNC") == nullptr) {
+            // 仅当「既不要求落盘、也不在预算刷盘模式」时才跳过 fsync：
+            // 纯 sync_wal=false（无预算）与 RocksDB sync=false 一致，崩溃靠 WAL
+            // 记录 CRC 定位截断；sync_wal=true（严格/预算）或预算模式（测试直接
+            // 构造 sync=false + sync_interval_us>0 的 WAL）都必须 fsync 并推进
+            // durable boundary，否则非空段缺 durable boundary 会被恢复拒开。
+            const bool must_sync = sync_ || budget_mode_;
+            if (st.ok() && must_sync) {
                 if (collect_write_path_stats_)
                     sync_calls_.fetch_add(1, std::memory_order_relaxed);
                 st = file_->Sync();
             }
             if (collect_write_path_stats_)
                 sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
-            if (st.ok()) {
+            if (st.ok() && must_sync) {
                 synced_segment = segment_index_;
                 synced_size = file_->Size();
                 synced_sequence = active_segment_last_sequence_;
