@@ -10,8 +10,10 @@ name: ci
 on:
   # Feature branches with an open PR are validated by pull_request synchronize;
   # avoid running the same full matrix again for the matching push event.
+  # correctness 分支在合入 master 前也需要全量三平台门禁：无 PR 时仅靠 push
+  # 触发，因此把当前 correctness 分支纳入 push 触发列表。
   push:
-    branches: [master]
+    branches: [master, correctness/integrity-gate-20261213b]
   pull_request:
     branches: [master]
   workflow_dispatch:
