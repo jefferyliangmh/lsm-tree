@@ -1364,8 +1364,8 @@ namespace lsm {
     }
 
     // 在 mu_ 内发布进度镜像，然后唤醒 cv 等待者。
-    // cv 路径下必 notify_all（跟随者靠它醒来接手下一批）；Reset() 在等排空时
-    // 也依赖这一广播被唤醒。
+    // cv 路径下必 notify_all（跟随者靠它醒来接手下一批）；RetireGeneration
+    // 在等排空时也依赖这一广播被唤醒。
     void WAL::PublishProgress() {
         cv_.notify_all();
     }
@@ -1592,10 +1592,11 @@ namespace lsm {
             seg.index = begin + static_cast<uint32_t>(i);
             seg.path = SegmentPath(seg.index);
             std::unique_ptr<WritableFile> raw;
-            // NewAppendableFile（OPEN_ALWAYS，不截断）：段名由代际+段号唯一
-            // 决定，崩溃残留的同名段里可能有已确认记录，绝不能截断清掉。
-            // 残留完整记录会在重开时按序重放；尾部半写由 tolerate 恢复截断。
-            Status st = FileSystem::Default()->NewAppendableFile(seg.path, &raw);
+            // CreateFileDurable(replace_existing=true)：临时名创建 + 原子 rename，
+            //   Windows 下目录项落盘。崩溃残留的同名段只可能是空 prebuild 孤儿
+            //   （非空的未提交段已在重开时被拒绝），替换空孤儿安全且让目录项重新
+            //   持久；替换非空文件被原语 fail-closed 拒绝，绝不截断已确认记录。
+            Status st = FileSystem::Default()->CreateFileDurable(seg.path, &raw, true);
             if (!st.ok()) {
                 // 预创建失败后，从最高段号向下删除已生成的后缀段。
                 // 遇到首个删除错误即停止，使剩余文件仍是活动段之后的
@@ -2005,28 +2006,31 @@ namespace lsm {
         }
     }
 
-    // 事务化 generation Reset。旧对象从不复用：这样可以避免就地重置
-    // MPSC 的 dummy/head/ref 链、票号水位和工作线程。
-    // 所有者必须在外部写路径锁的保护下替换其 unique_ptr。
-    Status WAL::Reset(const GenerationFactory& factory,
-        std::unique_ptr<WAL>* replacement, uint64_t* retired_generation) {
-        if (!factory || !replacement || !retired_generation)
-            return Status::InvalidArgument("transactional WAL Reset requires factory and outputs");
+    // Q3 代际轮转（唯一退役入口）。旧对象从不复用：避免就地重置 MPSC 的
+    // dummy/head/ref 链、票号水位和工作线程。next 由调用方（DB）在外部写路径
+    // 锁之外预先创建并 MANIFEST kCreate（建新房不陪写者抢锁）；本入口在写路径
+    // 锁内关闸排空、最终同步并深度校验，旧对象成功/失败后均 fail-closed。
+    Status WAL::RetireGeneration(std::unique_ptr<WAL>* next,
+        uint64_t* retired_generation) {
+        if (!next || !retired_generation)
+            return Status::InvalidArgument(
+                "WAL retirement requires a replacement and retired-generation output");
         *retired_generation = 0;
-        if (*replacement)
-            return Status::InvalidArgument("transactional WAL Reset replacement output must be empty");
+        if (!*next)
+            return Status::InvalidArgument(
+                "WAL retirement requires a pre-created replacement generation");
 
         const uint64_t old_generation = metadata_callbacks_.generation;
         if (old_generation == 0 || !metadata_callbacks_.publish_segments ||
             !metadata_callbacks_.durable_boundary ||
             !IsGenerationPath(path_, old_generation))
             return Status::InvalidArgument(
-                "transactional WAL Reset requires a canonical MANIFEST-tracked generation path");
+                "WAL retirement requires a canonical MANIFEST-tracked generation path");
 
         if (!open_status_.ok()) return open_status_;
         {
             std::lock_guard<std::mutex> guard(mu_);
-            if (!file_) return Status::IOError("cannot Reset a WAL without an open file");
+            if (!file_) return Status::IOError("cannot retire a WAL without an open file");
             if (stopped_)
                 return Status(Code::kBusy, "WAL generation is already stopped");
         }
@@ -2034,7 +2038,7 @@ namespace lsm {
             writer_admission_state_.fetch_or(kWriterAdmissionClosed,
                 std::memory_order_acq_rel);
         if ((previous_admission & kWriterAdmissionClosed) != 0)
-            return Status(Code::kBusy, "WAL generation is already stopping/resetting");
+            return Status(Code::kBusy, "WAL generation is already stopping/retiring");
 
         std::unique_lock<std::mutex> lk(mu_);
         cv_.wait(lk, [this] {
@@ -2048,7 +2052,8 @@ namespace lsm {
                 queues_drained;
         });
 
-        const uint64_t initial_sequence = tuning_.cas_leader
+        // 排空后旧代际不再发号，取旧代际下一个待发序号作「序列不重叠」校验下界。
+        const uint64_t old_next_sequence = tuning_.cas_leader
             ? cas_queue_.Seq() + 1
             : next_sequence_.load(std::memory_order_acquire);
         stopped_ = true;
@@ -2060,7 +2065,7 @@ namespace lsm {
             stopped_ = true;
             if (last_error_.ok())
                 last_error_ = error.ok()
-                    ? Status::IOError("transactional WAL Reset failed") : error;
+                    ? Status::IOError("WAL generation retirement failed") : error;
             cv_.notify_all();
             return last_error_;
         };
@@ -2081,52 +2086,35 @@ namespace lsm {
         }
         if (!st.ok()) return fail_closed(st);
 
-        if (initial_sequence == 0 ||
-            initial_sequence > kMaxAssignableSequenceNumber)
+        if (!ValidateReplacement(**next, old_generation, old_next_sequence))
             return fail_closed(Status::Corruption(
-                "WAL sequence space exhausted before transactional Reset"));
-
-        std::unique_ptr<WAL> next;
-        uint64_t new_generation = 0;
-        try {
-            st = factory(initial_sequence, &next, &new_generation);
-        }
-        catch (const std::exception& e) {
-            return fail_closed(Status::IOError(
-                std::string("WAL generation factory threw: ") + e.what()));
-        }
-        catch (...) {
-            return fail_closed(Status::IOError("WAL generation factory threw"));
-        }
-        if (!st.ok()) return fail_closed(st);
-        if (!next || new_generation <= old_generation ||
-            next->metadata_callbacks_.generation != new_generation ||
-            !IsGenerationPath(next->path_, new_generation) ||
-            !next->metadata_callbacks_.publish_segments ||
-            !next->metadata_callbacks_.durable_boundary ||
-            !next->OpenStatus().ok() || !next->file_ ||
-            next->path_ == path_ || next->stopped_ ||
-            next->segment_index_ != 0 || !next->segment_switch_ ||
-            next->file_->Size() != 0 ||
-            next->writer_admission_state_.load(std::memory_order_acquire) != 0 ||
-            next->sync_ != sync_ || next->budget_mode_ != budget_mode_ ||
-            next->tuning_.cas_leader != tuning_.cas_leader ||
-            next->BytesWritten() != 0 ||
-            (next->tuning_.cas_leader
-                ? next->cas_queue_.Seq() + 1
-                : next->next_sequence_.load(std::memory_order_acquire)) != initial_sequence)
-            return fail_closed(Status::Corruption(
-                "generation factory returned an invalid replacement WAL"));
+                "WAL generation retirement received an invalid replacement"));
 
         *retired_generation = old_generation;
-        *replacement = std::move(next);
         return Status::OK();
     }
 
-    // 旧版无参操作保持禁用：它没有权威的 generation 工厂，
-    // 也无法安全地发布新的 MANIFEST 身份。
-    Status WAL::Reset() {
-        return Status::InvalidArgument(
-            "WAL::Reset requires a new generation and an authoritative commit anchor");
+    // Q3: 验证 next 是一个可接管的新代际——generation 严格递增、canonical 路径、
+    // 空文件、配置一致、序列号不重叠（next_start >= old_next_sequence）。
+    // 防御性双保险：调用方（DB）已通过 SetNextSequence 保证正确。
+    bool WAL::ValidateReplacement(const WAL& next, uint64_t old_generation,
+        uint64_t old_next_sequence) const {
+        if (next.metadata_callbacks_.generation <= old_generation) return false;
+        if (!IsGenerationPath(next.path_, next.metadata_callbacks_.generation)) return false;
+        if (!next.metadata_callbacks_.publish_segments ||
+            !next.metadata_callbacks_.durable_boundary) return false;
+        if (!next.OpenStatus().ok() || !next.file_) return false;
+        if (next.path_ == path_ || next.stopped_) return false;
+        if (next.segment_index_ != 0 || !next.segment_switch_) return false;
+        if (next.file_->Size() != 0) return false;
+        if (next.writer_admission_state_.load(std::memory_order_acquire) != 0) return false;
+        if (next.sync_ != sync_ || next.budget_mode_ != budget_mode_) return false;
+        if (next.tuning_.cas_leader != tuning_.cas_leader) return false;
+        if (next.BytesWritten() != 0) return false;
+        const uint64_t next_start = next.tuning_.cas_leader
+            ? next.cas_queue_.Seq() + 1
+            : next.next_sequence_.load(std::memory_order_acquire);
+        if (next_start == 0 || next_start < old_next_sequence) return false;
+        return true;
     }
 } // namespace lsm

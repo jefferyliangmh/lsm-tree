@@ -395,8 +395,8 @@ static void TestWritePathDiagnostics() {
     SafeRemoveAll(path);
 }
 
-// 验证意图: 无参数 Reset 缺少代际提交锚点，必须 fail-closed 且不改 WAL。
-// 写者并发 Append 时反复尝试 Reset，所有写入都必须保留，序列号连续；
+// 验证意图: RetireGeneration 缺少预创建的新代际（null next）必须 fail-closed
+// 且不改 WAL。写者并发 Append 时反复尝试，所有写入都必须保留，序列号连续；
 // DB 生产轮转由 MANIFEST 代际事务完成，不调用该 standalone 入口。
 static void TestWalResetDuringWrites() {
     std::string path = FreshPath("wal_reset.log");
@@ -424,7 +424,7 @@ static void TestWalResetDuringWrites() {
             std::this_thread::yield();
         start.store(true, std::memory_order_release);
         for (int i = 0; i < 20; ++i) {
-            const lsm::Status status = wal.Reset();
+            const lsm::Status status = wal.RetireGeneration(nullptr, nullptr);
             if (!status.ok() && status.code() == lsm::Code::kInvalidArgument)
                 reset_rejections.fetch_add(1, std::memory_order_relaxed);
         }
@@ -432,7 +432,7 @@ static void TestWalResetDuringWrites() {
 
         CHECK(append_failures.load(std::memory_order_relaxed) == 0);
         CHECK(reset_rejections.load(std::memory_order_relaxed) == 20);
-        CHECK(wal.Reset().code() == lsm::Code::kInvalidArgument);
+        CHECK(wal.RetireGeneration(nullptr, nullptr).code() == lsm::Code::kInvalidArgument);
         CHECK(wal.Append("after", "reset", lsm::RecordType::kValue).ok());
         auto recs = wal.Recover();
         CHECK(recs.size() == static_cast<size_t>(T * N + 1));
@@ -446,7 +446,7 @@ static void TestWalResetDuringWrites() {
     SafeRemoveAll(path);
 }
 
-// CAS/MPSC writers racing the unsupported no-argument Reset must retain every acknowledged record.
+// CAS/MPSC writers racing a null-replacement RetireGeneration must retain every acknowledged record.
 static void TestWalResetDuringCasWrites() {
     std::string path = FreshPath("wal_reset_cas.log");
     {
@@ -475,14 +475,14 @@ static void TestWalResetDuringCasWrites() {
             std::this_thread::yield();
         start.store(true, std::memory_order_release);
         for (int i = 0; i < 12; ++i) {
-            const lsm::Status status = wal.Reset();
+            const lsm::Status status = wal.RetireGeneration(nullptr, nullptr);
             if (!status.ok() && status.code() == lsm::Code::kInvalidArgument)
                 reset_rejections.fetch_add(1, std::memory_order_relaxed);
         }
         for (auto& writer : writers) writer.join();
         CHECK(append_failures.load(std::memory_order_relaxed) == 0);
         CHECK(reset_rejections.load(std::memory_order_relaxed) == 12);
-        CHECK(wal.Reset().code() == lsm::Code::kInvalidArgument);
+        CHECK(wal.RetireGeneration(nullptr, nullptr).code() == lsm::Code::kInvalidArgument);
         CHECK(wal.Append("after", "reset", lsm::RecordType::kValue).ok());
         auto recs = wal.Recover();
         CHECK(recs.size() == static_cast<size_t>(T * N + 1));
@@ -1328,15 +1328,15 @@ static void TestSstIteratorRejectsBadBlockChecksum() {
     }
     CHECK(!sst.empty());
     // 破坏手法（按磁盘格式定位，只读不改格式定义）:
-    // footer 固定 44B 在文件尾 → 前 8B 是 index 块 offset；
+    // footer 固定 kFooterSize(52B) 在文件尾 → 前 8B 是 index 块 offset；
     // index 每项布局: u32 klen | u64 block_offset | u64 block_size | ikey，
     // 故 index_off+4 跳过 klen 即首项的 block_offset/block_size；
     // 数据块尾 trailer=5B（1B 类型+4B CRC），offset+size+1 即 CRC 首字节，
     // 翻转最低位制造校验失败。
     if (!sst.empty()) {
         std::fstream file(sst, std::ios::binary | std::ios::in | std::ios::out);
-        file.seekg(-44, std::ios::end);
-        char footer[44]{};
+        file.seekg(-static_cast<std::streamoff>(lsm::kFooterSize), std::ios::end);
+        char footer[lsm::kFooterSize]{};
         file.read(footer, sizeof(footer));
         uint64_t index_offset = 0, block_offset = 0, block_size = 0;
         std::memcpy(&index_offset, footer, 8);

@@ -1640,8 +1640,8 @@ static void TestSstMetadataCorruption() {
         for (auto& e : fs::directory_iterator(dir.p)) {
             if (e.path().extension() != ".sst") continue;
             const uint64_t sz = fs::file_size(e.path());
-            if (sz < 44) continue;
-            flipped = FlipByte(e.path().string(), sz - 44 + 7) || flipped;
+            if (sz < lsm::kFooterSize) continue;
+            flipped = FlipByte(e.path().string(), sz - lsm::kFooterSize + 7) || flipped;
         }
         CHECK(flipped, "#6 footer 测试确实改写了 SST 索引偏移字节");
         bool silent_bad = false;
@@ -1682,11 +1682,11 @@ static void TestSstMetadataCorruption() {
             if (e.path().extension() != ".sst") continue;
             const std::string p = e.path().string();
             const uint64_t sz = fs::file_size(e.path());
-            if (sz < 44) continue;
+            if (sz < lsm::kFooterSize) continue;
             uint32_t meta_off = 0, meta_size = 0;
             FILE* f = fopen(p.c_str(), "rb");
             if (!f) continue;
-            if (fseek(f, static_cast<long>(sz - 44 + 36), SEEK_SET) == 0 &&
+            if (fseek(f, static_cast<long>(sz - lsm::kFooterSize + 36), SEEK_SET) == 0 &&
                 fread(&meta_off, 4, 1, f) == 1 &&
                 fread(&meta_size, 4, 1, f) == 1) {
                 fclose(f);
@@ -1771,9 +1771,9 @@ static bool LoadSstIndexFixture(const fs::path& dir, SstIndexFixture* out) {
         if (!in) return false;
         std::string bytes((std::istreambuf_iterator<char>(in)),
             std::istreambuf_iterator<char>());
-        if (bytes.size() < 44) return false;
+        if (bytes.size() < lsm::kFooterSize) return false;
 
-        const size_t footer = bytes.size() - 44;
+        const size_t footer = bytes.size() - lsm::kFooterSize;
         uint64_t index_off = 0, index_size = 0;
         std::memcpy(&index_off, bytes.data() + footer, sizeof(index_off));
         std::memcpy(&index_size, bytes.data() + footer + 8, sizeof(index_size));
@@ -1853,7 +1853,7 @@ static void TestSstIndexLayoutCorruption() {
         if (loaded && fixture.entry_offsets.size() >= 2) {
             const uint32_t last_klen = fixture.key_lengths.back();
             const uint64_t last_record_size = 20ull + last_klen;
-            const size_t footer = fixture.bytes.size() - 44;
+            const size_t footer = fixture.bytes.size() - lsm::kFooterSize;
             const uint64_t shortened = fixture.index_size - last_record_size;
             std::memcpy(fixture.bytes.data() + footer + 8,
                 &shortened, sizeof(shortened));
@@ -1937,6 +1937,16 @@ static void TestSstIndexLayoutCorruption() {
                 if (wrong_separator.size() == fixture.key_lengths[1]) {
                     std::memcpy(fixture.bytes.data() + second_key_offset,
                         wrong_separator.data(), wrong_separator.size());
+                    // Q2: index 区已有 CRC。此处篡改的是「有序但内容错误的
+                    // separator」，须重算 index CRC，才能让「正常打开（CRC+
+                    // 结构校验）接受、全量扫描（separator↔块首键逻辑校验）
+                    // 拒绝」这一语义覆盖继续成立——否则 CRC 会在打开时先拦截。
+                    const uint32_t index_crc = lsm::CRC32C::Compute(
+                        fixture.bytes.data() + fixture.index_off, fixture.index_size);
+                    const size_t index_crc_offset =
+                        fixture.bytes.size() - lsm::kFooterSize + 48;
+                    std::memcpy(fixture.bytes.data() + index_crc_offset,
+                        &index_crc, sizeof(index_crc));
                     CHECK(WriteWholeFile(fixture.path, fixture.bytes),
                         "semantic corruption writes an ordered but incorrect separator");
 
@@ -2123,8 +2133,8 @@ static void TestFullIntegrityBypassesMetaCache() {
         std::fstream file(sst_path, std::ios::in | std::ios::out | std::ios::binary);
         file.seekg(0, std::ios::end);
         const auto length = file.tellg();
-        if (length >= std::streamoff(44)) {
-            file.seekg(length - std::streamoff(8));
+        if (length >= std::streamoff(lsm::kFooterSize)) {
+            file.seekg(length - std::streamoff(16) /* meta_off/meta_size 位于 52B footer 的 [36..43]，即尾前 16B */);
             file.read(reinterpret_cast<char*>(&meta_off), sizeof(meta_off));
             file.read(reinterpret_cast<char*>(&meta_size), sizeof(meta_size));
             if (file && meta_off != 0 && meta_size != 0) {
@@ -2203,8 +2213,8 @@ static void TestFullIntegrityDetectsMetaCacheDivergence() {
         std::fstream file(sst_path, std::ios::in | std::ios::out | std::ios::binary);
         file.seekg(0, std::ios::end);
         const auto length = file.tellg();
-        if (length >= std::streamoff(44)) {
-            file.seekg(length - std::streamoff(8));
+        if (length >= std::streamoff(lsm::kFooterSize)) {
+            file.seekg(length - std::streamoff(16) /* meta_off/meta_size 位于 52B footer 的 [36..43]，即尾前 16B */);
             file.read(reinterpret_cast<char*>(&meta_off), sizeof(meta_off));
             file.read(reinterpret_cast<char*>(&meta_size), sizeof(meta_size));
             if (file && meta_off != 0 && meta_size == replacement_payload.size()) {
@@ -2259,8 +2269,8 @@ static void TestFullIntegrityBypassesFooterCache() {
     CHECK(static_cast<bool>(reader), "Footer cache fixture reader opens");
     if (!reader) return;
     const uint64_t size = fs::file_size(path);
-    const bool damaged = size >= 44 &&
-        FlipByte(path.string(), size - 44 + 32); // Footer magic
+    const bool damaged = size >= lsm::kFooterSize &&
+        FlipByte(path.string(), size - lsm::kFooterSize + 32); // Footer magic
     CHECK(damaged, "fixture flips the on-disk Footer magic after TableReader::Open");
     if (damaged) {
         const lsm::Status status = reader->ValidateFullIntegrity();
@@ -2295,8 +2305,8 @@ static void TestFullIntegrityBypassesIndexCache() {
         std::ifstream file(path, std::ios::binary);
         file.seekg(0, std::ios::end);
         const auto length = file.tellg();
-        if (length >= std::streamoff(44)) {
-            file.seekg(length - std::streamoff(44));
+        if (length >= std::streamoff(lsm::kFooterSize)) {
+            file.seekg(length - std::streamoff(lsm::kFooterSize));
             file.read(reinterpret_cast<char*>(&index_off), sizeof(index_off));
             file.read(reinterpret_cast<char*>(&index_size), sizeof(index_size));
         }
@@ -2344,8 +2354,8 @@ static void TestFullIntegrityDetectsBloomFalseNegative() {
         std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
         file.seekg(0, std::ios::end);
         const auto length = file.tellg();
-        if (length >= std::streamoff(44)) {
-            const auto footer = length - std::streamoff(44);
+        if (length >= std::streamoff(lsm::kFooterSize)) {
+            const auto footer = length - std::streamoff(lsm::kFooterSize);
             file.seekg(footer + std::streamoff(16));
             file.read(reinterpret_cast<char*>(&bloom_off), sizeof(bloom_off));
             file.read(reinterpret_cast<char*>(&bloom_size), sizeof(bloom_size));
@@ -2427,10 +2437,10 @@ static void TestLegacyMetaWithoutTrailerCompatibility() {
         std::string bytes((std::istreambuf_iterator<char>(in)),
             std::istreambuf_iterator<char>());
         in.close();
-        if (bytes.size() < 44) continue;
+        if (bytes.size() < lsm::kFooterSize) continue;
 
         // Footer: index_off/index_size/bloom_off/bloom_size + magic + meta_off/meta_size.
-        const size_t footer = bytes.size() - 44;
+        const size_t footer = bytes.size() - lsm::kFooterSize;
         uint64_t index_off = 0, bloom_off = 0;
         uint32_t meta_off = 0, meta_size = 0;
         std::memcpy(&index_off, bytes.data() + footer, sizeof(index_off));
@@ -2449,11 +2459,11 @@ static void TestLegacyMetaWithoutTrailerCompatibility() {
         // five padding bytes immediately before the footer; this avoids changing
         // the MANIFEST's authoritative file_size while preserving a valid EOF footer.
         bytes.erase(static_cast<size_t>(meta_end), 5);
-        if (index_off < 5 || bloom_off < 5 || bytes.size() < 44) continue;
+        if (index_off < 5 || bloom_off < 5 || bytes.size() < lsm::kFooterSize) continue;
         index_off -= 5;
         bloom_off -= 5;
-        bytes.insert(bytes.size() - 44, 5, '\0');
-        const size_t new_footer = bytes.size() - 44;
+        bytes.insert(bytes.size() - lsm::kFooterSize, 5, '\0');
+        const size_t new_footer = bytes.size() - lsm::kFooterSize;
         std::memcpy(bytes.data() + new_footer, &index_off, sizeof(index_off));
         std::memcpy(bytes.data() + new_footer + 16, &bloom_off, sizeof(bloom_off));
 
@@ -3374,8 +3384,8 @@ static void TestIntegrityReportFields() {
         std::string bytes((std::istreambuf_iterator<char>(in)),
             std::istreambuf_iterator<char>());
         bool parsed = false;
-        if (bytes.size() >= 44 + 20) {
-            const size_t footer = bytes.size() - 44;
+        if (bytes.size() >= lsm::kFooterSize + 20) {
+            const size_t footer = bytes.size() - lsm::kFooterSize;
             uint64_t index_off = 0, index_size = 0;
             std::memcpy(&index_off, bytes.data() + footer, sizeof(index_off));
             std::memcpy(&index_size, bytes.data() + footer + 8, sizeof(index_size));

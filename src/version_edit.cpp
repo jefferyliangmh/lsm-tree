@@ -18,6 +18,9 @@
 //     tag 6 = FileLastSequence：C3 新增，可选，位于 tag4 列表之后，
 //             每条 = u32 文件下标 + u64 末序号，按下标回填对应文件；
 //             旧记录无此 tag（has=false）。
+//     tag 10 = FileMetaRange：Q5 新增，可选，位于 tag4 列表之后，
+//             每条 = u32 文件下标 + 两个 user-key 串（meta 区覆盖范围）；
+//             仅 meta 范围非空时写出，用于数据/元数据范围分离。
 //   - 定长整数按本机字节序 memcpy（目标平台 x86/ARM 均小端）；字符串为
 //     u32 长度前缀 + 原始字节。tag 编号 1/2/5/3/4 是历史格式，禁止重排。
 //   - has_* 标志区分「未设置」与「设置为 0」：回放只覆盖记录里出现的字段，
@@ -111,6 +114,18 @@ std::string VersionEdit::Encode() const {
                 PutU32(out, 6);
                 PutU32(out, static_cast<uint32_t>(i));
                 PutU64(out, f.last_sequence);
+            }
+        }
+        // Q5 tag10：每文件 meta 范围（可选），紧邻 tag6 之后，每条 = 文件下标
+        // （u32）+ 两个 user-key 串（长度前缀）。仅在 meta 范围非空时写出，
+        // 与 tag6 同「自描述按下标对位」，普通数据文件不写、旧编码逐字节不变。
+        for (size_t i = 0; i < added_files_.size(); ++i) {
+            const auto& f = added_files_[i];
+            if (!f.meta_smallest_user.empty() || !f.meta_largest_user.empty()) {
+                PutU32(out, 10);
+                PutU32(out, static_cast<uint32_t>(i));
+                PutStr(out, f.meta_smallest_user);
+                PutStr(out, f.meta_largest_user);
             }
         }
     }
@@ -226,6 +241,18 @@ bool VersionEdit::Decode(const char* data, size_t size) {
             if (added_files_[idx].has_last_sequence) return false;
             added_files_[idx].last_sequence = seq;
             added_files_[idx].has_last_sequence = true;
+        } else if (tag == 10) {
+            // Q5 tag10：meta 范围，位于 tag4 列表之后；每条 = 文件下标（u32）
+            // + 两个 user-key 串。下标越界或重复登记 → 判损坏。
+            if (!seen_added_files) return false;
+            uint32_t idx;
+            if (!GetU32(p, lim, idx)) return false;
+            if (idx >= added_files_.size()) return false;
+            if (!added_files_[idx].meta_smallest_user.empty() ||
+                !added_files_[idx].meta_largest_user.empty())
+                return false;
+            if (!GetStr(p, lim, added_files_[idx].meta_smallest_user)) return false;
+            if (!GetStr(p, lim, added_files_[idx].meta_largest_user)) return false;
         } else if (tag == 7) {
             uint64_t generation = 0;
             uint32_t segment = 0;

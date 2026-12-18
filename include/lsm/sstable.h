@@ -5,7 +5,7 @@
 //   顺序迭代（Iterator）、批量打开（OpenBatch）与数据块预取（PrefetchDataBlocks）。
 //
 // 设计要点:
-//   - 磁盘布局: 数据块序列 + 可选 Meta payload/trailer + Bloom + Index + Footer(44B)。
+//   - 磁盘布局: 数据块序列 + 可选 Meta payload/trailer + Bloom + Index + Footer(52B)。
 //     DataBlock 与新格式 Meta block 均使用 5 字节 trailer（1B 类型 + 4B CRC32C）。
 //     旧 SST 的 Meta payload 紧邻 Bloom、无 trailer；读端按 Footer 偏移关系识别。
 //   - 读路径: Bloom 先挡不存在的 key → 索引二分定位块 → block cache 命中或
@@ -50,9 +50,10 @@ namespace lsm {
     //   [DataBlock 0][DataBlock 1]...[DataBlock N-1]
     //   [Bloom Block]
     //   [Index Block]      : 每项 u32 klen | u64 block_offset | u64 block_size | ikey
-    //   [Footer 44B]       : u64 index_off | u64 index_size
+    //   [Footer 52B]       : u64 index_off | u64 index_size
     //                        u64 bloom_off | u64 bloom_size | u32 magic
-    //                        u32 meta_off | u32 meta_size（原 8B 保留区）
+    //                        u32 meta_off | u32 meta_size
+    //                        u32 bloom_crc32c | u32 index_crc32c（非数据块校验和）
     //
     // 每个 DataBlock 尾部有 5 字节 trailer：
     //   u8 compression_type(0=不压缩,1=LZ4,2=Zstd) | u32 crc32c
@@ -61,8 +62,11 @@ namespace lsm {
     //   CRC 覆盖压缩后字节（trailer 保护的始终是落盘字节）。默认 kNone 时
     //   trailer[0]=0，与既有格式逐字节一致。旧文件 type=0 继续可读。
     //
-    // Footer 共 44 字节：前 36 字节为上述 4 个 u64 + magic，尾部 8 字节
-    // [36..43] 为 u32 meta_off + u32 meta_size（旧文件全零，meta_off=0 表示无 Meta）。
+    // Footer 共 52 字节（kFooterSize）：[0..31] 4 个 u64 区指针，[32..35] magic，
+    // [36..43] u32 meta_off + meta_size（meta_off=0 表示无 Meta），
+    // [44..47] bloom_crc32c、[48..51] index_crc32c——非数据块（Bloom/Index）的
+    // CRC32C 校验和，覆盖各自区间的落盘字节，使正常打开路径即可发现元数据
+    // 位翻转（此前 index/bloom 无校验和，只能靠全量扫描逐字节比对兜底）。
     // 以上全部为磁盘格式，禁止改动（有逐字节回归守护）。
     // ============================================================================
 
@@ -72,6 +76,9 @@ namespace lsm {
     // 每数据块尾部 trailer 字节数 = 1B 压缩类型(0=不压缩,1=LZ4,2=Zstd) + 4B crc32c。
     // 磁盘格式，禁止改动（有逐字节回归守护）。
     constexpr size_t   kBlockTrailerSize = 5;
+    // Footer 字节数 = 4 u64 区指针(32B) + magic(4B) + meta_off/meta_size(8B)
+    // + bloom_crc32c(4B) + index_crc32c(4B)。磁盘格式，禁止改动。
+    constexpr size_t   kFooterSize = 52;
 
     // ============================================================================
     // TableBuilder：构建 SSTable
@@ -100,7 +107,7 @@ namespace lsm {
         //   达 block_size 即 FlushDataBlock。ikey 长度 <8 记 InvalidArgument。
         void Add(const Slice& ikey, const Slice& value);
         // 功能: 收尾——落最后一块 → 批量哈希构建 Bloom（可选 LRNB 包装）→
-        //   写 Index 块 → 写 44B Footer → Sync 并关闭文件。
+        //   写 Index 块 → 写 52B Footer（含非数据块 CRC）→ Sync 并关闭文件。
         // 返回: 首个错误或 OK；幂等（重复调用返回缓存结果）。
         Status Finish();
         // 功能: 内容收尾但把设备落盘（Sync+关闭句柄）推迟到 SyncAndClose。
@@ -344,6 +351,8 @@ namespace lsm {
         // 打开/提交的 I/O 翻倍，因此有意不做。
         Status ValidateKeyRange(const std::string& manifest_smallest_ikey,
             const std::string& manifest_largest_ikey,
+            const std::string& manifest_meta_smallest_user = {},
+            const std::string& manifest_meta_largest_user = {},
             uint64_t manifest_last_sequence = 0,
             uint64_t file_last_sequence = 0) const;
 
@@ -399,7 +408,7 @@ namespace lsm {
             file_number_(file_number), cache_(std::move(cache)) {
         }
 
-        // 功能: 读尾部 44B Footer，校验魔数与区间合法性，加载 Bloom 与索引。
+        // 功能: 读尾部 52B Footer，校验魔数/区间/非数据块 CRC，加载 Bloom 与索引。
         // 返回: false=文件过小/读失败/格式损坏。仅 Open 路径（打开期）调用。
         bool ParseMeta();
 
@@ -410,7 +419,8 @@ namespace lsm {
         bool InitFromPayload(const std::string& payload_buf,
             uint64_t payload_start,
             uint64_t bloom_off, uint64_t bloom_size,
-            uint64_t index_off, uint64_t index_size);
+            uint64_t index_off, uint64_t index_size,
+            uint32_t bloom_crc, uint32_t index_crc);
         // 校验单文件与批量 SST 打开路径共用的不变量：
         // 内部键分隔符有序，且数据块句柄无间隙、按顺序排列。
         bool ValidateIndexLayout() const;
@@ -438,6 +448,8 @@ namespace lsm {
         uint64_t                          file_size_ = 0;    // 文件字节数（越界校验上界）
         uint64_t                          index_off_ = 0;     // Footer 中的索引区起点
         uint64_t                          index_size_ = 0;    // Footer 中的索引区长度
+        uint32_t                          bloom_crc_ = 0;     // Q2: footer 中的 bloom 区 CRC32C（0=空区跳过）
+        uint32_t                          index_crc_ = 0;     // Q2: footer 中的 index 区 CRC32C（0=空区跳过）
         std::shared_ptr<ShardedLRUCache>  cache_;       // 共享块缓存（可为空=不缓存）
 
         // C4 独立预取缓冲：块偏移 → 已校验块体（不含 trailer）。仅启用

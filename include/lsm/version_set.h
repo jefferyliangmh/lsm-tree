@@ -56,6 +56,11 @@ namespace lsm {
             // Meta block 快路径: true = SST 含 range tombstone 或 merge operand。
             // 读路径据此跳过无 meta 的 SST，避免无效 EnsureMetaLoaded 调用。
             bool has_meta = false;
+            // Q5 数据/元数据范围分离：meta 区 user-key 覆盖范围（空=无独立 meta
+            // 范围）。smallest_ikey/largest_ikey 是数据范围；Overlapping 用
+            // 「数据 ∪ meta」并集选文件，层 disjoint 与读路径二分只用数据范围。
+            std::string meta_smallest_user;
+            std::string meta_largest_user;
         };
         // 各层文件列表：L0 按文件号降序（新→旧），Ln 按 smallest_ikey 升序。
         // 发布后不可变；构建期仅 LogAndApply 持 mu_ 的单线程修改。

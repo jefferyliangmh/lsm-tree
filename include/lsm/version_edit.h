@@ -53,6 +53,13 @@ public:
         // 供 L0「最老 N 个」选取按数据年龄排序；不参与读路径正确性。
         uint64_t last_sequence = 0;
         bool has_last_sequence = false;  // 是否携带 tag6（旧记录回放为 false）
+        // Q5 数据/元数据范围分离：meta 区（range tombstone/merge operand）的
+        // user-key 覆盖范围。smallest_ikey/largest_ikey 仍是「数据范围」（用于
+        // 读路径二分与层 disjoint 判定）；meta 范围单独持久化（tag10），仅供
+        // compaction 的 Overlapping 选文件时并入有效区间——防止宽 range tombstone
+        // 跨出数据范围后被漏选、已删除键复活。空串=无独立 meta 范围（普通数据文件）。
+        std::string meta_smallest_user;
+        std::string meta_largest_user;
     };
 
     // 功能: 登记一张新增 SST（flush/compaction 产物）。仅构建线程调用。
@@ -69,6 +76,19 @@ public:
         FileMeta f{level, file_number, smallest, largest, file_size};
         f.last_sequence = last_sequence;
         f.has_last_sequence = true;
+        added_files_.push_back(std::move(f));
+    }
+    // Q5: 携带末序号 + meta 范围（编码追加 tag6 + tag10）。
+    void AddFile(int level, uint64_t file_number,
+                 const std::string& smallest, const std::string& largest,
+                 uint64_t file_size, uint64_t last_sequence,
+                 const std::string& meta_smallest_user,
+                 const std::string& meta_largest_user) {
+        FileMeta f{level, file_number, smallest, largest, file_size};
+        f.last_sequence = last_sequence;
+        f.has_last_sequence = true;
+        f.meta_smallest_user = meta_smallest_user;
+        f.meta_largest_user = meta_largest_user;
         added_files_.push_back(std::move(f));
     }
     // 功能: 登记一张待删除 SST（compaction 输入）；回放时从有效集合剔除。

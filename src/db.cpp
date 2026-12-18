@@ -435,11 +435,9 @@ namespace lsm {
             const std::string path = opt_.db_path + "/WAL-" +
                 std::to_string(generation) + ".log";
             std::unique_ptr<WritableFile> initial_file;
-            Status st = FileSystem::Default()->NewAppendableFile(path, &initial_file);
-            if (!st.ok()) return st;
-            if (initial_file->Size() != 0)
-                return Status::Corruption("new WAL generation path already contains data");
-            st = initial_file->Sync();
+            // CreateFileDurable：临时名创建 + 原子 rename，Windows 下目录项落盘；
+            // 目标已存在则 fail-closed（fresh 代际号不应已存在）。
+            Status st = FileSystem::Default()->CreateFileDurable(path, &initial_file);
             if (!st.ok()) return st;
             initial_file.reset();
             st = FileSystem::Default()->SyncDir(opt_.db_path);
@@ -2801,11 +2799,13 @@ namespace lsm {
                 for (const auto& immutable : impl_->immutable_mems_)
                     next_immutables.push_back(immutable.memtable);
                 next_immutables.push_back(old);
-                // 在发布新视图或退役旧 WAL 对象之前，先停止旧的 budget-sync 工作者
-                // 并取得其最终 Sync 状态。析构函数无法把失败的最终 Sync 传给 DB。
+                // 在发布新视图之前退役旧 WAL 代际：RetireGeneration 关闸排空、
+                // 最终同步并深度校验 new_wal（Q3 收敛后的唯一退役入口）；
+                // 析构函数无法把失败的最终 Sync 传给 DB。
                 if (impl_->wal_) {
                     old_wal_sync_stopped = true;
-                    st = impl_->wal_->StopAndSync();
+                    uint64_t retired_generation = 0;
+                    st = impl_->wal_->RetireGeneration(&new_wal, &retired_generation);
                     if (!st.ok()) {
                         if (impl_->opt_.collect_write_path_stats)
                             old_wal_stats = impl_->wal_->GetWriteStats();
@@ -4105,9 +4105,10 @@ namespace lsm {
             if (!meta) return Status::IOError("trivial move input not in version");
             VersionEdit edit;
             edit.DeleteFile(input.from_level, num);
-            // 文件号不变、内容不变；末序号随元数据透传（tag6）。
+            // 文件号不变、内容不变；末序号与 meta 范围随元数据透传（tag6/tag10）。
             edit.AddFile(input.to_level, num, meta->smallest_ikey,
-                meta->largest_ikey, meta->file_size, meta->last_sequence);
+                meta->largest_ikey, meta->file_size, meta->last_sequence,
+                meta->meta_smallest_user, meta->meta_largest_user);
             // 不推进 last_sequence。它是「已刷进 SST 的水位」，只由 flush 按
             // 该表自己的末序号写入。compaction 期间 memtable 里还有更大的
             // 序号；写进去会让恢复把尚未进 SST 的 WAL 记录当成已固化而跳过。
@@ -4268,7 +4269,8 @@ namespace lsm {
         }
         for (auto& m : outputs) {
             edit.AddFile(input.to_level, m.file_number,
-                m.smallest_ikey, m.largest_ikey, m.file_size, m.last_sequence);
+                m.smallest_ikey, m.largest_ikey, m.file_size, m.last_sequence,
+                m.meta_smallest_user, m.meta_largest_user);
         }
         // 将 MANIFEST 提交与 flush 的 immutable 队列迁移串行化。flush 可能在
         // 本轮 compaction 达到最终合并的 SuperVersion 安装之前就发布这个已提交
@@ -5555,12 +5557,19 @@ namespace lsm {
                             "empty or invalid live SST key bounds: " +
                             std::to_string(meta.number)));
 
-                    // MANIFEST 边界可以保守地包含更宽的范围，
-                    // 但绝不能排除任何点键、range tombstone 端点或 merge key。
-                    if (CompareUserKeys(UserKeyOf(Slice(meta.smallest_ikey)),
-                            UserKeyOf(Slice(actual_smallest))) > 0 ||
-                        CompareUserKeys(UserKeyOf(Slice(meta.largest_ikey)),
-                            UserKeyOf(Slice(actual_largest))) < 0)
+                    // MANIFEST 边界可以保守地包含更宽的范围，但绝不能排除任何
+                    // 点键、range tombstone 端点或 merge key。Q5 数据/元数据范围
+                    // 分离后有效边界 = 数据范围 ∪ meta 范围（meta 经 tag10 单独持久化）。
+                    Slice eff_smallest = UserKeyOf(Slice(meta.smallest_ikey));
+                    Slice eff_largest = UserKeyOf(Slice(meta.largest_ikey));
+                    if (!meta.meta_smallest_user.empty() &&
+                        CompareUserKeys(Slice(meta.meta_smallest_user), eff_smallest) < 0)
+                        eff_smallest = Slice(meta.meta_smallest_user);
+                    if (!meta.meta_largest_user.empty() &&
+                        CompareUserKeys(Slice(meta.meta_largest_user), eff_largest) > 0)
+                        eff_largest = Slice(meta.meta_largest_user);
+                    if (CompareUserKeys(eff_smallest, UserKeyOf(Slice(actual_smallest))) > 0 ||
+                        CompareUserKeys(eff_largest, UserKeyOf(Slice(actual_largest))) < 0)
                         return fail_file(Status::Corruption(
                             "SST contents escape MANIFEST key bounds: " +
                             std::to_string(meta.number)));

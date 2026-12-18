@@ -425,6 +425,10 @@ add_executable(lsm_bench_read_amp benchmarks/bench_read_amp.cpp)
 target_link_libraries(lsm_bench_read_amp PRIVATE lsm)
 set_platform_options(lsm_bench_read_amp)
 
+add_executable(lsm_bench_range_rt_read benchmarks/bench_range_rt_read.cpp)
+target_link_libraries(lsm_bench_range_rt_read PRIVATE lsm)
+set_platform_options(lsm_bench_range_rt_read)
+
 # A/B 对比基准：本库 vs RocksDB。
 # RocksDB 位置优先级：
 #   1. 显式 -DROCKSDB_ROOT=<目录>（该目录下 include/rocksdb 与 librocksdb.a/.so）；

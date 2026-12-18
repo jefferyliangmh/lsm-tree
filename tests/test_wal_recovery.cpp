@@ -42,15 +42,17 @@
 //   case28: 活动 WAL 打开失败时不得启动后台线程创建孤儿后续 segment。
 //   case29: WAL 尾部截断后必须 Sync 文件长度，Sync 失败不得报告恢复成功。
 //   case30: replay floor 为 0 时，即使较新编号 WAL 存在，也不得缺失 legacy wal.log。
-//   case39: Transactional Reset races CAS/legacy writers, uses MANIFEST kCreate,
-//           returns a replacement WAL, preserves the old generation, and fail-closes on factory failure.
-//   case40: Old-generation final Sync failure prevents factory invocation and preserves MANIFEST authority.
-//   case41: Transactional Reset from a nonzero active segment retains old files and replayability.
+//   case39: Transactional retirement races CAS/legacy writers, uses MANIFEST kCreate,
+//           returns a replacement WAL, preserves the old generation, and keeps the old
+//           generation active when new-generation creation fails.
+//   case40: Old-generation final Sync failure fails retirement without adopting the
+//           pre-created replacement and preserves MANIFEST authority.
+//   case41: Transactional retirement from a nonzero active segment retains old files and replayability.
 //   case42: Uncertain MANIFEST kCreate Append/Sync outcomes preserve old/new files and reopen from authoritative metadata.
 //   case43: Directory Sync before kCreate and new-WAL open after kCreate fail safely.
-//   case44: Reset rejects mismatched replacement generation identity and sequence base.
+//   case44: RetireGeneration rejects mismatched replacement generation identity and sequence base.
 //   case45: A CRC-valid WAL sequence hole is rejected within one generation and across generations.
-//   case46: Transactional Reset waits for background SyncLoop segment precreation to finish,
+//   case46: Transactional retirement waits for background SyncLoop segment precreation to finish,
 //           retains every MANIFEST-published segment, and continues the global sequence.
 //   case47: WAL Sync succeeds but MANIFEST durable-boundary Sync fails; reopen checks the committed prefix.
 //   case48: Crash after replacement kCreate but before old-generation retirement; reopen replays both generations.
@@ -980,7 +982,7 @@ namespace {
                 // path reached a terminal state. The old in-place Reset used to
                 // clear the sticky error, but is now deliberately disabled because
                 // it has no new-generation identity or durable commit anchor.
-                auto reset = wal.Reset();
+                auto reset = wal.RetireGeneration(nullptr, nullptr);
                 Check(reset.code() == lsm::Code::kInvalidArgument,
                     "case10 no-argument Reset fails closed without a generation commit anchor");
                 auto retry = wal.Append("after-reset-rejection", "value",
@@ -1054,7 +1056,7 @@ namespace {
                 // The producer thread has joined, so no ticket can remain in flight.
                 // Reset itself must not mutate this generation without an external
                 // generation identity and MANIFEST commit anchor.
-                auto reset = wal.Reset();
+                auto reset = wal.RetireGeneration(nullptr, nullptr);
                 Check(reset.code() == lsm::Code::kInvalidArgument,
                     "case11 no-argument Reset fails closed without a generation commit anchor");
                 auto still_failed = wal.Append("after-reset-rejection", "value",
@@ -1685,7 +1687,7 @@ namespace {
 
             plan->Arm(test::FaultPoint::kDeleteFile, base_path,
                 test::FaultAction::kError);
-            const lsm::Status reset = active.Reset();
+            const lsm::Status reset = active.RetireGeneration(nullptr, nullptr);
             Check(!reset.ok() && reset.code() == lsm::Code::kInvalidArgument,
                 "case20 no-argument Reset fails closed without a generation commit anchor");
             Check(plan->IsArmed(),
@@ -1814,7 +1816,7 @@ namespace {
                 "case24 create active WAL segment");
             plan->Arm(test::FaultPoint::kSyncDir, dir.generic_string(),
                 test::FaultAction::kError);
-            const lsm::Status reset = active.Reset();
+            const lsm::Status reset = active.RetireGeneration(nullptr, nullptr);
             Check(!reset.ok() && reset.code() == lsm::Code::kInvalidArgument,
                 "case24 no-argument Reset fails closed before directory operations");
             Check(plan->IsArmed(),
@@ -1876,7 +1878,7 @@ namespace {
                     while (appended.load(std::memory_order_acquire) < target &&
                         !writer_done.load(std::memory_order_acquire))
                         std::this_thread::yield();
-                    const lsm::Status status = wal.Reset();
+                    const lsm::Status status = wal.RetireGeneration(nullptr, nullptr);
                     if (!status.ok() && status.code() == lsm::Code::kInvalidArgument)
                         reset_rejections.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -2265,7 +2267,7 @@ namespace {
             Check(active.Append("old-active", "must-be-preserved",
                 lsm::RecordType::kValue).ok(),
                 "case27 create nonzero-segment record");
-            const lsm::Status reset = active.Reset();
+            const lsm::Status reset = active.RetireGeneration(nullptr, nullptr);
             Check(!reset.ok() && reset.code() == lsm::Code::kInvalidArgument,
                 "case27 nonzero-segment Reset rejects without an external generation anchor");
             Check(lsm::FileSystem::Default()->FileExists(base_path).ok() &&
@@ -2689,7 +2691,7 @@ namespace {
             lsm::WAL wal((dir / "WAL-901.log").generic_string(),
                 false, 1, false, tuning, false, callbacks);
             Check(wal.OpenStatus().ok(), "case36 callback WAL opens");
-            const lsm::Status tracked_reset = wal.Reset();
+            const lsm::Status tracked_reset = wal.RetireGeneration(nullptr, nullptr);
             Check(!tracked_reset.ok() &&
                 tracked_reset.code() == lsm::Code::kInvalidArgument,
                 "case36 MANIFEST-tracked WAL rejects non-transactional Reset");
@@ -2868,12 +2870,12 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
-    // case39: Transactional Reset drains and syncs the old tracked generation,
+    // case39: Transactional retirement drains and syncs the old tracked generation,
     // commits a new MANIFEST generation, returns a replacement WAL, and never
     // obsoletes/deletes the old generation prematurely.
     // ------------------------------------------------------------------------
     void TestTransactionalWalResetUsesManifestGenerationAnchor() {
-        const auto run_case = [](const std::string& suffix, bool factory_fails, bool cas_leader) {
+        const auto run_case = [](const std::string& suffix, bool create_fails, bool cas_leader) {
             const fs::path dir = Root() / suffix;
             fs::remove_all(dir);
             fs::create_directories(dir);
@@ -2909,6 +2911,10 @@ namespace {
             const auto create_generation = [&](uint64_t initial_sequence,
                 std::unique_ptr<lsm::WAL>* out, uint64_t* generation,
                 bool initial, bool use_cas_leader) -> lsm::Status {
+                // 迁移注入点：case39 的 create_fails 建模为「创建新代际失败」。
+                // 失败发生在任何文件/MANIFEST 变更之前，旧代际保持活跃且仍是唯一权威。
+                if (!initial && create_fails)
+                    return lsm::Status::IOError("injected generation creation failure");
                 uint64_t number = 0;
                 lsm::Status st = versions.NewFileNumber(&number);
                 if (!st.ok()) return st;
@@ -2955,7 +2961,7 @@ namespace {
             std::atomic<int> first_writes_done{ 0 };
             std::atomic<bool> release_writers{ false };
             std::vector<std::thread> writers;
-            if (!factory_fails) {
+            if (!create_fails) {
                 constexpr int kWriterCount = 6;
                 constexpr int kWritesPerWriter = 64;
                 writers.reserve(kWriterCount);
@@ -2997,41 +3003,52 @@ namespace {
             }
 
             std::unique_ptr<lsm::WAL> replacement;
+            uint64_t new_generation = 0;
             uint64_t retired_generation = 0;
-            const auto factory = [&](uint64_t initial_sequence,
-                std::unique_ptr<lsm::WAL>* out, uint64_t* new_generation) {
-                if (factory_fails)
-                    return lsm::Status::IOError("injected generation factory failure");
-                return create_generation(initial_sequence, out, new_generation, false, cas_leader);
-            };
-            const lsm::Status reset = old_wal->Reset(
-                factory, &replacement, &retired_generation);
-            for (auto& writer : writers) writer.join();
-            if (factory_fails) {
-                Check(!reset.ok() && !replacement && retired_generation == 0,
-                    suffix + " failed factory does not publish replacement");
-                Check(!old_wal->Append("after-failed-reset", "must-fail",
+            if (create_fails) {
+                // 新语义：新代际创建发生在 RetireGeneration 之前；创建失败时旧 WAL
+                // 尚未退役，保持活跃、可继续写，MANIFEST 中仍只有旧代际这一权威代际。
+                const lsm::Status create_status = create_generation(
+                    1, &replacement, &new_generation, false, cas_leader);
+                Check(!create_status.ok() && !replacement && new_generation == 0,
+                    suffix + " failed new-generation creation publishes no replacement");
+                Check(old_wal->Append("after-failed-create", "still-writable",
                     lsm::RecordType::kValue).ok(),
-                    suffix + " old WAL remains fail-closed after factory failure");
+                    suffix + " old WAL stays active after new-generation creation failure");
                 const auto states = versions.WalGenerations();
                 Check(states.size() == 1 && !states.at(old_generation).obsolete,
                     suffix + " old generation remains the sole authoritative generation");
             } else {
+                // 新语义：先用陈旧序号预建新代际，join 写者即排空，再据旧序号对齐
+                // 起始序号，最后退役旧代际（RetireGeneration 内部仍会关闸/排空/最终同步）。
+                const lsm::Status create_status = create_generation(
+                    1, &replacement, &new_generation, false, cas_leader);
+                Check(create_status.ok() && replacement && new_generation != 0,
+                    suffix + " pre-created replacement generation is open and tracked");
+                for (auto& writer : writers) writer.join();
+                uint64_t final_sequence = 1;
+                {
+                    std::lock_guard<std::mutex> lock(old_sequences_mu);
+                    for (const auto sequence : old_sequences)
+                        final_sequence = (std::max)(final_sequence, sequence);
+                }
+                replacement->SetNextSequence(final_sequence + 1);
+                const lsm::Status reset = old_wal->RetireGeneration(
+                    &replacement, &retired_generation);
                 Check(reset.ok() && replacement &&
                     retired_generation == old_generation,
-                    suffix + " Reset returns a new generation and retired identity");
+                    suffix + " RetireGeneration returns a new generation and retired identity");
                 if (reset.ok() && replacement) {
-                const uint64_t new_generation = replacement->Generation();
                 const auto states = versions.WalGenerations();
                 Check(states.size() == 2 &&
                     !states.at(old_generation).obsolete &&
                     !states.at(new_generation).obsolete,
-                    suffix + " Reset retains both generations without early obsolete");
+                    suffix + " retirement retains both generations without early obsolete");
                 Check(fs::exists(dir / ("WAL-" + std::to_string(old_generation) + ".log")),
-                    suffix + " Reset does not delete the old WAL file");
+                    suffix + " retirement does not delete the old WAL file");
                 Check(!old_wal->Append("stale-writer", "must-fail",
                     lsm::RecordType::kValue).ok(),
-                    suffix + " stopped old WAL rejects writes after Reset");
+                    suffix + " stopped old WAL rejects writes after retirement");
                 uint64_t max_old_sequence = 1;
                 {
                     std::lock_guard<std::mutex> lock(old_sequences_mu);
@@ -3089,12 +3106,13 @@ namespace {
         };
         run_case("transactional_wal_reset_legacy_concurrent", false, false);
         run_case("transactional_wal_reset_cas_concurrent", false, true);
-        run_case("transactional_wal_reset_factory_failure", true, false);
+        run_case("transactional_wal_reset_create_failure", true, false);
     }
 
     // ------------------------------------------------------------------------
-    // case40: Transactional Reset must not call the generation factory when
-    // the old generation's final Sync fails; the old file remains authoritative.
+    // case40: Transactional retirement fails (without adopting the pre-created
+    // replacement) when the old generation's final Sync fails; the old file
+    // remains authoritative.
     // ------------------------------------------------------------------------
     void TestTransactionalWalResetStopsOnOldFinalSyncFailure() {
         const fs::path dir = Root() / "transactional_wal_reset_old_sync_failure";
@@ -3149,36 +3167,68 @@ namespace {
             lsm::RecordType::kValue, nullptr, true).ok(),
             "case40 acknowledge data before injected final Sync failure");
 
-        plan->Arm(test::FaultPoint::kSync, path, test::FaultAction::kError);
-        bool factory_called = false;
-        const auto factory = [&](uint64_t, std::unique_ptr<lsm::WAL>*,
-            uint64_t*) {
-            factory_called = true;
-            return lsm::Status::IOError("factory must not be called");
+        // 新语义：先成功创建 replacement（提交 kCreate），再让 RetireGeneration 在
+        // 内部 StopAndSync 失败；旧 WAL fail-closed，replacement 未被采用（调用方 reset）。
+        uint64_t new_generation = 0;
+        Check(versions.NewFileNumber(&new_generation).ok() &&
+            new_generation > generation,
+            "case40 reserve replacement generation number");
+        const std::string new_path =
+            (dir / ("WAL-" + std::to_string(new_generation) + ".log")).generic_string();
+        std::unique_ptr<lsm::WritableFile> new_file;
+        Check(lsm::FileSystem::Default()->NewWritableFile(new_path, &new_file).ok(),
+            "case40 create replacement segment zero");
+        Check(new_file && new_file->Sync().ok(), "case40 sync replacement segment zero");
+        new_file.reset();
+        Check(lsm::FileSystem::Default()->SyncDir(dir.generic_string()).ok(),
+            "case40 sync replacement directory entry");
+
+        lsm::VersionEdit create_new;
+        create_new.AddWalGeneration(
+            lsm::VersionEdit::WalGenerationAction::kCreate, new_generation, 0);
+        Check(versions.LogAndApply(&create_new, {}).ok(),
+            "case40 commit replacement generation to MANIFEST");
+
+        lsm::WAL::MetadataCallbacks next_callbacks;
+        next_callbacks.generation = new_generation;
+        next_callbacks.publish_segments = [](uint32_t, uint32_t) {
+            return lsm::Status::OK();
         };
-        std::unique_ptr<lsm::WAL> replacement;
+        next_callbacks.durable_boundary = [&](uint32_t segment, uint64_t size,
+            uint64_t sequence) {
+            lsm::VersionEdit edit;
+            edit.AddWalDurableBoundary(new_generation, segment, size, sequence);
+            return versions.LogAndApply(&edit, {});
+        };
+        auto replacement = std::make_unique<lsm::WAL>(new_path, true, 2,
+            false, lsm::WAL::Tuning{}, false, next_callbacks);
+        Check(replacement->OpenStatus().ok(),
+            "case40 replacement generation opens");
+
+        plan->Arm(test::FaultPoint::kSync, path, test::FaultAction::kError);
         uint64_t retired_generation = 0;
-        const lsm::Status reset = old_wal.Reset(
-            factory, &replacement, &retired_generation);
-        Check(!reset.ok() && !factory_called && !replacement &&
-            retired_generation == 0,
-            "case40 old final Sync failure prevents new generation creation");
+        const lsm::Status reset = old_wal.RetireGeneration(
+            &replacement, &retired_generation);
+        Check(!reset.ok() && replacement && retired_generation == 0,
+            "case40 old final Sync failure fails retirement without adopting replacement");
         Check(!plan->IsArmed(),
-            "case40 old WAL Sync fault was consumed by Reset finalization");
+            "case40 old WAL Sync fault was consumed by retirement finalization");
         Check(lsm::FileSystem::Default()->FileExists(path).ok(),
             "case40 old WAL file is preserved after final Sync failure");
         Check(!old_wal.Append("after-failed-reset", "must-fail",
             lsm::RecordType::kValue).ok(),
             "case40 old WAL is fail-closed after final Sync failure");
         const auto states = versions.WalGenerations();
-        Check(states.size() == 1 && !states.at(generation).obsolete,
+        Check(states.size() == 2 && !states.at(generation).obsolete &&
+            !states.at(new_generation).obsolete &&
+            versions.LogNumber() == generation,
             "case40 MANIFEST still identifies the old generation as authoritative");
         }
         fs::remove_all(dir);
     }
 
     // ------------------------------------------------------------------------
-    // case41: Transactional Reset must also work when the old generation's
+    // case41: Transactional retirement must also work when the old generation's
     // active WAL file is a numbered segment rather than the base segment zero.
     // ------------------------------------------------------------------------
     void TestTransactionalWalResetFromNonzeroSegment() {
@@ -3247,9 +3297,10 @@ namespace {
                 "case41 persist record in active segment one");
 
             std::unique_ptr<lsm::WAL> replacement;
+            uint64_t new_generation = 0;
             uint64_t retired_generation = 0;
-            const auto factory = [&](uint64_t initial_sequence,
-                std::unique_ptr<lsm::WAL>* out, uint64_t* new_generation) {
+            const auto create_generation = [&](uint64_t initial_sequence,
+                std::unique_ptr<lsm::WAL>* out, uint64_t* generation) {
                 uint64_t number = 0;
                 auto st = versions.NewFileNumber(&number);
                 if (!st.ok()) return st;
@@ -3268,17 +3319,21 @@ namespace {
                     initial_sequence, false, lsm::WAL::Tuning{}, false,
                     callbacks_for(number));
                 if (!next->OpenStatus().ok()) return next->OpenStatus();
-                *new_generation = number;
+                *generation = number;
                 *out = std::move(next);
                 return lsm::Status::OK();
             };
-            const auto reset = old_wal->Reset(
-                factory, &replacement, &retired_generation);
+            // 顺序写场景：旧代际只有 seq=1 一条记录，下一序号确定是 2。
+            const lsm::Status create_status = create_generation(
+                2, &replacement, &new_generation);
+            Check(create_status.ok() && replacement && new_generation > old_generation,
+                "case41 pre-created replacement generation is open and tracked");
+            const lsm::Status reset = old_wal->RetireGeneration(
+                &replacement, &retired_generation);
             Check(reset.ok() && replacement &&
                 retired_generation == old_generation,
-                "case41 Reset accepts a tracked nonzero active segment");
+                "case41 RetireGeneration accepts a tracked nonzero active segment");
             if (reset.ok() && replacement) {
-                const uint64_t new_generation = replacement->Generation();
                 Check(new_generation > old_generation,
                     "case41 replacement generation is newer than old generation");
                 const auto states = versions.WalGenerations();
@@ -3298,10 +3353,10 @@ namespace {
                 Check(has_old_boundary,
                     "case41 final Sync records the old active segment boundary");
                 Check(fs::exists(old_base) && fs::exists(old_segment),
-                    "case41 Reset preserves both old generation files");
+                    "case41 retirement preserves both old generation files");
                 Check(!old_wal->Append("stale", "must-fail",
                     lsm::RecordType::kValue).ok(),
-                    "case41 old segment WAL is stopped after Reset");
+                    "case41 old segment WAL is stopped after retirement");
                 uint64_t sequence = 0;
                 Check(replacement->Append("new-generation-key", "new-generation-value",
                     lsm::RecordType::kValue, &sequence, true).ok() && sequence == 2,
@@ -3348,7 +3403,8 @@ namespace {
 
     // ------------------------------------------------------------------------
     // case42: MANIFEST kCreate Append/Sync uncertain outcomes preserve old and new files.
-    // Reset must preserve both generations' files and let reopen trust MANIFEST.
+    // A failed new-generation creation (uncertain kCreate) leaves the old generation
+    // active, and reopen trusts MANIFEST to resolve the outcome.
     // ------------------------------------------------------------------------
     void TestTransactionalWalResetManifestCreateUncertain() {
         const auto run_case = [](const std::string& suffix,
@@ -3408,7 +3464,7 @@ namespace {
                 lsm::RecordType::kValue, nullptr, true).ok(),
                 "case42 persist acknowledged old-generation data");
 
-            const auto factory = [&](uint64_t initial_sequence,
+            const auto create_generation = [&](uint64_t initial_sequence,
                 std::unique_ptr<lsm::WAL>* out, uint64_t* generation) {
                 auto st = versions.NewFileNumber(&new_generation);
                 if (!st.ok()) return st;
@@ -3451,15 +3507,16 @@ namespace {
                 return lsm::Status::OK();
             };
 
+            // 语义差异：旧流程 Reset 会把旧 WAL fail-closed；新流程在创建新代际
+            // （kCreate 不确定失败）之后、退役之前就返回，旧 WAL 从未被 RetireGeneration
+            // 退役。但不确定的 kCreate 已把 MANIFEST 置为「不确定提交态」，后续任何
+            // durable-boundary 提交都会失败，故此处不再尝试写旧 WAL（避免污染其文件）。
             std::unique_ptr<lsm::WAL> replacement;
-            uint64_t retired_generation = 0;
-            const auto reset = old_wal.Reset(factory, &replacement, &retired_generation);
-            Check(!reset.ok() && !replacement && retired_generation == 0,
-                "case42 uncertain MANIFEST kCreate Append/Sync fails Reset closed");
+            const lsm::Status create_status = create_generation(
+                2, &replacement, &new_generation);
+            Check(!create_status.ok() && !replacement,
+                "case42 uncertain MANIFEST kCreate Append/Sync fails new-generation creation");
             Check(!plan->IsArmed(), "case42 MANIFEST Append/Sync fault was consumed");
-            Check(!old_wal.Append("after-uncertain-create", "must-fail",
-                lsm::RecordType::kValue).ok(),
-                "case42 old WAL rejects writes after uncertain kCreate");
         }
 
         Check(!old_path.empty() && fs::exists(old_path),
@@ -3508,7 +3565,7 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
-    // case43: Factory preparation failures before and after MANIFEST kCreate.
+    // case43: New-generation creation failures before and after MANIFEST kCreate.
     // Directory Sync failure leaves an orphan only; WAL handle-open failure
     // after kCreate leaves the new generation authoritative and its file intact.
     // ------------------------------------------------------------------------
@@ -3568,7 +3625,7 @@ namespace {
                     lsm::RecordType::kValue, nullptr, true).ok(),
                     suffix + " persist old acknowledged data");
 
-                const auto factory = [&](uint64_t initial_sequence,
+                const auto create_generation = [&](uint64_t initial_sequence,
                     std::unique_ptr<lsm::WAL>* out, uint64_t* generation) {
                     auto st = versions.NewFileNumber(&new_generation);
                     if (!st.ok()) return st;
@@ -3616,16 +3673,17 @@ namespace {
                     return lsm::Status::OK();
                 };
 
+                // 新语义：新代际创建（目录同步 / kCreate 后 WAL 打开）失败时，
+                // 旧 WAL 尚未退役，保持活跃、可继续写。
                 std::unique_ptr<lsm::WAL> replacement;
-                uint64_t retired_generation = 0;
-                const auto reset = old_wal.Reset(
-                    factory, &replacement, &retired_generation);
-                Check(!reset.ok() && !replacement && retired_generation == 0,
-                    suffix + " factory preparation failure keeps Reset fail-closed");
-                Check(!plan->IsArmed(), suffix + " injected factory failure was consumed");
-                Check(!old_wal.Append("after-failed-reset", "must-fail",
+                const lsm::Status create_status = create_generation(
+                    2, &replacement, &new_generation);
+                Check(!create_status.ok() && !replacement,
+                    suffix + " new-generation preparation failure is surfaced to the caller");
+                Check(!plan->IsArmed(), suffix + " injected creation failure was consumed");
+                Check(old_wal.Append("after-failed-create", "still-writable",
                     lsm::RecordType::kValue).ok(),
-                    suffix + " old WAL rejects writes after factory failure");
+                    suffix + " old WAL stays active after new-generation preparation failure");
             }
 
             Check(fs::exists(old_path), suffix + " old WAL file is preserved");
@@ -3659,9 +3717,10 @@ namespace {
                         const auto recovered = reader.Recover(0, &records,
                             lsm::WalRecoveryMode::kAbsoluteConsistency, nullptr, true,
                             boundary->second.durable_size, boundary->second.last_sequence);
-                        Check(recovered.ok() && records.size() == 1 &&
-                            records[0].key == "old-confirmed",
-                            suffix + " old acknowledged record remains recoverable");
+                        Check(recovered.ok() && records.size() == 2 &&
+                            records[0].key == "old-confirmed" &&
+                            records[1].key == "after-failed-create",
+                            suffix + " old generation stays writable and recoverable after creation failure");
                     }
                 }
             }
@@ -3672,8 +3731,8 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
-    // case44: A factory cannot publish a replacement with a mismatched
-    // generation identity or a sequence base different from the drained WAL.
+    // case44: RetireGeneration rejects a pre-created replacement with a mismatched
+    // generation identity or a sequence base overlapping the drained WAL.
     // ------------------------------------------------------------------------
     void TestTransactionalWalResetRejectsMismatchedReplacement() {
         const auto run_case = [](const std::string& suffix,
@@ -3727,7 +3786,7 @@ namespace {
                     lsm::RecordType::kValue, nullptr, true).ok(),
                     suffix + " persist old acknowledged data");
 
-                const auto factory = [&](uint64_t initial_sequence,
+                const auto create_generation = [&](uint64_t initial_sequence,
                     std::unique_ptr<lsm::WAL>* out, uint64_t* generation) {
                     auto st = versions.NewFileNumber(&new_generation);
                     if (!st.ok()) return st;
@@ -3755,8 +3814,10 @@ namespace {
                     next_callbacks.durable_boundary = [](uint32_t, uint64_t, uint64_t) {
                         return lsm::Status::OK();
                     };
+                    // 新语义：校验要求 replacement 起始序号 >= 旧代际排空后的下一序号
+                    //（不得重叠）。「序号错配」现在用回退一号制造重叠。
                     const uint64_t replacement_sequence =
-                        initial_sequence + (wrong_sequence ? 1 : 0);
+                        wrong_sequence ? (initial_sequence - 1) : initial_sequence;
                     auto next = std::make_unique<lsm::WAL>(new_path, true,
                         replacement_sequence, false, lsm::WAL::Tuning{}, false,
                         next_callbacks);
@@ -3766,12 +3827,18 @@ namespace {
                     return lsm::Status::OK();
                 };
 
+                // 新语义：直接构造一个非法 replacement（generation/序号错配），
+                // 调 RetireGeneration 应返回 Corruption，旧 WAL fail-closed。
                 std::unique_ptr<lsm::WAL> replacement;
                 uint64_t retired_generation = 0;
-                const auto reset = old_wal.Reset(
-                    factory, &replacement, &retired_generation);
-                Check(!reset.ok() && !replacement && retired_generation == 0,
-                    suffix + " Reset rejects mismatched replacement metadata");
+                const lsm::Status create_status = create_generation(
+                    2, &replacement, &new_generation);
+                Check(create_status.ok() && replacement,
+                    suffix + " mismatched replacement is pre-created and tracked");
+                const lsm::Status reset = old_wal.RetireGeneration(
+                    &replacement, &retired_generation);
+                Check(!reset.ok() && replacement && retired_generation == 0,
+                    suffix + " RetireGeneration rejects mismatched replacement metadata");
                 Check(!old_wal.Append("after-invalid-replacement", "must-fail",
                     lsm::RecordType::kValue).ok(),
                     suffix + " old WAL remains fail-closed after validation rejection");
@@ -3857,10 +3924,10 @@ namespace {
     }
 
     // ------------------------------------------------------------------------
-    // case46: transactional Reset must wait for an in-flight background
+    // case46: transactional retirement must wait for an in-flight background
     // PrepareNextSegment. The background sync thread is deliberately blocked
-    // while creating segment 9; Reset must not invoke the new-generation
-    // factory until that committed segment range has been published.
+    // while creating segment 9; retirement must not finalize until that committed
+    // segment range has been published.
     // ------------------------------------------------------------------------
     void TestTransactionalWalResetWaitsForBackgroundSegmentPreparation() {
         const fs::path dir = Root() / "transactional_wal_reset_background_prepare";
@@ -4006,11 +4073,11 @@ namespace {
             "case46 background sync reaches segment-9 precreation");
         for (auto& writer : writers) writer.join();
         Check(writer_errors.load(std::memory_order_relaxed) == 0,
-            "case46 writers finish all appends before Reset closes admission");
+            "case46 writers finish all appends before retirement closes admission");
         {
             std::lock_guard<std::mutex> lock(old_sequences_mu);
             Check(old_sequences.size() == static_cast<size_t>(kWriterCount * kWritesPerWriter),
-                "case46 concurrent CAS writers append before Reset");
+                "case46 concurrent CAS writers append before retirement");
             std::sort(old_sequences.begin(), old_sequences.end());
             Check(std::adjacent_find(old_sequences.begin(), old_sequences.end()) ==
                 old_sequences.end(),
@@ -4031,7 +4098,6 @@ namespace {
         uint64_t retired_generation = 0;
         std::atomic<bool> reset_started{false};
         std::atomic<bool> reset_done{false};
-        std::atomic<bool> factory_called{false};
         lsm::Status reset_status = lsm::Status::OK();
 
         const auto create_generation = [&](uint64_t initial_sequence,
@@ -4065,36 +4131,35 @@ namespace {
             return lsm::Status::OK();
         };
 
-        const auto factory = [&](uint64_t initial_sequence,
-            std::unique_ptr<lsm::WAL>* out, uint64_t* generation) {
-            factory_called.store(true, std::memory_order_release);
-            const lsm::Status status =
-                create_generation(initial_sequence, out, generation);
-            if (status.ok()) new_generation = *generation;
-            return status;
-        };
+        // 新语义：先用陈旧序号预建新代际，据排空后的旧序号对齐起始序号，再退役。
+        const lsm::Status create_status = create_generation(
+            1, &replacement, &new_generation);
+        Check(create_status.ok() && replacement && new_generation != 0,
+            "case46 pre-created replacement generation is open and tracked");
+        uint64_t final_sequence = 1;
+        {
+            std::lock_guard<std::mutex> lock(old_sequences_mu);
+            if (!old_sequences.empty()) final_sequence = old_sequences.back() + 1;
+        }
+        replacement->SetNextSequence(final_sequence);
 
         std::thread resetter([&] {
             reset_started.store(true, std::memory_order_release);
-            reset_status = old_wal->Reset(
-                factory, &replacement, &retired_generation);
+            reset_status = old_wal->RetireGeneration(
+                &replacement, &retired_generation);
             reset_done.store(true, std::memory_order_release);
         });
         while (!reset_started.load(std::memory_order_acquire))
             std::this_thread::yield();
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        Check(!factory_called.load(std::memory_order_acquire) &&
-            !reset_done.load(std::memory_order_acquire),
-            "case46 Reset waits for in-flight segment preparation before factory");
+        Check(!reset_done.load(std::memory_order_acquire),
+            "case46 RetireGeneration waits for in-flight segment preparation before finalizing");
         blocking_fs.Release();
         resetter.join();
-        if (replacement) new_generation = replacement->Generation();
 
         Check(reset_status.ok() && replacement &&
             retired_generation == old_generation,
-            "case46 transactional Reset completes after segment preparation");
-        Check(factory_called.load(std::memory_order_acquire),
-            "case46 replacement factory runs after old sync thread joins");
+            "case46 transactional retirement completes after segment preparation");
 
         uint64_t max_old_sequence = 1;
         {
@@ -4124,7 +4189,7 @@ namespace {
 
             Check(!old_wal->Append("stale-writer", "must-fail",
                 lsm::RecordType::kValue).ok(),
-                "case46 stopped old WAL rejects writes after Reset");
+                "case46 stopped old WAL rejects writes after retirement");
             uint64_t next_sequence = 0;
             Check(replacement->Append("after-reset", "new-generation",
                 lsm::RecordType::kValue, &next_sequence, true).ok() &&
@@ -5061,14 +5126,14 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 36) { Step("case36 WAL metadata callbacks and sticky failure"); TestWalMetadataCallbacksAndStickyFailure(); }
     if (only == 0 || only == 37) { Step("case37 WAL durable boundaries track exact sequences"); TestWalDurableBoundaryTracksExactSequence(); }
     if (only == 0 || only == 38) { Step("case38 DB MANIFEST durable boundary stores sequence"); TestDbManifestDurableBoundaryStoresSequence(); }
-    if (only == 0 || only == 39) { Step("case39 transactional WAL Reset uses MANIFEST generation anchor"); TestTransactionalWalResetUsesManifestGenerationAnchor(); }
-    if (only == 0 || only == 40) { Step("case40 transactional Reset stops on old final Sync failure"); TestTransactionalWalResetStopsOnOldFinalSyncFailure(); }
-    if (only == 0 || only == 41) { Step("case41 transactional Reset from nonzero active segment"); TestTransactionalWalResetFromNonzeroSegment(); }
-    if (only == 0 || only == 42) { Step("case42 transactional Reset uncertain MANIFEST kCreate Append/Sync"); TestTransactionalWalResetManifestCreateUncertain(); }
-    if (only == 0 || only == 43) { Step("case43 transactional Reset factory preparation failures"); TestTransactionalWalResetFactoryPreparationFailures(); }
-    if (only == 0 || only == 44) { Step("case44 transactional Reset rejects mismatched replacement"); TestTransactionalWalResetRejectsMismatchedReplacement(); }
+    if (only == 0 || only == 39) { Step("case39 transactional WAL retirement uses MANIFEST generation anchor"); TestTransactionalWalResetUsesManifestGenerationAnchor(); }
+    if (only == 0 || only == 40) { Step("case40 transactional retirement stops on old final Sync failure"); TestTransactionalWalResetStopsOnOldFinalSyncFailure(); }
+    if (only == 0 || only == 41) { Step("case41 transactional retirement from nonzero active segment"); TestTransactionalWalResetFromNonzeroSegment(); }
+    if (only == 0 || only == 42) { Step("case42 transactional retirement uncertain MANIFEST kCreate Append/Sync"); TestTransactionalWalResetManifestCreateUncertain(); }
+    if (only == 0 || only == 43) { Step("case43 transactional retirement creation preparation failures"); TestTransactionalWalResetFactoryPreparationFailures(); }
+    if (only == 0 || only == 44) { Step("case44 transactional retirement rejects mismatched replacement"); TestTransactionalWalResetRejectsMismatchedReplacement(); }
     if (only == 0 || only == 45) { Step("case45 reject WAL sequence holes"); TestDbRejectsWalSequenceGap(); }
-    if (only == 0 || only == 46) { Step("case46 transactional Reset waits for background segment preparation"); TestTransactionalWalResetWaitsForBackgroundSegmentPreparation(); }
+    if (only == 0 || only == 46) { Step("case46 transactional retirement waits for background segment preparation"); TestTransactionalWalResetWaitsForBackgroundSegmentPreparation(); }
     if (only == 0 || only == 47) { Step("case47 WAL Sync then MANIFEST boundary Sync failure"); TestWalSyncThenManifestBoundarySyncFailure(); }
     if (only == 0 || only == 48) { Step("case48 Reset crash before old generation retirement"); TestResetCrashBeforeOldGenerationRetirement(); }
     if (only == 0 || only == 49) { Step("case49 Flush obsolete WAL deletion failure survives reopen"); TestFlushObsoleteWalDeleteFailureSurvivesReopen(); }

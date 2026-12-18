@@ -70,7 +70,7 @@ namespace lsm {
         };
 
         struct MetadataCallbacks {
-            // 0 表示旧版/未跟踪的 WAL。事务化 Reset 需要
+            // 0 表示旧版/未跟踪的 WAL。代际轮转（RetireGeneration）需要
             // 由权威 MANIFEST 拥有的非零身份。
             uint64_t generation;
             std::function<Status(uint32_t first_segment, uint32_t last_segment)> publish_segments;
@@ -89,11 +89,9 @@ namespace lsm {
                   durable_boundary(boundary) {}
         };
 
-        // 工厂必须持久地创建 0 号段、同步其目录项、提交 MANIFEST kCreate，
-        // 然后返回一个已针对 initial_sequence 完全打开的 WAL。
-        // 若 MANIFEST 提交结果不确定，必须保留所有文件。
-        using GenerationFactory = std::function<Status(uint64_t initial_sequence,
-            std::unique_ptr<WAL>* replacement, uint64_t* new_generation)>;
+        // 新代际由调用方（DB）在外部写路径锁之外预先创建并完成 MANIFEST
+        // kCreate（见 DB::CreateTrackedWalGeneration），随后交给 RetireGeneration
+        // 退役旧代际并接管新代际。这样「建新房」不与写者抢锁，「关门换锁」才阻塞。
 
         // 写路径调优开关。默认全 0/false，行为与改造前逐字节一致。
         struct Tuning {
@@ -181,15 +179,14 @@ namespace lsm {
         // 打开文件时的错误（构造不抛异常，调用方须检查）。
         const Status& OpenStatus() const noexcept { return open_status_; }
         uint64_t Generation() const noexcept { return metadata_callbacks_.generation; }
-        // 事务化 Reset：排空并最终同步当前 generation，再通过 factory 创建并
-        // 提交一个全新 generation。成功时返回 replacement 与旧 generation 号；
-        // 旧 generation 不会被 obsolete 或删除，必须等上层推进 replay floor 后回收。
-        // replacement 输出必须为空；当前对象在 Reset 成功或失败后均保持 stopped/fail-closed。
-        // Reset、replacement unique_ptr 替换和所有 WAL 写调用必须受同一 owner 写路径锁保护。
-        Status Reset(const GenerationFactory& factory,
-            std::unique_ptr<WAL>* replacement, uint64_t* retired_generation);
-        // 无参 Reset 缺少 generation 身份与权威提交锚点，永久 fail-closed。
-        Status Reset();
+        // 代际轮转（Q3 收敛后的唯一退役入口）：关闸排空 → StopAndSync 最终同步
+        // 当前代际 → 深度校验 next → 旧对象 fail-closed（stopped_）。next 须为调用方
+        // 已创建并完成 MANIFEST kCreate 的新代际（非空）；成功/失败后 next 均保留在
+        // 出参中（成功=已校验可接管，失败=调用方负责 reset）。旧代际不被 obsolete 或
+        // 删除，须等上层推进 replay floor 后回收。RetireGeneration、next 的
+        // unique_ptr 替换与所有 WAL 写调用必须受同一 owner 写路径锁保护。
+        Status RetireGeneration(std::unique_ptr<WAL>* next,
+            uint64_t* retired_generation);
         // 停止后台预算同步工作线程，等待其最终 Sync，
         // 并返回粘性 I/O 状态。DB 轮转在淘汰旧 WAL 代际之前
         // 必须检查该结果；析构函数无法报告错误。
@@ -220,7 +217,7 @@ namespace lsm {
         // 停在暂停点导致 join 挂起。
         static void ReleasePausedDurableBoundaryForTesting() noexcept;
 
-        // 本轮 WAL 累计写入字节数（Reset 清零），DB 据此触发轮转。
+        // 本轮 WAL 累计写入字节数（新代际从 0 起），DB 据此触发轮转。
         uint64_t BytesWritten() const noexcept {
             return bytes_.load(std::memory_order_relaxed);
         }
@@ -230,6 +227,10 @@ namespace lsm {
     private:
         Status CommitSegmentRange(uint32_t first_segment, uint32_t last_segment);
         Status CommitDurableBoundary(uint32_t segment, uint64_t durable_size, uint64_t last_sequence);
+        // Q3: 验证 next 是一个可接管的新代际——generation 严格递增、canonical
+        // 路径、空文件、配置一致、序列号不重叠（new_start >= old_next_sequence）。
+        bool ValidateReplacement(const WAL& next, uint64_t old_generation,
+            uint64_t old_next_sequence) const;
 
         // 待刷盘队列元素：一条（或一整批拼接的）编码字节 + 领取的票号。
         struct PendingWrite {
@@ -318,13 +319,13 @@ namespace lsm {
         std::string path_;                    // WAL 文件路径
         std::unique_ptr<WritableFile> file_;  // 追加写句柄（可套缓冲装饰器）
         mutable std::mutex mu_;               // 组提交锁：保护队列/票号/水位
-        std::condition_variable cv_;          // cv 等待路径 + Reset 排空等待
+        std::condition_variable cv_;          // cv 等待路径 + RetireGeneration 排空等待
         // 最高位关闭准入；低位统计每个已准入的写调用，
         // 包括尚未获取 mu_ 的调用者。
         static constexpr uint64_t kWriterAdmissionClosed = uint64_t{ 1 } << 63;
         static constexpr uint64_t kWriterAdmissionCountMask = ~kWriterAdmissionClosed;
         std::atomic<uint64_t> writer_admission_state_{ 0 };
-        bool        stopped_ = false;           // mu_ 保护：Reset 后旧 WAL 永久 fail-closed
+        bool        stopped_ = false;           // mu_ 保护：RetireGeneration 后旧 WAL 永久 fail-closed
         size_t      cas_writers_inflight_ = 0; // mu_ 保护：已准入且尚未完成的 CAS 写者
         bool        sync_;                    // true=调用方要求持久化（严格或预算）
         bool        budget_mode_ = false;     // true=后台按时间/字节刷盘，写者不等 fsync
@@ -357,7 +358,7 @@ namespace lsm {
         MpscQueue<CasNode>::Node* cas_old_head_ = nullptr;  // 上一次 drain 的 last（head_，待释放）
         std::atomic<uint64_t> cas_flushed_seq_{ 0 };    // 已刷连续前缀水位
         // 空洞等待专用，不复用组提交 mu_/cv_。
-        // DrainCas 的空洞等待使用独立锁；Reset 等待时会释放 mu_，
+        // DrainCas 的空洞等待使用独立锁；RetireGeneration 等待时会释放 mu_，
         // 但仍不能让消费者在组提交锁上等待生产者链接。写者 Push 后 notify。
         std::mutex              cas_hole_mu_;
         std::condition_variable cas_hole_cv_;
@@ -391,7 +392,7 @@ namespace lsm {
         std::atomic<uint64_t> next_sequence_{ 1 };  // 下一条记录的全局序列号（legacy cv 路径分配；CAS 路径由 cas_queue_ 带序号 tail 分配，此字段仅 cv 路径与轮转基线使用）
 
         // 保留的计数（当前未使用）：PublishProgress 无条件 cv_.notify_all()，
-        // Reset 用谓词等待，不依赖此计数。
+        // RetireGeneration 用谓词等待，不依赖此计数。
         std::atomic<int>      reset_waiters_{ 0 };
 
         // 预算刷盘：与组提交锁分开，避免 fsync 期间堵住入队。
@@ -400,7 +401,7 @@ namespace lsm {
         // wal.log / 其它名字保持原文件内刷盘（旧行为）。严格模式不换段。
         // 串行化段准备流程；流程持有此锁期间可先获取 io_mu_，再获取 mu_
         // （元数据提交失败时也会直接获取 mu_）。
-        // Reset 本身不获取此锁，也不在此处执行目录清理。
+        // RetireGeneration 本身不获取此锁，也不在此处执行目录清理。
         std::mutex              segment_prepare_mu_;
         std::mutex              io_mu_;
         std::mutex              sync_mu_;

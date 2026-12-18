@@ -766,6 +766,16 @@ namespace lsm {
                 if (a.user_key != b.user_key) return a.user_key < b.user_key;
                 return a.seq > b.seq;
             });
+        // Q4 根因治理：去重 (user_key, seq) 完全相同的 merge operand。seq 是
+        // 全库唯一的写序号（同一 (key,seq) 必是同一次操作的同一 operand），
+        // 历史版本曾把同一 operand 复制到多个 SST，合并后若不在此去重，输出
+        // meta block 会含重复序列，被 MetaBlockReader::Parse 的「同 key seq 严格
+        // 降序」判 corruption，导致输出 reopen 失败、compaction 确定性回滚卡死。
+        // 排序已使相同 (key,seq) 相邻，unique 只删相邻重复，O(n)。
+        all_mos.erase(std::unique(all_mos.begin(), all_mos.end(),
+            [](const MergeOperand& a, const MergeOperand& b) {
+                return a.user_key == b.user_key && a.seq == b.seq;
+            }), all_mos.end());
         bool rts_written = false;   // rt 整体只写首个输出文件（一次即清）
         size_t mo_idx = 0;          // all_mos 消费游标（key 升序单调推进）
 
@@ -799,31 +809,44 @@ namespace lsm {
             // 分支: 空输出 → 删文件不登记（避免 MANIFEST 出现零记录 SST）。
             const bool had_data_entries = out_has_entry;
             bool output_has_meta = false;
-            // 先捕获本文件末数据 user key：下方 rt 的 include_meta_key 可能把
-            // out_largest 扩到 rt.end_key（超出数据范围），operand 归属必须以
-            // 真实数据边界为准，否则会认领属于后续文件归并阶段的 key。
+            // Q5 数据/元数据范围分离：meta 区（rt/mo）的 user-key 覆盖范围单独
+            // 记录，不再扩张 out_smallest/out_largest（数据范围）。这样有数据
+            // 的文件的层 disjoint 判定只用数据范围，宽 rt 跨文件不再造成层重叠。
+            std::string meta_smallest_user;
+            std::string meta_largest_user;
+            // 先捕获本文件末数据 user key：operand 归属必须以真实数据边界为准，
+            // 否则会认领属于后续文件归并阶段的 key（meta 范围不再扩 out_largest）。
             std::string last_data_uk;
             if (had_data_entries) {
                 const Slice uk = UserKeyOf(Slice(out_largest));
                 last_data_uk.assign(uk.data(), uk.size());
             }
             {
-                // 扩展 Version 的键边界，使其同时覆盖元数据与数据。
+                // 登记 meta key：更新 meta 覆盖范围；仅 meta-only 文件（无数据）
+                // 才用 meta 范围作为文件范围（回退，保证可排序）。
                 auto include_meta_key = [&](const std::string& key, uint64_t seq) {
-                    const std::string low = MakeInternalKey(
-                        key, kMaxSequenceNumber, ValueType::kValue);
-                    const std::string high = MakeInternalKey(
-                        key, 0, ValueType::kDeletion);
-                    if (!out_has_entry) {
-                        out_smallest = low;
-                        out_largest = high;
-                        out_has_entry = true;
-                    }
-                    else {
-                        if (CompareUserKeys(UserKeyOf(Slice(out_smallest)), Slice(key)) > 0)
+                    if (meta_smallest_user.empty() ||
+                        CompareUserKeys(Slice(key), Slice(meta_smallest_user)) < 0)
+                        meta_smallest_user = key;
+                    if (meta_largest_user.empty() ||
+                        CompareUserKeys(Slice(key), Slice(meta_largest_user)) > 0)
+                        meta_largest_user = key;
+                    if (!had_data_entries) {
+                        const std::string low = MakeInternalKey(
+                            key, kMaxSequenceNumber, ValueType::kValue);
+                        const std::string high = MakeInternalKey(
+                            key, 0, ValueType::kDeletion);
+                        if (!out_has_entry) {
                             out_smallest = low;
-                        if (CompareUserKeys(UserKeyOf(Slice(out_largest)), Slice(key)) < 0)
                             out_largest = high;
+                            out_has_entry = true;
+                        }
+                        else {
+                            if (CompareUserKeys(UserKeyOf(Slice(out_smallest)), Slice(key)) > 0)
+                                out_smallest = low;
+                            if (CompareUserKeys(UserKeyOf(Slice(out_largest)), Slice(key)) < 0)
+                                out_largest = high;
+                        }
                     }
                     if (seq > out_max_seq) out_max_seq = seq;
                 };
@@ -943,6 +966,9 @@ namespace lsm {
             // C3 tag6：文件内实际写入记录的最大序列号。
             m.last_sequence = out_max_seq;
             m.has_last_sequence = true;
+            // Q5：meta 覆盖范围单独持久化（tag10），供 Overlapping 并集选文件。
+            m.meta_smallest_user = meta_smallest_user;
+            m.meta_largest_user = meta_largest_user;
             outputs->push_back(std::move(m));
             return Status::OK();
             };
@@ -1426,30 +1452,41 @@ namespace lsm {
         auto finalize_output = [&](bool is_final) -> Status {
             const bool had_data_entries = out_has_entry;
             bool output_has_meta = false;
-            // 先捕获末数据 user key：首段 rt 的 include_meta_key 可能把
-            // out_largest 扩到 rt.end_key，operand 归属必须以真实数据边界为准。
+            // Q5 数据/元数据范围分离：meta 覆盖范围单独记录，不再扩张数据范围。
+            std::string meta_smallest_user;
+            std::string meta_largest_user;
+            // 先捕获末数据 user key：operand 归属必须以真实数据边界为准。
             std::string last_data_uk;
             if (had_data_entries) {
                 const Slice uk = UserKeyOf(Slice(out_largest));
                 last_data_uk.assign(uk.data(), uk.size());
             }
             {
-                // 扩展 Version 的键边界，使其同时覆盖元数据与数据。
+                // 登记 meta key：更新 meta 覆盖范围；仅 meta-only 文件（无数据）
+                // 才用 meta 范围作为文件范围（回退，保证可排序）。
                 auto include_meta_key = [&](const std::string& key, uint64_t seq) {
-                    const std::string low = MakeInternalKey(
-                        key, kMaxSequenceNumber, ValueType::kValue);
-                    const std::string high = MakeInternalKey(
-                        key, 0, ValueType::kDeletion);
-                    if (!out_has_entry) {
-                        out_smallest = low;
-                        out_largest = high;
-                        out_has_entry = true;
-                    }
-                    else {
-                        if (CompareUserKeys(UserKeyOf(Slice(out_smallest)), Slice(key)) > 0)
+                    if (meta_smallest_user.empty() ||
+                        CompareUserKeys(Slice(key), Slice(meta_smallest_user)) < 0)
+                        meta_smallest_user = key;
+                    if (meta_largest_user.empty() ||
+                        CompareUserKeys(Slice(key), Slice(meta_largest_user)) > 0)
+                        meta_largest_user = key;
+                    if (!had_data_entries) {
+                        const std::string low = MakeInternalKey(
+                            key, kMaxSequenceNumber, ValueType::kValue);
+                        const std::string high = MakeInternalKey(
+                            key, 0, ValueType::kDeletion);
+                        if (!out_has_entry) {
                             out_smallest = low;
-                        if (CompareUserKeys(UserKeyOf(Slice(out_largest)), Slice(key)) < 0)
                             out_largest = high;
+                            out_has_entry = true;
+                        }
+                        else {
+                            if (CompareUserKeys(UserKeyOf(Slice(out_smallest)), Slice(key)) > 0)
+                                out_smallest = low;
+                            if (CompareUserKeys(UserKeyOf(Slice(out_largest)), Slice(key)) < 0)
+                                out_largest = high;
+                        }
                     }
                     if (seq > out_max_seq) out_max_seq = seq;
                 };
@@ -1550,6 +1587,9 @@ namespace lsm {
             m.file_size = builder->ApproxSize();
             m.last_sequence = out_max_seq;
             m.has_last_sequence = true;
+            // Q5：meta 覆盖范围单独持久化（tag10），供 Overlapping 并集选文件。
+            m.meta_smallest_user = meta_smallest_user;
+            m.meta_largest_user = meta_largest_user;
             outputs->push_back(std::move(m));
             return Status::OK();
         };

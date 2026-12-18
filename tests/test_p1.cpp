@@ -582,7 +582,7 @@ namespace {
     // 不可拆分仍集中首文件。守护四点：
     //   ① 每条 operand 恰好写一次（(key,seq) 多重集与输入一致，bottommost
     //      丢弃场景按预期过滤后一致）；
-    //   ② operand 所在文件的 user key 区间覆盖其 user key（按 key 归属）；
+    //   ② operand 所在文件的有效区间（数据∪meta）覆盖其 user key（按 key 归属）；
     //   ③ 无 rt 时输出文件区间互不重叠（按 smallest 排序后首尾相接不交叠）；
     //   ④ 串行与 subcompaction 两条路径都成立；bottommost+无快照时串行
     //      丢弃/PartialMerge 语义与原口径一致（被 Put 覆盖的旧 operand 消失，
@@ -608,7 +608,8 @@ namespace {
 
     // 打开目录下全部输出 SST，收集 (文件号, 区间, operand 集合, rt 集合)。
     struct OutMeta {
-        std::string smallest_uk, largest_uk;
+        std::string smallest_uk, largest_uk;         // 数据范围（用于 disjoint 判定）
+        std::string eff_smallest_uk, eff_largest_uk; // 数据∪meta 有效范围（用于归属判定）
         std::vector<std::pair<std::string, uint64_t>> mos;  // (user_key, seq)
         size_t rt_count = 0;
     };
@@ -625,6 +626,18 @@ namespace {
             const lsm::Slice l = lsm::UserKeyOf(lsm::Slice(m.largest_ikey));
             om.smallest_uk.assign(s.data(), s.size());
             om.largest_uk.assign(l.data(), l.size());
+            // Q5 数据/元数据范围分离：有效范围 = 数据范围 ∪ meta 范围（与
+            // Version::Overlapping 的并集口径一致）。
+            om.eff_smallest_uk = om.smallest_uk;
+            om.eff_largest_uk = om.largest_uk;
+            if (!m.meta_smallest_user.empty() &&
+                lsm::CompareUserKeys(lsm::Slice(m.meta_smallest_user),
+                    lsm::Slice(om.eff_smallest_uk)) < 0)
+                om.eff_smallest_uk = m.meta_smallest_user;
+            if (!m.meta_largest_user.empty() &&
+                lsm::CompareUserKeys(lsm::Slice(m.meta_largest_user),
+                    lsm::Slice(om.eff_largest_uk)) > 0)
+                om.eff_largest_uk = m.meta_largest_user;
             const auto* mos = r->MetaMergeOperands();
             if (mos) for (const auto& mo : *mos)
                 om.mos.emplace_back(mo.user_key, mo.seq);
@@ -770,12 +783,13 @@ namespace {
                     "CP-D4 m=%d b=%d：rt 恰好整体保留一次", mode, bottommost);
                 Check(got_rt == input_rt_count, label);
 
-                // ② 按 key 归属：每条 operand 所在文件区间覆盖其 user key。
+                // ② 按 key 归属：每条 operand 所在文件的有效区间（数据∪meta）
+                // 覆盖其 user key。
                 bool placed = true;
                 for (const auto& om : oms) {
                     for (const auto& mo : om.mos) {
-                        if (lsm::CompareUserKeys(lsm::Slice(mo.first), lsm::Slice(om.smallest_uk)) < 0 ||
-                            lsm::CompareUserKeys(lsm::Slice(mo.first), lsm::Slice(om.largest_uk)) > 0) {
+                        if (lsm::CompareUserKeys(lsm::Slice(mo.first), lsm::Slice(om.eff_smallest_uk)) < 0 ||
+                            lsm::CompareUserKeys(lsm::Slice(mo.first), lsm::Slice(om.eff_largest_uk)) > 0) {
                             placed = false;
                             break;
                         }

@@ -142,6 +142,55 @@ namespace lsm {
         virtual Status NewAppendableFile(const std::string& path,
             std::unique_ptr<WritableFile>* result) = 0;
 
+        // ★ 耐久创建（Q1）：以「临时名创建 + 原子 rename」在 path 处创建新的空写文件。
+        // 与 NewAppendableFile 的关键差异：目标文件经 rename 原子发布，Windows 下
+        //   rename 携带 MOVEFILE_WRITE_THROUGH，使最终文件名的目录项在返回前落盘——
+        //   这是新建 WAL/MANIFEST 文件「掉电后文件名仍存在」的关键，弥补 NTFS 目录
+        //   FlushFileBuffers 不支持（SyncDir best-effort）的能力缺口。
+        //   POSIX 下 rename 原子但目录项持久仍需调用方随后 SyncDir（WAL/MANIFEST
+        //   创建点已如此，因此本原语不重复 SyncDir，避免预建多段时 N 次目录 fsync）。
+        // 参数: replace_existing=false 目标已存在则报错（fail-closed，用于 MANIFEST/
+        //   WAL 代际段 0——fresh 号不应已存在）；true 允许替换「空」文件（WAL 预建段
+        //   复用崩溃残留的空孤儿，非空仍拒绝，防静默丢数据）。
+        // 返回: 可追加写句柄（指向最终名）。默认实现组合既有原语，任何 FileSystem
+        //   （含故障注入装饰器）天然可用，且故障注入对组合操作生效。
+        virtual Status CreateFileDurable(const std::string& path,
+            std::unique_ptr<WritableFile>* result, bool replace_existing = false) {
+            if (!result)
+                return Status::InvalidArgument("null result for durable create");
+            result->reset();
+            Status exists = FileExists(path);
+            if (exists.ok()) {
+                if (!replace_existing)
+                    return Status::IOError(
+                        "durable create: file already exists: " + path);
+                uint64_t sz = 0;
+                Status gs = GetFileSize(path, &sz);
+                if (!gs.ok()) return gs;
+                if (sz != 0)
+                    return Status::Corruption(
+                        "durable create: refusing to replace non-empty file: " +
+                        path);
+            }
+            else if (!exists.IsNotFound()) {
+                return exists;
+            }
+            // 同目录临时名（原子 rename 要求同目录）。空文件无需先 Sync——
+            // rename 的目录项持久（Windows MOVEFILE_WRITE_THROUGH / POSIX 后续
+            // SyncDir）已覆盖「文件名出现」这件事，且空文件无数据可刷。
+            const std::string tmp = path + ".tmp";
+            std::unique_ptr<WritableFile> f;
+            Status st = NewWritableFile(tmp, &f);
+            if (!st.ok()) return st;
+            f.reset();  // 关句柄后再 rename
+            st = RenameFile(tmp, path);
+            if (!st.ok()) {
+                (void)DeleteFile(tmp);
+                return st;
+            }
+            return NewAppendableFile(path, result);
+        }
+
         // ★ 进程间互斥锁：同一个 db_path 只允许一个 DB 实例持有。
         // POSIX 用 fcntl(F_SETLK) 写锁，Windows 用 LockFileEx 独占锁。
         // 成功时 *handle 保存平台句柄（POSIX 是 fd，Windows 是 HANDLE），

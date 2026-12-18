@@ -1538,10 +1538,10 @@ static void TestTornSstIndexRefusesOpen() {
     {
         std::fstream f(sst, std::ios::in | std::ios::out | std::ios::binary);
         CHECK(static_cast<bool>(f));
-        f.seekg(-44, std::ios::end);
-        char footer[44] = {};
-        f.read(footer, 44);
-        CHECK(f.gcount() == 44);
+        f.seekg(-static_cast<std::streamoff>(lsm::kFooterSize), std::ios::end);
+        char footer[lsm::kFooterSize] = {};
+        f.read(footer, lsm::kFooterSize);
+        CHECK(f.gcount() == static_cast<std::streamsize>(lsm::kFooterSize));
         uint64_t index_off = 0;
         std::memcpy(&index_off, footer, 8);
         f.seekp(static_cast<std::streamoff>(index_off));

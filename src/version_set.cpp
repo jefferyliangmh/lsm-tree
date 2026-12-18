@@ -366,6 +366,9 @@ namespace lsm {
                    std::move(reader), f.last_sequence };
         // Meta block 快路径: 从 reader 的 meta_off_ 推断 has_meta
         if (m.reader) m.has_meta = m.reader->HasMeta();
+        // Q5 数据/元数据范围分离：meta 区覆盖范围单独记录，供 Overlapping 并集。
+        m.meta_smallest_user = f.meta_smallest_user;
+        m.meta_largest_user = f.meta_largest_user;
         levels[level].push_back(std::move(m));
     }
 
@@ -524,9 +527,20 @@ namespace lsm {
         for (const auto& f : levels[level]) {
             Slice file_smallest_user = UserKeyOf(Slice(f.smallest_ikey));
             Slice file_largest_user = UserKeyOf(Slice(f.largest_ikey));
-            // 分支: 文件区间与查询区间有交集 → 收指针（不拷贝元数据）。
-            if (CompareUserKeys(file_largest_user, smallest_user) >= 0 &&
-                CompareUserKeys(file_smallest_user, largest_user) <= 0) {
+            // Q5 数据/元数据范围分离：有效区间 = 数据范围 ∪ meta 范围。否则
+            // 宽 range tombstone 跨出数据范围时，compaction 会漏选该文件 → rt
+            // 丢失、已删除键复活。meta 范围空则退化为纯数据范围（普通文件/flush 产物）。
+            Slice eff_smallest = file_smallest_user;
+            Slice eff_largest = file_largest_user;
+            if (!f.meta_smallest_user.empty() &&
+                CompareUserKeys(Slice(f.meta_smallest_user), eff_smallest) < 0)
+                eff_smallest = Slice(f.meta_smallest_user);
+            if (!f.meta_largest_user.empty() &&
+                CompareUserKeys(Slice(f.meta_largest_user), eff_largest) > 0)
+                eff_largest = Slice(f.meta_largest_user);
+            // 分支: 有效区间与查询区间有交集 → 收指针（不拷贝元数据）。
+            if (CompareUserKeys(eff_largest, smallest_user) >= 0 &&
+                CompareUserKeys(eff_smallest, largest_user) <= 0) {
                 out.push_back(&f);
             }
         }
@@ -916,6 +930,7 @@ namespace lsm {
                 // 不含 tag6 的旧元数据 last_sequence=0 → 跳过逐文件上界。
                 Status range_st = readers[i]->ValidateKeyRange(
                     pending_metas[i].smallest_ikey, pending_metas[i].largest_ikey,
+                    pending_metas[i].meta_smallest_user, pending_metas[i].meta_largest_user,
                     last_sequence_, pending_metas[i].last_sequence);
                 if (!range_st.ok()) {
                     // 拒开语义不变（fail-closed），消息补充文件号与首块偏移，
@@ -1069,6 +1084,7 @@ namespace lsm {
             // 但等到重开才做会让此间的点查结果不正确。
             Status range_st = readers[i]->ValidateKeyRange(
                 added.smallest_ikey, added.largest_ikey,
+                added.meta_smallest_user, added.meta_largest_user,
                 candidate_last_sequence, added.last_sequence);
             if (!range_st.ok()) {
                 if (range_st.IsCorruption()) return range_st;
@@ -1306,7 +1322,10 @@ namespace lsm {
         std::string manifest_path = db_path_ + "/MANIFEST-" +
             std::to_string(new_manifest_number);
         std::unique_ptr<WritableFile> mf;
-        Status st = fs->NewWritableFile(manifest_path, &mf);
+        // CreateFileDurable：临时名创建 + 原子 rename，Windows 下目录项落盘，
+        //   保证 CURRENT 指向的新 MANIFEST 文件名掉电后仍存在（fresh 号不应
+        //   已存在，否则 fail-closed）。
+        Status st = fs->CreateFileDurable(manifest_path, &mf);
         if (!st.ok()) return st;
 
         // ★ 写 current_ 的全量状态，而不是只写一条空的元数据 edit。
@@ -1334,10 +1353,13 @@ namespace lsm {
         // 自足，回放这一条记录即可恢复完整层布局。
         for (size_t level = 0; level < current_->levels.size(); ++level) {
             for (const auto& f : current_->levels[level]) {
-                // C3: 末序号随快照保留（旧文件为 0 时不写 tag6，字节不变）。
+                // C3 末序号 + Q5 meta 范围随快照保留（旧文件 last_sequence==0
+                // 不写 tag6，字节不变；含 meta 范围的 compaction 产物必有
+                // last_sequence!=0，故 8 参重载覆盖 meta 范围透传）。
                 if (f.last_sequence != 0)
                     edit.AddFile(static_cast<int>(level), f.number,
-                        f.smallest_ikey, f.largest_ikey, f.file_size, f.last_sequence);
+                        f.smallest_ikey, f.largest_ikey, f.file_size, f.last_sequence,
+                        f.meta_smallest_user, f.meta_largest_user);
                 else
                     edit.AddFile(static_cast<int>(level), f.number,
                         f.smallest_ikey, f.largest_ikey, f.file_size);

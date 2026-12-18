@@ -537,7 +537,7 @@ private:
             if (!st.ok()) return st;
             offset_ += meta_data.size();
 
-            // Footer 仍为 44 字节。新格式 meta block 复用标准 5 字节
+            // 新格式 meta block 复用标准 5 字节
             // type/CRC trailer，紧邻 bloom_off 之前。旧格式文件
             // 通过 meta_end == bloom_off 识别。
             char trailer[kBlockTrailerSize] = {};
@@ -582,24 +582,34 @@ private:
         }
         uint64_t index_size = offset_ - index_off;
 
-        // Footer（44B，磁盘格式，禁止改动，test_p1 逐字节守护）
+        // Footer（52B，磁盘格式，禁止改动，test_p1 逐字节守护）
         // kSSTMagic=0x4c534d53：文件身份魔数，读端据此识别/拒损。
-        // [0..35] 字段偏移：index_off(8) | index_size(8) | bloom_off(8) | bloom_size(8) | magic(4)
-        // [36..43] 保留区: meta_off(4) + meta_size(4)
-        //           旧文件全零 → meta_off=0 = 无 meta block（向后兼容）
+        // [0..31] 区指针：index_off(8) | index_size(8) | bloom_off(8) | bloom_size(8)
+        // [32..35] magic(4)
+        // [36..43] meta_off(4) + meta_size(4)；meta_off=0 = 无 meta block
+        // [44..47] bloom_crc32c + [48..51] index_crc32c（Q2 非数据块校验和）
         uint32_t magic = kSSTMagic;
-        char footer[44] = {};
+        // Q2: 对 Bloom/Index 落盘字节算 CRC32C 写入 footer，读端打开即校验，
+        //   位翻转 fail-closed（此前 index/bloom 无校验和，只能全量扫描兜底）。
+        //   空区（bloom_size/index_size==0）CRC 记 0，与 meta_off==0 约定一致。
+        const uint32_t bloom_crc = bloom_size == 0 ? 0
+            : CRC32C::Compute(bloom_data.data(), bloom_data.size());
+        const uint32_t index_crc = index_size == 0 ? 0
+            : CRC32C::Compute(index_buf.data(), index_buf.size());
+        char footer[kFooterSize] = {};
         std::memcpy(footer, &index_off, 8);
         std::memcpy(footer + 8, &index_size, 8);
         std::memcpy(footer + 16, &bloom_off, 8);
         std::memcpy(footer + 24, &bloom_size, 8);
         std::memcpy(footer + 32, &magic, 4);
-        // 保留区: meta block 指针（小端 u32）
+        // meta block 指针（小端 u32）
         std::memcpy(footer + 36, &meta_off, 4);
         std::memcpy(footer + 40, &meta_size, 4);
-        st = file_->AppendAt(Slice(footer, 44), offset_);
+        std::memcpy(footer + 44, &bloom_crc, 4);
+        std::memcpy(footer + 48, &index_crc, 4);
+        st = file_->AppendAt(Slice(footer, kFooterSize), offset_);
         if (!st.ok()) return st;
-        offset_ += 44;
+        offset_ += kFooterSize;
 
         // ★ 显式排空用户态写缓冲：Flush 只把字节交给底层文件（不下盘），
         // 保证文件长度完整——推迟路径在 SyncAndClose 之前就要打开 reader
@@ -682,11 +692,11 @@ private:
         return r;
     }
 
-    // 功能: 解析尾部 44B footer，校验 magic 与区间合法性，加载 bloom 与
+    // 功能: 解析尾部 kFooterSize 字节 footer，校验 magic 与区间合法性，加载 bloom 与
     //       index 区到内存（数据块不读）。
     // 原理: footer 布局固定（磁盘格式，禁止改动，test_p1 逐字节守护）：
-    //   4 个 u64（index/bloom 的 off/size）+ u32 magic + u32 meta_off + u32 meta_size；
-    //   44 字节全部解析（meta_off/meta_size 占用原 8B 保留区）。
+    //   4 个 u64（index/bloom 的 off/size）+ u32 magic + u32 meta_off + u32 meta_size
+    //   + u32 bloom_crc32c + u32 index_crc32c（Q2 非数据块校验和）。
     //   所有偏移用 InRange 防回绕校验，损坏即拒绝。
     // 返回: true 元数据完整；false=截断/magic 不符/越界/索引未精确消费完
     //   （文件不可用）。索引区按记录精确铺满，klen 越界或尾部零头都是损坏，
@@ -694,14 +704,14 @@ private:
     // 线程安全: 仅打开期调用一次。
     bool TableReader::ParseMeta() {
         // 分支: 文件比 footer 还小或句柄缺失 → 必为损坏。
-        if (file_size_ < 44) return false;
+        if (file_size_ < kFooterSize) return false;
         if (!file_) return false;
 
-        // 尾读 44B footer（磁盘格式，禁止改动，test_p1 逐字节守护）。
-        char footer[44];
+        // 尾读 kFooterSize 字节 footer（磁盘格式，禁止改动，test_p1 逐字节守护）。
+        char footer[kFooterSize];
         Slice result;
-        Status st = file_->Read(file_size_ - 44, 44, &result, footer);
-        if (!st.ok() || result.size() != 44) return false;
+        Status st = file_->Read(file_size_ - kFooterSize, kFooterSize, &result, footer);
+        if (!st.ok() || result.size() != kFooterSize) return false;
 
         uint64_t index_off, index_size, bloom_off, bloom_size;
         uint32_t magic;
@@ -718,6 +728,9 @@ private:
         // 旧文件保留区全零 → meta_off=0 = 无 meta block（向后兼容）
         std::memcpy(&meta_off_, footer + 36, 4);
         std::memcpy(&meta_size_, footer + 40, 4);
+        // Q2 非数据块 CRC（[44..51]）：Bloom/Index 区校验和，读入后比对。
+        std::memcpy(&bloom_crc_, footer + 44, 4);
+        std::memcpy(&index_crc_, footer + 48, 4);
         // meta 区间校验（与 index/bloom 同一口径）: meta_off=0 表示无 meta block
         //（保留区全零，此时 meta_size 必须同为 0）；否则区间必须完整落在文件内，
         // 防损坏 footer 的 meta 指针导致越界读或按 meta_size 分配巨量内存（OOM）。
@@ -740,10 +753,10 @@ private:
             if (!InRange(meta_off_, stored_size, file_size_)) return false;
         }
 
-        // Footer 是文件最后 44 字节；Bloom 与 Index 必须按写入布局无缝
+        // Footer 是文件最后 kFooterSize 字节；Bloom 与 Index 必须按写入布局无缝
         // 相接，Index 必须紧贴 Footer。只检查各自 InRange 不够：一个合法
         // 的短 Index 前面/后面可能留出无主字节，导致恢复静默少读索引项。
-        const uint64_t footer_offset = file_size_ - 44;
+        const uint64_t footer_offset = file_size_ - kFooterSize;
         if (index_off > footer_offset ||
             index_size > footer_offset - index_off ||
             bloom_off > index_off ||
@@ -777,6 +790,10 @@ private:
             std::string bloom_data(bloom_size, '\0');
             st = file_->Read(bloom_off, bloom_size, &result, bloom_data.data());
             if (!st.ok() || result.size() != bloom_size) return false;
+            // Q2: 校验 bloom 区 CRC（footer 中的 bloom_crc32c），位翻转 fail-closed。
+            if (bloom_crc_ != 0 &&
+                CRC32C::Compute(bloom_data.data(), bloom_data.size()) != bloom_crc_)
+                return false;
             bloom_ = BloomFilter(std::move(bloom_data));
         }
 
@@ -785,6 +802,10 @@ private:
             std::string index_data(index_size, '\0');
             st = file_->Read(index_off, index_size, &result, index_data.data());
             if (!st.ok() || result.size() != index_size) return false;
+            // Q2: 校验 index 区 CRC（footer 中的 index_crc32c），位翻转 fail-closed。
+            if (index_crc_ != 0 &&
+                CRC32C::Compute(index_data.data(), index_data.size()) != index_crc_)
+                return false;
 
             const char* p = index_data.data();
             const char* lim = p + index_size;
@@ -1485,6 +1506,7 @@ private:
             uint64_t index_off = 0, index_size = 0;
             uint64_t bloom_off = 0, bloom_size = 0;
             uint32_t meta_off = 0, meta_size = 0;   // meta block 指针（Footer 保留区）
+            uint32_t bloom_crc = 0, index_crc = 0;   // Q2 非数据块 CRC（Footer [44..51]）
             bool meta_crc_present = false;
             std::string payload_buf;
         };
@@ -1527,7 +1549,7 @@ private:
                 return Status::IOError("open SST " + paths[i] + ": " + st.ToString());
 
             ctxs[i].file_size = ctxs[i].file->Size();
-            if (ctxs[i].file_size < 44)
+            if (ctxs[i].file_size < kFooterSize)
                 return Status::Corruption("SST is too small: " + paths[i]);
             ++valid_count;
         }
@@ -1610,17 +1632,17 @@ private:
         // -------------------------------------------------------------------
         {
             std::vector<AsyncIOBackend::Request> reqs;
-            std::vector<std::string> footers(paths.size());  // 每文件 44B footer 接收缓冲
+            std::vector<std::string> footers(paths.size());  // 每文件 kFooterSize 字节 footer 接收缓冲
             reqs.reserve(valid_count);
-            // 循环: 为每个有效文件组装尾读 44B 的请求（user_data=文件下标）。
+            // 循环: 为每个有效文件组装尾读 kFooterSize 字节的请求（user_data=文件下标）。
             for (size_t i = 0; i < paths.size(); ++i) {
                 if (skipped[i]) continue;
-                footers[i].resize(44);
+                footers[i].resize(kFooterSize);
                 AsyncIOBackend::Request req;
                 req.file = ctxs[i].file.get();
-                req.offset = ctxs[i].file_size - 44;
+                req.offset = ctxs[i].file_size - kFooterSize;
                 req.buf = footers[i].data();
-                req.len = 44;
+                req.len = kFooterSize;
                 req.user_data = static_cast<uint64_t>(i);
                 reqs.push_back(std::move(req));
             }
@@ -1642,7 +1664,10 @@ private:
                 // Meta block 指针（Footer 保留区 [36..43]）
                 std::memcpy(&ctxs[i].meta_off, f + 36, 4);
                 std::memcpy(&ctxs[i].meta_size, f + 40, 4);
-                const uint64_t footer_offset = ctxs[i].file_size - 44;
+                // Q2 非数据块 CRC（[44..51]）
+                std::memcpy(&ctxs[i].bloom_crc, f + 44, 4);
+                std::memcpy(&ctxs[i].index_crc, f + 48, 4);
+                const uint64_t footer_offset = ctxs[i].file_size - kFooterSize;
                 if (magic != kSSTMagic ||
                     (ctxs[i].meta_off == 0) != (ctxs[i].meta_size == 0) ||
                     ctxs[i].index_off > footer_offset ||
@@ -1738,7 +1763,8 @@ private:
 
                 if (!tr->InitFromPayload(ctxs[i].payload_buf, payload_starts[i],
                     ctxs[i].bloom_off, ctxs[i].bloom_size,
-                    ctxs[i].index_off, ctxs[i].index_size))
+                    ctxs[i].index_off, ctxs[i].index_size,
+                    ctxs[i].bloom_crc, ctxs[i].index_crc))
                     return Status::Corruption("invalid SST index or bloom data: " + paths[i]);
                 tr->EnsureMetaLoaded();
                 if (!tr->meta_status_.ok()) return tr->meta_status_;
@@ -1762,22 +1788,30 @@ private:
     // 功能: 从 OpenBatch 已读入的合并缓冲中解析 bloom 与 index（零额外
     //       磁盘 I/O），校验规则与 ParseMeta 完全一致。
     // 参数: payload_buf 合并区字节；payload_start 该区在文件中的绝对
-    //   起点；bloom/index 的 off/size 为文件绝对偏移（换算成相对偏移取子区）。
+    //   起点；bloom/index 的 off/size 为文件绝对偏移（换算成相对偏移取子区）；
+    //   bloom_crc/index_crc 为 footer 中的非数据块 CRC（Q2，0=空区跳过）。
     // 返回: true 成功；false=子区间越界/索引未精确消费完/索引项损坏。
     // 线程安全: 仅打开期调用一次。
     bool TableReader::InitFromPayload(const std::string& payload_buf,
         uint64_t payload_start,
         uint64_t bloom_off, uint64_t bloom_size,
-        uint64_t index_off, uint64_t index_size) {
+        uint64_t index_off, uint64_t index_size,
+        uint32_t bloom_crc, uint32_t index_crc) {
         index_off_ = index_off;
         index_size_ = index_size;
         bloom_off_ = bloom_off;
         bloom_size_ = bloom_size;
+        bloom_crc_ = bloom_crc;
+        index_crc_ = index_crc;
         // 分支: 有 bloom 子区 → 校验相对偏移落在缓冲内后构造过滤器。
         if (bloom_size > 0) {
             if (bloom_off < payload_start) return false;
             uint64_t rel = bloom_off - payload_start;
             if (rel > payload_buf.size() || bloom_size > payload_buf.size() - rel)
+                return false;
+            // Q2: 校验 bloom 区 CRC（footer 中的 bloom_crc32c），位翻转 fail-closed。
+            if (bloom_crc != 0 &&
+                CRC32C::Compute(payload_buf.data() + rel, bloom_size) != bloom_crc)
                 return false;
             bloom_ = BloomFilter(payload_buf.substr(rel, bloom_size));
         }
@@ -1788,6 +1822,10 @@ private:
             if (index_off < payload_start) return false;
             uint64_t rel = index_off - payload_start;
             if (rel > payload_buf.size() || index_size > payload_buf.size() - rel)
+                return false;
+            // Q2: 校验 index 区 CRC（footer 中的 index_crc32c），位翻转 fail-closed。
+            if (index_crc != 0 &&
+                CRC32C::Compute(payload_buf.data() + rel, index_size) != index_crc)
                 return false;
 
             const char* p = payload_buf.data() + rel;
@@ -1925,13 +1963,14 @@ private:
     }
 
     Status TableReader::ValidateFooterOnDisk(uint64_t* error_offset) const {
-        // B15: 失败偏移定位到 Footer 区起点；文件不足 44B 时定位到文件头。
-        const uint64_t footer_off = file_size_ >= 44 ? file_size_ - 44 : 0;
+        // B15: 失败偏移定位到 Footer 区起点；文件不足 kFooterSize 时定位到文件头。
+        const uint64_t footer_off = file_size_ >= kFooterSize
+            ? file_size_ - kFooterSize : 0;
         const auto fail = [&](Status st) {
             if (error_offset) *error_offset = footer_off;
             return st;
         };
-        if (!file_ || file_size_ < 44)
+        if (!file_ || file_size_ < kFooterSize)
             return fail(Status::Corruption("SST footer is unavailable: " + path_));
 
         uint64_t current_size = 0;
@@ -1940,15 +1979,16 @@ private:
         if (current_size != file_size_)
             return fail(Status::Corruption("SST file size changed since open: " + path_));
 
-        char footer[44];
+        char footer[kFooterSize];
         Slice result;
-        Status st = file_->Read(file_size_ - 44, sizeof(footer), &result, footer);
+        Status st = file_->Read(file_size_ - kFooterSize, sizeof(footer), &result, footer);
         if (!st.ok()) return fail(std::move(st));
         if (result.size() != sizeof(footer))
             return fail(Status::Corruption("short SST footer read: " + path_));
 
         uint64_t index_off = 0, index_size = 0, bloom_off = 0, bloom_size = 0;
         uint32_t magic = 0, meta_off = 0, meta_size = 0;
+        uint32_t bloom_crc = 0, index_crc = 0;
         std::memcpy(&index_off, footer, 8);
         std::memcpy(&index_size, footer + 8, 8);
         std::memcpy(&bloom_off, footer + 16, 8);
@@ -1956,10 +1996,13 @@ private:
         std::memcpy(&magic, footer + 32, 4);
         std::memcpy(&meta_off, footer + 36, 4);
         std::memcpy(&meta_size, footer + 40, 4);
+        std::memcpy(&bloom_crc, footer + 44, 4);
+        std::memcpy(&index_crc, footer + 48, 4);
         if (magic != kSSTMagic || index_off != index_off_ ||
             index_size != index_size_ || bloom_off != bloom_off_ ||
             bloom_size != bloom_size_ || meta_off != meta_off_ ||
-            meta_size != meta_size_)
+            meta_size != meta_size_ || bloom_crc != bloom_crc_ ||
+            index_crc != index_crc_)
             return fail(Status::Corruption("SST footer changed since open: " + path_));
         return Status::OK();
     }
@@ -2129,6 +2172,8 @@ private:
     // 候选选择跳过真实记录。
     Status TableReader::ValidateKeyRange(const std::string& manifest_smallest_ikey,
         const std::string& manifest_largest_ikey,
+        const std::string& manifest_meta_smallest_user,
+        const std::string& manifest_meta_largest_user,
         uint64_t manifest_last_sequence, uint64_t file_last_sequence) const {
         if (!ValidateIndexLayout())
             return Status::Corruption("invalid SST index layout while validating MANIFEST range: " + path_);
@@ -2243,9 +2288,21 @@ private:
 
         const Slice manifest_smallest_user = UserKeyOf(manifest_smallest);
         const Slice manifest_largest_user = UserKeyOf(manifest_largest);
-        if (CompareUserKeys(manifest_smallest_user, Slice(actual_smallest_user)) > 0)
+        // Q5 数据/元数据范围分离：有效 MANIFEST 区间 = 数据范围 ∪ meta 范围。
+        // smallest/largest 是数据范围，meta 范围经 tag10 单独持久化；校验须用
+        // 并集，否则宽 range tombstone 跨出数据范围时会被误判「MANIFEST 区间
+        // 排除 on-disk meta 键」而拒开。
+        Slice eff_smallest = manifest_smallest_user;
+        Slice eff_largest = manifest_largest_user;
+        if (!manifest_meta_smallest_user.empty() &&
+            CompareUserKeys(Slice(manifest_meta_smallest_user), eff_smallest) < 0)
+            eff_smallest = Slice(manifest_meta_smallest_user);
+        if (!manifest_meta_largest_user.empty() &&
+            CompareUserKeys(Slice(manifest_meta_largest_user), eff_largest) > 0)
+            eff_largest = Slice(manifest_meta_largest_user);
+        if (CompareUserKeys(eff_smallest, Slice(actual_smallest_user)) > 0)
             return Status::Corruption("MANIFEST SST smallest key excludes on-disk data/meta: " + path_);
-        if (CompareUserKeys(manifest_largest_user, Slice(actual_largest_user)) < 0)
+        if (CompareUserKeys(eff_largest, Slice(actual_largest_user)) < 0)
             return Status::Corruption("MANIFEST SST largest key excludes on-disk data/meta: " + path_);
 
         // B16：采样的序号交叉校验（错误文案与 VerifyIntegrity(kLiveSst)
