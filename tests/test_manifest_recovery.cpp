@@ -2441,6 +2441,25 @@ namespace {
             }
             Check(refused,
                 "case39 ordinary Open refuses legacy WAL-only directory (fail-closed)");
+            // 拒开不得先落空 MANIFEST/CURRENT。否则目录从“只有 wal.log”
+            // 变成空版本，后续只读打开会看不到 WAL 里的已确认值。
+            bool still_only_wal = !fs::exists(dir / "CURRENT") &&
+                !fs::exists(dir / "MANIFEST-1");
+            for (const auto& entry : fs::directory_iterator(dir)) {
+                const auto name = entry.path().filename().string();
+                if (name != "wal.log" && name != "LOCK") still_only_wal = false;
+            }
+            Check(still_only_wal,
+                "case39 refused Open does not create CURRENT or MANIFEST");
+            {
+                auto readonly = lsm::DB::OpenReadOnly(opt);
+                std::string readonly_value;
+                const auto readonly_st = readonly->Get("recovered-key", &readonly_value);
+                Check(readonly_st.ok() && readonly_value == "recovered-value",
+                    "case39 read-only open replays wal.log without writing metadata");
+            }
+            Check(!fs::exists(dir / "CURRENT"),
+                "case39 read-only salvage does not create CURRENT");
             auto db = lsm::DB::MigrateLegacyWalTracking(opt);
             std::string value;
             const auto st = db->Get("recovered-key", &value);

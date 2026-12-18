@@ -20,9 +20,10 @@
 // 即使走线程池 fallback，15 个 SST 的并行 pread 仍比串行快 3-5×。
 // 注意事项: HAS_LIBURING 由 CMake 探测定义（平台判断收敛在 port/CMake）；
 //   实例 thread_local 使用，内部状态无锁；buf/文件须存活到 Wait 之后。
-//   WR-D2：Submit/Wait 的任何失败路径都先排空全部在飞 CQE 再返回，
-//   保证调用方释放缓冲时内核不再 DMA 写入；提交数按 io_uring_submit
-//   真实返回值记账，收割以在飞数为准，杜绝短提交导致的完成事件错位。
+//   WR-D2：Submit/Wait 的任何失败路径都先丢掉尚未进入内核的 SQE，再排空
+//   全部在飞 CQE，然后才返回。未提交的 SQE 仍指向调用方缓冲；若留在环上，
+//   下一次 io_uring_submit 会把它们交进内核，向已经释放的内存做 DMA。
+//   提交数按 io_uring_submit 真实返回值记账，收割以在飞数为准。
 // ============================================================================
 
 #include "lsm/async_io.h"
@@ -90,18 +91,43 @@ namespace lsm {
 
                 // 分支: 环可用 → io_uring 主路径；否则落到下方线程池回退。
                 if (ring_inited_) {
+                    // 上次失败若留下未提交 SQE，其缓冲已由调用方释放。
+                    // 提交队列尾退回到内核已消费的位置，丢弃这些 SQE。
+                    // 已进入内核的请求不在这个区间里，不受影响。
+                    if (ring_.sq.ktail)
+                        ring_.sq.sqe_tail = *ring_.sq.ktail;
                     // WR-D2：io_uring_submit 的返回值是"本次真正进入内核的
                     // SQE 数"，可能少于环内待提交数。必须按实际提交数记账，
                     // 否则未提交的 SQE 滞留环内，会与下一批的完成事件错位。
                     size_t inflight = 0;   // 已进内核、尚未收割的请求数
                     size_t queued = 0;     // 已填 SQE、尚未提交的数量
+                    // 未提交 SQE 还没进内核，把提交尾拨回去即可丢弃，
+                    // 不会触发 DMA。必须在返回前做完，否则下次 Submit 会提交它们。
+                    auto drop_unsubmitted = [&]() noexcept {
+                        if (ring_.sq.ktail)
+                            ring_.sq.sqe_tail = *ring_.sq.ktail;
+                        queued = 0;
+                    };
                     // 提交环内全部待提交 SQE，按真实提交数推进 inflight。
+                    // 提交数大于本批记账时，多出来的是不应存在的 SQE：计入在飞
+                    // 并返回错误，迫使错误路径把它们收割掉，而不是让 queued 下溢。
                     auto flush_sq = [&]() -> int {
                         int ret = io_uring_submit(&ring_);
                         if (ret < 0) return ret;
-                        inflight += static_cast<size_t>(ret);
-                        queued -= static_cast<size_t>(ret);
+                        const size_t submitted = static_cast<size_t>(ret);
+                        inflight += submitted;
+                        if (submitted > queued) {
+                            queued = 0;
+                            return -EIO;
+                        }
+                        queued -= submitted;
                         return ret;
+                    };
+                    auto fail_inflight = [&](Status st) -> Status {
+                        drop_unsubmitted();
+                        if (inflight != 0) DrainInflight(inflight);
+                        inflight = 0;
+                        return st;
                     };
                     // 循环: 逐笔取 SQE 填入读请求；遍历完本批即止。
                     for (auto& r : reqs) {
@@ -109,15 +135,12 @@ namespace lsm {
                         // 分支: SQ 环满 → 先把已填的先提交腾位，再取一次；
                         // 仍取不到说明批大小超出环容量，报错。
                         if (!sqe) {
-                            if (flush_sq() < 0) {
-                                DrainInflight(inflight);
-                                return Status::IOError("io_uring_submit failed");
-                            }
+                            if (flush_sq() < 0)
+                                return fail_inflight(Status::IOError(
+                                    "io_uring_submit failed"));
                             sqe = io_uring_get_sqe(&ring_);
-                            if (!sqe) {
-                                DrainInflight(inflight);
-                                return Status::IOError("SQ ring full");
-                            }
+                            if (!sqe)
+                                return fail_inflight(Status::IOError("SQ ring full"));
                         }
                         // NativeHandle 里编码的是 fd（见 env_posix.cpp）。
                         int fd = static_cast<int>(
@@ -133,16 +156,15 @@ namespace lsm {
                     int ret = flush_sq();
                     if (ret < 0) {
                         // WR-D2：提交失败时可能已有请求在飞（含此前腾位提交
-                        // 的部分）。必须先收割全部在飞 CQE，调用方才能安全
-                        // 释放缓冲——内核 DMA 不允许写入已释放内存。
-                        DrainInflight(inflight);
-                        return Status::IOError(std::string("io_uring_submit: ") +
-                            std::strerror(-ret));
+                        // 的部分）。先丢掉仍停在 SQ 上的 SQE，再收割全部在飞
+                        // CQE，调用方才能安全释放缓冲。
+                        return fail_inflight(Status::IOError(
+                            std::string("io_uring_submit: ") + std::strerror(-ret)));
                     }
                     if (queued != 0) {
-                        // 提交数与入队数不符属异常状态；同样先排空再报错。
-                        DrainInflight(inflight);
-                        return Status::IOError("io_uring_submit count mismatch");
+                        // 提交数与入队数不符属异常状态；同样先丢未提交再排空。
+                        return fail_inflight(Status::IOError(
+                            "io_uring_submit count mismatch"));
                     }
 
                     inflight_ = inflight;

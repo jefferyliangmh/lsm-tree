@@ -176,15 +176,18 @@ namespace lsm {
 
         // 功能: 启动恢复——读 CURRENT 定位 MANIFEST，逐条回放 VersionEdit
         //   （AddFile/DeleteFile 折叠成最终文件集合），OpenBatch 并行打开 SST，
-        //   清理未被引用的孤儿 SST；无 CURRENT 且无元数据时初始化空库快照。
+        //   清理未被引用的孤儿 SST；无 CURRENT、无 SST/MANIFEST、且无非空规范
+        //   WAL 时初始化空库快照。非空规范 WAL 且未显式迁移时不写快照并返回
+        //   Corruption（只读则零写入返回 OK，由调用方在内存中重放）。
         // 原理: 回放在 map 上折叠最终状态，被 compaction 删除的文件不会再打开；
         //   MANIFEST 引用的 SST 缺失视为损坏（返回 Corruption）。
         // B.5: opt.manifest_recovery_mode 控制尾部半写处理——kStrict（默认）任何
         //   截断都拒开；kTruncateTail 先备份 MANIFEST-<n>.corrupt-bak 再截断到最后
         //   完整记录继续恢复（备份失败拒绝修复）；中部损坏两模式都报错。
-        // B.6: read_only=true 时零文件改动——无 CURRENT 直接拒开（不初始化
-        //   空库快照）、尾部半写一律拒开（kTruncateTail 退化为 kStrict，只读
-        //   永不修复）、不重开 MANIFEST 追加句柄、不做孤儿 SST 清理。
+        // B.6: read_only=true 时零文件改动——无 CURRENT 且没有非空规范 WAL 时
+        //   直接拒开（不初始化空库快照）；已有非空规范 WAL 则不写盘返回 OK。
+        //   尾部半写一律拒开（kTruncateTail 退化为 kStrict，只读永不修复）、
+        //   不重开 MANIFEST 追加句柄、不做孤儿 SST 清理。
         // 返回: OK 或 Corruption/IOError。线程安全: 内部持 mu_；应在启动期调用。
         Status Recover(bool read_only = false);
 

@@ -448,9 +448,12 @@ namespace lsm {
             // 立即置 sticky 错误冻结本代际，后续写入在准入处被拒，交由重开
             // 恢复；占位节点仍入队让 leader 推进水位，不会在空洞上等死。
             node->value.abandon = true;
+            // sticky 必须用无消息的 Status：带字符串的 IOError 会再分配，
+            // 二次 bad_alloc 会逃出本 catch，预留节点永远不 Link，DrainAll
+            // 在「tail 已前进、next 仍为空」上无超时空转，写者占着 write_mu_ 挂死。
             std::lock_guard<std::mutex> lk(mu_);
             if (last_error_.ok())
-                last_error_ = Status::IOError("WAL record encoding failed");
+                last_error_ = Status(Code::kIOError);
         }
         // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
         cas_queue_.Link(ticket.prev, node);
@@ -842,9 +845,10 @@ namespace lsm {
             if (encode_failed) {
                 // 与单条 CAS 路径同理（WAL-D1）：号段已预留而编码失败，
                 // 必须冻结本代际，禁止后续写入在空洞之后被确认。
+                // 无消息 Status，避免二次分配抛出后跳过下面的 Link。
                 std::lock_guard<std::mutex> lk(mu_);
                 if (last_error_.ok())
-                    last_error_ = Status::IOError("WAL record encoding failed");
+                    last_error_ = Status(Code::kIOError);
             }
             // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
             // 批首链接到前驱，批内按序链接。
@@ -1833,6 +1837,10 @@ namespace lsm {
     }
 
     void WAL::SyncLoop() {
+        // 测试注入的失败必须在线程退出前被消费。StopAndSync 先置
+        // stop_sync_ 再 join；若本线程还没进入 wait，循环条件直接为假，
+        // 只在 wait 返回后检查会丢掉这次失败，轮转就会把旧 WAL 的最终
+        // Sync 当成成功。循环结束后再看一次标志。
         while (!stop_sync_.load(std::memory_order_acquire)) {
             if (segment_switch_) {
                 bool need_prepare = false;
@@ -1865,6 +1873,8 @@ namespace lsm {
             lk.unlock();
             if (due) SealActiveSegment();
         }
+        if (fail_sync_loop_for_testing_.exchange(false, std::memory_order_acq_rel))
+            throw std::runtime_error("injected WAL sync loop exception");
     }
 
     // leader 专用：整批一次 Append + 可选 Sync（在 mu_ 外执行）。

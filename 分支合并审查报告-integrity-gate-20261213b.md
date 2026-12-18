@@ -1,13 +1,30 @@
 # lsm-tree correctness/integrity-gate-20261213b 分支合并审查报告
 
-审查日期：2026-12-16（Asia/Shanghai）；修订：2026-12-17
+审查日期：2026-12-16（Asia/Shanghai）；修订：2026-12-18
 审查对象：分支 `correctness/integrity-gate-20261213b`
 对比基线：`master`（fd14bc012359b157b5461a36977422b2d6923af7）
 执行约束：《事务规则.txt》（靠前优先）
 
+## 修订（2026-12-18，覆盖上一节对远程 CI 与「P0 已全部关闭」的表述）
+
+上一节写于 `a12c94a` 之前的修订，其中「Run 1266 的后继尚未全绿、不能把远程 CI 写成已通过」**只对当时的树成立**。现已核验：GitHub Actions [Run 50184467946](https://github.com/jefferyliangmh/lsm-tree/actions/runs/50184467946)（`headSha=a12c94a7b4ba60c0ce71d0c5ad66eee1d814ec19`）`completed/success`，作业 `linux-gcc`、`linux-tsan`、`windows-msvc` 均为 success。该结论**不能**外推到 `a12c94a` 之后的提交。
+
+`a12c94a` 之后仍有必须修的正确性问题，已在本提交修掉，并有对应测试或语法证据：
+
+1. **无 CURRENT 的非空遗留 WAL。** 普通 `Open` 会先 `VersionSet::Recover` → `WriteSnapshotLocked` 写出空 `CURRENT`/`MANIFEST`，然后构造期才 fail-closed。目录从「只有 `wal.log`」变成「空库 + 残留 WAL」。现仅当**规范名且 `GetFileSize > 0`** 时拒写：可写打开返回含 “legacy WAL” 的 Corruption；只读打开零写入返回 OK，由构造期在内存中重放。规范名与 `db.cpp` 的 `ParseWalName` 相同（`wal.log`，或无前导零的 `WAL-<代际>[_<段号>].log`）。空的规范 WAL 仍初始化快照（manifest case35/37 的占位文件）。畸形别名（`WAL-01.log`、`WAL-1_01.log`）不在此短路，构造期仍抛 `malformed WAL segment filename`（wal case21）。`GetFileSize` 的真实错误原样返回，不当成空文件。`tests/test_manifest_recovery.cpp` case39 增加「拒开后无 CURRENT/MANIFEST、只读抢救不写元数据」。
+2. **io_uring 错误路径留下未提交 SQE。** `Submit` 失败时先把 `sqe_tail` 拉回 `*ktail` 再排空已提交 CQE，避免下一次 `io_uring_submit` 对已释放缓冲做 DMA。本沙箱没有系统 liburing，ctest 二进制不包含这条路径；仅用 `/tmp/liburing` 头文件做过 `-DHAS_LIBURING=1` 语法检查。**没有运行时证据。**
+3. **CAS 编码失败在 `Link` 之前构造 `Status::IOError(std::string)`。** 二次 `bad_alloc` 会在节点链上之前抛出，`DrainAll` 可能空转。粘性错误改为不分配的 `Status(Code::kIOError)`，且仍在 `Link` 之前写入。
+4. **预算同步线程的测试注入失败可能被 `stop` 抢走。** `SyncLoop` 若在进入 `wait` 之前看到 `stop_sync_`，会直接退出而不消费 `fail_sync_loop_for_testing_`，`StopAndSync` 返回 OK，轮转把旧 WAL 最终 Sync 当成成功。并行 ctest 下 wal case32 曾因此失败一次（单独重跑 10/10 通过）。循环结束后再消费一次注入标志。这是测试钩子与停止的竞态，不是另一条生产 I/O 错误路径。
+
+本沙箱 GCC 12.2 / 无 liburing / **删除构建目录后** Release 重编译，`ctest --parallel 2` **27/27 通过**（约 8s，临时文件系统）。此结果只覆盖本沙箱这一次全量构建，不是远程 CI。
+
+**仍不声称「所有库行为正确性问题都已解决」。** 有意保留、且本轮不改的边界：进程 `_Exit` 不等于掉电；打开时 SST 序列号检查是抽样（全量是 `VerifyIntegrity`）；SST 身份是文件号+大小，不是 unique-id（用户否决本轮改格式）；无反向迭代器；macOS `F_FULLFSYNC` 未在 CI 验证；Windows 目录 flush 不是 POSIX 目录 fsync；ASan/UBSan 未进 CI；删除后崩溃可能复活文件，恢复容忍孤儿（PL-D6）；冻结水位上其他线程仍可见空洞以下前缀且不报错（`TestFrozenRywBarrierFailClosed` 的契约）；检查点父目录 `SyncDir` 失败会删掉已发布目录以便重试（checkpoint case13）。compaction 中 `bad_alloc` 留下未登记的进行中 SST，由下次 Recover 当孤儿清理、文件号不复用，本轮不单独立项。
+
+**合并判断（本修订）**：用户已裁决的口径没有改。`a12c94a` 的三平台 CI 已全绿；本提交修的是其后发现的拒开副作用与两条错误路径，本地回归全绿。推送后必须等**本提交**的 Linux 与 Windows CI 成功，才能把远程门禁写成通过。本修订不合并 master。
+
 ## 修订（2026-12-17，覆盖下文 §1 / §8 的合并结论）
 
-下文主体是 2026-12-16 对 `af939bf` 的只读审查，行号与「HEAD = af939bf」表述**不再代表当前树**。当前有效结论以本节为准。
+下文主体是 2026-12-16 对 `af939bf` 的只读审查，行号与「HEAD = af939bf」表述**不再代表当前树**。远程 CI 与本提交之后的修复以 2026-12-18 修订为准；本节保留 2026-12-17 当时的修复记录。
 
 当前历史：`af939bf` 与其改写提交 `f9b809a`（同一父提交 `f62bf47`，作者日期相同、内容不同）在 `5af33de` 合并；合并结果树等于 `f9b809a`。相对 `af939bf` 的实质增量就是第一阶段正确性修复（约 +5962/−469）。分支仍是 master 的快进后代（0 behind）。
 

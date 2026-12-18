@@ -196,7 +196,9 @@ namespace lsm {
         // 工作线程完成 join 后，该操作是幂等的。
         Status StopAndSync();
 
-        // 测试钩子：注入后台同步线程异常，验证异常退出仍执行最终 Sync。
+        // 测试钩子：注入后台同步线程异常，验证异常退出仍执行最终 Sync，
+        // 且 StopAndSync 能观察到粘性错误。即使线程因 stop 抢先退出循环，
+        // 这次注入也不会被丢掉。
         void FailSyncLoopForTesting() noexcept {
             fail_sync_loop_for_testing_.store(true, std::memory_order_release);
             sync_cv_.notify_all();

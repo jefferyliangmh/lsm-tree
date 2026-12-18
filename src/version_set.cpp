@@ -228,6 +228,41 @@ namespace lsm {
         }
     }
 
+    // 功能: 判断文件名是不是规范 WAL 段或 legacy wal.log。
+    // 原理: 与 db.cpp 匿名命名空间的 ParseWalName 同一规则（无前导零；
+    //       拒绝 WAL-01.log、WAL-1_01.log，段号 0 只写成 WAL-<代际>.log）。
+    //       无 CURRENT 时，只有「规范名且长度 > 0」的 WAL 才是已确认数据的
+    //       唯一副本，不能先落一份空 MANIFEST。空的规范 WAL 是编号夹具或
+    //       占位文件，仍应初始化快照。畸形 WAL-*.log 不在这里拦截：先落
+    //       快照，再由 DB 构造期抛出 "malformed WAL segment filename"，
+    //       与收紧本门闩之前的行为一致。两处解析必须保持一致。
+    static bool IsCanonicalWalName(const std::string& name) {
+        if (name == "wal.log") return true;
+        constexpr const char* prefix = "WAL-";
+        constexpr const char* suffix = ".log";
+        constexpr size_t prefix_size = 4;
+        constexpr size_t suffix_size = 4;
+        if (name.size() <= prefix_size + suffix_size ||
+            name.compare(0, prefix_size, prefix) != 0 ||
+            name.compare(name.size() - suffix_size, suffix_size, suffix) != 0)
+            return false;
+        const char* begin = name.data() + prefix_size;
+        const char* end = name.data() + name.size() - suffix_size;
+        uint64_t generation = 0;
+        const auto parsed = std::from_chars(begin, end, generation);
+        if (parsed.ec != std::errc{} || parsed.ptr == begin ||
+            std::to_string(generation) != std::string(begin, parsed.ptr))
+            return false;
+        if (parsed.ptr == end) return true;
+        if (*parsed.ptr != '_') return false;
+        const char* segment_begin = parsed.ptr + 1;
+        uint32_t segment = 0;
+        const auto segment_parsed = std::from_chars(segment_begin, end, segment);
+        return segment_parsed.ec == std::errc{} && segment_parsed.ptr == end &&
+            segment != 0 &&
+            std::to_string(segment) == std::string(segment_begin, end);
+    }
+
     // 功能: 解析「前缀+纯数字+后缀」形态的文件名，取出文件号
     //       （如 "123.sst"→123、"MANIFEST-7"→7）。
     // 参数: name 文件名（不含目录）；prefix/suffix 期望的前后缀；
@@ -542,8 +577,14 @@ namespace lsm {
     //   内存一次完成，OpenBatch 把逐文件串行 open+read 变成批量并行 I/O。
     // 返回: OK / Corruption（元数据损坏、SST 缺失）/ IOError。
     // 线程安全: 内部持 mu_；应在 DB 启动期单线程调用。
-    // 注意: 无 CURRENT 且目录无编号文件 → 初始化空库快照；有编号文件却
-    //   无 CURRENT → 判损坏（不能凭空猜元数据）。
+    // 注意: 无 CURRENT 且目录无 SST/MANIFEST/非空规范 WAL → 初始化空库快照；
+    //   有 SST/MANIFEST 却无 CURRENT → 判损坏（不能凭空猜元数据）。
+    //   只有非空规范 WAL（wal.log，或严格解析的 WAL-<代际>[_<段号>].log）
+    //   却无 CURRENT：普通 Open 不写任何元数据并拒开（legacy 迁移必须走
+    //   显式入口）；migrate_legacy_wal_tracking 才允许先落空快照再由 DB
+    //   构造期重放 WAL。只读打开发现非空规范 WAL 时不写盘，交给构造期在
+    //   内存中重放。空的规范 WAL 仍初始化快照；畸形 WAL-*.log 不在此拒开，
+    //   由构造期抛出 malformed WAL segment filename。
     // B.6 read_only=true：只读打开，恢复全程零文件改动（见头文件声明注释）。
     Status VersionSet::Recover(bool read_only) {
         std::lock_guard lk(mu_);
@@ -552,24 +593,47 @@ namespace lsm {
         std::string current_path = db_path_ + "/CURRENT";
 
         Status current_exists = fs->FileExists(current_path);
-        // 分支: CURRENT 不存在——空目录则初始化新库；已有编号文件则损坏。
+        // 分支: CURRENT 不存在——无非空规范 WAL 则初始化新库；已有编号
+        // SST/MANIFEST 则损坏；非空规范 WAL 则拒写（见下方）。
         if (current_exists.IsNotFound()) {
-            // B.6: 只读打开必须基于既有库；初始化空库快照要写 CURRENT/MANIFEST，
-            // 违反零改动契约，直接拒开（目录不存在时 GetChildren 也会报错）。
-            if (read_only)
-                return Status::Corruption(
-                    "read-only open requires an existing database (no CURRENT)");
+            // 先列目录再决定是否写快照。只读打开无 CURRENT 时，没有非空
+            // 规范 WAL 则拒开；若已有非空规范 WAL，则零写入返回，由 DB
+            // 构造期重放（只读抢救）。
             std::vector<std::string> children;
             Status children_st = fs->GetChildren(db_path_, &children);
-            if (!children_st.ok()) return children_st;
-            // 循环: 扫目录找 SST/MANIFEST 编号文件；发现任一即说明元数据
-            // 丢失（有数据无 CURRENT），拒绝当新库打开以免覆盖旧数据。
+            if (!children_st.ok()) {
+                if (read_only)
+                    return Status::Corruption(
+                        "read-only open requires an existing database (no CURRENT)");
+                return children_st;
+            }
+            // 循环: SST/MANIFEST 编号文件说明元数据丢失，拒绝当新库打开。
+            // 只有非空的规范 WAL 才拦住写快照。空 wal.log / 空 WAL-<代际>.log
+            // 是编号夹具；畸形别名留给构造期按文件名拒绝。GetFileSize 的
+            // 真实 I/O 错误原样返回，不得当成空文件放行。
+            bool nonempty_canonical_wal = false;
             for (const auto& name : children) {
                 uint64_t number = 0;
                 if (ParseNumberedFile(name, "", ".sst", &number) ||
                     ParseNumberedFile(name, "MANIFEST-", "", &number))
-                    return Status::Corruption("database metadata exists without CURRENT");
+                    return Status::Corruption(
+                        "database metadata exists without CURRENT");
+                if (!IsCanonicalWalName(name)) continue;
+                uint64_t size = 0;
+                Status size_st = fs->GetFileSize(db_path_ + "/" + name, &size);
+                if (!size_st.ok()) return size_st;
+                if (size > 0) nonempty_canonical_wal = true;
             }
+            if (nonempty_canonical_wal && !opt_.migrate_legacy_wal_tracking) {
+                if (read_only) return Status::OK();
+                return Status::Corruption(
+                    "legacy WAL database requires explicit migration: call "
+                    "DB::MigrateLegacyWalTracking (ordinary Open refuses to "
+                    "change recovery semantics)");
+            }
+            if (read_only)
+                return Status::Corruption(
+                    "read-only open requires an existing database (no CURRENT)");
             return WriteSnapshotLocked();
         }
         if (!current_exists.ok()) return current_exists;
