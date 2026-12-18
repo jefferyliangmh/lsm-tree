@@ -16,11 +16,11 @@
 3. **CAS 编码失败在 `Link` 之前构造 `Status::IOError(std::string)`。** 二次 `bad_alloc` 会在节点链上之前抛出，`DrainAll` 可能空转。粘性错误改为不分配的 `Status(Code::kIOError)`，且仍在 `Link` 之前写入。
 4. **预算同步线程的测试注入失败可能被 `stop` 抢走。** `SyncLoop` 若在进入 `wait` 之前看到 `stop_sync_`，会直接退出而不消费 `fail_sync_loop_for_testing_`，`StopAndSync` 返回 OK，轮转把旧 WAL 最终 Sync 当成成功。并行 ctest 下 wal case32 曾因此失败一次（单独重跑 10/10 通过）。循环结束后再消费一次注入标志。这是测试钩子与停止的竞态，不是另一条生产 I/O 错误路径。
 
-本沙箱 GCC 12.2 / 无 liburing / **删除构建目录后** Release 重编译，`ctest --parallel 2` **27/27 通过**（约 8s，临时文件系统）。此结果只覆盖本沙箱这一次全量构建，不是远程 CI。
+本沙箱 GCC 12.2 / 无 liburing / **删除构建目录后** Release 重编译，`ctest --parallel 2` **27/27 通过**（约 8s，临时文件系统）。推送后的 [Run 50190606483](https://github.com/jefferyliangmh/lsm-tree/actions/runs/50190606483)（`headSha=1368a2e332a486e64aa2a805a2600bbc53d1bb55`）`completed/success`：`linux-gcc`、`linux-tsan`、`windows-msvc` 均为 success。io_uring 路径仍无运行时测试（该作业同样没有系统 liburing 时会回退 pread；本结论不把 io_uring 写成已在 CI 里执行）。
 
 **仍不声称「所有库行为正确性问题都已解决」。** 有意保留、且本轮不改的边界：进程 `_Exit` 不等于掉电；打开时 SST 序列号检查是抽样（全量是 `VerifyIntegrity`）；SST 身份是文件号+大小，不是 unique-id（用户否决本轮改格式）；无反向迭代器；macOS `F_FULLFSYNC` 未在 CI 验证；Windows 目录 flush 不是 POSIX 目录 fsync；ASan/UBSan 未进 CI；删除后崩溃可能复活文件，恢复容忍孤儿（PL-D6）；冻结水位上其他线程仍可见空洞以下前缀且不报错（`TestFrozenRywBarrierFailClosed` 的契约）；检查点父目录 `SyncDir` 失败会删掉已发布目录以便重试（checkpoint case13）。compaction 中 `bad_alloc` 留下未登记的进行中 SST，由下次 Recover 当孤儿清理、文件号不复用，本轮不单独立项。
 
-**合并判断（本修订）**：用户已裁决的口径没有改。`a12c94a` 的三平台 CI 已全绿；本提交修的是其后发现的拒开副作用与两条错误路径，本地回归全绿。推送后必须等**本提交**的 Linux 与 Windows CI 成功，才能把远程门禁写成通过。本修订不合并 master。
+**合并判断（本修订）**：用户已裁决的口径没有改。`1368a2e` 的三平台 CI（Run 50190606483）已全绿；本提交相对 `a12c94a` 修的是拒开副作用与三条错误路径。本修订不合并 master。本文件这一小段是在 CI 结果出来之后补上的，读者以 Actions 上该 run 的 `headSha` 为准，不要把更晚的纯文档提交自动说成同一份证据。
 
 ## 修订（2026-12-17，覆盖下文 §1 / §8 的合并结论）
 
