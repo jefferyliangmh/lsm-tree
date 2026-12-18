@@ -195,6 +195,11 @@ namespace lsm {
         pending_.reserve(64);
         batch_scratch_.reserve(64);
         budget_mode_ = tuning_.sync_interval_us > 0 || tuning_.bytes_per_sync > 0;
+        // 不变量：预算模式（后台封口刷盘）蕴含「调用方要求耐久」。MakeWalTuning
+        // 已用 budget = sync_wal && (interval||bytes) 保证；此处对直接构造（测试
+        // 直构 sync=false + 预算）做归一，使 budget_mode_ ⟹ sync_ 恒成立——
+        // 后台刷盘本身就意味着要求耐久，归一到 sync=true 是保守且语义正确。
+        if (budget_mode_) sync_ = true;
         // 活动文件打开失败时不得启动段准备：否则可能在缺少 0 号段时
         // 就创建 WAL-<generation>_1.log，污染恢复过程。
         if (budget_mode_ && file_)
@@ -1690,12 +1695,10 @@ namespace lsm {
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
-            // 仅当「既不要求落盘、也不在预算刷盘模式」时才跳过 fsync：
-            // 纯 sync_wal=false（无预算）与 RocksDB sync=false 一致，崩溃靠 WAL
-            // 记录 CRC 定位截断；sync_wal=true（严格/预算）或预算模式（测试直接
-            // 构造 sync=false + sync_interval_us>0 的 WAL）都必须 fsync 并推进
-            // durable boundary，否则非空段缺 durable boundary 会被恢复拒开。
-            const bool must_sync = sync_ || budget_mode_;
+            // 仅当「不要求落盘且不在预算刷盘模式」时才跳过 fsync：纯 sync_wal=false
+            // 与 RocksDB sync=false 一致（崩溃靠 WAL 记录 CRC 定位截断）。构造器已
+            // 归一 budget_mode_ ⟹ sync_，故这里 must_sync 可退化为 sync_。
+            const bool must_sync = sync_;
             if (st.ok() && must_sync) {
                 if (collect_write_path_stats_)
                     sync_calls_.fetch_add(1, std::memory_order_relaxed);
