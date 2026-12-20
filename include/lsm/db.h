@@ -88,6 +88,11 @@ namespace lsm {
         uint64_t flush_mutex_wait_ns = 0;    // 获取 flush_mu_ 的等待累计（ns，C2；前台 Flush/后台工单）
         uint64_t immutable_publish_ns = 0;   // immutable 入队→发布进读视图的延迟累计（ns，C2；按表计）
         uint64_t compaction_lock_hold_ns = 0; // compaction_mu_ 持有时长累计（ns，C2；前台/后台/检查点）
+        // 固定内存近似延迟分布；写路径 1/64 采样，后台阶段全量采样。
+        LatencyHistogramSnapshot write_latency;
+        LatencyHistogramSnapshot flush_latency;
+        LatencyHistogramSnapshot flush_build_latency;
+        LatencyHistogramSnapshot compaction_latency;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
