@@ -250,7 +250,9 @@ namespace lsm {
         // WR-D1（读己之写，默认开启）：每线程在该线程上最后一次被本 DB 确认的
         // 写入序号上界。隐式读与新快照会等到连续完成水位追上调用线程自己
         // 已确认的序号，因此即使并发批次乱序完成、水位滞后，成功的 Put/Write
-        // 对同线程也立即可见。跨线程可见性仍保持连续水位语义。
+        // 对同线程也立即可见。代际健康时，跨线程可见性仍保持连续水位语义。
+        // 代际因未发布的 WAL 区间冻结、且已有更高序号挂起时，隐式读与新快照
+        // 改为失败关闭，避免把已经返回成功的写入永久读成 NotFound。
         // 条目在 WAL 分配序列号之前创建（可重试失败区）；完成后的更新是无分配的
         // find+assign。线程 id 复用无害：水位单调，已退出线程留下的旧上界
         // 要么已满足，要么 DB 已冻结（等待谓词 fail-closed 退出）。
@@ -1674,12 +1676,16 @@ namespace lsm {
                 catch (const std::exception& e) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
+                    impl_->background_cv_.notify_all();
+                    impl_->ryw_cv_.notify_all();
                     std::fprintf(stderr, "[lsm] MemTable apply exception; active WAL preserved: %s\n", e.what());
                     return Status(Code::kIOError);
                 }
                 catch (...) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
+                    impl_->background_cv_.notify_all();
+                    impl_->ryw_cv_.notify_all();
                     return Status(Code::kIOError);
                 }
                 if (impl_->opt_.collect_write_path_stats)
@@ -1724,12 +1730,16 @@ namespace lsm {
                 catch (const std::exception& e) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
+                    impl_->background_cv_.notify_all();
+                    impl_->ryw_cv_.notify_all();
                     std::fprintf(stderr, "[lsm] MemTable apply exception; active WAL preserved: %s\n", e.what());
                     return Status(Code::kIOError);
                 }
                 catch (...) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
+                    impl_->background_cv_.notify_all();
+                    impl_->ryw_cv_.notify_all();
                     return Status(Code::kIOError);
                 }
                 if (impl_->opt_.collect_write_path_stats)
@@ -1806,6 +1816,7 @@ namespace lsm {
                 impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
+                impl_->ryw_cv_.notify_all();
             }
             // 批次水位一旦发布，其余操作都是可选的统计/轮转/调度。
             // 这些操作中任何一个抛异常，都不得把已确认写入报告为失败。
@@ -1879,10 +1890,18 @@ namespace lsm {
     //       水位会让同线程写后读偶发读不到己写。此处等待水位追平（完成登记
     //       必然发生：写入返回 OK 前 WAL 已落盘且 memtable 已插入完毕，
     //       CompleteSequenceRange 只是时间问题），等待有界。
-    // fail-closed: 写路径冻结（memtable_apply_failed_/superversion_publish_failed_）
-    //       或关闭中时立即返回 IOError，绝不静默返回可能不含己写的旧水位。
-    // 线程安全: 只短暂持 ryw_mu_（查本线程上界）与 watermark_mu_（条件等待），
-    //       不持写锁/视图引用调用；无锁序嵌套风险（ryw_mu_ 内不取其它锁）。
+    // fail-closed:
+    //   - 本线程上界高于水位时，写路径冻结或关闭立即返回 IOError，绝不挂起，
+    //     也绝不静默返回可能不含己写的旧水位。
+    //   - 水位已经覆盖本线程上界（含从未写过的其他线程）时，若代际已冻结且
+    //     仍有挂起的更高完成区间，那些写入已经或即将对调用方返回 OK，但任何
+    //     使用该水位的隐式读都会把它们看成不存在。这是永久窗口，必须失败关闭。
+    //     没有挂起区间时，水位之下仍是一致前缀（失败批次未被确认，或号段已
+    //     按消耗吸收），隐式读继续成立。显式快照不走这里。
+    // 线程安全: 只短暂持 ryw_mu_（查本线程上界）与 watermark_mu_（条件等待 /
+    //       复查挂起区间），不持写锁/视图引用调用；无锁序嵌套风险
+    //       （ryw_mu_ 内不取其它锁）。GetSnapshot 的锁序是
+    //       snapshot_compaction_mu_ -> write_mu_ -> watermark_mu_。
     Status DB::AwaitReadYourWrites(uint64_t* watermark) {
         uint64_t needed = 0;
         {
@@ -1908,6 +1927,15 @@ namespace lsm {
             }
         }
         *watermark = completed;
+        // 采样发生在冻结标志的 acquire 之前。标志的 release 晚于把更高区间
+        // 挂入 completed_ranges_，因此看见冻结就一定能看见那批已确认但还未
+        // 进入连续水位的写入。标志未置位时的短暂乱序窗口仍按水位语义放行。
+        if (impl_->memtable_apply_failed_.load(std::memory_order_acquire)) {
+            std::lock_guard hole_lk(impl_->watermark_mu_);
+            if (!impl_->completed_ranges_.empty())
+                return Status::IOError(
+                    "write path failed; acknowledged writes sit above a frozen sequence hole; reopen for recovery");
+        }
         return Status::OK();
     }
 

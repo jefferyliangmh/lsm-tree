@@ -207,6 +207,8 @@ static void TestWalSyncFailureThreeFacts() {
         test::FaultInjectingFileSystem injected(lsm::FileSystem::Default(), plan);
         test::ScopedFileSystemOverride override_fs(&injected);
         lsm::DB db(opt);
+        CHECK(db.Put("stable-before-sync", "before").ok(),
+            "#1 fixture write before the failing sync stays the recovery prefix");
         // The initial tracked segment must be created and synced before arming;
         // inject the user record's WAL Sync, not generation bootstrap.
         plan->Arm(test::FaultPoint::kSync, ".log", test::FaultAction::kError);
@@ -216,6 +218,8 @@ static void TestWalSyncFailureThreeFacts() {
         std::string v;
         lsm::Status g = db.Get("victim", &v);
         CHECK(g.IsNotFound(), "#1 ② 活库 Get 看不到该写");
+        CHECK(db.Get("stable-before-sync", &v).ok() && v == "before",
+            "#1 ② 同步失败只冻结失败批次，水位之下的一致前缀仍可读");
     }   // db 析构（last_error_ 粘滞下 final flush 可能报错，忽略）
     {
         lsm::DB db2(opt);
@@ -243,6 +247,8 @@ static void TestCompletionWatermarkFailureRecovery() {
     opt.immutable_stop_threshold = 8;
     {
         lsm::DB db(opt);
+        CHECK(db.Put("already-visible", "stable").ok(),
+            "prefix write before the unpublished batch succeeds");
         lsm::WriteBatch batch;
         batch.Put("watermark-pending", "durable-value");
         lsm::DB::FailNextCompletionRangeAfterSlotReleaseForTesting();
@@ -251,6 +257,8 @@ static void TestCompletionWatermarkFailureRecovery() {
         std::string value;
         CHECK(db.Get("watermark-pending", &value).IsNotFound(),
             "value above the unpublished contiguous watermark stays invisible");
+        CHECK(db.Get("already-visible", &value).ok() && value == "stable",
+            "consistent prefix below an unpublished failed batch stays readable");
         CHECK(!db.Put("must-not-append", "value").ok(),
             "write generation freezes after completion publication failure");
         CHECK(!db.Flush().ok(),
@@ -271,12 +279,13 @@ static void TestCompletionWatermarkFailureRecovery() {
 // Construct a thread whose own acknowledged bound sits ABOVE a permanently
 // frozen contiguous watermark: L's lower range pauses before publication, the
 // main thread confirms a higher range (bound raised, watermark lags), then L's
-// completion is failed -> generation frozen, hole never fills. The main
-// thread's implicit reads must NOT hang and must NOT silently sample the stale
-// watermark: all five entry points exit fail-closed IOError. A thread with no
-// own-write bound keeps plain watermark semantics. The barrier's bounded
-// 10ms-poll wait guarantees termination once the freeze flag is set; reads run
-// on the bound-holding thread itself (a helper thread would have no bound).
+// completion is failed -> generation frozen, hole never fills. Every implicit
+// read after that — including threads that never wrote — must fail-closed.
+// A successful Get of the prefix together with NotFound for the acknowledged
+// higher key is silent loss: the write already returned OK and reopen will
+// replay it. Snapshots taken before the hole keep their historical sequence.
+// The barrier's bounded 10ms-poll wait guarantees termination once the freeze
+// flag is set.
 static void TestFrozenRywBarrierFailClosed() {
     std::printf("=== WR-D1 frozen read-your-writes barrier ===\n");
     TmpDir dir("lsm_integrity_frozen_ryw");
@@ -290,6 +299,11 @@ static void TestFrozenRywBarrierFailClosed() {
         lsm::DB db(opt);
         CHECK(db.Put("ryw-old", "old-value").ok(),
             "WR-D1 fixture write succeeds before freezing");
+        auto historical = db.GetSnapshot();
+        std::string primed;
+        CHECK(db.Get("ryw-old", &primed, historical.get()).ok() &&
+              primed == "old-value",
+            "WR-D1 snapshot taken before the hole sees the committed prefix");
 
         // L: lower range, paused before its completion publication.
         lsm::DB::PauseNextCompletionRangeForTesting();
@@ -329,14 +343,55 @@ static void TestFrozenRywBarrierFailClosed() {
         catch (...) { snap_threw = true; }
         CHECK(snap_threw, "WR-D1 frozen GetSnapshot throws fail-closed");
 
-        // A different thread has no own-write bound: plain watermark semantics
-        // still allow reading data below the frozen watermark.
-        std::string other_value;
-        lsm::Status other_status;
-        std::thread other([&] { other_status = db.Get("ryw-old", &other_value); });
+        // The acknowledged higher key must not come back as a quiet NotFound
+        // on a thread that has no read-your-writes bound. The prefix below the
+        // hole is also not a safe "current" view once a newer write was acked.
+        std::string other_old;
+        std::string other_high;
+        lsm::Status other_old_status;
+        lsm::Status other_high_status;
+        lsm::Status other_snap_status;
+        std::string other_snap_value;
+        bool other_it_threw = false;
+        bool other_snap_threw = false;
+        std::vector<std::pair<lsm::Status, std::string>> other_multi;
+        std::thread other([&] {
+            other_old_status = db.Get("ryw-old", &other_old);
+            other_high_status = db.Get("ryw-high", &other_high);
+            other_multi = db.MultiGet(
+                std::vector<std::string>{ "ryw-old", "ryw-high" });
+            try { auto it = db.NewIterator(); (void)it; }
+            catch (...) { other_it_threw = true; }
+            try { auto s = db.GetSnapshot(); (void)s; }
+            catch (...) { other_snap_threw = true; }
+            other_snap_status = db.Get("ryw-old", &other_snap_value, historical.get());
+        });
         other.join();
-        CHECK(other_status.ok() && other_value == "old-value",
-            "WR-D1 other threads keep watermark semantics on a frozen DB");
+        CHECK(other_old_status.code() == lsm::Code::kIOError,
+            "WR-D1 other threads fail-closed on the prefix below a frozen hole");
+        CHECK(other_high_status.code() == lsm::Code::kIOError &&
+              !other_high_status.IsNotFound(),
+            "WR-D1 acknowledged higher key is IOError, not a quiet NotFound");
+        CHECK(other_multi.size() == 2 &&
+              other_multi[0].first.code() == lsm::Code::kIOError &&
+              other_multi[1].first.code() == lsm::Code::kIOError,
+            "WR-D1 other-thread MultiGet fail-closed for both the prefix and the acked key");
+        CHECK(other_it_threw, "WR-D1 other-thread NewIterator throws fail-closed");
+        CHECK(other_snap_threw, "WR-D1 other-thread GetSnapshot throws fail-closed");
+        CHECK(other_snap_status.ok() && other_snap_value == "old-value",
+            "WR-D1 explicit snapshot taken before the freeze stays readable on every thread");
+        CHECK(db.Get("ryw-high", &v, historical.get()).IsNotFound(),
+            "WR-D1 pre-freeze snapshot does not include the later acknowledged write");
+        bool historical_it_ok = false;
+        try {
+            auto it = db.NewIterator(historical.get());
+            it->Seek("ryw-old");
+            historical_it_ok = it->Valid() && it->Key().ToString() == "ryw-old" &&
+                it->Value().ToString() == "old-value";
+        }
+        catch (...) { historical_it_ok = false; }
+        CHECK(historical_it_ok,
+            "WR-D1 explicit snapshot iterator stays readable after the freeze");
     }
     {
         lsm::DB reopened(opt);

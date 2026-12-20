@@ -645,9 +645,12 @@ namespace lsm {
         // 线程安全: 可并发；watermark_mu_ 短临界区，与 memtable_mu_/write_mu_ 独立。
         void   CompleteSequenceRange(uint64_t first, uint64_t last);
         // WR-D1: 隐式读/新建快照的读己之写屏障——等待连续完成水位追平本线程
-        // 最近一次已确认写入的序号上界后输出该水位；写路径冻结/关闭时返回
-        // IOError（fail-closed，绝不返回可能不含己写的旧水位）。调用方只可
-        // 持读视图引用或 snapshot/write 门禁锁调用，不得持 memtable_mu_。
+        // 最近一次已确认写入的序号上界后输出该水位。本线程上界高于水位且写路径
+        // 冻结/关闭时返回 IOError。水位已覆盖本线程、但代际已冻结且仍有更高
+        // 序号挂起时同样返回 IOError：那些写入已经对调用方返回成功，不能再被
+        // 任何线程的隐式读看成 NotFound。没有挂起区间时，水位之下的一致前缀
+        // 仍可读。调用方只可持读视图引用或 snapshot/write 门禁锁调用，不得持
+        // memtable_mu_。显式快照读不走这里。
         Status AwaitReadYourWrites(uint64_t* watermark);
 
         // Pimpl：实现细节（全部成员变量与内部状态）隐藏在 Impl 中，公共头
