@@ -1421,6 +1421,9 @@ namespace lsm {
     // 注意: 外层 while(true) 是背压重试循环——拿到共享锁后发现容量又满
     //       （其它写者抢先填满），放锁回到 ① 重新等待；正常路径一次即返回。
     Status DB::WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync) {
+        // 纯观测计时，不参与写入、持久化或调度决策。
+        ScopedLatencyTimer write_latency_timer(impl_->stats_.write_latency,
+            impl_->opt_.collect_write_path_stats, 64);
         // 只跟踪这个区间：WAL 可能已提交，而对应的 MemTable 应用/完成发布
         // 尚未结束。该窗口内的意外异常必须冻结 DB，并让连续读水位停留在
         // 该批之前。
@@ -2955,6 +2958,9 @@ namespace lsm {
         std::string* smallest, std::string* largest, uint64_t* size,
         std::shared_ptr<TableReader>* reader_out,
         bool defer_sync, std::unique_ptr<TableBuilder>* builder_out) {
+        // 纯观测计时，不参与写入、持久化或调度决策。
+        ScopedLatencyTimer flush_build_latency_timer(impl_->stats_.flush_build_latency,
+            impl_->opt_.collect_write_path_stats, 1);
         const Options build_opt = TableBuildOptions(0);
         auto builder = std::make_unique<TableBuilder>(path, build_opt);
         builder->SetRateLimiter(&impl_->rate_limiter_);   // C.2 后台写限速（0=不限）
@@ -3054,6 +3060,9 @@ namespace lsm {
     //       LogAndApply + immutable 队首移除 + SuperVersion 发布持 impl_->memtable_mu_
     //       作为一个读视图事务，阻止 compaction 在提交/退队中间发布重复数据视图。
     Status DB::FlushOldestImmutable() {
+        // 纯观测计时，不参与写入、持久化或调度决策。
+        ScopedLatencyTimer flush_latency_timer(impl_->stats_.flush_latency,
+            impl_->opt_.collect_write_path_stats, 1);
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (impl_->versions_.CommitStateUncertain())
@@ -3921,6 +3930,9 @@ namespace lsm {
     //       （所有层都达标）或单轮模式做完一轮；单轮内任一 DoCompaction
     //       失败立即上抛，已完成的轮次不回滚（各自已独立提交）。
     Status DB::CompactLocked(TimedCompactionLock* owner, bool drain) {
+        // 纯观测计时，不参与写入、持久化或调度决策。
+        ScopedLatencyTimer compaction_latency_timer(impl_->stats_.compaction_latency,
+            impl_->opt_.collect_write_path_stats, 1);
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         // 从任务准备到提交期间保持活跃快照集合稳定。TimedCompactionLock 在并行
@@ -5801,6 +5813,10 @@ namespace lsm {
         s.write_path.immutable_publish_ns = impl_->stats_.immutable_publish_ns.load(std::memory_order_relaxed);
         s.write_path.compaction_lock_hold_ns =
             impl_->stats_.compaction_lock_hold_ns.load(std::memory_order_relaxed);
+        s.write_path.write_latency = impl_->stats_.write_latency.Snapshot();
+        s.write_path.flush_latency = impl_->stats_.flush_latency.Snapshot();
+        s.write_path.flush_build_latency = impl_->stats_.flush_build_latency.Snapshot();
+        s.write_path.compaction_latency = impl_->stats_.compaction_latency.Snapshot();
         {
             // 共享锁保障 impl_->wal_ 指针读取与轮转的独占替换互斥。
             std::shared_lock write_lk(impl_->write_mu_);
