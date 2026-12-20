@@ -337,9 +337,12 @@ namespace lsm {
         // compaction 排队（含正在执行）达到该值时，写路径额外减速。默认 2，
         // 须 > 0（构造校验）。防归并积压导致层数/文件数失控。
         size_t      max_compaction_backlog = 2;
-        // compaction 读阶段用 AsyncIOBackend 预取数据块，再与归并重叠。
-        // 默认 true（PipelinedCompactionIO）；false 走 SyncCompactionIO 逐块同步读。
-        bool        pipelined_compaction_io = true;
+        // 归并前把每个输入 SST 的数据块整批读进该表的私有 map，然后再归并。
+        // 预取在归并开始前就结束，并不与归并重叠；块已在页缓存时等于多一次
+        // 整表拷贝，再逐块加锁取出。19MB 归并（含后续 L1→L2）热缓存实测
+        // 约 0.24–0.29s，同步逐块读约 0.08–0.09s，输出字节相同。默认关闭。
+        // 冷盘上若要改成批量读，可显式打开。
+        bool        pipelined_compaction_io = false;
         // Compaction Filter：compaction 时对每个 user key 的最新版本做丢弃/保留
         // 裁决（TTL 过期、敏感数据清除、逻辑删除下沉等）。默认空 = 不过滤。
         // shared_ptr 共享，实现须无状态、线程安全（compaction 可多线程并发调用）。

@@ -240,13 +240,13 @@ namespace lsm {
             std::vector<VersionEdit::FileMeta>* outputs);
     };
 
-    // 先用 AsyncIOBackend 把输入 SST 的数据块预取进 block cache，再执行归并。
-    // 预取失败时降级为同步读，不改变归并结果。
+    // 先把输入 SST 的数据块整批读进读取器私有缓冲，再执行归并。
+    // 预取在归并前结束，失败时降级为同步读，不改变归并结果。
+    // 热缓存上比直接同步读慢，默认不使用。
     class PipelinedCompactionIO : public CompactionIO {
     public:
-        // 功能: 对每个输入 reader 调 PrefetchDataBlocks（批量异步读灌缓存，
-        //   惰性 Insert 不构造 Block），随后完全复用 SyncCompactionIO::Run；
-        //   归并读块时命中缓存，随机读转批量顺序读。
+        // 功能: 对每个输入 reader 调 PrefetchDataBlocks，把块放进该表私有缓冲，
+        //   随后完全复用 SyncCompactionIO::Run。预取先做完，再开始归并。
         // 注意: 后端不可用/预取失败仅记日志降级，不影响正确性。
         // 线程安全: 由 compaction 线程调用。
         Status Run(const CompactionPolicy::Input& input,

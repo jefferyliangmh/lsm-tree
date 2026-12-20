@@ -359,8 +359,8 @@ static void TestTieredBottommostGuard() {
 }
 
 // 验证意图: size-tiered 多轮合并后删除键不"复活"（tombstone 压制旧值），
-// 再写新值又能正常读到；重启后语义不变。顺带断言流水线 compaction
-// I/O 口径（pipelined-async）确实生效。
+// 再写新值又能正常读到；重启后语义不变。顺带断言默认归并 I/O 是同步读
+// （pipelined 预取在热缓存上更慢，默认关闭）。
 static void TestTieredNoResurrection() {
     auto opt = BaseOptions("tiered_del");
     opt.compaction_style = lsm::CompactionStyle::kSizeTiered;
@@ -389,7 +389,7 @@ static void TestTieredNoResurrection() {
         CHECK(v == "v2");
         CHECK(db.CompactionPolicyName() == "size-tiered");
         auto st = db.GetStats();
-        CHECK(st.compaction_io == "pipelined-async");
+        CHECK(st.compaction_io == "sync");
         CHECK(st.flushes >= 1);
     }
     {

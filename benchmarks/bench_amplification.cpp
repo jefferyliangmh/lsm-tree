@@ -17,8 +17,8 @@
 //   - 读负载 10% 未命中（i%10==0 查 miss- 键）：给 Bloom 拦截路径施压，
 //     FPR 才有统计意义。
 //   - 每行配置独立目录 + EngineCounters::Reset()，行际计数互不污染。
-// 性能相关: sync_wal=false、pipelined_compaction_io=true（读下一块与写
-//           上一块重叠）；hybrid_write_heavy_ratio=2.0 让写密集负载走 tiered。
+// 性能相关: sync_wal=false。本基准显式打开 pipelined_compaction_io
+//           （库默认关闭）；hybrid_write_heavy_ratio=2.0 让写密集负载走 tiered。
 // 注意事项: 延迟采样 1/32（(i&31)==0）；行数固定 4，新增组合在 rows[] 加行。
 // ============================================================================
 #include <algorithm>
@@ -89,7 +89,7 @@ static void RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     opt.tiered_fanout = 4;                   // tiered 同层攒 4 个文件才合并晋升
     opt.max_bytes_for_level_base = 1ull << 20;  // L1 1MiB（默认 64MiB）
     opt.block_cache_capacity = 8ull << 20;   // 8MiB：小缓存，让 RA 反映真实块读
-    opt.pipelined_compaction_io = true;      // 归并读写流水线（库默认即 true）
+    opt.pipelined_compaction_io = true;      // 显式开启预取；库默认已关闭
     opt.sync_wal = false;                    // 基准口径：不逐批 fsync
     opt.hybrid_write_heavy_ratio = 2.0;      // 默认 4.0；调低使本写密集负载
                                              // 的 hybrid 年轻层确定走 tiered

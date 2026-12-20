@@ -624,8 +624,8 @@ namespace lsm {
         impl_->filter_policy_ = MakeFilterPolicy(impl_->opt_.filter_kind);
         impl_->versions_.SetFilterTelemetry(impl_->filter_telemetry_.get());
         impl_->policy_ = MakeCompactionPolicy(impl_->opt_.compaction_style);
-        // 开关分派: pipelined_compaction_io=true（默认）时读下一块与写上一块
-        // 流水线重叠；false 走同步 I/O，作 A/B 对照与回退路径。
+        // 开关分派: pipelined_compaction_io 默认关。打开时先把输入块整批读进
+        // 私有缓冲再归并（见 PipelinedCompactionIO）；热缓存上更慢，输出字节不变。
         if (impl_->opt_.pipelined_compaction_io)
             impl_->compaction_io_ = std::make_unique<PipelinedCompactionIO>();
         else

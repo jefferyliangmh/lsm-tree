@@ -22,7 +22,7 @@
 
 ## compaction 流水线
 
-`pipelined_compaction_io=true`（默认）时，归并前用 `AsyncIOBackend` 把输入 SST 的数据块批量读进 block cache（Linux io_uring，失败则并行 pread；Windows 用 OVERLAPPED 句柄）。归并线程随后命中缓存。预取失败会降级成同步读，不改变归并结果。
+`pipelined_compaction_io` 默认关闭。打开时，归并前用 `AsyncIOBackend` 把输入 SST 的数据块整批读进该表的私有缓冲（不是共享 block cache），读完才开始归并，并不与归并重叠。预取失败会降级成同步读，不改变归并结果。热缓存上这比直接同步读更慢。
 
 文件号在每产出一个 SST 时现取，不再在整个归并期间占住 `file_number_mu_`，因此 flush 可以和 compaction 的预取/归并重叠。`Stats::io_overlap_events` 统计一侧已经在跑时另一侧开始的次数。
 

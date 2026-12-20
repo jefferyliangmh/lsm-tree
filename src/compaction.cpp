@@ -26,8 +26,8 @@
 //     时保留。Subcompaction 将 operand 元数据集中到首段，因此还会按每 key
 //     最小 operand sequence 精确保留需要的 Delete 屏障；无旧 operand 依赖的
 //     bottommost tombstone 仍可回收。
-//   - pipelined_compaction_io=true：Run 前先 PrefetchDataBlocks 批量
-//     异步预取输入文件数据块（随机读转顺序读），归并计算与读 I/O 重叠。
+//   - pipelined_compaction_io=true：Run 前先把输入数据块整批读进私有缓冲。
+//     预取先做完再归并，不与计算重叠；默认关闭（热缓存上更慢，输出字节不变）。
 // 性能相关: compaction 是写放大主因；输入选取决定归并量，归并循环是
 //   CPU 热点（堆/线性开关与 Slice 比较均为此）。
 // 注意事项: 本文件只产出 SST 与元数据（outputs），VersionEdit 提交由
@@ -1737,17 +1737,11 @@ namespace lsm {
         return st;
     }
 
-    // 功能: 流水线 compaction 入口（pipelined_compaction_io=true 时使用）：
-    //       归并计算前先用异步 I/O 后端批量预取全部输入 SST 的数据块进
-    //       block cache，再委托 SyncCompactionIO::Run 执行同样的归并。
-    // 原理: 预取把归并期间的逐块随机读转成批量异步顺序读，读 I/O 提前
-    //   完成后归并循环从 cache 命中取块，读盘与归并计算在时间上重叠，
-    //   降低 compaction 总时长。归并逻辑与同步路径完全共用，输出一致。
-    // 参数/返回: 与 SyncCompactionIO::Run 完全相同。
-    // 线程安全: 每个 compaction 任务独占调用；预取只写共享 block cache
-    //   （分片 LRU 自带锁）。
-    // 注意: 预取是尽力而为——后端不可用或预取失败仅打 stderr 提示并
-    //   降级为同步读，绝不影响归并正确性（cache 未命中会照常读盘）。
+    // 功能: 可选的预取归并入口（pipelined_compaction_io=true 时使用）。
+    // 先把每个输入 SST 的数据块读进该读取器的私有缓冲，再调用
+    // SyncCompactionIO::Run。预取在归并之前结束，不是边读边归并。
+    // 热缓存上这次额外拷贝让同样的 19MB 归并从约 0.09s 变成约 0.25s，
+    // 输出字节不变，因此默认不走这条路径。预取失败只打日志，退回同步读。
     Status PipelinedCompactionIO::Run(const CompactionPolicy::Input& input,
         const std::vector<std::shared_ptr<TableReader>>& readers,
         const std::string& output_dir,

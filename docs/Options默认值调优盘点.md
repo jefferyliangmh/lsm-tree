@@ -21,7 +21,7 @@
 | flush_threads / parallel_flush_builders | 1/1 | 批收尾后 4/5 轮占优但中位 +1% 不显著，维持可选（写优化-候选实测与flush重构.md） |
 | max_parallel_compactions / compaction_threads | 1/1 | C.1 实测 +3%；本轮冲突率 0% 证明并行空间有限 |
 | max_compaction_backlog | 2 | 背压守护用例覆盖 |
-| pipelined_compaction_io | true | C 阶段已验收 |
+| pipelined_compaction_io | false | 热缓存上整表预取比同步读慢约 3 倍，输出字节相同 |
 | compaction_heap_merge | true | 1h soak 实证线性路径停摆，字节一致守护 |
 | background_write_rate | 0 | C.2 令牌桶已实现+用例，默认不限速 |
 | write_buffer_bytes | 64KiB | 3.3× 主杠杆；本轮矩阵 256K 负收益/1M 不稳定，维持 64K |
