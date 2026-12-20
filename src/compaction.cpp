@@ -788,6 +788,11 @@ namespace lsm {
         // 无快照时列表为空，下方判定整体短路，行为与原逻辑逐字节一致。
         const std::vector<uint64_t>& snaps = input.active_snapshots;
         size_t snap_idx = snaps.size();
+        // 这两张表只在最底层、无快照、且输入里真有 Merge operand 时被读取，
+        // 用来丢掉已被 Put/Delete 覆盖的 operand。没有 operand 时逐 key 插入
+        // std::map 只增加堆分配（约 1µs/key），不改变输出字节。
+        const bool track_covered_operands =
+            input.is_bottommost && snaps.empty() && !all_mos.empty();
 
         // finalize_output: 收尾当前输出 SST——有记录则 Finish（写尾部元数据
         // + fsync）并登记元数据到 outputs；空文件（记录全被去重/墓碑丢弃）
@@ -1090,7 +1095,7 @@ namespace lsm {
             }
             if (new_user_key || snapshot_kept) {
                 // 记录最新数据区记录 seq（meta 传递时据此丢弃被覆盖的 operand）。
-                if (new_user_key) {
+                if (new_user_key && track_covered_operands) {
                     latest_data_seq[std::string(uk.data(), uk.size())] = cur_seq;
                 }
                 // 分支: 值记录 → 写入并维护输出区间边界。
@@ -1161,7 +1166,7 @@ namespace lsm {
                         builder->Add(c.Key(), c.Value());
                         ++total_written;
                     }
-                    else {
+                    else if (track_covered_operands) {
                         // 最底层 + 无快照丢弃墓碑：记录 key→seq，meta 传递时丢弃旧 operand。
                         std::string uk_str(uk.data(), uk.size());
                         auto& v = dropped_tombstone_keys[uk_str];
@@ -1446,6 +1451,9 @@ namespace lsm {
         bool rts_written = false;       // rt 整体只写首段首个输出文件
         const std::vector<uint64_t>& snaps = input.active_snapshots;
         size_t snap_idx = snaps.size();
+        // 分段路径 can_drop 恒为 false：段内表不能证明跨段覆盖，因此不会被读取。
+        // 逐 key 插入只会把纯 Put 归并拖慢，输出字节不变。
+        const bool track_covered_operands = false;
 
         // is_final=true：段归并结束的最后一次收尾，消费本段窗口内全部剩余
         // operand（含无数据记录的 meta-only 键，产出 meta-only 输出文件）。
@@ -1638,7 +1646,7 @@ namespace lsm {
                 --snap_idx;
             }
             if (new_user_key || snapshot_kept) {
-                if (new_user_key)
+                if (new_user_key && track_covered_operands)
                     latest_data_seq[std::string(uk.data(), uk.size())] = cur_seq;
                 if (c.Type() == ValueType::kValue) {
                     const bool snapshot_needs_value = new_user_key &&
@@ -1709,7 +1717,7 @@ namespace lsm {
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;
                         builder->Add(c.Key(), c.Value());
                         ++total_written;
-                    } else {
+                    } else if (track_covered_operands) {
                         auto& dropped = dropped_tombstone_keys[uk_str];
                         if (cur_seq > dropped) dropped = cur_seq;
                     }
