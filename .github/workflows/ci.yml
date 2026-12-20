@@ -48,9 +48,21 @@ jobs:
         run: |
           mkdir -p out/ci
           ./build-linux/lsm_tune --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
-      - name: lsm_soak write-path profile smoke
+      - name: lsm_soak sustained write-path profile (WAL buffered mode)
         run: |
-          ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile
+          mkdir -p out/ci
+          ./build-linux/lsm_soak --seconds 20 --keys 200000 --threads 4 --read-pct 0 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile --report out/ci/write-path-buffered.log
+      - name: lsm_soak durable write-path profile (strict WAL sync)
+        run: |
+          ./build-linux/lsm_soak --seconds 8 --keys 50000 --threads 2 --read-pct 0 --sample-secs 1 --dir /tmp/lsm_soak_ci_sync --profile --sync --report out/ci/write-path-sync.log
+      - name: Archive write-path profiles
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: write-path-profile-${{ github.sha }}
+          path: out/ci/write-path-*.log
+          if-no-files-found: warn
+          retention-days: 30
       # io_uring 可用性由 CMake 探测（HAS_LIBURING）；基线补测见 scripts/linux_baseline.sh
       - name: RocksDB A/B (matched + recommended, 3 rounds, >256MiB keyspace)
         run: |
