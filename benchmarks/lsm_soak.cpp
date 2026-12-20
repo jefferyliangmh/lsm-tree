@@ -135,9 +135,10 @@ namespace {
         uint64_t pending_bytes = 0;     // 待归并字节估算（C.3 写停预警）
         size_t   rss_bytes = 0;         // 进程 RSS（字节）
         uint64_t handles = 0;           // 进程句柄/fd 数
-        uint64_t background_flush_ns = 0, background_flushes = 0;
-        uint64_t flush_mutex_wait_ns = 0, immutable_publish_ns = 0;
-        uint64_t compaction_lock_hold_ns = 0;
+        // 保留完整引擎写路径快照；报告时只对累计计数做相邻采样差分。
+        // WAL 子阶段是 wal_append_ns 的组成部分，不得再次加到总耗时。
+        lsm::WritePathStats write_path;
+        uint64_t scheduler_flush_tasks = 0, scheduler_compaction_tasks = 0;
     };
 
     // ---------------- 平台采样 ----------------
@@ -527,13 +528,10 @@ int main(int argc, char** argv) {
     // ---------------- 周期采样（主线程） ----------------
     std::vector<Sample> samples;
     SoakLog(report, "[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles\n");
-    int sample_round = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::seconds(cfg.sample_secs));
-        ++sample_round;
-        // 运行期调参（生产场景的不确定性）：每 2 次采样切换限速开关 + 调 bloom。
-        db->SetBackgroundWriteRate(sample_round % 2 ? 64ull * 1024 * 1024 : 0);
-        db->RetuneFilter();
+        // 纯测量模式不在采样期间修改后台限速、Bloom 参数或其他运行期配置。
+        // 所有负载条件在开库前确定，避免把调参扰动误判为写路径性能变化。
         lsm::Stats st = db->GetStats();
         Sample s;
         s.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -547,11 +545,9 @@ int main(int argc, char** argv) {
         for (uint64_t b : st.level_bytes) s.level_bytes_total += b;
         s.rss_bytes = ProcessRSS();
         s.handles = ProcessHandles();
-        s.background_flush_ns = st.write_path.background_flush_ns;
-        s.background_flushes = st.write_path.background_flushes;
-        s.flush_mutex_wait_ns = st.write_path.flush_mutex_wait_ns;
-        s.immutable_publish_ns = st.write_path.immutable_publish_ns;
-        s.compaction_lock_hold_ns = st.write_path.compaction_lock_hold_ns;
+        s.write_path = st.write_path;
+        s.scheduler_flush_tasks = st.scheduler_flush_tasks;
+        s.scheduler_compaction_tasks = st.scheduler_compaction_tasks;
         samples.push_back(s);
         SoakLog(report, "[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
             s.elapsed_s,
@@ -572,25 +568,59 @@ int main(int argc, char** argv) {
         if (cfg.profile) {
             const Sample empty{};
             const Sample& prev = samples.size() > 1 ? samples[samples.size() - 2] : empty;
-            const uint64_t flush_wait_delta = s.flush_mutex_wait_ns - prev.flush_mutex_wait_ns;
-            const uint64_t publish_delta = s.immutable_publish_ns - prev.immutable_publish_ns;
-            const uint64_t compact_hold_delta =
-                s.compaction_lock_hold_ns - prev.compaction_lock_hold_ns;
-            const uint64_t bg_flush_ns_delta = s.background_flush_ns - prev.background_flush_ns;
-            const uint64_t bg_flush_count_delta = s.background_flushes - prev.background_flushes;
-            const double bg_flush_avg_ms = bg_flush_count_delta
-                ? static_cast<double>(bg_flush_ns_delta) /
-                    static_cast<double>(bg_flush_count_delta) / 1.0e6
-                : 0.0;
+            const double interval_s = s.elapsed_s - prev.elapsed_s;
+            const double write_rate = interval_s > 0
+                ? static_cast<double>(s.puts - prev.puts) / interval_s : 0.0;
+            const double flush_rate = interval_s > 0
+                ? static_cast<double>(s.flushes - prev.flushes) / interval_s : 0.0;
+            const double compact_rate = interval_s > 0
+                ? static_cast<double>(s.compactions - prev.compactions) / interval_s : 0.0;
+            const auto& w = s.write_path;
+            const auto& p = prev.write_path;
+            // 各字段为相邻采样窗口累计值差分；多线程累计耗时可以超过墙钟时间。
+            // WAL mutex/queue/append-io/sync 是 wal_append 的子阶段，不与 wal_append 相加。
             SoakLog(report,
-                "[profile] flush_mu_wait_ms=%.3f immutable_publish_ms=%.3f "
-                "compaction_lock_hold_ms=%.3f background_flush_avg_ms=%.3f "
-                "background_flushes=%llu\n",
-                static_cast<double>(flush_wait_delta) / 1.0e6,
-                static_cast<double>(publish_delta) / 1.0e6,
-                static_cast<double>(compact_hold_delta) / 1.0e6,
-                bg_flush_avg_ms,
-                static_cast<unsigned long long>(bg_flush_count_delta));
+                "[profile] interval_s=%.3f writes_per_s=%.0f flushes_per_s=%.2f "
+                "compactions_per_s=%.2f flush_tasks_per_s=%.2f compact_tasks_per_s=%.2f "
+                "capacity_wait_ms=%.3f write_lock_wait_ms=%.3f wal_append_ms=%.3f "
+                "wal_mutex_wait_ms=%.3f wal_queue_wait_ms=%.3f wal_append_io_ms=%.3f "
+                "wal_sync_ms=%.3f memtable_lock_wait_ms=%.3f memtable_add_ms=%.3f "
+                "rotation_ms=%.3f background_flush_ms=%.3f background_flushes=%llu "
+                "flush_mutex_wait_ms=%.3f immutable_publish_ms=%.3f "
+                "compaction_lock_hold_ms=%.3f wal_batches=%llu wal_records=%llu "
+                "wal_batch_hist=%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu "
+                "backlog_imm=%zu flush_q=%zu compact_q=%zu pending_bytes=%llu\n",
+                interval_s, write_rate, flush_rate, compact_rate,
+                interval_s > 0 ? static_cast<double>(s.scheduler_flush_tasks - prev.scheduler_flush_tasks) / interval_s : 0.0,
+                interval_s > 0 ? static_cast<double>(s.scheduler_compaction_tasks - prev.scheduler_compaction_tasks) / interval_s : 0.0,
+                static_cast<double>(w.capacity_wait_ns - p.capacity_wait_ns) / 1.0e6,
+                static_cast<double>(w.write_lock_wait_ns - p.write_lock_wait_ns) / 1.0e6,
+                static_cast<double>(w.wal_append_ns - p.wal_append_ns) / 1.0e6,
+                static_cast<double>(w.wal_mutex_wait_ns - p.wal_mutex_wait_ns) / 1.0e6,
+                static_cast<double>(w.wal_queue_wait_ns - p.wal_queue_wait_ns) / 1.0e6,
+                static_cast<double>(w.wal_append_io_ns - p.wal_append_io_ns) / 1.0e6,
+                static_cast<double>(w.wal_sync_ns - p.wal_sync_ns) / 1.0e6,
+                static_cast<double>(w.memtable_lock_wait_ns - p.memtable_lock_wait_ns) / 1.0e6,
+                static_cast<double>(w.memtable_add_ns - p.memtable_add_ns) / 1.0e6,
+                static_cast<double>(w.rotation_ns - p.rotation_ns) / 1.0e6,
+                static_cast<double>(w.background_flush_ns - p.background_flush_ns) / 1.0e6,
+                static_cast<unsigned long long>(w.background_flushes - p.background_flushes),
+                static_cast<double>(w.flush_mutex_wait_ns - p.flush_mutex_wait_ns) / 1.0e6,
+                static_cast<double>(w.immutable_publish_ns - p.immutable_publish_ns) / 1.0e6,
+                static_cast<double>(w.compaction_lock_hold_ns - p.compaction_lock_hold_ns) / 1.0e6,
+                static_cast<unsigned long long>(w.wal_batches - p.wal_batches),
+                static_cast<unsigned long long>(w.wal_records - p.wal_records),
+                static_cast<unsigned long long>(w.wal_batch_hist[0] - p.wal_batch_hist[0]),
+                static_cast<unsigned long long>(w.wal_batch_hist[1] - p.wal_batch_hist[1]),
+                static_cast<unsigned long long>(w.wal_batch_hist[2] - p.wal_batch_hist[2]),
+                static_cast<unsigned long long>(w.wal_batch_hist[3] - p.wal_batch_hist[3]),
+                static_cast<unsigned long long>(w.wal_batch_hist[4] - p.wal_batch_hist[4]),
+                static_cast<unsigned long long>(w.wal_batch_hist[5] - p.wal_batch_hist[5]),
+                static_cast<unsigned long long>(w.wal_batch_hist[6] - p.wal_batch_hist[6]),
+                static_cast<unsigned long long>(w.wal_batch_hist[7] - p.wal_batch_hist[7]),
+                static_cast<unsigned long long>(w.wal_batch_hist[8] - p.wal_batch_hist[8]),
+                s.imm, s.flush_q, s.compact_q,
+                static_cast<unsigned long long>(s.pending_bytes));
         }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。
