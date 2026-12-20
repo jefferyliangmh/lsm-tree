@@ -2,6 +2,7 @@
 // 必须与参考模型一致。覆盖 flush 后（L0）与 compact 后（不相交层拼接游标）。
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -9,6 +10,7 @@
 #include "lsm/db.h"
 #include "lsm/merge_operator.h"
 #include "lsm/options.h"
+#include "lsm/sstable.h"
 
 namespace fs = std::filesystem;
 
@@ -71,8 +73,89 @@ static void ExpectSeekAgrees(lsm::DB& db, const std::map<std::string, std::strin
     CHECK(ok, what);
 }
 
+// 归并预读窗口必须和逐块读看到同一条记录序列，Seek 之后也一样。
+// 窗口里的坏块要等到真正读到那一块才报 CRC，不能在第一次预读时把整表判坏。
+static void TestCompactionReadaheadMatchesBlockReads() {
+    const fs::path dir = fs::temp_directory_path() / "lsm_readahead_scan";
+    fs::remove_all(dir);
+    lsm::Options opt;
+    opt.db_path = dir.string();
+    opt.memtable_entries = 100000;
+    opt.block_size = 128;
+    opt.level0_trigger = 100;
+    opt.max_bytes_for_level_base = 1ull << 30;
+    {
+        lsm::DB db(opt);
+        int bad_puts = 0;
+        for (int i = 0; i < 2000; ++i)
+            if (!db.Put(Key(i), "v" + std::to_string(i)).ok()) ++bad_puts;
+        CHECK(bad_puts == 0, "readahead puts");
+        CHECK(db.Flush().ok(), "readahead flush");
+    }
+    std::string sst;
+    for (const auto& ent : fs::directory_iterator(dir)) {
+        if (ent.path().extension() == ".sst") sst = ent.path().string();
+    }
+    CHECK(!sst.empty(), "readahead sst exists");
+    if (sst.empty()) return;
+    auto reader = lsm::TableReader::Open(sst, nullptr, false, false);
+    CHECK(reader != nullptr, "readahead open");
+    if (!reader) return;
+
+    auto collect = [](lsm::TableReader::Iterator& it) {
+        std::vector<std::pair<std::string, std::string>> rows;
+        while (it.Valid()) {
+            rows.emplace_back(std::string(it.Key().data(), it.Key().size()),
+                std::string(it.Value().data(), it.Value().size()));
+            it.Next();
+        }
+        return rows;
+    };
+    lsm::TableReader::Iterator plain(reader.get());
+    lsm::TableReader::Iterator wide(reader.get(), 1024 * 1024);
+    lsm::TableReader::Iterator tiny(reader.get(), 1);
+    auto a = collect(plain);
+    auto b = collect(wide);
+    auto c = collect(tiny);
+    CHECK(plain.status().ok() && wide.status().ok() && tiny.status().ok() &&
+        a.size() == 2000 && a == b && a == c, "预读扫描与逐块读一致");
+
+    const std::string mid = Key(1000);
+    lsm::TableReader::Iterator seek_plain(reader.get());
+    lsm::TableReader::Iterator seek_wide(reader.get(), 1024 * 1024);
+    seek_plain.Seek(lsm::Slice(mid));
+    seek_wide.Seek(lsm::Slice(mid));
+    auto sa = collect(seek_plain);
+    auto sb = collect(seek_wide);
+    CHECK(seek_plain.status().ok() && seek_wide.status().ok() &&
+        !sa.empty() && sa == sb, "预读 Seek 之后与逐块读一致");
+
+    const auto sz = fs::file_size(sst);
+    {
+        std::fstream file(sst, std::ios::binary | std::ios::in | std::ios::out);
+        file.seekg(static_cast<std::streamoff>(sz / 2));
+        char byte = 0;
+        file.read(&byte, 1);
+        byte ^= 0x5a;
+        file.seekp(static_cast<std::streamoff>(sz / 2));
+        file.write(&byte, 1);
+    }
+    auto damaged = lsm::TableReader::Open(sst, nullptr, false, false);
+    CHECK(damaged != nullptr, "damaged sst still opens");
+    if (!damaged) return;
+    lsm::TableReader::Iterator bad(damaged.get(), 1024 * 1024);
+    size_t seen = 0;
+    while (bad.Valid()) {
+        ++seen;
+        bad.Next();
+    }
+    CHECK(seen > 0 && bad.status().IsCorruption(), "预读窗口里的坏块在读到时才报 CRC");
+    fs::remove_all(dir);
+}
+
 int main() {
     try {
+        TestCompactionReadaheadMatchesBlockReads();
         const fs::path root = fs::temp_directory_path() / "lsm_read_path_test";
         fs::remove_all(root);
         fs::create_directories(root);

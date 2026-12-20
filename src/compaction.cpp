@@ -53,6 +53,11 @@
 
 namespace lsm {
 
+    // 归并顺序扫描的预读窗口。数据块约 4KB，逐块 read 在 Windows 上把
+    // settle 的磁盘等待放大，而且冷热缓存之间能差出数倍。一次读 1MB
+    // 后续块从窗口拷出，CRC 与逐块读相同，不改变输出字节。
+    constexpr size_t kCompactionReadaheadBytes = 1024 * 1024;
+
     // ============================================================================
     // LeveledPolicy 辅助
     // ============================================================================
@@ -754,7 +759,8 @@ namespace lsm {
         // 为空或迭代器初始化出错立即失败返回（尚未产出任何输出文件）。
         for (auto& r : readers) {
             if (!r) return Status::InvalidArgument("null compaction input reader");
-            cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
+            cands.push_back({ std::make_unique<TableReader::Iterator>(
+                r.get(), kCompactionReadaheadBytes) });
             if (!cands.back().it->status().ok())
                 return cands.back().it->status();
         }
@@ -1417,7 +1423,8 @@ namespace lsm {
         cands.reserve(readers.size());
         for (auto& r : readers) {
             if (!r) continue;
-            cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
+            cands.push_back({ std::make_unique<TableReader::Iterator>(
+                r.get(), kCompactionReadaheadBytes) });
             if (!cands.back().it->status().ok())
                 return cands.back().it->status();
             if (has_seg_start)

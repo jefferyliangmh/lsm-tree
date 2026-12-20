@@ -1231,7 +1231,8 @@ private:
     // 注意: 本迭代器只提供顺序遍历（无 Seek 方法）；点查的块内定位由
     //   Get 里的 Block::Seek 完成。compaction 归并即靠本迭代器逐条取序。
     // 线程安全: 每个迭代器仅由一个线程使用；底层 reader 可共享。
-    TableReader::Iterator::Iterator(const TableReader* r) : r_(r) {
+    TableReader::Iterator::Iterator(const TableReader* r, size_t readahead_bytes)
+        : r_(r), readahead_bytes_(readahead_bytes) {
         // 分支: 文件句柄缺失 → 记录错误态，迭代器立即无效。
         if (!r_->file_) {
             status_ = Status::IOError("SST file is not open: " + r_->path_);
@@ -1314,14 +1315,50 @@ private:
                 buf_.assign(blk->data_ptr(), blk->size());
             }
         } else {
-            // 同步读取: 一次读块体+trailer 并逐项校验（与 ReadBlock 同格式约束）。
-            buf_.resize(h.size + kBlockTrailerSize);
-            Slice result;
-            Status st = r_->file_->Read(h.offset, buf_.size(), &result, buf_.data());
-            if (!st.ok()) { status_ = st; return false; }
-            if (result.size() != buf_.size()) {
-                status_ = Status::Corruption("truncated data block: " + r_->path_);
-                return false;
+            // 同步读取: 块体+trailer 一次校验。readahead 打开时从当前块起多读
+            // 一段连续字节，后续块直接从窗口拷出，CRC 与逐块读相同。
+            const size_t need = h.size + kBlockTrailerSize;
+            bool from_window = false;
+            if (readahead_bytes_ > 0 && !readahead_.empty() &&
+                h.offset >= readahead_off_) {
+                const uint64_t local64 = h.offset - readahead_off_;
+                if (local64 <= readahead_.size() &&
+                    need <= readahead_.size() - static_cast<size_t>(local64)) {
+                    buf_.assign(readahead_.data() + static_cast<size_t>(local64), need);
+                    from_window = true;
+                }
+            }
+            if (!from_window) {
+                uint64_t read_off = h.offset;
+                size_t read_n = need;
+                std::string* dest = &buf_;
+                if (readahead_bytes_ > need) {
+                    read_n = readahead_bytes_;
+                    const uint64_t remain = r_->file_size_ - read_off;
+                    if (static_cast<uint64_t>(read_n) > remain)
+                        read_n = static_cast<size_t>(remain);
+                    if (read_n < need) read_n = need;
+                    dest = &readahead_;
+                }
+                dest->resize(read_n);
+                Slice result;
+                Status st = r_->file_->Read(read_off, read_n, &result, dest->data());
+                if (!st.ok()) { status_ = st; return false; }
+                if (result.size() < need) {
+                    status_ = Status::Corruption("truncated data block: " + r_->path_);
+                    return false;
+                }
+                if (result.data() != dest->data())
+                    dest->assign(result.data(), result.size());
+                else if (result.size() != dest->size())
+                    dest->resize(result.size());
+                if (dest == &readahead_) {
+                    readahead_off_ = read_off;
+                    buf_.assign(readahead_.data(), need);
+                } else if (buf_.size() != need) {
+                    status_ = Status::Corruption("truncated data block: " + r_->path_);
+                    return false;
+                }
             }
             // C.5: trailer 首字节 = 压缩类型（0/1/2）。
             ctype = static_cast<CompressionType>(static_cast<uint8_t>(buf_[h.size]));

@@ -273,7 +273,9 @@ namespace lsm {
         class Iterator {
         public:
             // 功能: 构造并定位到第一条 entry；文件未打开时置错误状态。
-            explicit Iterator(const TableReader* r);
+            // readahead_bytes>0 时顺序扫描一次多读后续字节，供紧接着的块复用。
+            // 点查不走这里。0 保持逐块读取（DB 迭代器默认）。
+            explicit Iterator(const TableReader* r, size_t readahead_bytes = 0);
             // 不预读首块。调用方紧接着 Seek，避免先读块 0 再丢掉。
             struct Deferred {};
             Iterator(const TableReader* r, Deferred);
@@ -313,6 +315,11 @@ namespace lsm {
             ValueType   type_ = ValueType::kValue;  // 当前记录类型
             Status      status_;        // 首个错误（粘性）
             bool        valid_ = false; // 当前位置有效性
+            // 顺序扫描预读窗口。只在 compaction 构造时打开；窗口覆盖当前块
+            // 之后的连续数据块，避免每个 4KB 块一次 read。
+            size_t      readahead_bytes_ = 0;
+            uint64_t    readahead_off_ = 0;
+            std::string readahead_;
         };
 
         // 功能: 新建顺序迭代器（构造即定位首条）。宿主须存活至迭代器销毁。
