@@ -734,6 +734,10 @@ namespace lsm {
             std::atomic<uint64_t> flush_mutex_wait_ns{ 0 };   // flush_mu_ 获取等待（ns，C2）
             std::atomic<uint64_t> immutable_publish_ns{ 0 };  // immutable 入队→发布延迟（ns，C2）
             std::atomic<uint64_t> compaction_lock_hold_ns{ 0 }; // compaction_mu_ 持有时长（ns，C2）
+            AtomicLatencyHistogram write_latency;
+            AtomicLatencyHistogram flush_latency;
+            AtomicLatencyHistogram flush_build_latency;
+            AtomicLatencyHistogram compaction_latency;
             std::atomic<size_t> immutable_memtables_peak{ 0 };  // 队列峰值（个）；CAS 循环取 max
             std::atomic<uint64_t> user_write_bytes{ 0 };      // 用户 key+value 字节累计（字节）
             std::atomic<uint64_t> flush_bytes{ 0 };           // flush 输出字节（字节）
