@@ -20,14 +20,70 @@
 #include <algorithm>
 #include <string>
 #include <vector>
-#include "lsm/slice.h"
+#include "lsm/internal_key.h"
 #include "lsm/meta_block.h"
+#include "lsm/slice.h"
+#include "lsm/version_set.h"
 
 namespace lsm {
 
     struct SuperVersion;
 
     namespace detail {
+
+        // 该 SST 的有效 user-key 覆盖 = 数据区间 ∪ meta 区间。
+        // 没有任何边界时返回 false（调用方必须保守处理，不能当成空覆盖）。
+        inline bool FileUserSpan(const Version::FileMeta& f,
+            Slice* smallest, Slice* largest) {
+            const bool has_data =
+                f.smallest_ikey.size() >= 8 && f.largest_ikey.size() >= 8;
+            bool have = false;
+            if (has_data) {
+                *smallest = UserKeyOf(Slice(f.smallest_ikey));
+                *largest = UserKeyOf(Slice(f.largest_ikey));
+                have = true;
+            }
+            if (!f.meta_smallest_user.empty()) {
+                const Slice ms(f.meta_smallest_user);
+                if (!have || CompareUserKeys(ms, *smallest) < 0) *smallest = ms;
+                if (!have) *largest = ms;
+                have = true;
+            }
+            if (!f.meta_largest_user.empty()) {
+                const Slice ml(f.meta_largest_user);
+                if (!have || CompareUserKeys(ml, *largest) > 0) *largest = ml;
+                if (!have) *smallest = ml;
+                have = true;
+            }
+            return have;
+        }
+
+        // 该 SST 的 meta 是否可能影响 user key。
+        // 有效覆盖 = 数据 user-key 区间 ∪ meta 区间（空 meta 区间退化为数据区间，
+        // 兼容 flush 旧产物把 tombstone 端点写进 smallest/largest 的文件）。
+        // key 落在区间外则本文件的 range tombstone / merge operand 都不可能命中：
+        // tombstone 端点已被记入区间，半开上界 key==end 仍保留一次检查（不漏）。
+        // 区间信息缺失时保守返回 true，宁多查不可漏查。
+        inline bool MetaFileMayAffectUserKey(const Version::FileMeta& f,
+            const Slice& key) {
+            Slice smallest;
+            Slice largest;
+            if (!FileUserSpan(f, &smallest, &largest)) return true;
+            if (CompareUserKeys(key, smallest) < 0) return false;
+            if (CompareUserKeys(key, largest) > 0) return false;
+            return true;
+        }
+
+        // 发布视图上的 SST meta 并集：区间外（或根本没有这类文件）可整段跳过。
+        // bounded=false 时不能按 key 拒绝。key==largest 不跳过（半开端点）。
+        inline bool SkipSstMetaSpan(bool bounded, const std::vector<const Version::FileMeta*>& files,
+            const std::string& smallest, const std::string& largest, const Slice& key) {
+            if (!bounded) return false;
+            if (files.empty()) return true;
+            if (CompareUserKeys(key, Slice(smallest)) < 0) return true;
+            if (CompareUserKeys(key, Slice(largest)) > 0) return true;
+            return false;
+        }
 
         // 返回覆盖 key 的最大 range tombstone seq（0 = 无覆盖）。
         // 遍历 mutable → immutable → 各层 SST 的 meta block，取最大 seq。
@@ -51,13 +107,13 @@ namespace lsm {
                 if (imm)
                     max_seq = std::max(max_seq,
                         imm->MetaIsCoveredByRangeTombstone(key, snap));
-            if (sv->version) {
-                for (const auto& level_files : sv->version->levels) {
-                    for (const auto& f : level_files) {
-                        if (f.has_meta && f.reader)
-                            max_seq = std::max(max_seq,
-                                f.reader->MetaIsCoveredByRangeTombstone(key, snap));
-                    }
+            if (sv->version && !SkipSstMetaSpan(sv->sst_rt_bounded, sv->sst_rt_files,
+                    sv->sst_rt_smallest, sv->sst_rt_largest, key)) {
+                for (const Version::FileMeta* f : sv->sst_rt_files) {
+                    if (f && f->has_meta && f->reader &&
+                        MetaFileMayAffectUserKey(*f, key))
+                        max_seq = std::max(max_seq,
+                            f->reader->MetaIsCoveredByRangeTombstone(key, snap));
                 }
             }
             return max_seq;
@@ -79,12 +135,13 @@ namespace lsm {
             // 层/文件顺序并不能保证时间先后。先保留 seq，待所有
             // 来源遍历完后，再按全局从旧到新排序。
             std::vector<MergeOperand> operands;
-            if (sv->version) {
-                for (const auto& level_files : sv->version->levels) {
-                    for (const auto& file : level_files) {
-                        if (file.has_meta && file.reader)
-                            file.reader->MetaCollectMergeOperands(key, snap, min_seq, &operands);
-                    }
+            if (sv->version && !SkipSstMetaSpan(sv->sst_mo_bounded, sv->sst_mo_files,
+                    sv->sst_mo_smallest, sv->sst_mo_largest, key)) {
+                for (const Version::FileMeta* file : sv->sst_mo_files) {
+                    if (file && file->has_meta && file->reader &&
+                        MetaFileMayAffectUserKey(*file, key))
+                        file->reader->MetaCollectMergeOperands(
+                            key, snap, min_seq, &operands);
                 }
             }
             for (const auto& imm : sv->immutable_mems) {

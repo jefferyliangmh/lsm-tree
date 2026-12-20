@@ -1240,6 +1240,12 @@ private:
         valid_ = AdvanceEntry();
     }
 
+    TableReader::Iterator::Iterator(const TableReader* r, Deferred) : r_(r) {
+        if (!r_->file_) {
+            status_ = Status::IOError("SST file is not open: " + r_->path_);
+        }
+    }
+
     TableReader::Iterator::~Iterator() = default;
 
     // 功能: 顺序加载下一个数据块到迭代器私有缓冲：读盘 → trailer/CRC

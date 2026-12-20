@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -730,8 +731,12 @@ namespace {
                 for (int f = 0; f < kFiles; ++f)
                     input.input_file_numbers.push_back(static_cast<uint64_t>(f + 1));
 
+                // subcompaction 分段线程会并发取号；未加锁的 next_number++ 会
+                // 撞号，两个段写进同一个 SST，表现为 operand 凭空多出且区间错位。
+                std::mutex number_mu;
                 uint64_t next_number = 1000;
-                auto alloc = [&next_number](uint64_t* n) {
+                auto alloc = [&next_number, &number_mu](uint64_t* n) {
+                    std::lock_guard<std::mutex> lk(number_mu);
                     *n = next_number++;
                     return lsm::Status::OK();
                 };

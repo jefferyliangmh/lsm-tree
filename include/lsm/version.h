@@ -61,6 +61,22 @@ namespace lsm {
         // 发布 SuperVersion 时计算（publish 前 release），读路径 acquire 读。
         std::atomic<size_t> meta_range_tombstone_count{ 0 };
         std::atomic<size_t> meta_merge_operand_count{ 0 };
+
+        // 带 range tombstone / merge operand 的 SST（指向 version 内 FileMeta，
+        // 发布后 Version 不可变，指针与本视图同寿命）。点查只查这几张表，
+        // 而不是每一层的全部文件。
+        // bounded=true 时 [smallest, largest] 是这些文件有效 user-key 覆盖的并集
+        // （数据区间 ∪ meta 区间，与 MetaFileMayAffectUserKey 同一口径）；
+        // key 落在并集外即可整段跳过。bounded=false 表示某个文件缺边界，
+        // 不能按区间拒绝，但仍只查下面列出的文件。
+        bool sst_rt_bounded = true;
+        std::string sst_rt_smallest;
+        std::string sst_rt_largest;
+        std::vector<const Version::FileMeta*> sst_rt_files;
+        bool sst_mo_bounded = true;
+        std::string sst_mo_smallest;
+        std::string sst_mo_largest;
+        std::vector<const Version::FileMeta*> sst_mo_files;
     };
 
     // ============================================================================

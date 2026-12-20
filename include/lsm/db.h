@@ -530,12 +530,16 @@ namespace lsm {
         // 调用方须在 LogAndApply 前对每个 builder 调 SyncAndClose（批量
         // flush 把同批文件的 FlushFileBuffers 集中执行，摊薄设备同步成本）。
         // defer_sync=false（默认）行为与历史完全一致，builder_out 可为空。
+        // meta_smallest/meta_largest 出参（可空）：meta 区 user-key 覆盖，
+        // 不并入数据区间，避免宽 DeleteRange 把 L0 数据范围撑成全层重叠。
         Status BuildImmutableSst(const ImmutableMemTable& pending,
             const std::string& path, uint64_t file_number,
             std::string* smallest, std::string* largest, uint64_t* size,
             std::shared_ptr<TableReader>* reader_out,
             bool defer_sync = false,
-            std::unique_ptr<TableBuilder>* builder_out = nullptr);
+            std::unique_ptr<TableBuilder>* builder_out = nullptr,
+            std::string* meta_smallest = nullptr,
+            std::string* meta_largest = nullptr);
         // P1-4：并行构建多个 immutable 的 SST，再按队列顺序串行提交。
         // 原理: 构建是纯计算+I/O 可并行；VersionEdit 的 last_sequence/log_number
         // 必须单调、队列只能从队首弹出，故提交严格串行。任一构建失败整批

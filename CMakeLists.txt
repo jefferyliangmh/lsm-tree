@@ -494,6 +494,12 @@ target_link_libraries(lsm_compaction_filter_test PRIVATE lsm)
 set_platform_options(lsm_compaction_filter_test)
 add_test(NAME compaction_filter COMMAND lsm_compaction_filter_test)
 
+# 读路径：宽 range tombstone、纯 merge 键、Seek 与快照
+add_executable(lsm_read_path_test tests/test_read_path.cpp)
+target_link_libraries(lsm_read_path_test PRIVATE lsm)
+set_platform_options(lsm_read_path_test)
+add_test(NAME read_path COMMAND lsm_read_path_test)
+
 # 前缀迭代器测试
 add_executable(lsm_prefix_iterator_test tests/test_prefix_iterator.cpp)
 target_link_libraries(lsm_prefix_iterator_test PRIVATE lsm)

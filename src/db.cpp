@@ -1268,19 +1268,55 @@ namespace lsm {
         sv->version = impl_->versions_.Current();
         size_t l0_files = 0;
         size_t rt_count = 0, mo_count = 0;
+        bool rt_span_any = false;
+        bool mo_span_any = false;
+        // 空字符串是合法 user key，不能拿 empty() 判断「还没记下端点」。
+        auto note_span = [](bool* bounded, bool* any, std::string* lo, std::string* hi,
+            const Version::FileMeta& f) {
+            if (!*bounded) return;
+            Slice smallest, largest;
+            if (!detail::FileUserSpan(f, &smallest, &largest)) {
+                *bounded = false;
+                return;
+            }
+            if (!*any) {
+                lo->assign(smallest.data(), smallest.size());
+                hi->assign(largest.data(), largest.size());
+                *any = true;
+                return;
+            }
+            if (CompareUserKeys(smallest, Slice(*lo)) < 0)
+                lo->assign(smallest.data(), smallest.size());
+            if (CompareUserKeys(largest, Slice(*hi)) > 0)
+                hi->assign(largest.data(), largest.size());
+        };
         if (sv->version) {
             if (!sv->version->levels.empty())
                 l0_files = sv->version->levels[0].size();
             // 按实际载荷类型统计每个 meta 源。把每个仅含 meta 的 SST 同时当作
             // 两种类型，会迫使仅 Merge 的数据库在每次点查时扫描所有 meta 块的
-            // range tombstone（反之亦然）。
+            // range tombstone（反之亦然）。同时记下文件指针和 user-key 并集，
+            // 读路径不再逐层扫全部 SST。
             for (const auto& level : sv->version->levels) {
                 for (const auto& f : level) {
                     if (!f.has_meta || !f.reader) continue;
-                    if (f.reader->HasRangeTombstones()) ++rt_count;
-                    if (f.reader->HasMergeOperands()) ++mo_count;
+                    if (f.reader->HasRangeTombstones()) {
+                        ++rt_count;
+                        sv->sst_rt_files.push_back(&f);
+                        note_span(&sv->sst_rt_bounded, &rt_span_any, &sv->sst_rt_smallest,
+                            &sv->sst_rt_largest, f);
+                    }
+                    if (f.reader->HasMergeOperands()) {
+                        ++mo_count;
+                        sv->sst_mo_files.push_back(&f);
+                        note_span(&sv->sst_mo_bounded, &mo_span_any, &sv->sst_mo_smallest,
+                            &sv->sst_mo_largest, f);
+                    }
                 }
             }
+            // 有 tombstone/operand 文件但没能记下端点时，禁止按空区间拒绝查询。
+            if (!rt_span_any && !sv->sst_rt_files.empty()) sv->sst_rt_bounded = false;
+            if (!mo_span_any && !sv->sst_mo_files.empty()) sv->sst_mo_bounded = false;
         }
         if (sv->mutable_mem) {
             if (sv->mutable_mem->HasRangeTombstones()) ++rt_count;
@@ -2130,7 +2166,7 @@ namespace lsm {
 
                 for (size_t i = 0; i < l0.size(); ++i) {
                     auto& f = l0[i];
-                    if (!f.reader) continue;
+                    if (!f.reader || f.reader->NumEntries() == 0) continue;
                     Slice smallest_user = UserKeyOf(Slice(f.smallest_ikey));
                     Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
                     // 范围过滤: 排除与目标 key 不相交的文件
@@ -2199,7 +2235,7 @@ namespace lsm {
                         // IO 错误终止本层，随后跳出整个层循环。
                         for (uint32_t idx : order) {
                             auto& f = lvl[idx];
-                            if (!f.reader) continue;
+                            if (!f.reader || f.reader->NumEntries() == 0) continue;
                             Slice smallest_user = UserKeyOf(Slice(f.smallest_ikey));
                             Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
                             if (CompareUserKeys(smallest_user, target_user) > 0) continue;
@@ -2240,6 +2276,7 @@ namespace lsm {
                     Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
                     if (CompareUserKeys(smallest_user, target_user) > 0) continue;
                     if (CompareUserKeys(largest_user, target_user) < 0) continue;
+                    if (!f.reader || f.reader->NumEntries() == 0) continue;
 
                     auto r = f.reader->Get(Slice(key), snap);
                     if (!r.status.ok()) {
@@ -2268,7 +2305,7 @@ namespace lsm {
         hit.seq = found_seq;
         hit.value = found ? std::move(*value) : std::string{};
         const auto resolved = detail::ResolveWithMeta(
-            sv, impl_->merge_op_.get(), Slice(key), snap, hit, tombstone_seq);
+            sv, impl_->merge_op_.get(), Slice(key), snap, std::move(hit), tombstone_seq);
         if (!resolved.status.ok()) return resolved.status;
         if (resolved.found) {
             *value = std::move(resolved.value);
@@ -2318,11 +2355,13 @@ namespace lsm {
             Slice target_user(key);
             {
                 auto& l0 = sv->version->levels[0];
-                std::vector<size_t> candidates;
-                candidates.reserve(l0.size());
+                constexpr size_t kInlineCandidates = 16;
+                size_t inline_candidates[kInlineCandidates];
+                size_t inline_count = 0;
+                std::vector<size_t> overflow_candidates;
                 for (size_t i = 0; i < l0.size(); ++i) {
                     auto& f = l0[i];
-                    if (!f.reader) continue;
+                    if (!f.reader || f.reader->NumEntries() == 0) continue;
                     Slice smallest_user = UserKeyOf(Slice(f.smallest_ikey));
                     Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
                     if (CompareUserKeys(smallest_user, target_user) > 0) continue;
@@ -2331,19 +2370,29 @@ namespace lsm {
                         f.reader->RecordBloomReject();
                         continue;
                     }
-                    candidates.push_back(i);
+                    if (inline_count < kInlineCandidates)
+                        inline_candidates[inline_count++] = i;
+                    else
+                        overflow_candidates.push_back(i);
                 }
-                for (size_t idx : candidates) {
+                const auto try_l0_candidate = [&](size_t idx) {
                     auto& f = l0[idx];
                     auto r = f.reader->Get(Slice(key), snap);
-                    if (!r.status.ok()) { read_status = r.status; break; }
+                    if (!r.status.ok()) { read_status = r.status; return true; }
                     if (r.found) {
                         found = true;
                         type = r.type;
                         found_seq = r.seq;
                         if (type == ValueType::kValue) *value = std::move(r.value);
-                        break;
+                        return true;
                     }
+                    return false;
+                };
+                for (size_t i = 0; i < inline_count; ++i)
+                    if (try_l0_candidate(inline_candidates[i])) break;
+                if (!found && read_status.ok()) {
+                    for (size_t idx : overflow_candidates)
+                        if (try_l0_candidate(idx)) break;
                 }
             }
             if (!found && read_status.ok()) {
@@ -2358,7 +2407,7 @@ namespace lsm {
                             static_cast<int>(lvl_i));
                         for (uint32_t idx : order) {
                             auto& f = lvl[idx];
-                            if (!f.reader) continue;
+                            if (!f.reader || f.reader->NumEntries() == 0) continue;
                             Slice smallest_user = UserKeyOf(Slice(f.smallest_ikey));
                             Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
                             if (CompareUserKeys(smallest_user, target_user) > 0) continue;
@@ -2390,6 +2439,7 @@ namespace lsm {
                     Slice largest_user = UserKeyOf(Slice(f.largest_ikey));
                     if (CompareUserKeys(smallest_user, target_user) > 0) continue;
                     if (CompareUserKeys(largest_user, target_user) < 0) continue;
+                    if (!f.reader || f.reader->NumEntries() == 0) continue;
                     auto r = f.reader->Get(Slice(key), snap);
                     if (!r.status.ok()) { read_status = r.status; break; }
                     if (r.found) {
@@ -2411,7 +2461,7 @@ namespace lsm {
         hit.seq = found_seq;
         hit.value = found ? std::move(*value) : std::string{};
         const auto resolved = detail::ResolveWithMeta(
-            sv, impl_->merge_op_.get(), Slice(key), snap, hit, tombstone_seq);
+            sv, impl_->merge_op_.get(), Slice(key), snap, std::move(hit), tombstone_seq);
         if (!resolved.status.ok()) { *status = resolved.status; return; }
         if (resolved.found) {
             *value = std::move(resolved.value);
@@ -2954,7 +3004,8 @@ namespace lsm {
         const std::string& path, uint64_t file_number,
         std::string* smallest, std::string* largest, uint64_t* size,
         std::shared_ptr<TableReader>* reader_out,
-        bool defer_sync, std::unique_ptr<TableBuilder>* builder_out) {
+        bool defer_sync, std::unique_ptr<TableBuilder>* builder_out,
+        std::string* meta_smallest, std::string* meta_largest) {
         const Options build_opt = TableBuildOptions(0);
         auto builder = std::make_unique<TableBuilder>(path, build_opt);
         builder->SetRateLimiter(&impl_->rate_limiter_);   // C.2 后台写限速（0=不限）
@@ -2977,14 +3028,24 @@ namespace lsm {
             builder->Add(key, value);
             it.Next();
         }
-        // 将 memtable meta 区域的数据写入 SST meta block
-        // range tombstone 按 begin_key 升序，merge operand 按 user_key 升序
+        // 将 memtable meta 区域的数据写入 SST meta block。
+        // 数据区间保持纯数据键；meta 覆盖单独记录。仅 meta-only 表才用 meta
+        // 端点回填 smallest/largest，否则文件没有可排序的 user-key 区间。
+        std::string meta_small;
+        std::string meta_large;
+        const bool data_empty = first;
         if (pending.memtable->HasMeta()) {
             std::vector<RangeTombstone> rts;
             std::vector<MergeOperand> mos;
             pending.memtable->GetMetaForFlush(&rts, &mos);
-            // 仅含 meta 的 SST 仍需在 Version 元数据中有 user-key 区间。
             auto include_meta_key = [&](const std::string& key) {
+                if (meta_small.empty() ||
+                    CompareUserKeys(Slice(key), Slice(meta_small)) < 0)
+                    meta_small = key;
+                if (meta_large.empty() ||
+                    CompareUserKeys(Slice(key), Slice(meta_large)) > 0)
+                    meta_large = key;
+                if (!data_empty) return;
                 const std::string low = MakeInternalKey(
                     key, kMaxSequenceNumber, ValueType::kValue);
                 const std::string high = MakeInternalKey(
@@ -3011,19 +3072,22 @@ namespace lsm {
             // range tombstone 按 begin_key 升序写入
             std::sort(rts.begin(), rts.end(),
                 [](const RangeTombstone& a, const RangeTombstone& b) {
-                    return a.begin_key < b.begin_key;
+                    return CompareUserKeys(Slice(a.begin_key), Slice(b.begin_key)) < 0;
                 });
             for (const auto& rt : rts)
                 builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
             // merge operand 按 user_key 升序 → seq 降序写入
             std::sort(mos.begin(), mos.end(),
                 [](const MergeOperand& a, const MergeOperand& b) {
-                    if (a.user_key != b.user_key) return a.user_key < b.user_key;
+                    const int cmp = CompareUserKeys(Slice(a.user_key), Slice(b.user_key));
+                    if (cmp != 0) return cmp < 0;
                     return a.seq > b.seq;
                 });
             for (const auto& mo : mos)
                 builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
         }
+        if (meta_smallest) *meta_smallest = meta_small;
+        if (meta_largest) *meta_largest = meta_large;
         // 三个错误分支统一走 cleanup_output：收尾失败 / SyncDir 失败 /
         // reader 打开失败都删半成品，绝不把不完整文件留给提交阶段。
         // defer_sync: 内容收尾后把设备落盘推迟给调用方（批量集中同步）；
@@ -3080,11 +3144,12 @@ namespace lsm {
         }
         if (!st.ok()) return st;
         const std::string path = impl_->opt_.db_path + "/" + std::to_string(file_number) + ".sst";
-        std::string smallest, largest;
+        std::string smallest, largest, meta_small, meta_large;
         uint64_t sst_size = 0;
         std::shared_ptr<TableReader> reader;
         st = BuildImmutableSst(pending, path, file_number,
-            &smallest, &largest, &sst_size, &reader);
+            &smallest, &largest, &sst_size, &reader,
+            false, nullptr, &meta_small, &meta_large);
         if (!st.ok()) return st;
 
         // 提交段: VersionEdit 描述"新增 L0 文件 + 推进 last_sequence/log_number"，
@@ -3092,7 +3157,13 @@ namespace lsm {
         // 顺序性），是 flush 不能整体并行的根本原因。
         VersionEdit edit;
         // C3 tag6：本表末序号随文件元数据持久化（L0 最老 N 选取用）。
-        edit.AddFile(0, file_number, smallest, largest, sst_size, pending.last_sequence);
+        // meta 范围单独持久化，避免宽 DeleteRange 撑大数据区间。
+        if (meta_small.empty() && meta_large.empty()) {
+            edit.AddFile(0, file_number, smallest, largest, sst_size, pending.last_sequence);
+        } else {
+            edit.AddFile(0, file_number, smallest, largest, sst_size,
+                pending.last_sequence, meta_small, meta_large);
+        }
         edit.SetLastSequence(pending.last_sequence);
         edit.SetLogNumber(next_log_number);
         bool version_committed = false;
@@ -3180,6 +3251,7 @@ namespace lsm {
             uint64_t file_number = 0;
             std::string path;
             std::string smallest, largest;
+            std::string meta_small, meta_large;
             uint64_t size = 0;
             std::shared_ptr<TableReader> reader;
             Status build_status;
@@ -3239,7 +3311,7 @@ namespace lsm {
                     // 非 adaptive 留到提交前集中落盘（同批脏页共享设备 flush）。
                     j.build_status = BuildImmutableSst(j.pending, j.path, j.file_number,
                         &j.smallest, &j.largest, &j.size, &j.reader,
-                        /*defer_sync=*/true, &j.builder);
+                        /*defer_sync=*/true, &j.builder, &j.meta_small, &j.meta_large);
                     if (adaptive && j.build_status.ok() && j.builder) {
                         j.build_status = j.builder->SyncAndClose();
                         j.builder.reset();
@@ -3317,8 +3389,13 @@ namespace lsm {
             auto commit_one = [&](Job& j, bool* version_committed) -> Status {
                 *version_committed = false;
                 VersionEdit edit;
-                edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
-                    j.pending.last_sequence);
+                if (j.meta_small.empty() && j.meta_large.empty()) {
+                    edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
+                        j.pending.last_sequence);
+                } else {
+                    edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
+                        j.pending.last_sequence, j.meta_small, j.meta_large);
+                }
                 edit.SetLastSequence(j.pending.last_sequence);
                 edit.SetLogNumber(j.next_log_number);
                 Status st;
@@ -3362,7 +3439,7 @@ namespace lsm {
                     try {
                         j.build_status = BuildImmutableSst(j.pending, j.path, j.file_number,
                             &j.smallest, &j.largest, &j.size, &j.reader,
-                            /*defer_sync=*/true, &j.builder);
+                            /*defer_sync=*/true, &j.builder, &j.meta_small, &j.meta_large);
                     }
                     catch (const std::exception& e) {
                         std::fprintf(stderr, "[lsm] adaptive flush build exception: %s\n", e.what());
@@ -3443,8 +3520,13 @@ namespace lsm {
             VersionEdit edit;
             bool version_committed = false;
             // C3 tag6：与串行路径同一口径。
-            edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
-                j.pending.last_sequence);
+            if (j.meta_small.empty() && j.meta_large.empty()) {
+                edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
+                    j.pending.last_sequence);
+            } else {
+                edit.AddFile(0, j.file_number, j.smallest, j.largest, j.size,
+                    j.pending.last_sequence, j.meta_small, j.meta_large);
+            }
             edit.SetLastSequence(j.pending.last_sequence);
             edit.SetLogNumber(j.next_log_number);
             Status st;

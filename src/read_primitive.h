@@ -51,12 +51,12 @@ namespace lsm {
         // 输出：最终可见值（含 merge 合并）。
         inline ResolvedValue ResolveWithMeta(const SuperVersion* sv,
             const MergeOperator* merge_op, const Slice& key, uint64_t snap,
-            const RecordHit& hit, uint64_t tombstone_seq) {
+            RecordHit hit, uint64_t tombstone_seq) {
             ResolvedValue out;
             bool found = hit.found;
             ValueType type = hit.type;
             uint64_t seq = hit.seq;
-            std::string value = hit.value;
+            std::string value = std::move(hit.value);
 
             // ① 遮蔽不变量：记录 seq <= tombstone seq → 被 DeleteRange 遮蔽。
             if (found && seq <= tombstone_seq) {

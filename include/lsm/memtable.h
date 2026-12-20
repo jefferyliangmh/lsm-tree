@@ -103,6 +103,7 @@ namespace lsm {
             uint64_t seq) {
             std::lock_guard<std::mutex> lk(meta_mu_);
             meta_range_tombstones_.push_back({ begin, end, seq });
+            has_range_tombstones_.store(true, std::memory_order_release);
             // meta 统计计入轮转阈值：纯 DeleteRange 表也受 memtable_entries/
             // memtable_bytes 约束（见 size_/bytes_ 旁注释）。
             meta_entries_.fetch_add(1, std::memory_order_relaxed);
@@ -115,6 +116,7 @@ namespace lsm {
             // 会按序列号覆盖它们；回收推迟到该 memtable
             // 不再被任何固定读视图可达之后。
             meta_merge_operands_.push_back({ key, operand, seq });
+            has_merge_operands_.store(true, std::memory_order_release);
             // meta 统计计入轮转阈值：纯 Merge 表也受 memtable_entries/
             // memtable_bytes 约束。
             meta_entries_.fetch_add(1, std::memory_order_relaxed);
@@ -151,18 +153,17 @@ namespace lsm {
             *rts = meta_range_tombstones_;
             *mos = meta_merge_operands_;
         }
-        bool HasMeta() const {
-            std::lock_guard<std::mutex> lk(meta_mu_);
-            return !meta_range_tombstones_.empty() || !meta_merge_operands_.empty();
+        // 只增不减：写入在 CompleteSequenceRange 的 release 之前完成，
+        // 读侧先 acquire 水位再读这些标志，因此已确认的写入不会被漏看。
+        // 空表走无锁快路径，避免每次点查都抢 meta_mu_。
+        bool HasMeta() const noexcept {
+            return HasRangeTombstones() || HasMergeOperands();
         }
-        // 精确类型快路径：读路径分别判断是否需要查询 tombstone / Merge meta。
-        bool HasRangeTombstones() const {
-            std::lock_guard<std::mutex> lk(meta_mu_);
-            return !meta_range_tombstones_.empty();
+        bool HasRangeTombstones() const noexcept {
+            return has_range_tombstones_.load(std::memory_order_acquire);
         }
-        bool HasMergeOperands() const {
-            std::lock_guard<std::mutex> lk(meta_mu_);
-            return !meta_merge_operands_.empty();
+        bool HasMergeOperands() const noexcept {
+            return has_merge_operands_.load(std::memory_order_acquire);
         }
         // Add 是否内部自带并发保护：跳表路径 true（分片锁）；flat 路径 false，
         // 须由上层 DB::memtable_mu_ 串行化写者。
@@ -393,6 +394,8 @@ namespace lsm {
         mutable std::mutex meta_mu_;
         std::vector<RangeTombstone> meta_range_tombstones_;
         std::vector<MergeOperand>   meta_merge_operands_;
+        std::atomic<bool> has_range_tombstones_{ false };
+        std::atomic<bool> has_merge_operands_{ false };
 
         // 分片数规整：向上取 2 的幂并封顶 kMaxShards，保证位与取模合法。
         static int NormalizeShards(int shards) {

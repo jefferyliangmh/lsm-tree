@@ -181,8 +181,9 @@ namespace lsm {
         //   output_dir 输出目录；allocate_file_number 文件号分配回调（内部短持
         //   VersionSet 锁）；outputs 出参，成功时为新增文件列表。
         // 返回: OK 或错误；失败时已产出的半成品文件会被清理，outputs 清空。
-        // 线程安全: 由 compaction 线程调用（compaction_threads 默认 1）；
-        //   回调与 block cache 自身线程安全。
+        // 线程安全: 同一任务的 Run 不会并发重入；subcompaction_threads>1 时
+        //   allocate_file_number 会被多个分段线程并发调用，回调必须自行加锁
+        //   （生产路径由 file_number_mu_ 串行化）。block cache 自身线程安全。
         virtual Status Run(const CompactionPolicy::Input& input,
             const std::vector<std::shared_ptr<TableReader>>& readers,
             const std::string& output_dir,

@@ -82,40 +82,44 @@ namespace lsm {
 
         if (sv_->version) {
             const auto& levels = sv_->version->levels;
-            // L0：文件号降序（新→旧）。levels[0] 已按文件号降序存放。
+            auto add_sst_span = [](Source* s, const Version::FileMeta& f) {
+                if (!f.reader || f.reader->NumEntries() == 0) return;
+                Source::SstSpan span;
+                span.reader = f.reader.get();
+                const Slice su = UserKeyOf(Slice(f.smallest_ikey));
+                const Slice lu = UserKeyOf(Slice(f.largest_ikey));
+                span.smallest_user.assign(su.data(), su.size());
+                span.largest_user.assign(lu.data(), lu.size());
+                s->sst_files.push_back(std::move(span));
+            };
+            // L0：文件号降序（新→旧），区间可能重叠，每文件一个源。
             if (!levels.empty()) {
                 for (const auto& f : levels[0]) {
-                    if (!f.reader) continue;
                     auto s = std::make_unique<Source>();
                     s->priority = prio++;
-                    s->sst_host = f.reader.get();
-                    s->sst_it = std::make_unique<TableReader::Iterator>(f.reader.get());
+                    add_sst_span(s.get(), f);
+                    if (s->sst_files.empty()) continue;
                     sources_.push_back(std::move(s));
                 }
             }
-            // L1+：层浅→深；层内文件按 key 升序且不相交（或历史重叠按
-            // OrderByNumberDesc 新→旧）。为保 newest-wins，重叠层按文件号
-            // 降序逐文件建源；不相交层顺序无碍（同 key 不会跨文件）。
+            // L1+：不相交层合成一条游标（文件按 key 升序拼接，避免每文件
+            // 一个迭代器在构造时预读首块）。重叠层仍按文件号新→旧逐文件建源。
             for (size_t lv = 1; lv < levels.size(); ++lv) {
+                if (levels[lv].empty()) continue;
                 if (sv_->version->IsLevelDisjoint(static_cast<int>(lv))) {
-                    for (const auto& f : levels[lv]) {
-                        if (!f.reader) continue;
-                        auto s = std::make_unique<Source>();
-                        s->priority = prio++;
-                        s->sst_host = f.reader.get();
-                        s->sst_it = std::make_unique<TableReader::Iterator>(f.reader.get());
-                        sources_.push_back(std::move(s));
-                    }
+                    auto s = std::make_unique<Source>();
+                    s->priority = prio++;
+                    for (const auto& f : levels[lv]) add_sst_span(s.get(), f);
+                    if (s->sst_files.empty()) continue;
+                    sources_.push_back(std::move(s));
                 }
                 else {
                     const auto& order = sv_->version->OrderByNumberDesc(static_cast<int>(lv));
                     for (uint32_t idx : order) {
-                        const auto& f = levels[lv][idx];
-                        if (!f.reader) continue;
                         auto s = std::make_unique<Source>();
                         s->priority = prio++;
-                        s->sst_host = f.reader.get();
-                        s->sst_it = std::make_unique<TableReader::Iterator>(f.reader.get());
+                        add_sst_span(s.get(), levels[lv][idx]);
+                        if (s->sst_files.empty()) continue;
                         sources_.push_back(std::move(s));
                     }
                 }
@@ -166,9 +170,6 @@ namespace lsm {
         if (s->mem_host) {
             s->mem_it = std::make_unique<MemTable::Iterator>(s->mem_host);
         }
-        else if (s->sst_host) {
-            s->sst_it = std::make_unique<TableReader::Iterator>(s->sst_host);
-        }
     }
 
     // 各源游标推进到 user key >= target；然后归并出当前最小可见记录。
@@ -177,6 +178,11 @@ namespace lsm {
     void DBIterator::SeekInternal(const Slice& target) {
         valid_ = false;
         for (auto& s : sources_) {
+            if (!s->sst_files.empty()) {
+                s->SeekSst(target);
+                if (!s->Err().ok()) { status_ = s->Err(); return; }
+                continue;
+            }
             // 源已耗尽，或当前游标已越过 target → 重建从头。
             bool need_rebuild = !s->Valid();
             if (!need_rebuild) {
@@ -215,13 +221,13 @@ namespace lsm {
             // ★ 必须拷贝到稳定存储：Slice 指向源迭代器内部缓冲，源 Next()
             //   会复用/改写该缓冲——若 min_uk 只存切片，推进循环里它会跟着
             //   变化，导致「跳过同 key」误吞后续键（漏键根因）。
-            std::string min_buf;
+            scratch_uk_.clear();
             bool any = false;
             for (auto& s : sources_) {
                 if (!s->Valid()) continue;
                 const Slice uk = UserKeyOf(s->IKey());
-                if (!any || CompareUserKeys(uk, Slice(min_buf)) < 0) {
-                    min_buf.assign(uk.data(), uk.size());
+                if (!any || CompareUserKeys(uk, Slice(scratch_uk_)) < 0) {
+                    scratch_uk_.assign(uk.data(), uk.size());
                     any = true;
                 }
             }
@@ -238,14 +244,14 @@ namespace lsm {
                 from_meta = true;
             }
             else if (!has_meta) {
-                cur_key = min_buf;
+                cur_key = scratch_uk_;
             }
-            else if (CompareUserKeys(Slice(meta_keys_[meta_keys_idx_]), Slice(min_buf)) < 0) {
+            else if (CompareUserKeys(Slice(meta_keys_[meta_keys_idx_]), Slice(scratch_uk_)) < 0) {
                 cur_key = meta_keys_[meta_keys_idx_];
                 from_meta = true;
             }
             else {
-                cur_key = min_buf;
+                cur_key = scratch_uk_;
             }
             const Slice min_uk(cur_key);
             // 前缀模式三分支：
@@ -337,9 +343,9 @@ namespace lsm {
             hit.found = found_value || tombstone;
             hit.type = tombstone ? ValueType::kDeletion : ValueType::kValue;
             hit.seq = found_seq;
-            hit.value = value_;
+            hit.value = std::move(value_);
             const auto resolved = detail::ResolveWithMeta(
-                sv_, merge_op_.get(), min_uk, snapshot_seq_, hit, rt_seq);
+                sv_, merge_op_.get(), min_uk, snapshot_seq_, std::move(hit), rt_seq);
             if (!resolved.status.ok()) {
                 status_ = resolved.status;
                 valid_ = false;

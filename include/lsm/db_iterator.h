@@ -65,19 +65,70 @@ namespace lsm {
         void SeekToFirst() { Seek(Slice()); }
 
     private:
-        // 一个归并源：memtable 或 SST，带优先级（越小越新）。
+        // 一个归并源：memtable，或一层不相交 SST（按 user key 拼成一条游标）。
+        // 重叠层仍是每文件一个源，优先级为文件号新→旧。
         struct Source {
             int priority = 0;                          // 新→旧序号
             const MemTable* mem_host = nullptr;        // 宿主（Seek 回退重建用）
-            const TableReader* sst_host = nullptr;     // 宿主（Seek 回退重建用）
-            std::unique_ptr<MemTable::Iterator> mem_it;    // memtable 源（二选一）
-            std::unique_ptr<TableReader::Iterator> sst_it; // SST 源（二选一）
-            bool Valid() const { return mem_it ? mem_it->Valid() : sst_it->Valid(); }
+            std::unique_ptr<MemTable::Iterator> mem_it;
+            struct SstSpan {
+                const TableReader* reader = nullptr;
+                std::string smallest_user;
+                std::string largest_user;
+            };
+            std::vector<SstSpan> sst_files;            // 不相交层：key 升序；重叠层：单文件
+            size_t sst_index = 0;
+            std::unique_ptr<TableReader::Iterator> sst_it;
+
+            bool Valid() const {
+                if (mem_it) return mem_it->Valid();
+                return sst_it && sst_it->Valid();
+            }
             Slice IKey() const { return mem_it ? mem_it->Key() : sst_it->Key(); }
             Slice Value() const { return mem_it ? mem_it->Value() : sst_it->Value(); }
-            void Next() { if (mem_it) mem_it->Next(); else sst_it->Next(); }
             Status Err() const {
+                if (mem_it) return Status::OK();
                 return sst_it ? sst_it->status() : Status::OK();
+            }
+            void Next() {
+                if (mem_it) { mem_it->Next(); return; }
+                if (!sst_it) return;
+                sst_it->Next();
+                while (sst_it && !sst_it->Valid() && sst_it->status().ok() &&
+                    sst_index + 1 < sst_files.size()) {
+                    ++sst_index;
+                    sst_it = std::make_unique<TableReader::Iterator>(
+                        sst_files[sst_index].reader);
+                }
+            }
+            // 定位到第一个 user key >= target 的数据记录。空 target = 表头。
+            void SeekSst(const Slice& target) {
+                sst_it.reset();
+                sst_index = 0;
+                if (sst_files.empty()) return;
+                size_t lo = 0;
+                size_t hi = sst_files.size();
+                if (!target.empty()) {
+                    while (lo < hi) {
+                        const size_t mid = lo + (hi - lo) / 2;
+                        if (CompareUserKeys(Slice(sst_files[mid].largest_user), target) < 0)
+                            lo = mid + 1;
+                        else
+                            hi = mid;
+                    }
+                }
+                if (lo >= sst_files.size()) return;
+                sst_index = lo;
+                sst_it = std::make_unique<TableReader::Iterator>(
+                    sst_files[sst_index].reader, TableReader::Iterator::Deferred{});
+                sst_it->Seek(target);
+                while (sst_it && !sst_it->Valid() && sst_it->status().ok() &&
+                    sst_index + 1 < sst_files.size()) {
+                    ++sst_index;
+                    sst_it = std::make_unique<TableReader::Iterator>(
+                        sst_files[sst_index].reader, TableReader::Iterator::Deferred{});
+                    sst_it->Seek(target);
+                }
             }
         };
 
@@ -114,6 +165,7 @@ namespace lsm {
         size_t meta_keys_idx_ = 0;         // 下一个待处理的 meta key 下标
         std::string user_key_;             // 当前可见 user key（稳定存储）
         std::string value_;                // 当前可见 value（稳定存储）
+        std::string scratch_uk_;           // Advance 的最小 user key 缓冲（避免每键分配）
         bool valid_ = false;
         Status status_;
     };

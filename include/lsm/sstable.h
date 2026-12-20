@@ -274,6 +274,9 @@ namespace lsm {
         public:
             // 功能: 构造并定位到第一条 entry；文件未打开时置错误状态。
             explicit Iterator(const TableReader* r);
+            // 不预读首块。调用方紧接着 Seek，避免先读块 0 再丢掉。
+            struct Deferred {};
+            Iterator(const TableReader* r, Deferred);
             ~Iterator();
             Iterator(const Iterator&) = delete;
             Iterator& operator=(const Iterator&) = delete;
