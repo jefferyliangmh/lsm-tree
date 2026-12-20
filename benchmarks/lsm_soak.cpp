@@ -138,6 +138,8 @@ namespace {
         uint64_t background_flush_ns = 0, background_flushes = 0;
         uint64_t flush_mutex_wait_ns = 0, immutable_publish_ns = 0;
         uint64_t compaction_lock_hold_ns = 0;
+        lsm::LatencyHistogramSnapshot write_latency, flush_latency;
+        lsm::LatencyHistogramSnapshot flush_build_latency, compaction_latency;
     };
 
     // ---------------- 平台采样 ----------------
@@ -531,9 +533,8 @@ int main(int argc, char** argv) {
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::seconds(cfg.sample_secs));
         ++sample_round;
-        // 运行期调参（生产场景的不确定性）：每 2 次采样切换限速开关 + 调 bloom。
-        db->SetBackgroundWriteRate(sample_round % 2 ? 64ull * 1024 * 1024 : 0);
-        db->RetuneFilter();
+        // 采样过程不得改变被测系统：不切换后台限速、不触发 Bloom 调参。
+        // 这些操作会改变后台队列与 CPU/I/O 负载，破坏窗口间可比性。
         lsm::Stats st = db->GetStats();
         Sample s;
         s.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
@@ -552,6 +553,10 @@ int main(int argc, char** argv) {
         s.flush_mutex_wait_ns = st.write_path.flush_mutex_wait_ns;
         s.immutable_publish_ns = st.write_path.immutable_publish_ns;
         s.compaction_lock_hold_ns = st.write_path.compaction_lock_hold_ns;
+        s.write_latency = st.write_path.write_latency;
+        s.flush_latency = st.write_path.flush_latency;
+        s.flush_build_latency = st.write_path.flush_build_latency;
+        s.compaction_latency = st.write_path.compaction_latency;
         samples.push_back(s);
         SoakLog(report, "[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
             s.elapsed_s,
@@ -591,6 +596,24 @@ int main(int argc, char** argv) {
                 static_cast<double>(compact_hold_delta) / 1.0e6,
                 bg_flush_avg_ms,
                 static_cast<unsigned long long>(bg_flush_count_delta));
+            SoakLog(report,
+                "[latency_cumulative] write_n=%llu write_p50_us=%.3f write_p95_us=%.3f write_p99_us=%.3f write_max_us=%.3f "
+                "flush_n=%llu flush_p50_ms=%.3f flush_p95_ms=%.3f flush_p99_ms=%.3f "
+                "flush_build_n=%llu flush_build_p95_ms=%.3f "
+                "compaction_n=%llu compaction_p95_ms=%.3f\\n",
+                static_cast<unsigned long long>(s.write_latency.count),
+                s.write_latency.PercentileNs(50) / 1000.0,
+                s.write_latency.PercentileNs(95) / 1000.0,
+                s.write_latency.PercentileNs(99) / 1000.0,
+                s.write_latency.max_ns / 1000.0,
+                static_cast<unsigned long long>(s.flush_latency.count),
+                s.flush_latency.PercentileNs(50) / 1.0e6,
+                s.flush_latency.PercentileNs(95) / 1.0e6,
+                s.flush_latency.PercentileNs(99) / 1.0e6,
+                static_cast<unsigned long long>(s.flush_build_latency.count),
+                s.flush_build_latency.PercentileNs(95) / 1.0e6,
+                static_cast<unsigned long long>(s.compaction_latency.count),
+                s.compaction_latency.PercentileNs(95) / 1.0e6);
         }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。
