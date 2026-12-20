@@ -600,7 +600,7 @@ int main(int argc, char** argv) {
                 "[latency_cumulative] write_n=%llu write_p50_us=%.3f write_p95_us=%.3f write_p99_us=%.3f write_max_us=%.3f "
                 "flush_n=%llu flush_p50_ms=%.3f flush_p95_ms=%.3f flush_p99_ms=%.3f "
                 "flush_build_n=%llu flush_build_p95_ms=%.3f "
-                "compaction_n=%llu compaction_p95_ms=%.3f\\n",
+                "compaction_n=%llu compaction_p95_ms=%.3f\n",
                 static_cast<unsigned long long>(s.write_latency.count),
                 s.write_latency.PercentileNs(50) / 1000.0,
                 s.write_latency.PercentileNs(95) / 1000.0,
