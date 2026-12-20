@@ -15,6 +15,7 @@
 // ============================================================================
 #pragma once
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #include <algorithm>
@@ -40,8 +41,14 @@ struct LatencyHistogramSnapshot {
         uint64_t cumulative = 0;
         for (size_t i = 0; i < buckets.size(); ++i) {
             cumulative += buckets[i];
-            if (cumulative >= rank)
-                return i == 0 ? 1 : ((uint64_t{1} << i) - 1);
+            if (cumulative >= rank) {
+                // Record() 将 [2^i, 2^(i+1)-1] 映射到 i 桶；因此必须
+                // 返回该桶真正的上界。i=63 的上界超出有符号范围，
+                // 直接饱和为 UINT64_MAX，避免移位 64 位的未定义行为。
+                if (i == 0) return 1;
+                if (i == 63) return UINT64_MAX;
+                return (uint64_t{1} << (i + 1)) - 1;
+            }
         }
         return max_ns;
     }
