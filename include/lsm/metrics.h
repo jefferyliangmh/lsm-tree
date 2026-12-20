@@ -41,7 +41,7 @@ struct LatencyHistogramSnapshot {
         for (size_t i = 0; i < buckets.size(); ++i) {
             cumulative += buckets[i];
             if (cumulative >= rank)
-                return i == 0 ? 0 : ((uint64_t{1} << i) - 1);
+                return i == 0 ? 1 : ((uint64_t{1} << i) - 1);
         }
         return max_ns;
     }
