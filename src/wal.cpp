@@ -264,16 +264,61 @@ namespace lsm {
             auto* next = node == cas_hold_tail_
                 ? nullptr : node->next.load(std::memory_order_acquire);
             if (node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                delete node;
+                RecycleCasNode(node);
             node = next;
         }
         cas_hold_head_ = nullptr;
         cas_hold_tail_ = nullptr;
         if (cas_old_head_ != nullptr && !old_in_hold) {
             if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                delete cas_old_head_;
+                RecycleCasNode(cas_old_head_);
         }
         cas_old_head_ = nullptr;
+        std::lock_guard<std::mutex> pool_lk(cas_pool_mu_);
+        for (auto* pooled : cas_pool_) delete pooled;
+        cas_pool_.clear();
+    }
+
+    WAL::CasQNode* WAL::AcquireCasNode() {
+        {
+            std::lock_guard<std::mutex> lk(cas_pool_mu_);
+            if (!cas_pool_.empty()) {
+                CasQNode* node = cas_pool_.back();
+                cas_pool_.pop_back();
+                return node;
+            }
+        }
+        return new CasQNode();
+    }
+
+    void WAL::RecycleCasNode(CasQNode* node) noexcept {
+        if (!node) return;
+        node->next.store(nullptr, std::memory_order_relaxed);
+        node->value.seq = 0;
+        node->value.sync = false;
+        node->value.ok = false;
+        node->value.abandon = false;
+        node->value.done.store(false, std::memory_order_relaxed);
+        node->value.ref.store(1, std::memory_order_relaxed);
+        node->value.record.clear();
+        try {
+            std::lock_guard<std::mutex> lk(cas_pool_mu_);
+            if (cas_pool_.size() >= kCasNodePoolLimit) {
+                delete node;
+                return;
+            }
+            if (cas_pool_.capacity() < kCasNodePoolLimit)
+                cas_pool_.reserve(kCasNodePoolLimit);
+            cas_pool_.push_back(node);
+        }
+        catch (...) {
+            delete node;
+        }
+    }
+
+    void WAL::ReleaseCasNode(CasQNode* node) noexcept {
+        if (node && node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            RecycleCasNode(node);
     }
 
     // ============================================================================
@@ -421,7 +466,7 @@ namespace lsm {
         // 冻结本代际（WAL-D1），空洞之后的写入不再被确认，交由重开恢复。
         MpscQueue<CasNode>::Node* node = nullptr;
         try {
-            node = new MpscQueue<CasNode>::Node();
+            node = AcquireCasNode();
         }
         catch (...) {
             // 尚未预留任何序列号，因此这是可重试的准入失败。
@@ -432,7 +477,7 @@ namespace lsm {
         node->value.ok = false;
         MpscQueue<CasNode>::BatchTicket ticket;
         if (!cas_queue_.TryPushReserveBatch(node, 1, &ticket)) {
-            delete node;
+            RecycleCasNode(node);
             return Status::IOError("WAL sequence space exhausted");
         }
         const uint64_t seq = ticket.first;
@@ -518,7 +563,7 @@ namespace lsm {
         }
         const bool ok = node->value.ok;
         if (node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-            delete node;
+            RecycleCasNode(node);
         if (ok) return Status::OK();
         // last_error_ 由 leader 在 mu_ 下写，这里必须加锁读，否则数据竞争。
         Status err;
@@ -550,7 +595,7 @@ namespace lsm {
                 completed->value.done.store(true, std::memory_order_release);
                 if (completed != cas_old_head_) {
                     if (completed->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                        delete completed;
+                        RecycleCasNode(completed);
                 }
                 completed = next;
             }
@@ -568,7 +613,7 @@ namespace lsm {
             if (first != nullptr) {
                 if (cas_old_head_ != nullptr && cas_hold_head_ == nullptr) {
                     if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                        delete cas_old_head_;
+                        RecycleCasNode(cas_old_head_);
                 }
                 if (cas_hold_head_ == nullptr) cas_hold_head_ = first;
                 for (auto* node = first; ; ) {
@@ -635,7 +680,7 @@ namespace lsm {
                     stale->value.done.store(true, std::memory_order_release);
                     if (stale != cas_old_head_) {
                         if (stale->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                            delete stale;
+                            RecycleCasNode(stale);
                     }
                     cas_hold_head_ = next;
                     if (next == nullptr) cas_hold_tail_ = nullptr;
@@ -765,7 +810,7 @@ namespace lsm {
                 completed->value.done.store(true, std::memory_order_release);
                 if (completed != cas_old_head_) {
                     if (completed->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                        delete completed;
+                        RecycleCasNode(completed);
                 }
                 completed = next;
             }
@@ -804,17 +849,17 @@ namespace lsm {
             try {
                 nodes.reserve(entries.size());
                 for (size_t i = 0; i < entries.size(); ++i)
-                    nodes.push_back(new QNode());
+                    nodes.push_back(AcquireCasNode());
             }
             catch (...) {
-                for (auto* n : nodes) delete n;
+                for (auto* n : nodes) RecycleCasNode(n);
                 return Status(Code::kIOError);
             }
             // 带序号 tail：整批一次入队预留（CAS 原子占用 [first, first+n)），
             // 批内 seq 连续、不被其他写者穿插，天然无空洞。
             MpscQueue<CasNode>::BatchTicket bt;
             if (!cas_queue_.TryPushReserveBatch(nodes.back(), entries.size(), &bt)) {
-                for (auto* n : nodes) delete n;
+                for (auto* n : nodes) RecycleCasNode(n);
                 return Status::IOError("WAL sequence space exhausted");
             }
             const uint64_t first = bt.first;
@@ -888,7 +933,7 @@ namespace lsm {
                 }
                 if (!n->value.ok) any_bad = true;
                 if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
-                    delete n;
+                    RecycleCasNode(n);
             }
             if (!any_bad) return Status::OK();
             Status err;

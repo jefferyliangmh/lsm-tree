@@ -282,6 +282,12 @@ namespace lsm {
         void DrainCas();
         // WR-D4：DrainCas 异常守卫——完成在途节点、置 sticky、防 leader 卡死。
         void DrainCasGuarded() noexcept;
+        // CAS 节点池：稳态复用已释放节点及其 record 容量，避免每条写入都
+        // new/delete 节点和编码缓冲。只回收引用计数归零、队列不再持有的节点。
+        using CasQNode = MpscQueue<CasNode>::Node;
+        CasQNode* AcquireCasNode();
+        void RecycleCasNode(CasQNode* node) noexcept;
+        void ReleaseCasNode(CasQNode* node) noexcept;
         // 入队 + 组提交主循环。record 为空表示走就地编码路径。
         // sync=本次写入是否要求强制 fsync（入队时 OR 进 pending_sync_）。
         Status AppendInternal(const std::string& key, const std::string& value,
@@ -356,6 +362,11 @@ namespace lsm {
         // 普通批次不扩容，超大单条记录直接写入节点缓冲。
         std::string cas_io_buf_;
         MpscQueue<CasNode>::Node* cas_old_head_ = nullptr;  // 上一次 drain 的 last（head_，待释放）
+        // 已释放 CAS 节点。mutex 串行化，避免无锁栈复用节点时的 ABA。
+        // 上限很小：单条 Put 通常只有 1 个在途节点，池子暖机后不再碰分配器。
+        std::mutex cas_pool_mu_;
+        std::vector<MpscQueue<CasNode>::Node*> cas_pool_;
+        static constexpr size_t kCasNodePoolLimit = 256;
         std::atomic<uint64_t> cas_flushed_seq_{ 0 };    // 已刷连续前缀水位
         // 空洞等待专用，不复用组提交 mu_/cv_。
         // DrainCas 的空洞等待使用独立锁；RetireGeneration 等待时会释放 mu_，
