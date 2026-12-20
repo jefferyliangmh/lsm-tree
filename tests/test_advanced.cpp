@@ -1003,6 +1003,61 @@ static void TestC3TrivialMove() {
         CHECK(in2.size() == 1);
         if (!in2.empty()) CHECK(!in2[0].trivial_move);
     }
+    // 多张互不重叠、且都不压到下一层的文件：按文件号从老到新装进同一次平移，
+    // 直到本层剩余字节不超过目标。不能跳过中间那张必须真归并的文件。
+    {
+        lsm::Options opt;
+        opt.level0_trigger = 100;
+        opt.max_bytes_for_level_base = 250;
+        auto IK = [](const char* k) {
+            return lsm::MakeInternalKey(k, 1, lsm::ValueType::kValue);
+        };
+        auto add = [&](lsm::Version* v, int level, uint64_t number,
+            const char* lo, const char* hi) {
+            lsm::VersionEdit::FileMeta f{ level, number, IK(lo), IK(hi), 100 };
+            v->AddFile(level, f, nullptr);
+        };
+        lsm::Version v;
+        v.levels.resize(4);
+        add(&v, 1, 10, "a", "b");
+        add(&v, 1, 11, "c", "d");
+        add(&v, 1, 12, "e", "f");
+        add(&v, 1, 13, "g", "h");
+        add(&v, 1, 14, "i", "j");
+        lsm::LeveledPolicy policy;
+        auto in = policy.PickCompaction(v, opt);
+        CHECK(in.size() == 1);
+        if (!in.empty()) {
+            CHECK(in[0].trivial_move);
+            CHECK(in[0].input_file_numbers.size() == 3);
+            if (in[0].input_file_numbers.size() == 3) {
+                CHECK(in[0].input_file_numbers[0] == 10);
+                CHECK(in[0].input_file_numbers[1] == 11);
+                CHECK(in[0].input_file_numbers[2] == 12);
+            }
+        }
+        // 读密集 hybrid 走 leveled，同一批文件。
+        lsm::HybridPolicy hybrid;
+        opt.observed_write_read_ratio = 0;
+        auto hin = hybrid.PickCompaction(v, opt);
+        CHECK(hin.size() == 1);
+        if (!hin.empty()) {
+            CHECK(hin[0].trivial_move);
+            CHECK(hin[0].input_file_numbers.size() == 3);
+        }
+        // 第三张与 L2 重叠：只平移更老的两张，不跳过它去移 13/14。
+        add(&v, 2, 20, "e", "e");
+        auto stopped = policy.PickCompaction(v, opt);
+        CHECK(stopped.size() == 1);
+        if (!stopped.empty()) {
+            CHECK(stopped[0].trivial_move);
+            CHECK(stopped[0].input_file_numbers.size() == 2);
+            if (stopped[0].input_file_numbers.size() == 2) {
+                CHECK(stopped[0].input_file_numbers[0] == 10);
+                CHECK(stopped[0].input_file_numbers[1] == 11);
+            }
+        }
+    }
     // 第二段：DB 级数据正确性——小容量驱动多轮下沉（含平移路径），
     // 值/墓碑语义与重启恢复不受影响。后台异步归并随时序推进，只断言
     // 数据不变量，不断言瞬时层级布局。
@@ -1034,6 +1089,70 @@ static void TestC3TrivialMove() {
         CHECK(db.Get("z", &v).ok() && v == "2");
         CHECK(db.Get("a", &v).IsNotFound());
         CHECK(db.Get("b", &v).ok() && v == "1");
+    }
+    CleanupDir(opt.db_path);
+}
+
+// 验证意图: 一次 Compact 把多张互不重叠的 L1 文件合成一次平移。
+// 归并次数必须明显少于落到 L2 的文件数（旧路径每张文件各同步一次 MANIFEST）。
+// 平移不改字节：快照仍能读到下沉后的旧值，删除只挡最新读。
+static void TestC3TrivialMoveBatch() {
+    auto opt = BaseOptions("c3_batch");
+    opt.memtable_entries = 100000;
+    opt.memtable_bytes = 8ull << 20;
+    opt.level0_trigger = 1000;
+    opt.max_bytes_for_level_base = 1ull << 30;
+    opt.max_file_size = 1ull << 20;
+    constexpr int kFlushes = 8;
+    constexpr int kPerFlush = 50;
+    {
+        lsm::DB db(opt);
+        for (int f = 0; f < kFlushes; ++f) {
+            for (int i = 0; i < kPerFlush; ++i) {
+                char key[32];
+                std::snprintf(key, sizeof(key), "k%02d-%04d", f, i);
+                CHECK(db.Put(key, "v-" + std::to_string(f) + "-" + std::to_string(i)).ok());
+            }
+            CHECK(db.Flush().ok());
+        }
+    }
+    opt.level0_trigger = 4;
+    opt.max_file_size = 256;
+    opt.block_size = 128;
+    opt.max_bytes_for_level_base = 800;
+    opt.max_bytes_for_level_multiplier = 1000;
+    {
+        lsm::DB db(opt);
+        CHECK(db.Compact().ok());
+        auto st = db.GetStats();
+        const size_t l2 = st.level_files.size() > 2 ? st.level_files[2] : 0;
+        std::printf("  trivial-batch: compactions=%llu L2=%zu L1=%zu\n",
+            static_cast<unsigned long long>(st.compactions), l2,
+            st.level_files.size() > 1 ? st.level_files[1] : 0);
+        CHECK(l2 >= 8);
+        CHECK(st.compactions > 0);
+        CHECK(st.compactions < l2);
+        std::string value;
+        for (int f = 0; f < kFlushes; ++f) {
+            for (int i = 0; i < kPerFlush; ++i) {
+                char key[32];
+                std::snprintf(key, sizeof(key), "k%02d-%04d", f, i);
+                CHECK(db.Get(key, &value).ok());
+                CHECK(value == "v-" + std::to_string(f) + "-" + std::to_string(i));
+            }
+        }
+        auto snap = db.GetSnapshot();
+        CHECK(db.Delete("k00-0000").ok());
+        CHECK(db.Get("k00-0000", &value, snap.get()).ok() && value == "v-0-0");
+        CHECK(db.Get("k00-0000", &value).IsNotFound());
+        CHECK(db.Get("k00-0001", &value).ok() && value == "v-0-1");
+    }
+    {
+        lsm::DB db(opt);
+        std::string value;
+        CHECK(db.Get("k00-0000", &value).IsNotFound());
+        CHECK(db.Get("k00-0001", &value).ok() && value == "v-0-1");
+        CHECK(db.Get("k07-0049", &value).ok() && value == "v-7-49");
     }
     CleanupDir(opt.db_path);
 }
@@ -1870,6 +1989,7 @@ int main() {
     TestC3Tag6Roundtrip();
     TestC3OldestNGuard();
     TestC3TrivialMove();
+    TestC3TrivialMoveBatch();
     TestC4PrivatePrefetch();
     TestC4CompactionBackoff();
     TestC5WalSizeCap();

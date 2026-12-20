@@ -405,7 +405,8 @@ namespace lsm {
 
         // C3 trivial move：干净切割后仍是单文件、目标层无重叠 → 只改元数据
         // 层归属，不读不写数据块。前提：源层两两不相交（扩张不会因重叠吸纳
-        // 额外文件，单文件即完整干净切割）；更深层重叠由 is_bottommost 判定
+        // 额外文件，单文件即完整干净切割）。同层其余不重叠文件由
+        // ExpandTrivialMoves 并进同一次平移。更深层重叠由 is_bottommost 判定
         // 保留墓碑，平移不丢任何记录，读正确性与归并完全一致。
         if (in.input_file_numbers.size() == 1 && next_overlap.empty() &&
             level >= 1 && v.IsLevelDisjoint(level)) {
@@ -414,6 +415,58 @@ namespace lsm {
         in.is_bottommost = !HasOverlappingFilesBelow(v, in.to_level,
             in.smallest_ikey, in.largest_ikey);
         return in;
+    }
+
+    // 功能: 把一次「最老文件可平移」扩成一批。顺序与逐张平移相同：按文件号
+    //   从老到新，层字节仍高于目标就继续，遇到第一张与下一层重叠的文件即停
+    //   （不跳过它去移更新的文件）。源层必须两两不相交，因此这些文件彼此也不
+    //   与下一层已有文件相交，合成一次 VersionEdit 与多次单文件平移同构。
+    // 参数: in 必须已是单文件 trivial move。线程安全: 只读 v。
+    void LeveledPolicy::ExpandTrivialMoves(const Version& v, const Options& opt,
+        Input* in) const {
+        if (in == nullptr || !in->trivial_move || in->input_file_numbers.size() != 1)
+            return;
+        const int level = in->from_level;
+        if (level < 1 || level + 1 >= static_cast<int>(v.levels.size())) return;
+        if (!v.IsLevelDisjoint(level)) return;
+        const auto& src = v.levels[level];
+        if (src.empty()) return;
+
+        std::vector<const Version::FileMeta*> by_age;
+        by_age.reserve(src.size());
+        for (const auto& f : src) by_age.push_back(&f);
+        std::sort(by_age.begin(), by_age.end(),
+            [](const Version::FileMeta* a, const Version::FileMeta* b) {
+                return a->number < b->number;
+            });
+
+        const size_t target = TargetLevelSize(level, opt);
+        size_t remain = TotalSize(src);
+        std::vector<uint64_t> chosen;
+        chosen.reserve(by_age.size());
+        std::string smallest = by_age.front()->smallest_ikey;
+        std::string largest = by_age.front()->largest_ikey;
+        for (const Version::FileMeta* f : by_age) {
+            if (remain <= target) break;
+            // 与「每次只移当前最老的一张」一致：第一张必须真归并的文件挡住
+            // 后面的平移，不能跳过去。
+            if (!v.Overlapping(level + 1, f->smallest_ikey, f->largest_ikey).empty())
+                break;
+            chosen.push_back(f->number);
+            if (CompareInternal(Slice(f->smallest_ikey), Slice(smallest)) < 0)
+                smallest = f->smallest_ikey;
+            if (CompareInternal(Slice(f->largest_ikey), Slice(largest)) > 0)
+                largest = f->largest_ikey;
+            if (f->file_size >= remain) remain = 0;
+            else remain -= f->file_size;
+        }
+        if (chosen.size() <= 1) return;
+        in->input_file_numbers = std::move(chosen);
+        in->smallest_ikey = std::move(smallest);
+        in->largest_ikey = std::move(largest);
+        in->trivial_move = true;
+        in->is_bottommost = !HasOverlappingFilesBelow(v, in->to_level,
+            in->smallest_ikey, in->largest_ikey);
     }
 
     // 按已落盘字节估算 intra-L0 会切出几个 SST。不小于输入个数就不做：
@@ -494,6 +547,7 @@ namespace lsm {
             if (size > target && !v.levels[level].empty()) {
                 Input in = BuildLevelCompaction(v, level);
                 if (in.input_file_numbers.empty()) continue;
+                if (in.trivial_move) ExpandTrivialMoves(v, opt, &in);
                 // DownForce 决策观测：候选与拦截计数（纯观测，不改决策）。
                 conflict_candidates_.fetch_add(1, std::memory_order_relaxed);
                 if (intersects(in)) {
@@ -617,7 +671,9 @@ namespace lsm {
             const size_t target = LeveledPolicy::TargetLevelSize(level, opt);
             if (size > target && !v.levels[level].empty()) {
                 LeveledPolicy leveled;
-                if (try_add(leveled.BuildLevelCompaction(v, level))) return result;
+                Input built = leveled.BuildLevelCompaction(v, level);
+                if (built.trivial_move) leveled.ExpandTrivialMoves(v, opt, &built);
+                if (try_add(std::move(built))) return result;
             }
         }
 

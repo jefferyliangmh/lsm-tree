@@ -4276,24 +4276,34 @@ namespace lsm {
             return Status::IOError("reopen required");
         auto current = impl_->versions_.Current();
 
-        // C3 trivial move：单文件 Ln→Ln+1 无重叠——只改元数据层归属，
-        // 不读不写数据块（文件内容逐字节不动，墓碑原样保留）。
-        if (input.trivial_move && input.input_file_numbers.size() == 1 &&
+        // C3 trivial move：Ln→Ln+1 且这些文件互不重叠、目标层也无重叠。
+        // 只改元数据层归属，不读不写数据块（墓碑原样保留）。多文件合成
+        // 一次 LogAndApply，避免每张文件各同步一次 MANIFEST。
+        if (input.trivial_move && !input.input_file_numbers.empty() &&
             input.from_level >= 1 && input.to_level == input.from_level + 1) {
-            const uint64_t num = input.input_file_numbers[0];
-            const Version::FileMeta* meta = nullptr;
-            if (input.from_level >= 0 &&
-                input.from_level < static_cast<int>(current->levels.size())) {
+            if (input.from_level < 0 ||
+                input.from_level >= static_cast<int>(current->levels.size()))
+                return Status::IOError("trivial move input not in version");
+            std::vector<const Version::FileMeta*> metas;
+            metas.reserve(input.input_file_numbers.size());
+            for (uint64_t num : input.input_file_numbers) {
+                const Version::FileMeta* meta = nullptr;
                 for (const auto& f : current->levels[input.from_level])
                     if (f.number == num) { meta = &f; break; }
+                if (!meta) return Status::IOError("trivial move input not in version");
+                metas.push_back(meta);
             }
-            if (!meta) return Status::IOError("trivial move input not in version");
             VersionEdit edit;
-            edit.DeleteFile(input.from_level, num);
-            // 文件号不变、内容不变；末序号与 meta 范围随元数据透传（tag6/tag10）。
-            edit.AddFile(input.to_level, num, meta->smallest_ikey,
-                meta->largest_ikey, meta->file_size, meta->last_sequence,
-                meta->meta_smallest_user, meta->meta_largest_user);
+            std::vector<std::shared_ptr<TableReader>> readers;
+            readers.reserve(metas.size());
+            for (const Version::FileMeta* meta : metas) {
+                edit.DeleteFile(input.from_level, meta->number);
+                // 文件号不变、内容不变；末序号与 meta 范围随元数据透传（tag6/tag10）。
+                edit.AddFile(input.to_level, meta->number, meta->smallest_ikey,
+                    meta->largest_ikey, meta->file_size, meta->last_sequence,
+                    meta->meta_smallest_user, meta->meta_largest_user);
+                readers.push_back(meta->reader);
+            }
             // 不推进 last_sequence。它是「已刷进 SST 的水位」，只由 flush 按
             // 该表自己的末序号写入。compaction 期间 memtable 里还有更大的
             // 序号；写进去会让恢复把尚未进 SST 的 WAL 记录当成已固化而跳过。
@@ -4302,15 +4312,16 @@ namespace lsm {
                 std::lock_guard lk(impl_->memtable_mu_);
                 if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                     return Status::IOError("reopen required");
-                st = impl_->versions_.LogAndApply(&edit, { meta->reader });
+                st = impl_->versions_.LogAndApply(&edit, readers);
             }
             if (!st.ok()) {
                 std::fprintf(stderr,
-                    "[DoCompaction] trivial move LogAndApply FAILED (L%d→L%d): %s\n",
-                    input.from_level, input.to_level, st.ToString().c_str());
+                    "[DoCompaction] trivial move LogAndApply FAILED (L%d→L%d, %zu files): %s\n",
+                    input.from_level, input.to_level, metas.size(), st.ToString().c_str());
                 return st;
             }
-            impl_->stats_.compactions.fetch_add(1, std::memory_order_relaxed);
+            // 次数由 CompactLocked 在本任务成功后记一次。这里再记会把一次
+            // 批量平移算成两次，和普通归并的口径不一致。
             return Status::OK();
         }
 

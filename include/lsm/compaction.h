@@ -51,8 +51,9 @@ namespace lsm {
             std::string smallest_ikey;             // 输入覆盖的最小内部键
             std::string largest_ikey;              // 输入覆盖的最大内部键
             bool is_bottommost = false;   // 是否是最底层（决定墓碑能否丢弃）
-            // C3 trivial move：单文件 Ln→Ln+1 且目标层无区间重叠时，
-            // 只改元数据层归属（不读不写数据块）。由策略判定、DoCompaction 执行。
+            // C3 trivial move：Ln→Ln+1，输入文件彼此不相交且都不与目标层重叠时，
+            // 只改元数据层归属（不读不写数据块）。可以是同一层的一批文件，
+            // 由 DoCompaction 合成一次 VersionEdit。由策略判定、DoCompaction 执行。
             bool trivial_move = false;
             // B.3: 活跃读快照序列号（升序，由 DB 在 Run 前从注册表导出）。
             // 归并对每个快照保留其可见的最新版本（含墓碑）；空列表 = 无快照，
@@ -114,6 +115,11 @@ namespace lsm {
         // 功能: 构建 Ln→Ln+1 任务：取该层文件号最小（最老）者为种子，
         //   本层与下层都扩到干净切割。
         Input BuildLevelCompaction(const Version& v, int level);
+        // 功能: 种子已是 trivial move 时，把同一层里更靠后、同样不与下一层
+        //   重叠的文件一并装进这一次平移，直到本层剩余字节不超过目标容量。
+        //   遇到第一个必须真归并的文件就停。文件集合与「每次只移最老的一个、
+        //   直到容量达标或撞上真归并」相同，只是合成一次 VersionEdit。
+        void ExpandTrivialMoves(const Version& v, const Options& opt, Input* in) const;
         // 功能: 把与当前 [smallest,largest] 区间重叠的同层文件不断并入输入，
         //   直到区间不再增长（干净切割：输出不会与未选文件键区间纠缠）。
         // 原理: 4.3 unordered_set O(1) 判重；每轮至少新增一个文件才继续，
