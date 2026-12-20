@@ -17,6 +17,92 @@
 #include <atomic>
 #include <cstdint>
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+
+namespace lsm {
+
+// 固定 64 桶的近似延迟直方图。桶边界按 2 的幂次增长，百分位返回桶上界，
+// 明确这是近似值而非伪精确值；不保存逐请求样本，内存占用恒定。
+struct LatencyHistogramSnapshot {
+    std::array<uint64_t, 64> buckets{};
+    uint64_t count = 0;
+    uint64_t total_ns = 0;
+    uint64_t max_ns = 0;
+
+    uint64_t PercentileNs(double percentile) const noexcept {
+        if (count == 0) return 0;
+        percentile = std::clamp(percentile, 0.0, 100.0);
+        const uint64_t rank = std::max<uint64_t>(
+            1, static_cast<uint64_t>(std::ceil(count * percentile / 100.0)));
+        uint64_t cumulative = 0;
+        for (size_t i = 0; i < buckets.size(); ++i) {
+            cumulative += buckets[i];
+            if (cumulative >= rank)
+                return i == 0 ? 0 : ((uint64_t{1} << i) - 1);
+        }
+        return max_ns;
+    }
+};
+
+class AtomicLatencyHistogram {
+public:
+    void Record(uint64_t ns) noexcept {
+        size_t bucket = 0;
+        for (uint64_t v = ns; v > 1 && bucket < 63; v >>= 1) ++bucket;
+        buckets_[bucket].fetch_add(1, std::memory_order_relaxed);
+        count_.fetch_add(1, std::memory_order_relaxed);
+        total_ns_.fetch_add(ns, std::memory_order_relaxed);
+        uint64_t old = max_ns_.load(std::memory_order_relaxed);
+        while (old < ns && !max_ns_.compare_exchange_weak(
+            old, ns, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    }
+
+    LatencyHistogramSnapshot Snapshot() const noexcept {
+        LatencyHistogramSnapshot out;
+        out.count = count_.load(std::memory_order_relaxed);
+        out.total_ns = total_ns_.load(std::memory_order_relaxed);
+        out.max_ns = max_ns_.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < buckets_.size(); ++i)
+            out.buckets[i] = buckets_[i].load(std::memory_order_relaxed);
+        return out;
+    }
+
+private:
+    std::array<std::atomic<uint64_t>, 64> buckets_{};
+    std::atomic<uint64_t> count_{0}, total_ns_{0}, max_ns_{0};
+};
+
+// 高频写路径默认 1/64 采样，后台阶段可全量采样。线程本地采样序号避免
+// 所有写线程为“是否采样”争用共享原子；关闭统计时不读取时钟。
+class ScopedLatencyTimer {
+public:
+    ScopedLatencyTimer(AtomicLatencyHistogram& histogram, bool enabled,
+        uint32_t sample_every = 64) noexcept : histogram_(enabled ? &histogram : nullptr) {
+        if (!histogram_ || sample_every == 0) return;
+        static thread_local uint64_t sequence = 0;
+        sampled_ = (++sequence % sample_every) == 0;
+        if (sampled_) started_ = std::chrono::steady_clock::now();
+    }
+    ~ScopedLatencyTimer() {
+        if (!sampled_ || !histogram_) return;
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started_).count();
+        histogram_->Record(ns > 0 ? static_cast<uint64_t>(ns) : 0);
+    }
+    ScopedLatencyTimer(const ScopedLatencyTimer&) = delete;
+    ScopedLatencyTimer& operator=(const ScopedLatencyTimer&) = delete;
+private:
+    AtomicLatencyHistogram* histogram_ = nullptr;
+    bool sampled_ = false;
+    std::chrono::steady_clock::time_point started_{};
+};
+
+} // namespace lsm
+
+
 namespace lsm {
 
     // 进程级 I/O 计数。TableReader 不持有 DB 指针，块读在这里累计。
