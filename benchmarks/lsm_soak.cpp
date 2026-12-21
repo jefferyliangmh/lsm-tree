@@ -810,7 +810,7 @@ int main(int argc, char** argv) {
                 window_snapshot.eligible_calls = eligible_calls;
                 window_snapshot.sampling_interval = now.sampling_interval;
                 window_snapshot.total_ns_overflow = total_ns_overflow;
-                const bool estimated_delta_overflow =
+                const bool estimated_delta_overflow = !total_ns_overflow &&
                     window_snapshot.EstimatedTotalNsOverflowed();
                 const uint64_t estimated_delta_ns = window_snapshot.EstimatedTotalNs();
                 *line += " ";
@@ -838,7 +838,8 @@ int main(int argc, char** argv) {
                 *line += "_ms_delta=" + ((total_ns_overflow || estimated_delta_overflow)
                     ? std::string("unavailable")
                     : std::to_string(static_cast<double>(estimated_delta_ns) / 1.0e6));
-                const bool total_estimate_overflow = now.EstimatedTotalNsOverflowed();
+                const bool total_estimate_overflow = !now.total_ns_overflow &&
+                    now.EstimatedTotalNsOverflowed();
                 *line += " ";
                 *line += name;
                 *line += "_total_estimate_overflow=" + std::to_string(total_estimate_overflow ? 1 : 0);
