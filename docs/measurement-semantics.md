@@ -43,7 +43,7 @@
 
 Flush/Compaction backlog 定义为 queued + running，各任务状态计数分别给出 submitted、started、completed、running。累计 queue_wait_ns 和 run_ns 在窗口中做差；平均排队等待约为窗口 queue_wait_ns 增量除以 started 增量。soak 同时报告 submit/start/complete 每秒速率、backlog 增量、当前最老排队年龄和最老在途年龄。
 
-`run_ns` 是所有工作线程任务运行时间的累计和，并非队列的墙钟耗时。Oldest queue/inflight age 是当前年龄，而不是窗口累计量；队列空时为 0。
+`run_ns` 是所有工作线程任务运行时间的累计和，并非队列的墙钟耗时。Oldest queue/inflight age 是当前年龄，而不是窗口累计量；队列空时为 0。即使 `collect_write_path_stats=false`，线程池当前 `running` 数仍始终采集，以保持 backlog=queued+running；队列等待/运行累计时间、任务提交/开始速率及 oldest age 则在观测关闭时不采集（显示 0 不代表真实耗时为 0）。
 
 ## 6. 量化测量开销
 

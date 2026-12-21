@@ -61,6 +61,8 @@ namespace util {
         }
         uint64_t Submitted() const noexcept { return submitted_.load(std::memory_order_relaxed); }
         uint64_t Started() const noexcept { return started_.load(std::memory_order_relaxed); }
+        // 当前执行任务数始终采集，用于维持 backlog=queued+running 的语义；
+        // collect_metrics=false 只关闭时间戳、速率和年龄等较高成本观测。
         uint64_t Running() const noexcept { return running_.load(std::memory_order_relaxed); }
         uint64_t QueueWaitNs() const noexcept { return queue_wait_ns_.load(std::memory_order_relaxed); }
         uint64_t RunNs() const noexcept { return run_ns_.load(std::memory_order_relaxed); }

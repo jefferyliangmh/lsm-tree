@@ -120,6 +120,7 @@ namespace util {
                 task = std::move(queue_.front());
                 queue_.pop();
                 queued_.fetch_sub(1, std::memory_order_relaxed);
+                running_.fetch_add(1, std::memory_order_relaxed);
                 if (collect_metrics_) {
                     started_at = std::chrono::steady_clock::now();
                     const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -127,7 +128,6 @@ namespace util {
                     queue_wait_ns_.fetch_add(waited > 0 ? static_cast<uint64_t>(waited) : 0,
                         std::memory_order_relaxed);
                     started_.fetch_add(1, std::memory_order_relaxed);
-                    running_.fetch_add(1, std::memory_order_relaxed);
                     inflight_started_.push_back(started_at);
                 }
             }
@@ -153,8 +153,8 @@ namespace util {
                         inflight_started_.end(), started_at);
                     if (it != inflight_started_.end()) inflight_started_.erase(it);
                 }
-                running_.fetch_sub(1, std::memory_order_relaxed);
             }
+            running_.fetch_sub(1, std::memory_order_relaxed);
             completed_.fetch_add(1, std::memory_order_relaxed);
         }
     }

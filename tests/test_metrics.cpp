@@ -4,9 +4,12 @@
 // 职责: 守护固定桶直方图边界、最近秩百分位、采样分母与弱一致快照口径。
 // ============================================================================
 #include "lsm/metrics.h"
+#include "lsm/util/thread_pool.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <future>
 #include <limits>
 
 #define REQUIRE_METRIC(condition) do { \
@@ -63,6 +66,28 @@ int main() {
         REQUIRE_METRIC(s.sampling_interval == 64);
         REQUIRE_METRIC(s.ObservedSamplingRatio() == 0.01);
         REQUIRE_METRIC(s.weakly_consistent);
+    }
+    {
+        // 关闭时间观测时，队列深度与 running 仍必须准确；否则 backlog
+        // 会悄悄退化成 queued-only，破坏默认配置下的背压/运维口径。
+        util::ThreadPool pool(1, "metrics-disabled-test");
+        std::promise<void> started;
+        std::promise<void> release;
+        auto started_future = started.get_future();
+        auto release_future = release.get_future().share();
+        REQUIRE_METRIC(pool.Submit([&] {
+            started.set_value();
+            release_future.wait();
+        }));
+        const bool task_started =
+            started_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        const uint64_t running_while_blocked = pool.Running();
+        release.set_value();
+        pool.Shutdown();
+        REQUIRE_METRIC(task_started);
+        REQUIRE_METRIC(running_while_blocked == 1);
+        REQUIRE_METRIC(pool.Running() == 0);
+        REQUIRE_METRIC(pool.Completed() == 1);
     }
     {
         AtomicLatencyHistogram histogram;
