@@ -70,6 +70,21 @@ int main() {
         REQUIRE_METRIC(s.weakly_consistent);
     }
     {
+        // 采样间隔变更只在值变化时发布；从采样关闭切换为启用、
+        // 再关闭时，快照必须反映当前配置，不能残留旧 interval。
+        AtomicLatencyHistogram histogram;
+        histogram.MarkEligible(64);
+        REQUIRE_METRIC(histogram.Snapshot().sampling_interval == 64);
+        histogram.MarkEligible(0);
+        auto disabled = histogram.Snapshot();
+        REQUIRE_METRIC(disabled.sampling_interval == 0);
+        REQUIRE_METRIC(disabled.eligible_count == 2);
+        histogram.MarkEligible(8);
+        const auto enabled = histogram.Snapshot();
+        REQUIRE_METRIC(enabled.sampling_interval == 8);
+        REQUIRE_METRIC(enabled.eligible_count == 3);
+    }
+    {
         // 关闭时间观测时，队列深度与 running 仍必须准确；否则 backlog
         // 会悄悄退化成 queued-only，破坏默认配置下的背压/运维口径。
         util::ThreadPool pool(1, "metrics-disabled-test");

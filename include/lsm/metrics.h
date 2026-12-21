@@ -101,13 +101,12 @@ public:
     }
 
     uint64_t MarkEligible(uint32_t sample_every) noexcept {
-        // 采样间隔对同一 DB 直方图在并发启动后保持不变。只在首次启用
-        // 非零采样时发布一次，避免每条 Put 都对该共享缓存行执行 atomic store。
-        // interval=0 表示仅计 eligible，不需要写 sampling_interval_。
-        if (sample_every != 0 &&
-            sampling_interval_.load(std::memory_order_relaxed) == 0) {
-            uint32_t expected = 0;
-            sampling_interval_.compare_exchange_strong(expected, sample_every,
+        // 采样间隔通常在 DB 启动后保持不变。仅当配置确实变化时才发布，
+        // 避免每条 Put 都对共享缓存行执行 atomic store；并发首次发布由 CAS
+        // 收敛为一次成功写入。interval=0 也必须发布，以准确反映关闭采样状态。
+        uint32_t configured = sampling_interval_.load(std::memory_order_relaxed);
+        if (configured != sample_every) {
+            sampling_interval_.compare_exchange_strong(configured, sample_every,
                 std::memory_order_relaxed, std::memory_order_relaxed);
         }
         return eligible_count_.fetch_add(1, std::memory_order_relaxed) + 1;
