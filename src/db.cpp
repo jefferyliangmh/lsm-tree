@@ -2895,6 +2895,10 @@ namespace lsm {
                     std::memory_order_relaxed);
                 impl_->stats_.wal_queue_wait_ns.fetch_add(old_wal_stats.queue_wait_ns,
                     std::memory_order_relaxed);
+                impl_->stats_.wal_ticket_wait_ns.fetch_add(old_wal_stats.ticket_wait_ns,
+                    std::memory_order_relaxed);
+                impl_->stats_.wal_cas_completion_wait_ns.fetch_add(
+                    old_wal_stats.cas_completion_wait_ns, std::memory_order_relaxed);
                 impl_->stats_.wal_append_io_ns.fetch_add(old_wal_stats.append_io_ns,
                     std::memory_order_relaxed);
                 impl_->stats_.wal_sync_ns.fetch_add(old_wal_stats.sync_ns,
@@ -5845,7 +5849,10 @@ namespace lsm {
             append_kv("write_lock_wait_ns", wp.write_lock_wait_ns);
             append_kv("wal_append_total_inclusive_ns", wp.wal_append_ns);
             append_kv("wal_mutex_wait_ns", wp.wal_mutex_wait_ns);
-            append_kv("wal_queue_wait_ns", wp.wal_queue_wait_ns);
+            append_kv("wal_follower_cv_wait_ns", wp.wal_queue_wait_ns);
+            append_kv("wal_ticket_order_wait_ns", wp.wal_ticket_wait_ns);
+            append_kv("wal_cas_batch_completion_wait_inclusive_ns",
+                wp.wal_cas_completion_wait_ns);
             append_kv("wal_encode_ns", wp.wal_encode.total_ns);
             append_kv("wal_append_io_ns", wp.wal_append_io_ns);
             append_kv("wal_sync_ns", wp.wal_sync_ns);
@@ -5862,6 +5869,7 @@ namespace lsm {
                 append_kv(total.c_str(), duration.total_ns);
                 append_kv(maximum.c_str(), duration.max_ns);
             };
+            append_duration("flush_builder_open", wp.flush_builder_open);
             append_duration("flush_iterate_add", wp.flush_iterate_add);
             append_duration("flush_finish", wp.flush_finish);
             append_duration("flush_file_sync", wp.flush_file_sync);
@@ -5875,6 +5883,7 @@ namespace lsm {
             append_duration("compaction_run_task_inclusive", wp.compaction_run);
             append_duration("compaction_input_read", wp.compaction_input_read);
             append_duration("compaction_merge_pipeline_inclusive", wp.compaction_merge_pipeline);
+            append_duration("compaction_output_open", wp.compaction_output_open);
             append_duration("compaction_output_build", wp.compaction_output_build);
             append_duration("compaction_output_sync", wp.compaction_output_sync);
             append_duration("compaction_commit_inclusive", wp.compaction_commit);
@@ -6027,6 +6036,7 @@ namespace lsm {
         s.write_path.compaction_latency = impl_->stats_.compaction_latency.Snapshot();
         s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
         s.write_path.wal_metadata_commit = impl_->stats_.wal_metadata_commit.Snapshot();
+        s.write_path.flush_builder_open = impl_->stats_.flush_builder_open.Snapshot();
         s.write_path.flush_iterate_add = impl_->stats_.flush_iterate_add.Snapshot();
         s.write_path.flush_finish = impl_->stats_.flush_finish.Snapshot();
         s.write_path.flush_file_sync = impl_->stats_.flush_file_sync.Snapshot();
@@ -6040,6 +6050,7 @@ namespace lsm {
         s.write_path.compaction_run = impl_->stats_.compaction_run.Snapshot();
         s.write_path.compaction_input_read = impl_->stats_.compaction_input_read.Snapshot();
         s.write_path.compaction_merge_pipeline = impl_->stats_.compaction_merge_pipeline.Snapshot();
+        s.write_path.compaction_output_open = impl_->stats_.compaction_output_open.Snapshot();
         s.write_path.compaction_output_build = impl_->stats_.compaction_output_build.Snapshot();
         s.write_path.compaction_output_sync = impl_->stats_.compaction_output_sync.Snapshot();
         s.write_path.compaction_commit = impl_->stats_.compaction_commit.Snapshot();
@@ -6055,6 +6066,12 @@ namespace lsm {
                 wal_stats.mutex_wait_ns;
             s.write_path.wal_queue_wait_ns = impl_->stats_.wal_queue_wait_ns.load(std::memory_order_relaxed) +
                 wal_stats.queue_wait_ns;
+            s.write_path.wal_ticket_wait_ns =
+                impl_->stats_.wal_ticket_wait_ns.load(std::memory_order_relaxed) +
+                wal_stats.ticket_wait_ns;
+            s.write_path.wal_cas_completion_wait_ns =
+                impl_->stats_.wal_cas_completion_wait_ns.load(std::memory_order_relaxed) +
+                wal_stats.cas_completion_wait_ns;
             s.write_path.wal_append_io_ns = impl_->stats_.wal_append_io_ns.load(std::memory_order_relaxed) +
                 wal_stats.append_io_ns;
             s.write_path.wal_sync_ns = impl_->stats_.wal_sync_ns.load(std::memory_order_relaxed) +
