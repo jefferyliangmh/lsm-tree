@@ -36,6 +36,8 @@
 //   CMakeLists.txt，此处沿用 bench_write_contention.cpp 的辅助代码惯例）。
 // ============================================================================
 #include <atomic>
+#include <charconv>
+#include <limits>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -123,7 +125,32 @@ namespace {
         uint32_t stats_sample_every = 64; // 0=只统计 eligible；1=全采样；N=每 N 次采样
         std::string dir;                // 库目录（缺省临时目录下 lsm_soak_db）
         std::string report;             // 报告输出文件（缺省只打 stdout）
+        uint64_t min_flushes_during_load = 0; // 负载阶段最少完成的自动 Flush 数；0=关闭门禁
     };
+
+    // 从环境变量读取无符号十进制整数；非法、溢出或尾随字符均拒绝，
+    // 避免实验配置被静默截断后误报成覆盖充分。
+    bool ReadEnvU64(const char* name, uint64_t* value) {
+        if (!name || !value) return false;
+        const char* text = std::getenv(name);
+        if (!text || !*text) return true;
+        const char* end = text + std::strlen(text);
+        uint64_t parsed = 0;
+        const auto result = std::from_chars(text, end, parsed, 10);
+        if (result.ec != std::errc{} || result.ptr != end) return false;
+        *value = parsed;
+        return true;
+    }
+
+    bool ReadEnvSize(const char* name, size_t* value) {
+        uint64_t parsed = 0;
+        if (!ReadEnvU64(name, &parsed) ||
+            parsed > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()))
+            return false;
+        if (std::getenv(name) && parsed == 0) return false;
+        if (std::getenv(name)) *value = static_cast<size_t>(parsed);
+        return true;
+    }
 
     // 一次周期采样的全部观测值。纯值类型。
     struct Sample {
@@ -479,6 +506,10 @@ int main(int argc, char** argv) {
         PrintUsage();
         return 2;
     }
+    if (!ReadEnvU64("LSM_SOAK_MIN_FLUSHES", &cfg.min_flushes_during_load)) {
+        std::fprintf(stderr, "invalid LSM_SOAK_MIN_FLUSHES: expected unsigned integer\n");
+        return 2;
+    }
     if (cfg.dir.empty()) {
 #ifdef _WIN32
         char tmp[MAX_PATH] = {};
@@ -526,12 +557,31 @@ int main(int argc, char** argv) {
         int n = std::atoi(e);
         if (n >= 1) { opt.flush_threads = n; opt.parallel_flush_builders = n; }
     }
+    if (!ReadEnvSize("LSM_SOAK_MEMTABLE_BYTES", &opt.memtable_bytes) ||
+        !ReadEnvSize("LSM_SOAK_MEMTABLE_ENTRIES", &opt.memtable_entries)) {
+        SoakLog(report, "[soak] invalid memtable override; values must be positive integers\n");
+        if (report) std::fclose(report);
+        return 2;
+    }
+    if (const char* e = std::getenv("LSM_SOAK_LEVEL0_TRIGGER")) {
+        const char* end = e + std::strlen(e);
+        int parsed = 0;
+        const auto result = std::from_chars(e, end, parsed, 10);
+        if (result.ec != std::errc{} || result.ptr != end || parsed < 2) {
+            SoakLog(report, "[soak] invalid LSM_SOAK_LEVEL0_TRIGGER; expected integer >= 2\n");
+            if (report) std::fclose(report);
+            return 2;
+        }
+        opt.level0_trigger = parsed;
+    }
     SoakLog(report,
         "[soak_config] flush_threads=%d parallel_flush_builders=%d "
         "compaction_threads=%d max_parallel_compactions=%d memtable_bytes=%zu "
-        "memtable_entries=%zu\n",
+        "memtable_entries=%zu level0_trigger=%d min_flushes_during_load=%llu\n",
         opt.flush_threads, opt.parallel_flush_builders, opt.compaction_threads,
-        opt.max_parallel_compactions, opt.memtable_bytes, opt.memtable_entries);
+        opt.max_parallel_compactions, opt.memtable_bytes, opt.memtable_entries,
+        opt.level0_trigger,
+        static_cast<unsigned long long>(cfg.min_flushes_during_load));
     std::unique_ptr<lsm::DB> db;
     try {
         db = std::make_unique<lsm::DB>(opt);
@@ -943,6 +993,16 @@ int main(int argc, char** argv) {
     }
     uint64_t total_reads = reader_ops.load();
     double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    // 在显式收尾 Flush 之前读取计数，只统计持续负载实际完成的 Flush；
+    // 末尾强制 Flush 不得冒充负载阶段覆盖。
+    const uint64_t load_flushes = db->GetStats().flushes;
+    const bool flush_coverage_ok = load_flushes >= cfg.min_flushes_during_load;
+    SoakLog(report,
+        "[soak] load_flush_coverage completed=%llu minimum_required=%llu status=%s\n",
+        static_cast<unsigned long long>(load_flushes),
+        static_cast<unsigned long long>(cfg.min_flushes_during_load),
+        flush_coverage_ok ? "PASS" : "FAIL");
+    if (!flush_coverage_ok) errors.fetch_add(1, std::memory_order_relaxed);
     SoakLog(report, "[soak] load done: writes=%llu reads=%llu wall=%.1fs write_ops/s=%.0f read_ops/s=%.0f errors=%llu\n",
         static_cast<unsigned long long>(total_writes), static_cast<unsigned long long>(total_reads),
         wall, static_cast<double>(total_writes) / wall, static_cast<double>(total_reads) / wall,
@@ -997,7 +1057,8 @@ int main(int argc, char** argv) {
     double rss_a = 0, rss_b = 0, h_a = 0, h_b = 0;
     bool rss_ok = TrendOK(samples, true, 1.20, 64ull * 1024 * 1024, &rss_a, &rss_b);
     bool h_ok = TrendOK(samples, false, 1.20, 64, &h_a, &h_b);
-    bool pass = errors.load() == 0 && bad_live == 0 && bad_reopen == 0 && rss_ok && h_ok;
+    bool pass = errors.load() == 0 && bad_live == 0 && bad_reopen == 0 &&
+        rss_ok && h_ok && flush_coverage_ok;
 
     SoakLog(report, "[soak] rss trend: first_half=%.1fMiB second_half=%.1fMiB -> %s\n",
         rss_a / (1024.0 * 1024.0), rss_b / (1024.0 * 1024.0), rss_ok ? "OK" : "GROWING");
@@ -1018,11 +1079,15 @@ int main(int argc, char** argv) {
             cq_peak, imm_peak, static_cast<unsigned long long>(pending_peak),
             static_cast<double>(bytes_peak) / (1024.0 * 1024.0));
     }
-    SoakLog(report, "[soak] RESULT: %s (errors=%llu live_bad=%llu reopen_bad=%llu rss=%s handles=%s)\n",
+    SoakLog(report, "[soak] RESULT: %s (errors=%llu live_bad=%llu reopen_bad=%llu "
+        "load_flushes=%llu min_flushes=%llu flush_coverage=%s rss=%s handles=%s)\n",
         pass ? "PASS" : "FAIL",
         static_cast<unsigned long long>(errors.load()),
         static_cast<unsigned long long>(bad_live),
         static_cast<unsigned long long>(bad_reopen),
+        static_cast<unsigned long long>(load_flushes),
+        static_cast<unsigned long long>(cfg.min_flushes_during_load),
+        flush_coverage_ok ? "PASS" : "FAIL",
         rss_ok ? "OK" : "GROWING", h_ok ? "OK" : "LEAKING");
 
     if (report) std::fclose(report);
