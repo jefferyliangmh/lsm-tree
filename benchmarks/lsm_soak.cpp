@@ -649,7 +649,7 @@ int main(int argc, char** argv) {
             SoakLog(report,
                 "[write_outcomes] window_s=%.3f calls_delta=%llu success_delta=%llu "
                 "failure_delta=%llu calls_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
-                "invalid_argument_errors_delta=%llu busy_errors_delta=%llu not_found_errors_delta=%llu\\n",
+                "invalid_argument_errors_delta=%llu busy_errors_delta=%llu not_found_errors_delta=%llu\n",
                 window_s,
                 static_cast<unsigned long long>(write_calls_delta),
                 static_cast<unsigned long long>(write_successes_delta),
@@ -678,7 +678,7 @@ int main(int argc, char** argv) {
                 "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f flush_mu_hold_delta_ms=%.3f "
                 "compaction_mu_wait_delta_ms=%.3f compaction_lock_owned_hold_delta_ms=%.3f "
                 "immutable_publish_delta_ms=%.3f background_flush_avg_ms=%.3f "
-                "background_flushes_delta=%llu\\n",
+                "background_flushes_delta=%llu\n",
                 static_cast<double>(flush_wait_delta) / 1.0e6,
                 static_cast<double>(flush_hold_delta) / 1.0e6,
                 static_cast<double>(compact_wait_delta) / 1.0e6,
