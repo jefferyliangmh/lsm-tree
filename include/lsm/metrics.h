@@ -378,6 +378,8 @@ namespace lsm {
         static std::atomic<uint64_t> block_cache_hits;    // block cache 命中次数（次）
         static std::atomic<uint64_t> prefetch_blocks;     // 预取的数据块数（块，迭代器扫描/compaction 流水线）
         static std::atomic<uint64_t> prefetch_bytes;      // 预取的字节数（字节）
+        static std::atomic<uint64_t> iterator_direct_read_calls; // Iterator 直接文件读取请求数（次）
+        static std::atomic<uint64_t> iterator_direct_read_bytes; // Iterator 直接读取返回字节数（字节，含预读窗口）
 
         // 功能: 全部清零。仅测量边界（基准每轮开始前）调用，无并发读写时安全。
         static void Reset() noexcept {
@@ -386,6 +388,8 @@ namespace lsm {
             block_cache_hits.store(0, std::memory_order_relaxed);
             prefetch_blocks.store(0, std::memory_order_relaxed);
             prefetch_bytes.store(0, std::memory_order_relaxed);
+            iterator_direct_read_calls.store(0, std::memory_order_relaxed);
+            iterator_direct_read_bytes.store(0, std::memory_order_relaxed);
         }
     };
 
