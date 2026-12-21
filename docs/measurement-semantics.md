@@ -47,7 +47,7 @@ Flush/Compaction backlog 定义为 queued + running，各任务状态计数分�
 
 ## 6. 量化测量开销
 
-`lsm_bench_metrics_overhead [operations] [repeats]` 在相同键值负载、关闭 WAL Sync 的条件下，分别比较统计关闭、1/64 写延迟采样和 1/1 全采样。输出每轮 elapsed_ms、ns/op、ops/s，以及中位数和相对关闭模式的差值。计时仅覆盖 Put 循环；建库、最终 Flush、析构和目录清理不计入计时区间。结果会受 OS 调度、页缓存、CPU 频率和存储设备状态影响，应看多轮中位数，不用单轮值作结论。
+`lsm_bench_metrics_overhead [operations] [repeats]` 在相同键值负载、关闭 WAL Sync 的条件下，分别比较统计关闭、1/64 写延迟采样和 1/1 全采样。小 memtable 与低 L0 trigger 强制执行 Flush/Compaction；计时覆盖 Put 循环及显式 Flush/Compact，因此能同时反映写路径采样和后台阶段计时成本。输出每轮 elapsed_ms、ns/op、ops/s、阶段调用数，以及中位数和相对关闭模式的差值。建库、析构和目录清理不计入计时区间。结果会受 OS 调度、页缓存、CPU 频率和存储设备状态影响，应看多轮中位数，不用单轮值作结论。
 
 ## 7. 测试有效性
 

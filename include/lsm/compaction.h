@@ -205,8 +205,7 @@ namespace lsm {
         virtual std::string Name() const = 0;   // 执行器名（日志/诊断用）
         // C.2: 注入后台写限速器（可空=不限速）。默认忽略（自定义执行器可不实现）。
         virtual void SetRateLimiter(RateLimiter*) {}
-        // 注入阶段计时器（默认忽略，保持外部自定义执行器扩展兼容）。
-        virtual void SetPhaseMetrics(const CompactionPhaseMetrics&) {}
+        // 阶段测量由具体内置执行器可选接收；基类虚表不增加槽位。
     };
 
     // 同步执行器：逐条取最小 internal key 归并。
@@ -229,7 +228,7 @@ namespace lsm {
         std::string Name() const override { return "sync"; }
         // C.2: 注入后台写限速器（可空=不限速）；DB 打开时经基类指针设置一次。
         void SetRateLimiter(RateLimiter* limiter) override { rate_limiter_ = limiter; }
-        void SetPhaseMetrics(const CompactionPhaseMetrics& metrics) override {
+        void SetPhaseMetrics(const CompactionPhaseMetrics& metrics) {
             phase_metrics_ = metrics;
         }
 
@@ -276,7 +275,7 @@ namespace lsm {
         std::string Name() const override { return "pipelined-async"; }
         // C.2: 透传限速器给内部同步执行器。
         void SetRateLimiter(RateLimiter* limiter) override { sync_.SetRateLimiter(limiter); }
-        void SetPhaseMetrics(const CompactionPhaseMetrics& metrics) override {
+        void SetPhaseMetrics(const CompactionPhaseMetrics& metrics) {
             phase_metrics_ = metrics;
             sync_.SetPhaseMetrics(metrics);
         }

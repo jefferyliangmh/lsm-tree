@@ -616,22 +616,29 @@ namespace lsm {
         impl_->filter_policy_ = MakeFilterPolicy(impl_->opt_.filter_kind);
         impl_->versions_.SetFilterTelemetry(impl_->filter_telemetry_.get());
         impl_->policy_ = MakeCompactionPolicy(impl_->opt_.compaction_style);
-        // 开关分派: pipelined_compaction_io=true（默认）时读下一块与写上一块
-        // 流水线重叠；false 走同步 I/O，作 A/B 对照与回退路径。
-        if (impl_->opt_.pipelined_compaction_io)
-            impl_->compaction_io_ = std::make_unique<PipelinedCompactionIO>();
-        else
-            impl_->compaction_io_ = std::make_unique<SyncCompactionIO>();
-        // C.2: 后台写限速（0=不限速，默认既有行为）。
-        impl_->rate_limiter_.SetRate(impl_->opt_.background_write_rate);
-        impl_->compaction_io_->SetRateLimiter(&impl_->rate_limiter_);
+        // Compaction 细分阶段计时器指向 DB 生命周期内的 AtomicStats；
+        // 由具体内置执行器在构造期接收，不扩展 CompactionIO 虚表，避免 ABI 变化。
         CompactionPhaseMetrics compaction_metrics;
         compaction_metrics.input_read = &impl_->stats_.compaction_input_read;
         compaction_metrics.merge_pipeline = &impl_->stats_.compaction_merge_pipeline;
         compaction_metrics.output_build = &impl_->stats_.compaction_output_build;
         compaction_metrics.output_sync = &impl_->stats_.compaction_output_sync;
         compaction_metrics.enabled = impl_->opt_.collect_write_path_stats;
-        impl_->compaction_io_->SetPhaseMetrics(compaction_metrics);
+        // 开关分派: pipelined_compaction_io=true（默认）时读下一块与写上一块
+        // 流水线重叠；false 走同步 I/O，作 A/B 对照与回退路径。
+        if (impl_->opt_.pipelined_compaction_io) {
+            auto io = std::make_unique<PipelinedCompactionIO>();
+            io->SetPhaseMetrics(compaction_metrics);
+            impl_->compaction_io_ = std::move(io);
+        }
+        else {
+            auto io = std::make_unique<SyncCompactionIO>();
+            io->SetPhaseMetrics(compaction_metrics);
+            impl_->compaction_io_ = std::move(io);
+        }
+        // C.2: 后台写限速（0=不限速，默认既有行为）。
+        impl_->rate_limiter_.SetRate(impl_->opt_.background_write_rate);
+        impl_->compaction_io_->SetRateLimiter(&impl_->rate_limiter_);
         // D.1: 无回调且设了 log_path 时构造文件 logger（打开失败内部回退 stderr）。
         if (!impl_->opt_.logger && !impl_->opt_.log_path.empty())
             impl_->file_logger_ = std::make_unique<FileLogger>(impl_->opt_.log_path);

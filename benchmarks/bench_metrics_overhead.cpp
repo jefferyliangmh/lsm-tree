@@ -28,6 +28,8 @@ namespace {
         uint64_t eligible = 0;
         uint64_t sampled = 0;
         double sampling_ratio = 0;
+        uint64_t flushes = 0, compactions = 0;
+        uint64_t flush_stage_calls = 0, compaction_stage_calls = 0;
     };
 
     double Median(std::vector<double> values) {
@@ -51,10 +53,15 @@ namespace {
         opt.sync_wal = false;
         opt.collect_write_path_stats = enabled;
         opt.write_path_stats_sample_every = sample_every;
-        // 固定大 memtable，避免被测窗口中的自动 flush/compaction 将 I/O 方差
-        // 混入写路径观测开销；最终 Flush 在计时区间之外执行。
-        opt.memtable_bytes = 512ull * 1024 * 1024;
-        opt.memtable_entries = 1000000;
+        // 小 memtable + 低 L0 trigger，确保每种模式都走 Flush 和真实 Compaction；
+        // 维护阶段也纳入计时，避免只量到 Put 热路径而漏掉后台观测成本。
+        opt.memtable_bytes = 512ull * 1024;
+        opt.memtable_entries = 4000;
+        opt.level0_trigger = 2;
+        opt.flush_threads = 1;
+        opt.compaction_threads = 1;
+        opt.max_parallel_compactions = 1;
+        opt.parallel_flush_builders = 1;
 
         lsm::DB db(opt);
         const std::string value(256, 'm');
@@ -68,11 +75,17 @@ namespace {
                 std::exit(1);
             }
         }
+        const lsm::Status flush = db.Flush();
+        const lsm::Status compact = db.Compact();
+        if (!flush.ok() || !compact.ok()) {
+            std::fprintf(stderr, "mode=%s repeat=%d maintenance failed: %s / %s\n",
+                mode, repeat, flush.ToString().c_str(), compact.ToString().c_str());
+            std::exit(1);
+        }
         const auto end = Clock::now();
         const double elapsed_ns =
             static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 end - begin).count());
-        Result out;
         out.elapsed_ms = elapsed_ns / 1.0e6;
         out.ns_per_op = elapsed_ns / static_cast<double>(operations);
         out.ops_per_sec = static_cast<double>(operations) * 1.0e9 / elapsed_ns;
@@ -80,11 +93,20 @@ namespace {
         out.eligible = stats.write_path.write_latency.eligible_count;
         out.sampled = stats.write_path.write_latency.count;
         out.sampling_ratio = stats.write_path.write_latency.ObservedSamplingRatio();
-
-        const lsm::Status flush = db.Flush();
-        if (!flush.ok()) {
-            std::fprintf(stderr, "mode=%s repeat=%d final Flush failed: %s\\n",
-                mode, repeat, flush.ToString().c_str());
+        out.flushes = stats.flushes;
+        out.compactions = stats.compactions;
+        out.flush_stage_calls = stats.write_path.flush_iterate_add.calls +
+            stats.write_path.flush_finish.calls + stats.write_path.flush_file_sync.calls;
+        out.compaction_stage_calls = stats.write_path.compaction_run.calls +
+            stats.write_path.compaction_input_read.calls +
+            stats.write_path.compaction_merge_pipeline.calls +
+            stats.write_path.compaction_output_build.calls +
+            stats.write_path.compaction_output_sync.calls;
+        if (stats.flushes == 0 || stats.compactions == 0 ||
+            (enabled && (out.flush_stage_calls == 0 || out.compaction_stage_calls == 0))) {
+            std::fprintf(stderr,
+                "mode=%s repeat=%d measurement did not exercise Flush/Compaction stages\\n",
+                mode, repeat);
             std::exit(1);
         }
         }
@@ -125,7 +147,7 @@ int main(int argc, char** argv) {
     };
     std::vector<std::vector<Result>> results(3);
     std::printf("[metrics_overhead] operations=%llu repeats=%d value_bytes=256 "
-        "sync_wal=0 measured_region=Put_loop\n",
+        "sync_wal=0 measured_region=Put_Flush_Compact\n",
         static_cast<unsigned long long>(operations), repeats);
 
     for (size_t m = 0; m < 3; ++m) {
@@ -134,10 +156,15 @@ int main(int argc, char** argv) {
                 modes[m].interval, operations, repeat);
             results[m].push_back(r);
             std::printf("[run] mode=%s repeat=%d elapsed_ms=%.3f ns_per_op=%.1f "
-                "ops_per_sec=%.0f eligible=%llu sampled=%llu observed_ratio=%.6f\n",
+                "ops_per_sec=%.0f eligible=%llu sampled=%llu observed_ratio=%.6f "
+                "flushes=%llu compactions=%llu flush_stage_calls=%llu compaction_stage_calls=%llu\n",
                 modes[m].name, repeat, r.elapsed_ms, r.ns_per_op, r.ops_per_sec,
                 static_cast<unsigned long long>(r.eligible),
-                static_cast<unsigned long long>(r.sampled), r.sampling_ratio);
+                static_cast<unsigned long long>(r.sampled), r.sampling_ratio,
+                static_cast<unsigned long long>(r.flushes),
+                static_cast<unsigned long long>(r.compactions),
+                static_cast<unsigned long long>(r.flush_stage_calls),
+                static_cast<unsigned long long>(r.compaction_stage_calls));
         }
     }
 

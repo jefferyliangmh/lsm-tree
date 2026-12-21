@@ -57,7 +57,6 @@
 #include "lsm/sstable.h"
 #include "lsm/status.h"
 #include "lsm/version.h"
-#include "lsm/metrics.h"
 #include "lsm/version_set.h"
 #include "lsm/wal.h"
 #include "lsm/write_batch.h"
