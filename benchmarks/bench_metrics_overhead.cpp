@@ -2,20 +2,22 @@
 // 文件: bench_metrics_overhead.cpp
 // 模块: 测量观测开销基准
 // 职责: 同一确定性 Put 负载分别运行统计关闭、1/64 低采样与 1/1 全采样，
-//       用实际墙钟吞吐和 ns/op 量化观测开销，不凭经验声称“可忽略”。
-// 口径: 计时只覆盖 Put 循环；建库、Flush、析构与目录清理不计入写操作时间。
-//       每次运行使用独立空目录；输出各重复测量值与中位数，结果不做预设阈值判定。
+//       单线程和四线程各测一组，用实际墙钟耗时量化观测开销。
+// 口径: 计时覆盖 Put 循环及显式 Flush/Compact；建库、线程创建、析构与目录清理不计时。
+//       每次运行使用独立空目录；输出各重复测量值与中位数，不设置预设通过阈值。
 // 用法: lsm_bench_metrics_overhead [operations=50000] [repeats=3]
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/options.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -43,9 +45,10 @@ namespace {
     }
 
     Result RunOne(const std::string& root, const char* mode, bool enabled,
-        uint32_t sample_every, uint64_t operations, int repeat) {
+        uint32_t sample_every, uint64_t operations, uint32_t writer_threads, int repeat) {
         const auto dir = std::filesystem::path(root) /
-            (std::string(mode) + "_" + std::to_string(repeat));
+            (std::string(mode) + "_t" + std::to_string(writer_threads) +
+                "_" + std::to_string(repeat));
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
 
@@ -68,21 +71,53 @@ namespace {
 
         lsm::DB db(opt);
         const std::string value(256, 'm');
+        std::atomic<uint32_t> ready{0};
+        std::atomic<bool> start{false};
+        std::vector<std::string> errors(writer_threads);
+        std::vector<std::thread> workers;
+        workers.reserve(writer_threads);
+        const uint64_t base_operations = operations / writer_threads;
+        const uint64_t remainder = operations % writer_threads;
+        uint64_t next_key = 0;
+        for (uint32_t worker = 0; worker < writer_threads; ++worker) {
+            const uint64_t count = base_operations + (worker < remainder ? 1 : 0);
+            const uint64_t first_key = next_key;
+            next_key += count;
+            workers.emplace_back([&, worker, count, first_key] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (uint64_t i = 0; i < count; ++i) {
+                    const uint64_t key_id = first_key + i;
+                    const std::string key =
+                        "metrics-overhead-" + std::to_string(key_id);
+                    const lsm::Status st = db.Put(key, value);
+                    if (!st.ok()) {
+                        errors[worker] = "key=" + std::to_string(key_id) +
+                            " status=" + st.ToString();
+                        break;
+                    }
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != writer_threads)
+            std::this_thread::yield();
+
         const auto begin = Clock::now();
-        for (uint64_t i = 0; i < operations; ++i) {
-            const std::string key = "metrics-overhead-" + std::to_string(i);
-            const lsm::Status st = db.Put(key, value);
-            if (!st.ok()) {
-                std::fprintf(stderr, "mode=%s repeat=%d Put failed at %llu: %s\n",
-                    mode, repeat, static_cast<unsigned long long>(i), st.ToString().c_str());
+        start.store(true, std::memory_order_release);
+        for (auto& worker : workers) worker.join();
+        for (uint32_t worker = 0; worker < writer_threads; ++worker) {
+            if (!errors[worker].empty()) {
+                std::fprintf(stderr, "mode=%s threads=%u repeat=%d Put failed: %s\n",
+                    mode, writer_threads, repeat, errors[worker].c_str());
                 std::exit(1);
             }
         }
         const lsm::Status flush = db.Flush();
         const lsm::Status compact = db.Compact();
         if (!flush.ok() || !compact.ok()) {
-            std::fprintf(stderr, "mode=%s repeat=%d maintenance failed: %s / %s\n",
-                mode, repeat, flush.ToString().c_str(), compact.ToString().c_str());
+            std::fprintf(stderr, "mode=%s threads=%u repeat=%d maintenance failed: %s / %s\n",
+                mode, writer_threads, repeat, flush.ToString().c_str(), compact.ToString().c_str());
             std::exit(1);
         }
         const auto end = Clock::now();
@@ -151,8 +186,8 @@ int main(int argc, char** argv) {
     const uint64_t operations = argc > 1
         ? static_cast<uint64_t>(std::strtoull(argv[1], nullptr, 10)) : 50000;
     const int repeats = argc > 2 ? std::atoi(argv[2]) : 3;
-    if (operations == 0 || repeats <= 0) {
-        std::fprintf(stderr, "usage: lsm_bench_metrics_overhead [operations>0] [repeats>0]\n");
+    if (operations < 4 || repeats <= 0) {
+        std::fprintf(stderr, "usage: lsm_bench_metrics_overhead [operations>=4] [repeats>0]\n");
         return 2;
     }
 
@@ -171,56 +206,67 @@ int main(int argc, char** argv) {
         { "low_1_64", true, 64 },
         { "full_1_1", true, 1 }
     };
-    std::vector<std::vector<Result>> results(3);
+    const uint32_t writer_counts[] = { 1, 4 };
     std::printf("[metrics_overhead] operations=%llu repeats=%d value_bytes=256 "
-        "sync_wal=0 measured_region=Put_Flush_Compact\n",
+        "sync_wal=0 measured_region=Put_Flush_Compact writer_threads=1,4\n",
         static_cast<unsigned long long>(operations), repeats);
 
-    // 每轮交错运行三种观测模式，并轮换起始顺序：
-    // 3 轮时每种模式恰好出现在第 1/2/3 个位置各一次，降低温度/缓存/设备漂移偏差。
-    for (int repeat = 0; repeat < repeats; ++repeat) {
-        for (size_t slot = 0; slot < 3; ++slot) {
-            const size_t m = (static_cast<size_t>(repeat) + slot) % 3;
-            const Result r = RunOne(root.string(), modes[m].name, modes[m].enabled,
-                modes[m].interval, operations, repeat);
-            results[m].push_back(r);
-            std::printf("[run] mode=%s repeat=%d order_slot=%zu elapsed_ms=%.3f ns_per_op=%.1f "
-                "effective_put_ops_per_sec=%.0f eligible=%llu sampled=%llu observed_ratio=%.6f "
-                "flushes=%llu compactions=%llu flush_stage_calls=%llu compaction_stage_calls=%llu "
-                "output_build_eligible=%llu output_build_sampled=%llu output_build_sample_every=%u "
-                "output_build_ratio=%.6f output_finish_calls=%llu\n",
-                modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op, r.ops_per_sec,
-                static_cast<unsigned long long>(r.eligible),
-                static_cast<unsigned long long>(r.sampled), r.sampling_ratio,
-                static_cast<unsigned long long>(r.flushes),
-                static_cast<unsigned long long>(r.compactions),
-                static_cast<unsigned long long>(r.flush_stage_calls),
-                static_cast<unsigned long long>(r.compaction_stage_calls),
-                static_cast<unsigned long long>(r.output_build_eligible),
-                static_cast<unsigned long long>(r.output_build_sampled),
-                r.output_build_sample_every,
-                r.output_build_eligible == 0 ? 0.0 :
-                    static_cast<double>(r.output_build_sampled) / r.output_build_eligible,
-                static_cast<unsigned long long>(r.output_finish_calls));
-        }
-    }
+    for (size_t thread_index = 0; thread_index < 2; ++thread_index) {
+        const uint32_t writer_threads = writer_counts[thread_index];
+        std::vector<std::vector<Result>> results(3);
+        std::printf("[scenario] writer_threads=%u operations=%llu\n",
+            writer_threads, static_cast<unsigned long long>(operations));
 
-    double medians[3] = {};
-    for (size_t m = 0; m < 3; ++m) {
-        std::vector<double> elapsed, ns, throughput;
-        for (const auto& r : results[m]) {
-            elapsed.push_back(r.elapsed_ms);
-            ns.push_back(r.ns_per_op);
-            throughput.push_back(r.ops_per_sec);
+        // 每轮交错运行三种观测模式，并轮换起始顺序：
+        // 每 3 轮每种模式恰好位于第 1/2/3 个位置各一次。
+        for (int repeat = 0; repeat < repeats; ++repeat) {
+            for (size_t slot = 0; slot < 3; ++slot) {
+                const size_t m = (static_cast<size_t>(repeat) + slot + thread_index) % 3;
+                const Result r = RunOne(root.string(), modes[m].name, modes[m].enabled,
+                    modes[m].interval, operations, writer_threads, repeat);
+                results[m].push_back(r);
+                std::printf("[run] threads=%u mode=%s repeat=%d order_slot=%zu "
+                    "elapsed_ms=%.3f ns_per_op=%.1f effective_put_ops_per_sec=%.0f "
+                    "eligible=%llu sampled=%llu observed_ratio=%.6f "
+                    "flushes=%llu compactions=%llu flush_stage_calls=%llu compaction_stage_calls=%llu "
+                    "output_build_eligible=%llu output_build_sampled=%llu output_build_sample_every=%u "
+                    "output_build_ratio=%.6f output_finish_calls=%llu\n",
+                    writer_threads, modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op,
+                    r.ops_per_sec, static_cast<unsigned long long>(r.eligible),
+                    static_cast<unsigned long long>(r.sampled), r.sampling_ratio,
+                    static_cast<unsigned long long>(r.flushes),
+                    static_cast<unsigned long long>(r.compactions),
+                    static_cast<unsigned long long>(r.flush_stage_calls),
+                    static_cast<unsigned long long>(r.compaction_stage_calls),
+                    static_cast<unsigned long long>(r.output_build_eligible),
+                    static_cast<unsigned long long>(r.output_build_sampled),
+                    r.output_build_sample_every,
+                    r.output_build_eligible == 0 ? 0.0 :
+                        static_cast<double>(r.output_build_sampled) / r.output_build_eligible,
+                    static_cast<unsigned long long>(r.output_finish_calls));
+            }
         }
-        medians[m] = Median(ns);
-        std::printf("[median] mode=%s elapsed_ms=%.3f ns_per_op=%.1f effective_put_ops_per_sec=%.0f\n",
-            modes[m].name, Median(elapsed), medians[m], Median(throughput));
+
+        double medians[3] = {};
+        for (size_t m = 0; m < 3; ++m) {
+            std::vector<double> elapsed, ns, throughput;
+            for (const auto& r : results[m]) {
+                elapsed.push_back(r.elapsed_ms);
+                ns.push_back(r.ns_per_op);
+                throughput.push_back(r.ops_per_sec);
+            }
+            medians[m] = Median(ns);
+            std::printf("[median] threads=%u mode=%s elapsed_ms=%.3f ns_per_op=%.1f "
+                "effective_put_ops_per_sec=%.0f\n",
+                writer_threads, modes[m].name, Median(elapsed), medians[m],
+                Median(throughput));
+        }
+        const double base = medians[0] > 0 ? medians[0] : 1.0;
+        std::printf("[overhead] threads=%u low_1_64_vs_disabled=%.2f%% "
+            "full_1_1_vs_disabled=%.2f%%\n",
+            writer_threads, (medians[1] / base - 1.0) * 100.0,
+            (medians[2] / base - 1.0) * 100.0);
     }
-    const double base = medians[0] > 0 ? medians[0] : 1.0;
-    std::printf("[overhead] low_1_64_vs_disabled=%.2f%% full_1_1_vs_disabled=%.2f%%\n",
-        (medians[1] / base - 1.0) * 100.0,
-        (medians[2] / base - 1.0) * 100.0);
 
     std::filesystem::remove_all(root, ec);
     return 0;
