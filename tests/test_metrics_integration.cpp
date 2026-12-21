@@ -186,6 +186,10 @@ int main() {
 
         REQUIRE_METRIC(stats.weakly_consistent);
         REQUIRE_METRIC(stats.puts >= 257);
+        REQUIRE_METRIC(stats.write_calls >= 257);
+        REQUIRE_METRIC(stats.write_calls == stats.write_successes + stats.write_failures);
+        REQUIRE_METRIC(stats.write_successes == stats.write_calls);
+        REQUIRE_METRIC(stats.write_failures == 0);
         REQUIRE_METRIC(stats.flushes > 0);
         REQUIRE_METRIC(stats.compactions > 0);
 
@@ -368,6 +372,22 @@ int main() {
     // 放大每个 SkipList shard 的数据量，稳定触发 Arena 新标准块和大对象分配慢路径。
     const fs::path arena_dir = dir.string() + "_arena";
     fs::remove_all(arena_dir, ec);
+
+    // 请求级错误计数必须按一次 DB 写 API 调用归因，并保留 Status 错误类别。
+    // 主库已关闭，使用只读工厂重开同一目录，触发确定性的 IOError。
+    {
+        auto read_only = lsm::DB::OpenReadOnly(opt);
+        REQUIRE_METRIC(read_only != nullptr);
+        const lsm::Status rejected = read_only->Put("read-only-rejected", "value");
+        REQUIRE_METRIC(!rejected.ok());
+        REQUIRE_METRIC(rejected.code() == lsm::Code::kIOError);
+        const auto read_only_stats = read_only->GetStats();
+        REQUIRE_METRIC(read_only_stats.write_calls == 1);
+        REQUIRE_METRIC(read_only_stats.write_successes == 0);
+        REQUIRE_METRIC(read_only_stats.write_failures == 1);
+        REQUIRE_METRIC(read_only_stats.write_error_io == 1);
+    }
+    fs::remove_all(dir, ec);
     {
         lsm::Options arena_opt;
         arena_opt.db_path = arena_dir.string();

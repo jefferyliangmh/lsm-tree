@@ -221,7 +221,8 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
         if (elapsed_seconds <= 0.0) return false;
 
         const lsm::Stats stats = db.GetStats();
-        if (stats.puts != total_operations) {
+        if (stats.puts != total_operations || stats.write_calls != total_operations ||
+            stats.write_successes != total_operations || stats.write_failures != 0) {
             std::fprintf(stderr,
                 "[write_bench] write count mismatch: expected=%llu actual=%llu\n",
                 static_cast<unsigned long long>(total_operations),

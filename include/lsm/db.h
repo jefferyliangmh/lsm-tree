@@ -258,6 +258,10 @@ namespace lsm {
         // 不得用于事务正确性、持久性或一致性判定。
         bool weakly_consistent = true;
         uint64_t puts = 0, gets = 0, flushes = 0, compactions = 0;  // 写入条数/读次数/flush 次数/归并次数（次）
+        // DB 写 API 请求级计数：calls/success/fail 以一次 WriteBatch/Put 调用为单位。
+        uint64_t write_calls = 0, write_successes = 0, write_failures = 0;
+        uint64_t write_error_not_found = 0, write_error_corruption = 0;
+        uint64_t write_error_io = 0, write_error_invalid_argument = 0, write_error_busy = 0;
         WritePathStats write_path;               // 写路径分段耗时（见上）
         size_t memtable_entries = 0;             // 当前活跃 memtable 条数（条）
         size_t memtable_arena_bytes = 0;         // 当前活跃 memtable arena 占用（字节）
@@ -929,6 +933,14 @@ namespace lsm {
         // 同步；热路径开销一条 lock add。字段含义与 Stats/WritePathStats 对应。
         struct AtomicStats {
             std::atomic<uint64_t> puts{ 0 };                  // 写入条数（条，含批内每条与 Delete）
+            std::atomic<uint64_t> write_calls{ 0 };            // WriteInternal 请求数（次）
+            std::atomic<uint64_t> write_successes{ 0 };        // 返回 OK 的写请求数（次）
+            std::atomic<uint64_t> write_failures{ 0 };         // 返回非 OK 的写请求数（次）
+            std::atomic<uint64_t> write_error_not_found{ 0 };
+            std::atomic<uint64_t> write_error_corruption{ 0 };
+            std::atomic<uint64_t> write_error_io{ 0 };
+            std::atomic<uint64_t> write_error_invalid_argument{ 0 };
+            std::atomic<uint64_t> write_error_busy{ 0 };
             std::atomic<uint64_t> gets{ 0 };                  // Get 调用次数（次）
             std::atomic<uint64_t> flushes{ 0 };               // 成功 flush 的 immutable 个数（个）
             std::atomic<uint64_t> compactions{ 0 };           // 成功完成的归并任务数（次）
