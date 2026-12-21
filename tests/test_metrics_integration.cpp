@@ -74,6 +74,8 @@ int main() {
             stats = db.GetStats();
             if (stats.flush_tasks_started > 0 &&
                 stats.scheduler_flush_tasks > 0 &&
+                stats.compaction_tasks_started > 0 &&
+                stats.scheduler_compaction_tasks > 0 &&
                 stats.compactions > 0) {
                 break;
             }
@@ -144,6 +146,7 @@ int main() {
         REQUIRE_METRIC(stats.scheduler_flush_tasks > 0);
         REQUIRE_METRIC(stats.compaction_tasks_submitted > 0);
         REQUIRE_METRIC(stats.compaction_tasks_started > 0);
+        REQUIRE_METRIC(stats.scheduler_compaction_tasks > 0);
     }
 
     fs::remove_all(dir, ec);
