@@ -400,3 +400,12 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 - 初步 Flush builder 1 vs 4 的 3 轮对照只改变该选项，纯写中位数约 +16.4%，混合约 +1.8%，但样本量不足、后台 flush 数和聚合时间接近，不能据此调整默认值。
 - 下一批已经安排：Flush builders 1/2/4 的 5 轮交错端到端 A/B；4/8 writer × Flush builders 1/4 的持续 Soak；真实 DB 写入基准中 WAL-CAS=0 与 1、MemTable shard=4/8/默认 auto(当前 1GiB 基准预算映射到 16 shards) 的并行 A/B。
 - 本轮未改变 WAL durable boundary、MANIFEST commit、sequence watermark、write admission、MemTable sharding 算法或任何生产默认值。所有上述 A/B 都是测量实验，不代表生产优化已完成。
+
+
+## 17. 2026-12-21 Soak 覆盖门禁与结构 A/B 结果
+
+- Run 50767979539 / commit 0b7720fd15b8c29c75871958e19b940520a7219e 的 Linux GCC、CTest、所有基准步骤及 TSan 均通过；Windows MSVC 因开发期策略跳过。
+- Flush builder 1/2/4 五轮端到端中位数：纯写 230,047 / 196,161 / 203,869 ops/s；混合 249,428 / 261,943 / 245,479 ops/s；写 P95/P99 239/271、245/283、245/294 µs。全部 15 组恢复 1.3M 记录正确。没有稳定的整体吞吐与尾延迟收益，不更改默认 builder=1。
+- WAL-CAS 关闭导致 Put-only 多线程吞吐大幅下降；8 线程 sync0 由 156,738 降至 18,982 ops/s、sync1 由 178,366 降至 29,389 ops/s，默认 WAL-CAS 保持开启。
+- MemTable shards 4/8 与自动 16 分片的吞吐差异随线程数、Sync 语义变化，不存在跨矩阵稳定优胜者，保留自动分片算法。
+- Run 50767979539 原 4 组 10 秒 Soak 均未触发后台 Flush（负载期间 flushes=0），尽管最终校验和资源趋势 PASS；禁止把该结果当作 Flush builder 长稳覆盖。已在 Soak 中增加实际 load_flushes 门禁，并设置实验专用 5k entries/4MiB MemTable、L0 trigger 32、min 4 flushes 重新跑该组实验。

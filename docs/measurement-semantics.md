@@ -121,3 +121,41 @@ lsm_bench_write_contention 10000 6 1000，每种配置 6 轮，key 在计时前�
 本次所谓 P1 A/B 输出显示 options-default 与 P1 preset 的 WAL 自旋、就地编码、无锁背压、写缓冲、异步轮转、WAL-CAS 数值相同；唯一有效差异是 parallel_flush_builders/flush_threads 从 1/1 变成 4/4。因此旧称“P1 全开 A/B”应视为 Flush 并行度 1 vs 4 的初步 3 轮实验，而非所有 P1 开关的对比。后续实验统一显式比较 Flush builder 1/2/4，至少 5 轮交错，并用 4/8 写线程 Soak 检查后台积压与稳态，不凭这 3 轮结果改变默认值。
 
 bench_mt 的 completion/lock stage 时间是并发线程累计的弱一致 inclusive 统计，可能互相重叠；阶段纳秒/写不能相加当作墙钟耗时，也不能直接以阶段和除以整体 elapsed 推导 CPU 占比。Clean restart 将 DB open 与逐键 Get 校验分开，仍不等价于 crash WAL replay。
+
+
+## 12. 0b7720fd 实际 A/B 与 Soak 覆盖审计（2026-12-21）
+
+CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux GCC Release 全量构建、CTest、Soak profile、Profile、观测开销、真实写入矩阵、CAS A/B、Flush builder 1/2/4、结构参数 A/B、Soak 命令均返回成功；Linux TSan 构建和并发完整性测试成功；Windows 按 correctness 分支策略跳过。环境：Ubuntu 26.04.1、Linux 7.0.0-1024-azure、AMD EPYC 7763、4 online CPUs、GCC 15.2.0、ext4。
+
+### Flush builder 1/2/4 端到端（5 轮交错）
+
+| builder | 纯写吞吐中位数 | 混合读写吞吐中位数 | 写 P95/P99 中位数 | 混合 P95/P99 中位数 | clean-restart 总耗时中位数 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 230,047 ops/s | 249,428 ops/s | 239/271 µs | 179/259 µs | 912.762 ms |
+| 2 | 196,161 ops/s | 261,943 ops/s | 245/283 µs | 173/254 µs | 928.777 ms |
+| 4 | 203,869 ops/s | 245,479 ops/s | 245/294 µs | 181/260 µs | 912.148 ms |
+
+三档各 5 轮均完成 1,300,000 条数据 clean-restart 校验，全部错误数为 0。Flush 次数中位数分别为 8/8/8，Compaction 均约 1 次；纯写阶段没有呈现 builder 数量越高越快的趋势，2 builder 混合吞吐中位数约高 5%，但写吞吐更低且 P99 写延迟更高。受轮次波动影响，不更改默认 1 builder。
+
+### WAL-CAS 与 MemTable shards 结构 A/B
+
+真实 DB Put-only，6 轮中位数、collect_stats=0，单位 ops/s；memtable_bytes=1GiB，memtable_entries=10,000,000。memtable_shards_config=0 按当前计算规则为 auto(16 shards)。
+
+| 配置 | sync_wal | 1 线程 | 2 线程 | 4 线程 | 8 线程 |
+|---|---:|---:|---:|---:|---:|
+| 默认 WAL-CAS + auto16 | 0 | 1,862,274 | 1,533,003 | 1,150,662 | 156,738 |
+| WAL-CAS 关闭 | 0 | 1,887,458 | 1,127,275 | 355,710 | 18,982 |
+| 默认 WAL-CAS + auto16 | 1 | 375,664 | 362,429 | 285,118 | 178,366 |
+| WAL-CAS 关闭 | 1 | 369,313 | 195,251 | 103,353 | 29,389 |
+| shards=4 | 0 | 1,919,853 | 1,438,281 | 1,078,065 | 172,746 |
+| shards=8 | 0 | 1,842,436 | 1,476,620 | 1,119,231 | 171,616 |
+| shards=4 | 1 | 422,900 | 327,102 | 329,769 | 177,268 |
+| shards=8 | 1 | 350,986 | 308,402 | 252,721 | 155,824 |
+
+关闭 WAL-CAS 在 8 线程 sync=0 下约下降 87.9%，sync=1 下约下降 83.5%；2/4 线程也明显下降，应保留 WAL-CAS 默认开启。shards=4/8 对比 auto16 的结果随线程数与 sync 契约反复，不能稳健地选出一个替代自动策略，保留 auto16。
+
+### 本 Run 的 Soak 不构成 Flush 长稳证据
+
+虽然四组 10 秒 Soak 都报告 PASS（无错误、live/reopen 校验 0 错、RSS/句柄趋势正常），但每组负载期 flushes=0、compactions=0、immutable=0、flush queue=0；64MiB/400,000 entries 默认 MemTable 在 10 秒内没有达到轮转阈值。写速率约 5.2k–6.4k Put/s。该 Soak 没有触发目标 Flush 路径，必须视为覆盖不足，不得用来判断 builder 的持续吞吐。
+
+修正后 Soak 支持 LSM_SOAK_MEMTABLE_ENTRIES、LSM_SOAK_MEMTABLE_BYTES、LSM_SOAK_LEVEL0_TRIGGER 和 LSM_SOAK_MIN_FLUSHES。负载线程结束后、显式收尾 Flush 之前读取 Stats.flushes；只有负载阶段实际完成的 Flush 才满足门禁。CI 使用 5,000 entries / 4MiB MemTable、L0 trigger 32、最少 4 次负载期 Flush。

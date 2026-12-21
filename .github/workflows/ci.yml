@@ -139,11 +139,15 @@ jobs:
           LSM_WAL_CAS=0 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-walcas0.log
           LSM_MEMTABLE_SHARDS=4 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-shards4.log
           LSM_MEMTABLE_SHARDS=8 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-shards8.log
-      - name: Sustained Flush parallel-builder Soak (4/8 writers, 1/4 builders)
+      - name: Sustained Flush parallel-builder Soak (4/8 writers, 1/4 builders; min 4 load Flushes)
         run: |
           for threads in 4 8; do
             for flush_threads in 1 4; do
               LSM_SOAK_FLUSH_THREADS="$flush_threads" \
+              LSM_SOAK_MEMTABLE_ENTRIES=5000 \
+              LSM_SOAK_MEMTABLE_BYTES=4194304 \
+              LSM_SOAK_LEVEL0_TRIGGER=32 \
+              LSM_SOAK_MIN_FLUSHES=4 \
                 ./build-linux/lsm_soak --seconds 10 --keys 100000 --threads "$threads" --read-pct 20 \
                   --sample-secs 2 --dir "/tmp/lsm_soak_t${threads}_flush${flush_threads}" \
                   --profile --measure-write-path 0 --sample-every 64 \
