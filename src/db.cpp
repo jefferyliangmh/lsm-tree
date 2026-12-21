@@ -1558,37 +1558,6 @@ namespace lsm {
         ScopedLatencyTimer write_latency_timer(impl_->stats_.write_latency,
             impl_->opt_.collect_write_path_stats,
             impl_->opt_.write_path_stats_sample_every);
-        const bool collect_write_outcomes = impl_->opt_.collect_write_path_stats;
-        if (collect_write_outcomes)
-            impl_->stats_.write_calls.fetch_add(1, std::memory_order_relaxed);
-        auto finish_write_request = [&](Status status) -> Status {
-            if (!collect_write_outcomes) return status;
-            if (status.ok()) {
-                impl_->stats_.write_successes.fetch_add(1, std::memory_order_relaxed);
-            } else {
-                impl_->stats_.write_failures.fetch_add(1, std::memory_order_relaxed);
-                switch (status.code()) {
-                case Code::kNotFound:
-                    impl_->stats_.write_error_not_found.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                case Code::kCorruption:
-                    impl_->stats_.write_error_corruption.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                case Code::kIOError:
-                    impl_->stats_.write_error_io.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                case Code::kInvalidArgument:
-                    impl_->stats_.write_error_invalid_argument.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                case Code::kBusy:
-                    impl_->stats_.write_error_busy.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                case Code::kOk:
-                    break;
-                }
-            }
-            return status;
-        };
         // 只跟踪这个区间：WAL 可能已提交，而对应的 MemTable 应用/完成发布
         // 尚未结束。该窗口内的意外异常必须冻结 DB，并让连续读水位停留在
         // 该批之前。
@@ -1596,15 +1565,15 @@ namespace lsm {
         bool batch_completed = false;
         // B.6: 只读实例拒绝一切写入（Put/Delete/Write 全重载在此统一拦截），
         // 放在空批短路之前——只读语义优先于"空批 OK"的常规捷径。
-        if (impl_->read_only_) return finish_write_request(Status::IOError("database is read-only"));
+        if (impl_->read_only_) return Status::IOError("database is read-only"));
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire) ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire))
-            return finish_write_request(Status(Code::kIOError));
+            return Status(Code::kIOError);
         // WR-D6：粘滞的后台维护失败拒绝新写入；已确认数据留在 WAL 中，
         // 重开即可恢复实例。
         if (impl_->bg_error_.load(std::memory_order_acquire))
-            return finish_write_request(Status::IOError("background maintenance failed; reopen for recovery"));
-        if (entries.empty()) return finish_write_request(Status::OK());
+            return Status::IOError("background maintenance failed; reopen for recovery"));
+        if (entries.empty()) return Status::OK();
         // 背压重试循环: 每轮先等容量再抢共享锁复核；终止于写入成功或出错。
         try {
         while (true) {
@@ -1616,7 +1585,7 @@ namespace lsm {
                     impl_->opt_.collect_write_path_stats);
                 capacity_status = WaitForWriteCapacity();
             }
-            if (!capacity_status.ok()) return finish_write_request(std::move(capacity_status));
+            if (!capacity_status.ok()) return capacity_status;
 
             // 关键: 写者只取共享端；此锁覆盖 WAL 追加 + memtable 插入 + 轮转判断，
             // 直到函数返回（或轮转前主动 unlock）。轮转指针替换取独占端时，
@@ -1650,13 +1619,13 @@ namespace lsm {
                 continue;
             }
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-                return finish_write_request(Status::IOError("WAL/MemTable write path failed; reopen for recovery"));
+                return Status::IOError("WAL/MemTable write path failed; reopen for recovery"));
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
-                return finish_write_request(Status::IOError("reopen required"));
+                return Status::IOError("reopen required"));
             // WR-D6：在写锁内重新检查；后台工作者可能在容量等待与准入之间
             // 冻结了维护。
             if (impl_->bg_error_.load(std::memory_order_acquire))
-                return finish_write_request(Status::IOError("background maintenance failed; reopen for recovery"));
+                return Status::IOError("background maintenance failed; reopen for recovery"));
             // 拿到锁后复核 stop 阈值（默认 4）：WaitForWriteCapacity 到这里
             // 之间队列可能又被别的写者填满。
             bool capacity_available;
@@ -1730,7 +1699,7 @@ namespace lsm {
             catch (...) {
                 // 尚未发生 WAL 调用，也未发布完成预约。容量耗尽或 bad_alloc
                 // 是可重试的序列前失败，不是毒化 DB 的理由。
-                return finish_write_request(Status(Code::kIOError));
+                return Status(Code::kIOError);
             }
             struct CompletionSlotGuard {
                 std::mutex* mutex;
@@ -1760,7 +1729,7 @@ namespace lsm {
                 // 异常发生在序列分配之前，WAL 尾部/状态不可能处于不确定状态。
                 if (s == 0) {
                     completion_slot.Cancel();
-                    return finish_write_request(Status(Code::kIOError));
+                    return Status(Code::kIOError);
                 }
 
                 // 一旦序列号已预约，外泄异常可能在 WAL 状态改变后打断编码/追加。
@@ -1775,7 +1744,7 @@ namespace lsm {
                 wal_range_pending_apply = 0;
                 impl_->memtable_cv_.notify_all();
                 impl_->background_cv_.notify_all();
-                return finish_write_request(Status(Code::kIOError));
+                return Status(Code::kIOError);
             }
             if (!st.ok()) {
                 // 错误分支: WAL 已分配号段但写盘失败——数据不会进 memtable，
@@ -1795,7 +1764,7 @@ namespace lsm {
                 else {
                     completion_slot.Cancel();
                 }
-                return finish_write_request(std::move(st));
+                return st;
             }
             // 从此刻起 WAL 已确认一个完整批次。在 MemTable 应用与完成水位发布
             // 都结束之前，发生异常都必须让此代际只能恢复。
@@ -1878,12 +1847,12 @@ namespace lsm {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
                     std::fprintf(stderr, "[lsm] MemTable apply exception; active WAL preserved: %s\n", e.what());
-                    return finish_write_request(Status(Code::kIOError));
+                    return Status(Code::kIOError);
                 }
                 catch (...) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
-                    return finish_write_request(Status(Code::kIOError));
+                    return Status(Code::kIOError);
                 }
                 }
                 // C0.1: 批内插入全部完成 → 登记区间 [s, last]：推进 impl_->seq_
@@ -1933,12 +1902,12 @@ namespace lsm {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
                     std::fprintf(stderr, "[lsm] MemTable apply exception; active WAL preserved: %s\n", e.what());
-                    return finish_write_request(Status(Code::kIOError));
+                    return Status(Code::kIOError);
                 }
                 catch (...) {
                     impl_->memtable_apply_failed_.store(true, std::memory_order_release);
                     impl_->memtable_cv_.notify_all();
-                    return finish_write_request(Status(Code::kIOError));
+                    return Status(Code::kIOError);
                 }
                 }
                 // C0.1: 与快路径一致——整段插入在锁内完成后登记区间。
@@ -1999,7 +1968,7 @@ namespace lsm {
                     std::fprintf(stderr, "[lsm] flush scheduling deferred after write\n");
                 }
             }
-            return finish_write_request(Status::OK());
+            return Status::OK();
         }
         }
         catch (...) {
@@ -2013,15 +1982,50 @@ namespace lsm {
             }
             // 批次水位一旦发布，其余操作都是可选的统计/轮转/调度。
             // 这些操作中任何一个抛异常，都不得把已确认写入报告为失败。
-            return finish_write_request(batch_completed ? Status::OK() : Status(Code::kIOError));
+            return batch_completed ? Status::OK() : Status(Code::kIOError);
+        }
+    }
+
+    void DB::RecordWriteOutcome(const Status& status) noexcept {
+        if (status.ok()) {
+            impl_->stats_.write_successes.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        impl_->stats_.write_failures.fetch_add(1, std::memory_order_relaxed);
+        switch (status.code()) {
+        case Code::kNotFound:
+            impl_->stats_.write_error_not_found.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Code::kCorruption:
+            impl_->stats_.write_error_corruption.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Code::kIOError:
+            impl_->stats_.write_error_io.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Code::kInvalidArgument:
+            impl_->stats_.write_error_invalid_argument.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Code::kBusy:
+            impl_->stats_.write_error_busy.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Code::kOk:
+            break;
         }
     }
 
     Status DB::WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync) {
-        return WriteInternalT(entries, sync);
+        const bool collect = impl_->opt_.collect_write_path_stats;
+        if (collect) impl_->stats_.write_calls.fetch_add(1, std::memory_order_relaxed);
+        Status status = WriteInternalT(entries, sync);
+        if (collect) RecordWriteOutcome(status);
+        return status;
     }
     Status DB::WriteOne(RecordType type, const std::string& key, const std::string& value, bool sync) {
-        return WriteInternalT(OneBatch{ { type, key, value } }, sync);
+        const bool collect = impl_->opt_.collect_write_path_stats;
+        if (collect) impl_->stats_.write_calls.fetch_add(1, std::memory_order_relaxed);
+        Status status = WriteInternalT(OneBatch{ { type, key, value } }, sync);
+        if (collect) RecordWriteOutcome(status);
+        return status;
     }
 
     // C0.1 功能: 登记批区间 [first, last] 完成并推进连续完成水位。

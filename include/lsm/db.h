@@ -734,6 +734,7 @@ namespace lsm {
         Status WriteOne(RecordType type, const std::string& key, const std::string& value, bool sync);
         template <class Batch>
         Status WriteInternalT(const Batch& entries, bool sync);
+        void RecordWriteOutcome(const Status& status) noexcept;
         Status WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync);
         // 功能: 冻结活跃 memtable 入 immutable 队列，换新表与新 WAL。
         // 原理: P1-6 开启时先 rotate_mu_ 串行做「领文件号 + 建 WAL + SyncDir」
