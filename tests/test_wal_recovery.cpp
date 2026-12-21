@@ -63,7 +63,7 @@
 //   case53: B18 real-callback deterministic out-of-order durable-boundary commits: segment-one commits
 //           first while segment-zero's callback is paused; MANIFEST keeps strict per-segment sequence
 //           order, reopen replays both records, and one-sided boundary advance is rejected.
-// 注意事项: 可传 argv[1]=1..53 单跑某个 case；默认全跑。磁盘格式常量与
+// 注意事项: 可传 argv[1]=1..54 单跑某个 case；默认全跑。磁盘格式常量与
 //           wal.cpp 保持一致（此处为测试侧独立编码，验证恢复解析的鲁棒性）。
 // ============================================================================
 #include "lsm/db.h"
@@ -5086,6 +5086,30 @@ namespace {
     }
 
 
+    // 功能: CAS 自适应聚批准入边界的无时钟确定性测试。
+    // 约束: 默认/旧模式保持固定窗口语义；自适应模式只在超硬件并发且
+    //       非显式同步请求时等待，hardware_concurrency=0 时按 1 线程保守处理。
+    void TestCasAdaptiveBatchAdmissionPolicy() {
+        using lsm::wal_internal::ShouldWaitForCasBatch;
+        Check(ShouldWaitForCasBatch(false, false, 1, 4),
+            "case54 fixed mode preserves wait behavior");
+        Check(ShouldWaitForCasBatch(false, true, 0, 4),
+            "case54 fixed mode preserves wait even for sync request");
+        Check(!ShouldWaitForCasBatch(true, false, 1, 4),
+            "case54 adaptive under-subscribed writer skips wait");
+        Check(!ShouldWaitForCasBatch(true, false, 4, 4),
+            "case54 adaptive exact hardware concurrency skips wait");
+        Check(ShouldWaitForCasBatch(true, false, 5, 4),
+            "case54 adaptive oversubscribed writers wait");
+        Check(!ShouldWaitForCasBatch(true, true, 64, 4),
+            "case54 explicit sync request never adds adaptive wait");
+        Check(!ShouldWaitForCasBatch(true, false, 1, 0),
+            "case54 unknown hardware count uses one-thread floor");
+        Check(ShouldWaitForCasBatch(true, false, 2, 0),
+            "case54 unknown hardware count still detects oversubscription");
+    }
+
+
 int main(int argc, char** argv) {
     const int only = (argc > 1) ? std::atoi(argv[1]) : 0;
     if (only == 0 || only == 1) { Step("case1 clean all modes"); TestCleanAllModes(); }
@@ -5141,6 +5165,7 @@ int main(int argc, char** argv) {
     if (only == 0 || only == 51) { Step("case51 reject missing highest published WAL segment"); TestDbRejectsMissingHighestWalSegment(); }
     if (only == 0 || only == 52) { Step("case52 obsolete deletion directory sync durability"); TestObsoleteDeletionDirectorySyncDurability(); }
     if (only == 0 || only == 53) { Step("case53 deterministic out-of-order durable-boundary callbacks"); TestWalBoundaryCallbacksCommitOutOfOrderDeterministically(); }
+    if (only == 0 || only == 54) { Step("case54 adaptive CAS batch admission policy"); TestCasAdaptiveBatchAdmissionPolicy(); }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }

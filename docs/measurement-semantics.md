@@ -159,3 +159,16 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 虽然四组 10 秒 Soak 都报告 PASS（无错误、live/reopen 校验 0 错、RSS/句柄趋势正常），但每组负载期 flushes=0、compactions=0、immutable=0、flush queue=0；64MiB/400,000 entries 默认 MemTable 在 10 秒内没有达到轮转阈值。写速率约 5.2k–6.4k Put/s。该 Soak 没有触发目标 Flush 路径，必须视为覆盖不足，不得用来判断 builder 的持续吞吐。
 
 修正后 Soak 支持 LSM_SOAK_MEMTABLE_ENTRIES、LSM_SOAK_MEMTABLE_BYTES、LSM_SOAK_LEVEL0_TRIGGER 和 LSM_SOAK_MIN_FLUSHES。负载线程结束后、显式收尾 Flush 之前读取 Stats.flushes；只有负载阶段实际完成的 Flush 才满足门禁。CI 使用 5,000 entries / 4MiB MemTable、L0 trigger 32、最少 4 次负载期 Flush。
+
+## 13. WAL-CAS 自适应聚批策略的验证口径
+
+`wal_cas_batch_us` 是固定聚批窗口；固定模式保留旧语义，即窗口非零时每个 leader 都执行等待。实验性 `wal_cas_batch_adaptive=true` 在固定窗口之上增加准入压力门控：只有已准入 WAL writer 数严格超过 `std::thread::hardware_concurrency()` 且本次不是显式同步请求，才执行窗口；否则 leader 立即 drain。硬件并发数未知时按 1 作为保守下限。
+
+该门控只影响 CAS leader 的可选微批等待，不改变 WAL 顺序、Append/Sync、durable-boundary 或返回语义。默认仍为 `wal_cas_batch_us=0`、`wal_cas_batch_adaptive=false`；不因单次微基准提升而开启。benchmark 专用环境变量 `LSM_CAS_BATCH_ADAPTIVE=1` 仅用于实验，不由库代码读取。
+
+验收必须同时比较：
+- Put-only 的 1/2/4/8 writer 吞吐和 write P50/P95/P99；
+- 端到端 8-thread 纯写、读、50% mixed 吞吐/延迟；
+- `adaptive_skips` 与实际 batch wait 覆盖，确认纯写超订阅时有足够 leader 执行等待、混合读写时未错误触发；
+- 所有运行的错误数、clean-restart 逐键验证，以及同步写请求不被额外延迟。
+固定 5µs 只有在 8 writer Put-only 有收益，但 4 writer / mixed 有损失时，不足以修改默认值；应以同轮交错的 adaptive-vs-disabled 端到端结果作为决策依据。

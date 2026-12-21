@@ -97,16 +97,23 @@ jobs:
         run: |
           LSM_CAS_BATCH_US=5 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas5.log
           LSM_CAS_BATCH_US=10 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas10.log
-      - name: End-to-end multi-thread write/read/recovery CAS A/B
+          LSM_CAS_BATCH_US=5 LSM_CAS_BATCH_ADAPTIVE=1 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas-adaptive5.log
+      - name: End-to-end multi-thread write/read/recovery CAS A/B (fixed vs adaptive)
         run: |
           for round in 1 2 3; do
             case "$round" in
-              1) modes="0 5 10" ;;
-              2) modes="10 0 5" ;;
-              3) modes="5 10 0" ;;
+              1) modes="0 fixed5 adaptive5" ;;
+              2) modes="adaptive5 0 fixed5" ;;
+              3) modes="fixed5 adaptive5 0" ;;
             esac
             for mode in $modes; do
-              LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$mode" \
+              case "$mode" in
+                0) batch_us=0; adaptive=0 ;;
+                fixed5) batch_us=5; adaptive=0 ;;
+                adaptive5) batch_us=5; adaptive=1 ;;
+              esac
+              LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$batch_us" \
+                LSM_CAS_BATCH_ADAPTIVE="$adaptive" \
                 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
                 "/tmp/lsm_mt_cas${mode}_r${round}" 0 \
                 | tee "out/ci/mt-cas${mode}-r${round}.log"
@@ -168,6 +175,8 @@ jobs:
             out/ci/write-contention.log
             out/ci/write-contention-cas5.log
             out/ci/write-contention-cas10.log
+            out/ci/write-contention-cas-adaptive5.log
+            out/ci/mt-casadaptive5-r*.log
             out/ci/mt-cas*.log
             out/ci/mt-flush*.log
             out/ci/soak-flush*.log

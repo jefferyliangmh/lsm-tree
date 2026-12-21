@@ -409,3 +409,11 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 - WAL-CAS 关闭导致 Put-only 多线程吞吐大幅下降；8 线程 sync0 由 156,738 降至 18,982 ops/s、sync1 由 178,366 降至 29,389 ops/s，默认 WAL-CAS 保持开启。
 - MemTable shards 4/8 与自动 16 分片的吞吐差异随线程数、Sync 语义变化，不存在跨矩阵稳定优胜者，保留自动分片算法。
 - Run 50767979539 原 4 组 10 秒 Soak 均未触发后台 Flush（负载期间 flushes=0），尽管最终校验和资源趋势 PASS；禁止把该结果当作 Flush builder 长稳覆盖。已在 Soak 中增加实际 load_flushes 门禁，并设置实验专用 5k entries/4MiB MemTable、L0 trigger 32、min 4 flushes 重新跑该组实验。
+
+
+## 15. 自适应 WAL-CAS 聚批 A/B（2026-12-21）
+
+- 当前实验策略默认关闭：`wal_cas_batch_us=0`、`wal_cas_batch_adaptive=false`。自适应门控由已准入 writer 数与硬件并发线程数比较，只在超订阅且非显式同步写时执行 CAS leader 聚批等待。
+- 新增 benchmark 环境覆盖 `LSM_CAS_BATCH_ADAPTIVE`，并在 `bench_mt` / `bench_write_contention` 配置行输出实际值；新增确定性边界测试 case54。
+- CI 采用交错顺序比较无等待、固定 5µs、自适应 5µs；包括 Put-only 1/2/4/8 writer 矩阵与 8-thread 端到端写/读/mixed/clean-restart 验证。
+- 在新一轮 Linux GCC/TSan 完成前不宣称自适应策略可用或开启默认；失败的 A/B 结果应作为否决依据而非调参到单项胜出。

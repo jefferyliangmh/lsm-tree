@@ -9,6 +9,7 @@
 //   LSM_WRITE_BUF       单独覆盖 write_buffer_bytes
 //   LSM_ASYNC_ROTATE    单独覆盖 async_rotation_io
 //   LSM_PAR_FLUSH       单独覆盖 parallel_flush_builders（同时把 flush_threads 抬到该值）
+//   LSM_CAS_BATCH_ADAPTIVE  自适应 CAS 聚批：仅 writer admission > hardware_concurrency 时等待。
 //   LSM_WAL_SYNC_INTERVAL_US  后台刷盘间隔（微秒）。0 = 每批返回前落盘。
 //   LSM_WAL_BYTES_PER_SYNC    未刷盘字节达到该值时后台立即刷盘。0 = 不按字节触发。
 //
@@ -171,6 +172,8 @@ namespace bench {
         // LSM_CAS_BATCH_US: CAS leader 路径聚批窗口（µs）；0=关（默认，就绪即刷）。
         opt->wal_cas_batch_us = static_cast<uint32_t>(
             EnvNum("LSM_CAS_BATCH_US", opt->wal_cas_batch_us));
+        if (const char* v = std::getenv("LSM_CAS_BATCH_ADAPTIVE"))
+            opt->wal_cas_batch_adaptive = std::string(v) == "1";
         // LSM_WAL_PREALLOC: WAL 预分配粒度（字节）；0=关闭。
         opt->wal_preallocate_bytes = static_cast<size_t>(
             EnvNum("LSM_WAL_PREALLOC", opt->wal_preallocate_bytes));

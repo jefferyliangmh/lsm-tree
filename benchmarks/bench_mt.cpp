@@ -176,7 +176,7 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     // those stages. Leader batch wait is a separate sampled interval, not additive.
     std::printf("[WAL-CAS] completion_wait_avg_ns/op=%.0f inclusive_overlap=1; "
         "leader_batch_wait_sampled_ms=%.3f avg_sample_ns=%.0f calls=%llu eligible=%llu "
-        "sampling_interval=%u observed_ratio=%.4f weak_snapshot=1\n",
+        "sampling_interval=%u observed_ratio=%.4f adaptive_skips=%llu weak_snapshot=1\n",
         ns_per_op(cas_completion_wait),
         static_cast<double>(cas_batch_wait_ns) / 1.0e6,
         cas_batch_wait_calls == 0 ? 0.0 :
@@ -185,7 +185,9 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
         (unsigned long long)cas_batch_wait_eligible,
         cas_batch_wait_interval,
         cas_batch_wait_eligible == 0 ? 0.0 :
-            static_cast<double>(cas_batch_wait_calls) / cas_batch_wait_eligible);
+            static_cast<double>(cas_batch_wait_calls) / cas_batch_wait_eligible,
+        (unsigned long long)Delta(before.wal_cas_batch_adaptive_skips,
+            after.wal_cas_batch_adaptive_skips));
     // 批次大小直方图：真实跟踪组提交聚合度（i=1..7 精确，8 表示 >=8）。
     std::printf("[WAL-HIST]");
     for (int i = 1; i <= 8; ++i) {
@@ -403,13 +405,14 @@ int main(int argc, char** argv) {
     std::printf(
         "[BENCH-OPTIONS] preset=%s wal_spin_ns=%u wal_direct_encode=%d "
         "lock_free_backpressure=%d write_buffer_bytes=%zu async_rotation_io=%d "
-        "wal_cas=%d wal_cas_batch_us=%u wal_group_commit_us=%u "
+        "wal_cas=%d wal_cas_batch_us=%u wal_cas_batch_adaptive=%d wal_group_commit_us=%u "
         "memtable_shards_config=%d memtable_bytes=%zu memtable_entries=%zu "
         "level0_trigger=%d parallel_flush_builders=%d flush_threads=%d\n",
         bench::P1ModeName(), opt.wal_spin_ns, opt.wal_direct_encode ? 1 : 0,
         opt.lock_free_backpressure ? 1 : 0, opt.write_buffer_bytes,
         opt.async_rotation_io ? 1 : 0, opt.wal_cas ? 1 : 0,
-        opt.wal_cas_batch_us, opt.wal_group_commit_us, opt.memtable_shards,
+        opt.wal_cas_batch_us, opt.wal_cas_batch_adaptive ? 1 : 0,
+        opt.wal_group_commit_us, opt.memtable_shards,
         opt.memtable_bytes, opt.memtable_entries, opt.level0_trigger,
         opt.parallel_flush_builders, opt.flush_threads);
 
