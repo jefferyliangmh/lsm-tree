@@ -1292,6 +1292,8 @@ private:
             char type_byte = 0;
             Slice tb;
             Status ts = r_->file_->Read(h.offset + h.size, 1, &tb, &type_byte);
+            EngineCounters::iterator_direct_read_calls.fetch_add(1, std::memory_order_relaxed);
+            EngineCounters::iterator_direct_read_bytes.fetch_add(tb.size(), std::memory_order_relaxed);
             if (!ts.ok() || tb.size() != 1) {
                 status_ = Status::Corruption("truncated block trailer: " + r_->path_);
                 return false;
@@ -1312,6 +1314,8 @@ private:
             buf_.resize(h.size + kBlockTrailerSize);
             Slice result;
             Status st = r_->file_->Read(h.offset, buf_.size(), &result, buf_.data());
+            EngineCounters::iterator_direct_read_calls.fetch_add(1, std::memory_order_relaxed);
+            EngineCounters::iterator_direct_read_bytes.fetch_add(result.size(), std::memory_order_relaxed);
             if (!st.ok()) { status_ = st; return false; }
             if (result.size() != buf_.size()) {
                 status_ = Status::Corruption("truncated data block: " + r_->path_);
@@ -1326,6 +1330,11 @@ private:
                 status_ = Status::Corruption("data block checksum mismatch: " + r_->path_);
                 return false;
             }
+            // 逻辑数据块工作量按块计；直接文件读取请求/返回字节另行统计，
+            // 避免把迭代器的顺序读取遗漏在点查 ReadBlock 计数之外。
+            EngineCounters::block_reads.fetch_add(1, std::memory_order_relaxed);
+            EngineCounters::block_read_bytes.fetch_add(
+                h.size + kBlockTrailerSize, std::memory_order_relaxed);
             buf_.resize(h.size);  // 剥掉 trailer，buf_ 只留落盘块体
             if (ctype != CompressionType::kNone) {
                 // 压缩块: 解压到 buf_ 再解析 restart 数组。
