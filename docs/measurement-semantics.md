@@ -199,3 +199,12 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 `wal_cas_completion_spin_iterations` 控制 CAS follower 等待 leader 完成时的自旋预算：每次未完成轮询先递增迭代计数，迭代数小于预算时执行 `CpuRelax()`，达到预算后调用 `std::this_thread::yield()`；预算为 0 时立即 yield。默认 4000，保持原实现逐次迭代行为。它只改变 CPU 等待策略，不改变 completion 的 acquire/release 条件、WAL 顺序或持久化边界。
 
 库选项可经 JSON 使用 `wal_cas_completion_spin_iterations` 配置；基准进程可用 `LSM_CAS_COMPLETION_SPINS` 覆盖。该环境变量不由库代码读取。Put-only sweep 比较 0/250/1000/2000/4000/8000；端到端 8-thread 50% mixed 比较 250/1000/4000，并归档 completion_spin_iterations/yields。优化判定必须同时看 no-stats 吞吐、P50/P95/P99、错误数与 650,000 条 clean-restart 验证；诊断模式只用于检查 spin/yield 分布。
+
+
+## 16. SST 顺序迭代器 I/O 计数口径
+
+- `block_reads` / `block_read_bytes` 统计通过 SST 读取并通过 CRC 校验的逻辑数据块；既包含点查 `ReadBlock`，也包含顺序迭代器直接读取。字节数包含块 trailer，不等同于用户数据字节。
+- `iterator_direct_read_calls` / `iterator_direct_read_bytes` 只统计 `TableReader::Iterator` 自身发起的同步文件读取请求及实际返回字节。预取命中后的 trailer 读取也计入；通过 `ReadBlock` 回退的压缩块读取仍由逻辑块计数覆盖，不重复计入此“直接读取”口径。
+- 两组指标不可互相替代：一个逻辑块可能由一次直接读取获得，也可能由预读/预取窗口的一次请求覆盖多个逻辑块。不能将 `block_reads` 当作底层系统调用次数。
+- 两项新增迭代器请求计数是进程级 relaxed 原子快照，多 DB 并发时会混合；基准必须在无其他 DB 干扰的独立进程中运行，并在轮次边界调用 `EngineCounters::Reset()`。
+- DB 级 `Stats` 暴露上述请求计数，`metrics_integration` 必须在真实后台 Compaction 后断言逻辑块读取与直接文件请求均非零。
