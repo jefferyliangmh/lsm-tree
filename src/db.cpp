@@ -6536,9 +6536,6 @@ namespace lsm {
             s.write_path.wal_cas_batch_wait.eligible_calls += wal_stats.cas_batch_wait.eligible_calls;
             s.write_path.wal_cas_batch_wait.max_ns = std::max(
                 s.write_path.wal_cas_batch_wait.max_ns, wal_stats.cas_batch_wait.max_ns);
-            s.write_path.wal_cas_hole_wait = merge_duration(impl_->stats_.wal_cas_hole_wait.Snapshot(), wal_stats.cas_hole_wait);
-            s.write_path.wal_cas_hole_wait_timeouts = impl_->stats_.wal_cas_hole_wait_timeouts.load(std::memory_order_relaxed) + wal_stats.cas_hole_wait_timeouts;
-            s.write_path.wal_cas_hole_wait_wakeups = impl_->stats_.wal_cas_hole_wait_wakeups.load(std::memory_order_relaxed) + wal_stats.cas_hole_wait_wakeups;
             const auto merge_duration = [](DurationSnapshot total, const DurationSnapshot& active) {
                 total.total_ns += active.total_ns;
                 total.calls += active.calls;
@@ -6558,6 +6555,9 @@ namespace lsm {
             s.write_path.wal_batch_buffer_build = merge_duration(impl_->stats_.wal_batch_buffer_build.Snapshot(), wal_stats.batch_buffer_build);
             s.write_path.wal_prepare_write = merge_duration(impl_->stats_.wal_prepare_write.Snapshot(), wal_stats.prepare_write);
             s.write_path.wal_durable_boundary = merge_duration(impl_->stats_.wal_durable_boundary.Snapshot(), wal_stats.durable_boundary);
+            s.write_path.wal_cas_hole_wait = merge_duration(impl_->stats_.wal_cas_hole_wait.Snapshot(), wal_stats.cas_hole_wait);
+            s.write_path.wal_cas_hole_wait_timeouts = impl_->stats_.wal_cas_hole_wait_timeouts.load(std::memory_order_relaxed) + wal_stats.cas_hole_wait_timeouts;
+            s.write_path.wal_cas_hole_wait_wakeups = impl_->stats_.wal_cas_hole_wait_wakeups.load(std::memory_order_relaxed) + wal_stats.cas_hole_wait_wakeups;
             s.write_path.wal_cas_pool_hits = impl_->stats_.wal_cas_pool_hits.load(std::memory_order_relaxed) + wal_stats.cas_pool_hits;
             s.write_path.wal_cas_pool_misses = impl_->stats_.wal_cas_pool_misses.load(std::memory_order_relaxed) + wal_stats.cas_pool_misses;
             s.write_path.wal_cas_queue_reserve_retries = impl_->stats_.wal_cas_queue_reserve_retries.load(std::memory_order_relaxed) + wal_stats.cas_queue_reserve_retries;
