@@ -125,16 +125,6 @@ namespace lsm {
                 std::chrono::steady_clock::now() - started).count());
         }
 
-        // 对按固定间隔采样的事件扩展总量；此值是估计而非精确累计，溢出时饱和。
-        uint64_t SampleWeightedElapsedNanos(
-            std::chrono::steady_clock::time_point started, uint32_t sample_weight) {
-            if (sample_weight == 0) return 0;
-            const uint64_t elapsed = ElapsedNanos(started);
-            const uint64_t maximum = ~uint64_t{ 0 };
-            return elapsed > maximum / sample_weight
-                ? maximum : elapsed * sample_weight;
-        }
-
         // C2 计时：steady_clock 纪元毫秒（封存表入队时刻戳用）。
         int64_t SteadyNowMs() {
             return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -565,6 +555,12 @@ namespace lsm {
         : impl_(std::make_unique<Impl>(std::move(opt), read_only)) {
 
         // 在启动后台线程/打开 WAL 前配置高频阶段计时器；之后采样间隔只读。
+        impl_->stats_.capacity_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.write_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.wal_append.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_add.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.rotation.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_encode.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.compaction_input_read.SetSamplingInterval(
@@ -1460,9 +1456,6 @@ namespace lsm {
         ScopedLatencyTimer write_latency_timer(impl_->stats_.write_latency,
             impl_->opt_.collect_write_path_stats,
             impl_->opt_.write_path_stats_sample_every);
-        const bool sample_write_path = write_latency_timer.sampled();
-        const uint32_t write_path_sample_weight = sample_write_path
-            ? impl_->opt_.write_path_stats_sample_every : 0;
         // 只跟踪这个区间：WAL 可能已提交，而对应的 MemTable 应用/完成发布
         // 尚未结束。该窗口内的意外异常必须冻结 DB，并让连续读水位停留在
         // 该批之前。
@@ -1486,27 +1479,25 @@ namespace lsm {
         // 背压重试循环: 每轮先等容量再抢共享锁复核；终止于写入成功或出错。
         try {
         while (true) {
-            const auto capacity_started = sample_write_path
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            Status capacity_status = WaitForWriteCapacity();
-            if (sample_write_path)
-                impl_->stats_.capacity_wait_ns.fetch_add(
-                    SampleWeightedElapsedNanos(capacity_started, write_path_sample_weight),
-                    std::memory_order_relaxed);
+            Status capacity_status;
+            {
+                ScopedDurationRecorder capacity_timer(impl_->stats_.capacity_wait,
+                    impl_->opt_.collect_write_path_stats);
+                capacity_status = WaitForWriteCapacity();
+            }
             if (!capacity_status.ok()) return capacity_status;
 
-            const auto write_lock_started = sample_write_path
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // 关键: 写者只取共享端；此锁覆盖 WAL 追加 + memtable 插入 + 轮转判断，
             // 直到函数返回（或轮转前主动 unlock）。轮转指针替换取独占端时，
             // 所有在途写者都已完成，保证 Add 与 shared_ptr 赋值不竞争。
-            std::shared_lock write_lk(impl_->write_mu_);
+            std::shared_lock write_lk(impl_->write_mu_, std::defer_lock);
             // 只统计获取 write_mu_ 的等待；checkpoint gate 的等待发生在解锁之后，
             // 属于独立准入等待，不混入锁等待阶段。
-            if (sample_write_path)
-                impl_->stats_.write_lock_wait_ns.fetch_add(
-                    SampleWeightedElapsedNanos(write_lock_started, write_path_sample_weight),
-                    std::memory_order_relaxed);
+            {
+                ScopedDurationRecorder write_lock_timer(impl_->stats_.write_lock_wait,
+                    impl_->opt_.collect_write_path_stats);
+                write_lk.lock();
+            }
             // CreateCheckpoint 使用独占 write_mu_ 获取，在发布 checkpoint_active_
             // 之前排空所有更早的写者。之后到达的写者在等待前先放弃共享锁，
             // 因此不会阻塞检查点的 Flush/轮转。
@@ -1549,8 +1540,6 @@ namespace lsm {
 
             // s: 本批在 WAL 组提交中分到的首个序列号（批内连续递增）。
             uint64_t s = 0;
-            const auto wal_started = sample_write_path
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // 开关分派: 单条走 Append，多条走 AppendBatch（P1-8，整批一次
             // leader/follower 组提交）。返回即代表本批已按有效口径落盘：
             // 非预算——全局 sync_wal 或本批显式 sync 任一为真即 fsync；
@@ -1603,9 +1592,13 @@ namespace lsm {
 
             Status st;
             try {
-                st = single
-                    ? impl_->wal_->Append(first->key, first->value, first->type, &s, sync)
-                    : impl_->wal_->AppendBatch(entries, &s, sync);
+                {
+                    ScopedDurationRecorder wal_append_timer(impl_->stats_.wal_append,
+                        impl_->opt_.collect_write_path_stats);
+                    st = single
+                        ? impl_->wal_->Append(first->key, first->value, first->type, &s, sync)
+                        : impl_->wal_->AppendBatch(entries, &s, sync);
+                }
             }
             catch (...) {
                 // WAL 在预约之后立即通过 s 报告分配的序列号。若 s 仍为 0，
@@ -1629,10 +1622,6 @@ namespace lsm {
                 impl_->background_cv_.notify_all();
                 return Status(Code::kIOError);
             }
-            if (sample_write_path)
-                impl_->stats_.wal_append_ns.fetch_add(
-                    SampleWeightedElapsedNanos(wal_started, write_path_sample_weight),
-                    std::memory_order_relaxed);
             if (!st.ok()) {
                 // 错误分支: WAL 已分配号段但写盘失败——数据不会进 memtable，
                 // 但号段必须记为已消耗，防止后续写入复用造成序列号冲突。
@@ -1671,8 +1660,9 @@ namespace lsm {
                 // 快路径（SkipList 分片表）: 不抢 impl_->memtable_mu_，分片内部锁
                 // 已保证并发安全，实测 memtable_lock 等待恒 0。
                 // 只测实际 MemTable 插入循环，不包含 WAL Append 和序列水位发布。
-                const auto add_started = sample_write_path
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                {
+                    ScopedDurationRecorder add_timer(impl_->stats_.memtable_add,
+                        impl_->opt_.collect_write_path_stats);
                 uint64_t seq = s;
                 // 任一异常意味着 WAL 已包含完整批次、MemTable 可能只有前缀；
                 // 冻结当前代际，禁止 Flush/轮转清理 WAL，交由重开重放。
@@ -1694,10 +1684,7 @@ namespace lsm {
                     impl_->memtable_cv_.notify_all();
                     return Status(Code::kIOError);
                 }
-                if (sample_write_path)
-                    impl_->stats_.memtable_add_ns.fetch_add(
-                        SampleWeightedElapsedNanos(add_started, write_path_sample_weight),
-                        std::memory_order_relaxed);
+                }
                 // C0.1: 批内插入全部完成 → 登记区间 [s, last]：推进 impl_->seq_
                 //（只前进不后退，release 与读侧 acquire 配对 5.5）并把连续
                 // 完成前缀吸收进快照水位（乱序批由挂起集合补发）。
@@ -1718,16 +1705,16 @@ namespace lsm {
             else {
                 // 慢路径（AppendOnly 等非线程安全表）: 整段持 impl_->memtable_mu_
                 // 串行插入，逻辑与快路径逐句对应，仅多一把锁。
-                const auto lock_started = sample_write_path
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                std::lock_guard lk(impl_->memtable_mu_);
-                if (sample_write_path)
-                    impl_->stats_.memtable_lock_wait_ns.fetch_add(
-                        SampleWeightedElapsedNanos(lock_started, write_path_sample_weight),
-                        std::memory_order_relaxed);
+                std::unique_lock lk(impl_->memtable_mu_, std::defer_lock);
+                {
+                    ScopedDurationRecorder memtable_lock_timer(impl_->stats_.memtable_lock_wait,
+                        impl_->opt_.collect_write_path_stats);
+                    lk.lock();
+                }
                 // 锁等待由 memtable_lock_wait_ns 单独归因，Add 计时从拿到锁后开始。
-                const auto add_started = sample_write_path
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                {
+                    ScopedDurationRecorder add_timer(impl_->stats_.memtable_add,
+                        impl_->opt_.collect_write_path_stats);
                 uint64_t seq = s;
                 // WAL 含有完整批次，而 MemTable 可能只含其前缀。
                 // 冻结此代际并保留 WAL 以供重放。
@@ -1749,10 +1736,7 @@ namespace lsm {
                     impl_->memtable_cv_.notify_all();
                     return Status(Code::kIOError);
                 }
-                if (sample_write_path)
-                    impl_->stats_.memtable_add_ns.fetch_add(
-                        SampleWeightedElapsedNanos(add_started, write_path_sample_weight),
-                        std::memory_order_relaxed);
+                }
                 // C0.1: 与快路径一致——整段插入在锁内完成后登记区间。
                 // 进入 CompleteSequenceRange 后由它消费 slot；提前转移所有权，
                 // 避免水位发布异常发生在 slot 扣减之后时 RAII 再次扣减。
@@ -1787,21 +1771,19 @@ namespace lsm {
                 // 取独占端，持共享锁去等独占会自死锁。本批数据已插入旧表，
                 // 放锁不影响其可见性。
                 write_lk.unlock();
-                const auto rotation_started = sample_write_path
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 Status rotate_status;
-                try {
-                    rotate_status = RotateMemtable();
+                {
+                    ScopedDurationRecorder rotation_timer(impl_->stats_.rotation,
+                        impl_->opt_.collect_write_path_stats);
+                    try {
+                        rotate_status = RotateMemtable();
+                    }
+                    catch (...) {
+                        // 此写入已在 WAL 中持久化并应用到 MemTable。轮转只是维护；
+                        // 资源耗尽不得把已确认的写入变成外泄的异常。
+                        rotate_status = Status(Code::kIOError);
+                    }
                 }
-                catch (...) {
-                    // 此写入已在 WAL 中持久化并应用到 MemTable。轮转只是维护；
-                    // 资源耗尽不得把已确认的写入变成外泄的异常。
-                    rotate_status = Status(Code::kIOError);
-                }
-                if (sample_write_path)
-                    impl_->stats_.rotation_ns.fetch_add(
-                        SampleWeightedElapsedNanos(rotation_started, write_path_sample_weight),
-                        std::memory_order_relaxed);
                 if (!rotate_status.ok())
                     std::fprintf(stderr,
                         "[lsm] automatic memtable rotation deferred; background retry required\n");
@@ -2942,6 +2924,12 @@ namespace lsm {
                     std::memory_order_relaxed);
                 impl_->stats_.wal_sync_ns.fetch_add(old_wal_stats.sync_ns,
                     std::memory_order_relaxed);
+                impl_->stats_.wal_append_io_calls.fetch_add(old_wal_stats.append_io_calls,
+                    std::memory_order_relaxed);
+                impl_->stats_.wal_flush_to_os_calls.fetch_add(old_wal_stats.flush_to_os_calls,
+                    std::memory_order_relaxed);
+                impl_->stats_.wal_sync_calls.fetch_add(old_wal_stats.sync_calls,
+                    std::memory_order_relaxed);
                 impl_->stats_.wal_encode.Merge(old_wal_stats.encoding);
                 impl_->stats_.wal_metadata_commit.Merge(old_wal_stats.metadata_commit);
                 impl_->stats_.wal_batches.fetch_add(old_wal_stats.batches,
@@ -3151,9 +3139,6 @@ namespace lsm {
     //       LogAndApply + immutable 队首移除 + SuperVersion 发布持 impl_->memtable_mu_
     //       作为一个读视图事务，阻止 compaction 在提交/退队中间发布重复数据视图。
     Status DB::FlushOldestImmutable() {
-        // 纯观测计时，不参与写入、持久化或调度决策。
-        ScopedLatencyTimer flush_latency_timer(impl_->stats_.flush_latency,
-            impl_->opt_.collect_write_path_stats, 1);
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         if (impl_->versions_.CommitStateUncertain())
@@ -3169,6 +3154,8 @@ namespace lsm {
             next_log_number = impl_->immutable_mems_.size() > 1
                 ? impl_->immutable_mems_[1].minimum_log_number : impl_->mutable_log_number_;
         }
+        ScopedLatencyTimer flush_latency_timer(impl_->stats_.flush_latency,
+            impl_->opt_.collect_write_path_stats, 1);
 
         uint64_t file_number = 0;
         Status st;
@@ -3316,6 +3303,8 @@ namespace lsm {
             }
         }
         if (jobs.empty()) return Status::OK();
+        ScopedLatencyTimer flush_latency_timer(impl_->stats_.flush_latency,
+            impl_->opt_.collect_write_path_stats, 1);
 
         // 文件号一次性按序领取，保证与队列顺序一致。
         {
@@ -5899,6 +5888,10 @@ namespace lsm {
             append_kv("capacity_wait_ns", wp.capacity_wait_ns);
             append_kv("write_lock_wait_ns", wp.write_lock_wait_ns);
             append_kv("wal_append_total_inclusive_ns", wp.wal_append_ns);
+            append_kv("background_flush_ns", wp.background_flush_ns);
+            append_kv("flush_mutex_wait_ns", wp.flush_mutex_wait_ns);
+            append_kv("immutable_publish_ns", wp.immutable_publish_ns);
+            append_kv("compaction_lock_hold_ns", wp.compaction_lock_hold_ns);
             append_kv("wal_mutex_wait_ns", wp.wal_mutex_wait_ns);
             append_kv("wal_follower_cv_wait_ns", wp.wal_queue_wait_ns);
             append_kv("wal_ticket_order_wait_ns", wp.wal_ticket_wait_ns);
@@ -5908,8 +5901,11 @@ namespace lsm {
             // wal_group_commit_wait_calls 由下面的标准 DurationSnapshot 导出生成。
             append_kv("wal_encode_ns", wp.wal_encode.total_ns);
             append_kv("wal_append_io_ns", wp.wal_append_io_ns);
+            append_kv("wal_append_io_calls", wp.wal_append_io_calls);
             append_kv("wal_flush_to_os_ns", wp.wal_flush_to_os_ns);
+            append_kv("wal_flush_to_os_calls", wp.wal_flush_to_os_calls);
             append_kv("wal_sync_ns", wp.wal_sync_ns);
+            append_kv("wal_sync_calls", wp.wal_sync_calls);
             append_kv("wal_metadata_commit_ns", wp.wal_metadata_commit.total_ns);
             append_kv("memtable_lock_wait_ns", wp.memtable_lock_wait_ns);
             append_kv("memtable_add_ns", wp.memtable_add_ns);
@@ -5929,8 +5925,13 @@ namespace lsm {
                 append_kv((std::string(prefix) + "_estimated_total_ns").c_str(),
                     duration.EstimatedTotalNs());
             };
-            // WAL 阶段也必须输出采样分母、样本数和扩展估算值；
-            // 仅输出 total_ns 会让属性读取者无法判断采样覆盖率。
+            // 写路径各阶段分别输出 eligible/sample 分母和估算累计值。
+            append_duration("capacity_wait", wp.capacity_wait);
+            append_duration("write_lock_wait", wp.write_lock_wait);
+            append_duration("wal_append_total_inclusive", wp.wal_append);
+            append_duration("memtable_lock_wait", wp.memtable_lock_wait);
+            append_duration("memtable_add", wp.memtable_add);
+            append_duration("rotation", wp.rotation);
             append_duration("wal_group_commit_wait", wp.wal_group_commit_wait);
             append_duration("wal_encode", wp.wal_encode);
             append_duration("wal_metadata_commit", wp.wal_metadata_commit);
@@ -5992,11 +5993,21 @@ namespace lsm {
             append_percentile("compaction_latency_p95_approx", wp.compaction_latency, 95);
             append_kv("background_flushes", wp.background_flushes);
         } else if (name == "lsm.compaction") {
+            append_kv("user_write_bytes", s.user_write_bytes);
+            append_kv("flush_sst_bytes", s.flush_bytes);
             append_kv("compaction_input_bytes", s.compaction_input_bytes);
             append_kv("compaction_output_bytes", s.compaction_output_bytes);
-            const double wa = s.user_write_bytes > 0
-                ? static_cast<double>(s.compaction_output_bytes) / s.user_write_bytes : 0.0;
-            std::snprintf(buf, sizeof(buf), "write_amplification=%.3f\n", wa);
+            const double user_bytes = static_cast<double>(s.user_write_bytes);
+            const double compaction_output_per_user_byte = user_bytes > 0.0
+                ? static_cast<double>(s.compaction_output_bytes) / user_bytes : 0.0;
+            const double sst_write_amplification = user_bytes > 0.0
+                ? (static_cast<double>(s.flush_bytes) + static_cast<double>(s.compaction_output_bytes))
+                    / user_bytes : 0.0;
+            std::snprintf(buf, sizeof(buf),
+                "compaction_output_per_user_byte=%.3f\n"
+                "sst_write_amplification=%.3f\n"
+                "write_amplification=%.3f\n",
+                compaction_output_per_user_byte, sst_write_amplification, sst_write_amplification);
             out += buf;
             append_kv("conflict_candidates", s.compaction_conflict_candidates);
             append_kv("conflict_blocked", s.compaction_conflict_blocked);
@@ -6011,8 +6022,10 @@ namespace lsm {
             out += "snapshot_consistency=weak\n";
             append_kv("pending_compaction_bytes", s.pending_compaction_bytes);
             append_kv("write_stops", s.write_stops);
-            append_kv("flush_backlog_queued_plus_running", s.flush_queue_depth);
-            append_kv("compaction_backlog_queued_plus_running", s.compaction_queue_depth);
+            append_kv("flush_queued_tasks", s.flush_queued_tasks);
+            append_kv("flush_backlog_queued_plus_running", s.flush_backlog_depth);
+            append_kv("compaction_queued_tasks", s.compaction_queued_tasks);
+            append_kv("compaction_backlog_queued_plus_running", s.compaction_backlog_depth);
             append_kv("flush_tasks_submitted", s.flush_tasks_submitted);
             append_kv("flush_tasks_started", s.flush_tasks_started);
             append_kv("flush_tasks_completed", s.scheduler_flush_tasks);
@@ -6084,12 +6097,18 @@ namespace lsm {
         s.write_stops = impl_->stats_.write_stops.load(std::memory_order_relaxed);
         s.immutable_memtables_peak = impl_->stats_.immutable_memtables_peak.load(
             std::memory_order_relaxed);
-        s.write_path.capacity_wait_ns = impl_->stats_.capacity_wait_ns.load(std::memory_order_relaxed);
-        s.write_path.write_lock_wait_ns = impl_->stats_.write_lock_wait_ns.load(std::memory_order_relaxed);
-        s.write_path.wal_append_ns = impl_->stats_.wal_append_ns.load(std::memory_order_relaxed);
-        s.write_path.memtable_lock_wait_ns = impl_->stats_.memtable_lock_wait_ns.load(std::memory_order_relaxed);
-        s.write_path.memtable_add_ns = impl_->stats_.memtable_add_ns.load(std::memory_order_relaxed);
-        s.write_path.rotation_ns = impl_->stats_.rotation_ns.load(std::memory_order_relaxed);
+        s.write_path.capacity_wait = impl_->stats_.capacity_wait.Snapshot();
+        s.write_path.capacity_wait_ns = s.write_path.capacity_wait.EstimatedTotalNs();
+        s.write_path.write_lock_wait = impl_->stats_.write_lock_wait.Snapshot();
+        s.write_path.write_lock_wait_ns = s.write_path.write_lock_wait.EstimatedTotalNs();
+        s.write_path.wal_append = impl_->stats_.wal_append.Snapshot();
+        s.write_path.wal_append_ns = s.write_path.wal_append.EstimatedTotalNs();
+        s.write_path.memtable_lock_wait = impl_->stats_.memtable_lock_wait.Snapshot();
+        s.write_path.memtable_lock_wait_ns = s.write_path.memtable_lock_wait.EstimatedTotalNs();
+        s.write_path.memtable_add = impl_->stats_.memtable_add.Snapshot();
+        s.write_path.memtable_add_ns = s.write_path.memtable_add.EstimatedTotalNs();
+        s.write_path.rotation = impl_->stats_.rotation.Snapshot();
+        s.write_path.rotation_ns = s.write_path.rotation.EstimatedTotalNs();
         s.write_path.background_flush_ns = impl_->stats_.background_flush_ns.load(std::memory_order_relaxed);
         s.write_path.background_flushes = impl_->stats_.background_flushes.load(std::memory_order_relaxed);
         s.write_path.flush_mutex_wait_ns = impl_->stats_.flush_mutex_wait_ns.load(std::memory_order_relaxed);
@@ -6153,6 +6172,12 @@ namespace lsm {
                 wal_stats.flush_to_os_ns;
             s.write_path.wal_sync_ns = impl_->stats_.wal_sync_ns.load(std::memory_order_relaxed) +
                 wal_stats.sync_ns;
+            s.write_path.wal_append_io_calls =
+                impl_->stats_.wal_append_io_calls.load(std::memory_order_relaxed) + wal_stats.append_io_calls;
+            s.write_path.wal_flush_to_os_calls =
+                impl_->stats_.wal_flush_to_os_calls.load(std::memory_order_relaxed) + wal_stats.flush_to_os_calls;
+            s.write_path.wal_sync_calls =
+                impl_->stats_.wal_sync_calls.load(std::memory_order_relaxed) + wal_stats.sync_calls;
             s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
             s.write_path.wal_encode.total_ns += wal_stats.encoding.total_ns;
             s.write_path.wal_encode.calls += wal_stats.encoding.calls;
@@ -6248,18 +6273,20 @@ namespace lsm {
         if (impl_->scheduler_) {
             s.scheduler_flush_tasks = impl_->scheduler_->FlushCompleted();
             s.scheduler_compaction_tasks = impl_->scheduler_->CompactionCompleted();
-            // backlog 统一定义为排队 + 正在执行；不再把逻辑 in-flight 标志
-            // 与线程池 running 重复计数。两个计数器分别保留，便于诊断状态偏差。
-            s.flush_queue_depth = impl_->scheduler_->FlushQueued() +
-                static_cast<size_t>(impl_->scheduler_->FlushRunning());
-            s.compaction_queue_depth = impl_->scheduler_->CompactionQueued() +
-                static_cast<size_t>(impl_->scheduler_->CompactionRunning());
+            // queued 是尚未开始的等待任务；backlog = queued + running。
+            // 历史 *_queue_depth 保留为 backlog 兼容别名。
+            s.flush_queued_tasks = impl_->scheduler_->FlushQueued();
+            s.compaction_queued_tasks = impl_->scheduler_->CompactionQueued();
+            s.flush_tasks_inflight = static_cast<size_t>(impl_->scheduler_->FlushRunning());
+            s.compaction_tasks_inflight = static_cast<size_t>(impl_->scheduler_->CompactionRunning());
+            s.flush_backlog_depth = s.flush_queued_tasks + s.flush_tasks_inflight;
+            s.compaction_backlog_depth = s.compaction_queued_tasks + s.compaction_tasks_inflight;
+            s.flush_queue_depth = s.flush_backlog_depth;
+            s.compaction_queue_depth = s.compaction_backlog_depth;
             s.flush_tasks_submitted = impl_->scheduler_->FlushSubmitted();
             s.compaction_tasks_submitted = impl_->scheduler_->CompactionSubmitted();
             s.flush_tasks_started = impl_->scheduler_->FlushStarted();
             s.compaction_tasks_started = impl_->scheduler_->CompactionStarted();
-            s.flush_tasks_inflight = static_cast<size_t>(impl_->scheduler_->FlushRunning());
-            s.compaction_tasks_inflight = static_cast<size_t>(impl_->scheduler_->CompactionRunning());
             s.flush_queue_wait_ns = impl_->scheduler_->FlushQueueWaitNs();
             s.compaction_queue_wait_ns = impl_->scheduler_->CompactionQueueWaitNs();
             s.flush_task_run_ns = impl_->scheduler_->FlushRunNs();

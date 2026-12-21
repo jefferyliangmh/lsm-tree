@@ -89,6 +89,10 @@ int main() {
         REQUIRE_METRIC(running_while_blocked == 1);
         REQUIRE_METRIC(pool.Running() == 0);
         REQUIRE_METRIC(pool.Completed() == 1);
+        REQUIRE_METRIC(pool.Submitted() == 1);
+        REQUIRE_METRIC(pool.Started() == 1);
+        REQUIRE_METRIC(pool.QueueWaitNs() == 0);
+        REQUIRE_METRIC(pool.RunNs() == 0);
     }
     {
         // 确定性制造一个在途任务和一个排队任务，验证队列年龄/在途年龄、
@@ -183,6 +187,15 @@ int main() {
         REQUIRE_METRIC(off.calls == 0);
         REQUIRE_METRIC(off.sampling_interval == 0);
         REQUIRE_METRIC(off.EstimatedTotalNs() == 0);
+
+        AtomicDurationCounter partial;
+        partial.SetSamplingInterval(64);
+        for (uint64_t i = 0; i < 100; ++i)
+            if (partial.MarkEligible()) partial.Record(100);
+        const auto partial_snapshot = partial.Snapshot();
+        REQUIRE_METRIC(partial_snapshot.eligible_calls == 100);
+        REQUIRE_METRIC(partial_snapshot.calls == 1);
+        REQUIRE_METRIC(partial_snapshot.EstimatedTotalNs() == 10000);
     }
     {
         // 多线程同时进入同一计时器：eligible 与 sampled 必须无丢失，

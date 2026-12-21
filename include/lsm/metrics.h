@@ -157,7 +157,7 @@ private:
 
 // 累计阶段计时：独立于延迟直方图，提供采样数、eligible 数与近似总耗时。
 // calls/total_ns/max_ns 只覆盖真实计时样本；eligible_calls 是进入阶段计时器的总次数。
-// 非全采样时 EstimatedTotalNs() 是按固定间隔扩展的估算值，不是精确累计。
+// 非全采样时 EstimatedTotalNs() = 样本均值 × 本阶段 eligible 数；这是估算，不是精确累计。
 struct DurationSnapshot {
     uint64_t total_ns = 0;          // 实际样本耗时和（ns）
     uint64_t calls = 0;             // 实际完成计时的样本数
@@ -172,10 +172,16 @@ struct DurationSnapshot {
     }
 
     uint64_t EstimatedTotalNs() const noexcept {
-        if (sampling_interval == 0) return 0;
+        // 固定乘 sampling_interval 在短窗口/不完整周期中会系统性低估；
+        // 用本阶段自己的 calls/eligible_calls，不能借用其它阶段的分母。
+        if (sampling_interval == 0 || calls == 0 || eligible_calls == 0) return 0;
+        const long double estimate =
+            static_cast<long double>(total_ns) *
+            static_cast<long double>(eligible_calls) /
+            static_cast<long double>(calls);
         const uint64_t maximum = ~uint64_t{ 0 };
-        return total_ns > maximum / sampling_interval
-            ? maximum : total_ns * sampling_interval;
+        if (estimate >= static_cast<long double>(maximum)) return maximum;
+        return static_cast<uint64_t>(estimate);
     }
 };
 

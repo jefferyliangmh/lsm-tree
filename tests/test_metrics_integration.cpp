@@ -41,7 +41,7 @@ int main() {
     opt.flush_threads = 1;
     opt.compaction_threads = 1;
     opt.max_parallel_compactions = 1;
-    opt.parallel_flush_builders = 1;
+    opt.parallel_flush_builders = 2;
     opt.sync_wal = true;
     opt.wal_sync_interval_us = 10000;
     opt.wal_bytes_per_sync = 1;
@@ -96,6 +96,16 @@ int main() {
             stats.write_path.write_latency.eligible_count);
         REQUIRE_METRIC(stats.write_path.write_latency.sampling_interval == 1);
         REQUIRE_METRIC(stats.write_path.write_latency.ObservedSamplingRatio() == 1.0);
+        REQUIRE_METRIC(stats.write_path.capacity_wait.calls > 0);
+        REQUIRE_METRIC(stats.write_path.capacity_wait.calls == stats.write_path.capacity_wait.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.write_lock_wait.calls > 0);
+        REQUIRE_METRIC(stats.write_path.write_lock_wait.calls == stats.write_path.write_lock_wait.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.wal_append.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_append.calls == stats.write_path.wal_append.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.memtable_add.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_add.calls == stats.write_path.memtable_add.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.rotation.calls > 0);
+        REQUIRE_METRIC(stats.write_path.rotation.calls == stats.write_path.rotation.eligible_calls);
         // 后台分布采样是全采样；每个分布都要报告 eligible 与真实样本数。
         REQUIRE_METRIC(stats.write_path.flush_latency.eligible_count > 0);
         REQUIRE_METRIC(stats.write_path.flush_latency.count == stats.write_path.flush_latency.eligible_count);
@@ -117,10 +127,13 @@ int main() {
             stats.write_path.wal_encode.eligible_calls);
         REQUIRE_METRIC(stats.write_path.wal_metadata_commit.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_append_io_ns > 0);
+        REQUIRE_METRIC(stats.write_path.wal_append_io_calls > 0);
         // 预算模式会先 Flush 排空用户态缓冲，再由后台 Sync 持久化；
         // 两个计时器独立，不能把 Flush 时间并入 fsync。
         REQUIRE_METRIC(stats.write_path.wal_flush_to_os_ns > 0);
+        REQUIRE_METRIC(stats.write_path.wal_flush_to_os_calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_sync_ns > 0);
+        REQUIRE_METRIC(stats.write_path.wal_sync_calls > 0);
 
         // Flush：以下断言分别证明真实的内容构建、Finish、文件 Sync、目录 Sync、
         // reader 打开、MANIFEST 提交、SuperVersion 发布和 WAL 回收已执行。

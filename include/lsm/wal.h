@@ -74,6 +74,8 @@ namespace lsm {
             DurationSnapshot encoding;     // 编码与 CRC 阶段，含锁内/锁外编码
             DurationSnapshot group_commit_wait; // legacy leader 主动聚批窗口；与 follower 等待重叠
             DurationSnapshot metadata_commit; // durable boundary/segment 发布到 MANIFEST 的阶段
+            uint64_t append_io_calls = 0;   // WritableFile::Append 调用尝试数（包括失败）
+            uint64_t flush_to_os_calls = 0;  // WritableFile::Flush 调用尝试数（包括失败）
         };
 
         struct MetadataCallbacks {
@@ -352,6 +354,8 @@ namespace lsm {
         std::atomic<uint64_t> flush_to_os_ns_{ 0 };
         std::atomic<uint64_t> sync_ns_{ 0 };
         std::atomic<uint64_t> sync_calls_{ 0 };
+        std::atomic<uint64_t> append_io_calls_{ 0 };
+        std::atomic<uint64_t> flush_to_os_calls_{ 0 };
         AtomicDurationCounter encoding_duration_;
         AtomicDurationCounter group_commit_wait_duration_;
         AtomicDurationCounter metadata_commit_duration_;

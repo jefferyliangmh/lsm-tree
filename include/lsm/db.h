@@ -68,9 +68,9 @@ namespace lsm {
     // 计时字段仅在 collect_write_path_stats=true 时非零；单位见各行。
     // WAL 细分项 = 已轮转代际的累计 + 当前活跃 WAL 的实时值。
     struct WritePathStats {
-        // 以下六项由 write_latency 的同一采样序列驱动，按采样间隔扩展为估计累计值。
-        // sample_every=1 时是精确累计；N>1 时是趋势估计，应同时查看 write_latency
-        // 的 eligible_count/count/sampling_interval。sample_every=0 时这些字段为 0。
+        // 以下六项各自维护独立阶段采样分母；*_ns 是该阶段样本均值 × eligible 数的估计值。
+        // 每项必须与末尾对应 DurationSnapshot 的 calls/eligible_calls/sampling_interval 一起解读。
+        // sample_every=1 时全采样；sample_every=0 时只累计 eligible 数，不产生时长样本。
         uint64_t capacity_wait_ns = 0;       // 估计的背压等待（ns）：stop 阻塞 + slowdown 短睡
         uint64_t write_lock_wait_ns = 0;     // 估计的 write_mu_ 共享锁等待（ns）
         uint64_t wal_append_ns = 0;          // 估计的 WAL Append/AppendBatch 全程（ns）
@@ -134,6 +134,16 @@ namespace lsm {
         DurationSnapshot compaction_reclaim;          // 旧 SST cache eviction + 删除 + 目录同步
         // 末尾字段，保持旧版 WritePathStats 聚合初始化顺序。
         DurationSnapshot compaction_output_finish;     // 每个输出 SST 的 FinishUnsynced（全量计时）
+        // 新增字段追加于末尾，避免改变既有聚合初始化顺序。
+        uint64_t wal_append_io_calls = 0;
+        uint64_t wal_flush_to_os_calls = 0;
+        uint64_t wal_sync_calls = 0;
+        DurationSnapshot capacity_wait;
+        DurationSnapshot write_lock_wait;
+        DurationSnapshot wal_append;
+        DurationSnapshot memtable_lock_wait;
+        DurationSnapshot memtable_add;
+        DurationSnapshot rotation;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -152,7 +162,7 @@ namespace lsm {
         uint64_t write_stops = 0;                // 触发 stop 阻塞次数（次）
         uint64_t user_write_bytes = 0;           // 用户写入 key+value 累计（字节）
         uint64_t flush_bytes = 0;                // flush 产出 SST 累计（字节）
-        uint64_t compaction_input_bytes = 0;     // 归并输入累计（字节）；输出/输入 ≈ 写放大
+        uint64_t compaction_input_bytes = 0;     // 归并输入读取累计（字节）；用于归并 I/O 与读放大诊断
         uint64_t compaction_output_bytes = 0;    // 归并输出累计（字节）
         uint64_t block_reads = 0;                // 下盘块读次数（次，进程级 EngineCounters）
         uint64_t block_read_bytes = 0;           // 下盘读字节（字节，进程级）
@@ -166,8 +176,8 @@ namespace lsm {
         int tuned_bloom_bits = 0;                // 当前自适应位宽（bit/key）
         uint64_t scheduler_flush_tasks = 0;      // flush 池已完成任务（次）
         uint64_t scheduler_compaction_tasks = 0; // compaction 池已完成任务（次）
-        size_t flush_queue_depth = 0;            // flush 池排队深度（个）
-        size_t compaction_queue_depth = 0;       // compaction 排队 + 在途（个，backlog 口径）
+        size_t flush_queue_depth = 0;            // 兼容字段：排队 + 在途（backlog）；新代码用显式字段
+        size_t compaction_queue_depth = 0;       // 兼容字段：排队 + 在途（backlog）
         // 调度器累计计数可由相邻采样点差分得到窗口速率；队列/在途年龄是当前观测。
         uint64_t flush_tasks_submitted = 0, flush_tasks_started = 0;
         uint64_t compaction_tasks_submitted = 0, compaction_tasks_started = 0;
@@ -200,6 +210,10 @@ namespace lsm {
         std::vector<uint64_t> compaction_output_by_level;
         // 按目标层分解的归并任务数（次，下标=目标层号）。
         std::vector<uint64_t> compaction_tasks_by_level;
+        // 等待队列与总 backlog 分离；backlog = queued + running。
+        // 历史 *_queue_depth 字段保留并继续等于 backlog。
+        size_t flush_queued_tasks = 0, compaction_queued_tasks = 0;
+        size_t flush_backlog_depth = 0, compaction_backlog_depth = 0;
     };
 
     // 执行期完整性检查的范围。可按位组合。kFull 只表示下面三种检查都跑完，
@@ -773,12 +787,13 @@ namespace lsm {
             std::atomic<uint64_t> compactions{ 0 };           // 成功完成的归并任务数（次）
             std::atomic<uint64_t> write_slowdowns{ 0 };       // slowdown 短睡次数（次）
             std::atomic<uint64_t> write_stops{ 0 };           // stop 阻塞次数（次）
-            std::atomic<uint64_t> capacity_wait_ns{ 0 };      // 背压等待累计（ns）
-            std::atomic<uint64_t> write_lock_wait_ns{ 0 };    // write_mu_ 共享锁等待（ns）
-            std::atomic<uint64_t> wal_append_ns{ 0 };         // WAL Append 全程（ns）
-            std::atomic<uint64_t> memtable_lock_wait_ns{ 0 }; // memtable_mu_ 等待（ns）
-            std::atomic<uint64_t> memtable_add_ns{ 0 };       // Add/ApplyWrite 循环（ns；不含慢路径锁等待）
-            std::atomic<uint64_t> rotation_ns{ 0 };           // 前台轮转耗时（ns）
+            // 高频阶段分别维护采样分母，避免与全局写入次数的采样相位混叠。
+            AtomicDurationCounter capacity_wait;
+            AtomicDurationCounter write_lock_wait;
+            AtomicDurationCounter wal_append;
+            AtomicDurationCounter memtable_lock_wait;
+            AtomicDurationCounter memtable_add;
+            AtomicDurationCounter rotation;
             // 以下 WAL 细分项在轮转时从旧 WAL 收割累计；活跃 WAL 的实时值
             // 由 GetStats 现场相加，避免每次 Append 跨对象累加。
             std::atomic<uint64_t> wal_mutex_wait_ns{ 0 };     // WAL 组提交锁等待（ns，已轮转代际累计）
@@ -789,6 +804,9 @@ namespace lsm {
             std::atomic<uint64_t> wal_append_io_ns{ 0 };      // WritableFile::Append（ns，同上）
             std::atomic<uint64_t> wal_flush_to_os_ns{ 0 };    // WritableFile::Flush（ns，同上）
             std::atomic<uint64_t> wal_sync_ns{ 0 };           // WritableFile::Sync（ns，同上）
+            std::atomic<uint64_t> wal_append_io_calls{ 0 };
+            std::atomic<uint64_t> wal_flush_to_os_calls{ 0 };
+            std::atomic<uint64_t> wal_sync_calls{ 0 };
             std::atomic<uint64_t> wal_batches{ 0 };           // WAL 批次数（批，同上）
             std::atomic<uint64_t> wal_records{ 0 };           // WAL 记录数（条，同上）
             // WAL 批次大小直方图（已轮转代际累计）：[i]=恰好 i 条的批次数（i=1..7），[8]=>=8。
