@@ -78,7 +78,7 @@ jobs:
           ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
       - name: Actual DB write performance matrix (repeated)
         run: |
-          ./build-linux/lsm_bench_write_contention 10000 5 1000 | tee out/ci/write-contention.log
+          ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention.log
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4

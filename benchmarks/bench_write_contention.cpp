@@ -6,7 +6,7 @@
 // 口径: key 在计时前构造；DB/线程创建与析构、最终 Flush 均在计时外；
 //       MemTable 容量足够大，避免后台轮转混入 WAL/MemTable 前台基准。
 //       对照生产默认观测关闭与 1/64 归因采样；后台阶段覆盖由 metrics_integration/Soak 验证。
-// 用法: lsm_bench_write_contention [async_ops_per_thread=200000] [repeats=5]
+// 用法: lsm_bench_write_contention [async_ops_per_thread=200000] [repeats=6]
 //                                [sync_ops_per_thread=10000]
 //       可通过 LSM_P1/LSM_* 环境变量做受控选项 A/B；本程序会显式固定 sync_wal。
 // ============================================================================
@@ -283,25 +283,34 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
     return ok;
 }
 
-void RunMatrix(bool sync, bool collect_stats, uint64_t ops_per_thread, int repeats) {
-    std::printf("\n[write_matrix] sync_wal=%d collect_stats=%d ops_per_thread=%llu repeats=%d "
-        "measurement=Put_only key_prebuilt=1 stats_sample_every=%u\n",
-        sync ? 1 : 0, collect_stats ? 1 : 0,
-        static_cast<unsigned long long>(ops_per_thread), repeats, collect_stats ? 64u : 0u);
+void RunMatrix(bool sync, uint64_t ops_per_thread, int repeats) {
+    std::printf("\\n[write_matrix] sync_wal=%d ops_per_thread=%llu repeats=%d "
+        "measurement=Put_only key_prebuilt=1 stats_modes=disabled,1/64 order=alternating\\n",
+        sync ? 1 : 0, static_cast<unsigned long long>(ops_per_thread), repeats);
     for (int threads : { 1, 2, 4, 8 }) {
-        std::vector<double> throughput;
-        throughput.reserve(static_cast<size_t>(repeats));
+        std::vector<double> throughput[2];
+        throughput[0].reserve(static_cast<size_t>(repeats));
+        throughput[1].reserve(static_cast<size_t>(repeats));
         for (int repeat = 0; repeat < repeats; ++repeat) {
-            RunResult result;
-            if (!RunBench(threads, sync, collect_stats, ops_per_thread, repeat, &result))
-                std::exit(1);
-            throughput.push_back(result.ops_per_sec);
+            // 每轮交替先后顺序，避免 disabled 与 1/64 永远处于不同温度/频率阶段。
+            const bool first_collect = (repeat % 2) != 0;
+            for (int slot = 0; slot < 2; ++slot) {
+                const bool collect_stats = slot == 0 ? first_collect : !first_collect;
+                RunResult result;
+                if (!RunBench(threads, sync, collect_stats, ops_per_thread, repeat, &result))
+                    std::exit(1);
+                throughput[collect_stats ? 1 : 0].push_back(result.ops_per_sec);
+            }
         }
-        std::printf("[write_median] sync=%d collect_stats=%d threads=%d repeats=%d median_ops_per_sec=%.0f "
-            "min_ops_per_sec=%.0f max_ops_per_sec=%.0f\n",
-            sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeats, Median(throughput),
-            *std::min_element(throughput.begin(), throughput.end()),
-            *std::max_element(throughput.begin(), throughput.end()));
+        for (int mode = 0; mode < 2; ++mode) {
+            const bool collect_stats = mode == 1;
+            const auto& values = throughput[mode];
+            std::printf("[write_median] sync=%d collect_stats=%d threads=%d repeats=%d "
+                "median_ops_per_sec=%.0f min_ops_per_sec=%.0f max_ops_per_sec=%.0f\\n",
+                sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeats, Median(values),
+                *std::min_element(values.begin(), values.end()),
+                *std::max_element(values.begin(), values.end()));
+        }
     }
 }
 
@@ -310,7 +319,7 @@ void RunMatrix(bool sync, bool collect_stats, uint64_t ops_per_thread, int repea
 int main(int argc, char** argv) {
     const uint64_t async_ops = argc > 1
         ? static_cast<uint64_t>(std::strtoull(argv[1], nullptr, 10)) : 200000;
-    const int repeats = argc > 2 ? std::atoi(argv[2]) : 5;
+    const int repeats = argc > 2 ? std::atoi(argv[2]) : 6;
     const uint64_t sync_ops = argc > 3
         ? static_cast<uint64_t>(std::strtoull(argv[3], nullptr, 10)) : 10000;
     if (async_ops == 0 || sync_ops == 0 || repeats <= 0 ||
@@ -329,9 +338,7 @@ int main(int argc, char** argv) {
 
     // 每种持久化契约都同时跑生产默认观测关闭与 1/64 归因两档，
     // 生产吞吐以 collect_stats=0 为主，不能用插桩吞吐替代。
-    RunMatrix(false, false, async_ops, repeats);
-    RunMatrix(false, true, async_ops, repeats);
-    RunMatrix(true, false, sync_ops, repeats);
-    RunMatrix(true, true, sync_ops, repeats);
+    RunMatrix(false, async_ops, repeats);
+    RunMatrix(true, sync_ops, repeats);
     return 0;
 }
