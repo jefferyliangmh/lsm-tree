@@ -832,6 +832,9 @@ int main(int argc, char** argv) {
                 *line += "_total_ns_overflow=" + std::to_string(total_ns_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
+                *line += "_cumulative_total_ns_overflow=" + std::to_string(now.total_ns_overflow ? 1 : 0);
+                *line += " ";
+                *line += name;
                 *line += "_estimate_overflow=" + std::to_string(estimated_delta_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
@@ -845,7 +848,7 @@ int main(int argc, char** argv) {
                 *line += "_total_estimate_overflow=" + std::to_string(total_estimate_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
-                *line += "_total_ms=" + (total_estimate_overflow
+                *line += "_total_ms=" + ((now.total_ns_overflow || total_estimate_overflow)
                     ? std::string("unavailable")
                     : std::to_string(static_cast<double>(now.EstimatedTotalNs()) / 1.0e6));
             };
