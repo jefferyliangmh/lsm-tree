@@ -77,10 +77,11 @@ namespace lsm {
         uint64_t wal_mutex_wait_ns = 0;      // WAL 组提交锁等待（ns）
         uint64_t wal_queue_wait_ns = 0;      // 传统组提交 follower 的 cv 等待（ns；与 Append/Sync 可能重叠）
         uint64_t wal_ticket_wait_ns = 0;     // 编码顺序票号等待（ns；自旋+cv）
-        uint64_t wal_cas_completion_wait_ns = 0;
-        DurationSnapshot wal_group_commit_wait; // legacy leader 主动聚批窗口，可能与 follower 等待重叠 // CAS 入队后等待批次完成（ns；与 leader Append/Sync 重叠）
-        uint64_t wal_append_io_ns = 0;       // leader 实际写盘 I/O（ns）
-        uint64_t wal_sync_ns = 0;            // WAL fsync 耗时（ns，全局 sync_wal 或按批 sync 触发才有值）
+        uint64_t wal_cas_completion_wait_ns = 0; // CAS 入队后等待批次完成（ns；与 leader Append/Sync 重叠）
+        DurationSnapshot wal_group_commit_wait; // legacy leader 主动聚批窗口，可能与 follower 等待重叠
+        uint64_t wal_append_io_ns = 0;       // leader WritableFile::Append（ns）
+        uint64_t wal_flush_to_os_ns = 0;     // WritableFile::Flush，排空用户态缓冲到 OS（ns）
+        uint64_t wal_sync_ns = 0;            // WritableFile::Sync 持久化同步（ns）
         uint64_t wal_batches = 0;            // WAL 批次数（批）；records/batches = 平均批聚合度
         uint64_t wal_records = 0;            // WAL 记录数（条）
         // WAL 批次大小直方图：wal_batch_hist[i] = 恰好 i 条的批次数（i=1..7），
