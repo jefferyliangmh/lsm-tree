@@ -177,6 +177,27 @@ namespace lsm {
         uint64_t flat_run_merge_records = 0;
         uint64_t completion_out_of_order_ranges = 0;
         uint64_t completion_max_pending_ranges = 0;
+        // WAL 内部拆分：CAS 队列节点/预留/链接/消费、IO 锁、缓冲组装和持久边界。
+        DurationSnapshot wal_cas_node_acquire;
+        DurationSnapshot wal_cas_enqueue_reserve;
+        DurationSnapshot wal_cas_enqueue_link;
+        DurationSnapshot wal_cas_queue_drain;
+        DurationSnapshot wal_cas_batch_assemble;
+        DurationSnapshot wal_io_mutex_wait;
+        DurationSnapshot wal_batch_buffer_build;
+        DurationSnapshot wal_prepare_write;
+        DurationSnapshot wal_durable_boundary;
+        uint64_t wal_cas_pool_hits = 0;
+        uint64_t wal_cas_pool_misses = 0;
+        uint64_t wal_cas_queue_reserve_retries = 0;
+        uint64_t wal_cas_leader_contention = 0;
+        uint64_t wal_cas_completion_spin_iterations = 0;
+        uint64_t wal_cas_completion_yields = 0;
+        // 准入决策和真实阻塞拆分；capacity_wait 保留为整个准入函数父阶段。
+        DurationSnapshot capacity_fast_check;
+        DurationSnapshot capacity_stop_wait;
+        DurationSnapshot capacity_slowdown_wait;
+        DurationSnapshot capacity_compaction_backlog_wait;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -828,6 +849,10 @@ namespace lsm {
             std::atomic<uint64_t> write_stops{ 0 };           // stop 阻塞次数（次）
             // 高频阶段分别维护采样分母，避免与全局写入次数的采样相位混叠。
             AtomicDurationCounter capacity_wait;
+            AtomicDurationCounter capacity_fast_check;
+            AtomicDurationCounter capacity_stop_wait;
+            AtomicDurationCounter capacity_slowdown_wait;
+            AtomicDurationCounter capacity_compaction_backlog_wait;
             AtomicDurationCounter write_lock_wait;
             AtomicDurationCounter wal_append;
             AtomicDurationCounter memtable_lock_wait;
@@ -874,6 +899,21 @@ namespace lsm {
             std::atomic<uint64_t> wal_cas_completion_wait_ns{ 0 }; // CAS 入队→本批完成（ns，同上）
             AtomicDurationCounter wal_group_commit_wait;
             AtomicDurationCounter wal_cas_batch_wait;
+            AtomicDurationCounter wal_cas_node_acquire;
+            AtomicDurationCounter wal_cas_enqueue_reserve;
+            AtomicDurationCounter wal_cas_enqueue_link;
+            AtomicDurationCounter wal_cas_queue_drain;
+            AtomicDurationCounter wal_cas_batch_assemble;
+            AtomicDurationCounter wal_io_mutex_wait;
+            AtomicDurationCounter wal_batch_buffer_build;
+            AtomicDurationCounter wal_prepare_write;
+            AtomicDurationCounter wal_durable_boundary;
+            std::atomic<uint64_t> wal_cas_pool_hits{ 0 };
+            std::atomic<uint64_t> wal_cas_pool_misses{ 0 };
+            std::atomic<uint64_t> wal_cas_queue_reserve_retries{ 0 };
+            std::atomic<uint64_t> wal_cas_leader_contention{ 0 };
+            std::atomic<uint64_t> wal_cas_completion_spin_iterations{ 0 };
+            std::atomic<uint64_t> wal_cas_completion_yields{ 0 };
             std::atomic<uint64_t> wal_append_io_ns{ 0 };      // WritableFile::Append（ns，同上）
             std::atomic<uint64_t> wal_flush_to_os_ns{ 0 };    // WritableFile::Flush（ns，同上）
             std::atomic<uint64_t> wal_sync_ns{ 0 };           // WritableFile::Sync（ns，同上）

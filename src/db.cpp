@@ -562,6 +562,10 @@ namespace lsm {
 
         // 在启动后台线程/打开 WAL 前配置高频阶段计时器；之后采样间隔只读。
         impl_->stats_.capacity_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.capacity_fast_check.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.capacity_stop_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.capacity_slowdown_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.capacity_compaction_backlog_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.write_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_append.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.memtable_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
@@ -573,6 +577,13 @@ namespace lsm {
             impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_cas_batch_wait.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
+        for (AtomicDurationCounter* stage : {
+            &impl_->stats_.wal_cas_node_acquire, &impl_->stats_.wal_cas_enqueue_reserve,
+            &impl_->stats_.wal_cas_enqueue_link, &impl_->stats_.wal_cas_queue_drain,
+            &impl_->stats_.wal_cas_batch_assemble, &impl_->stats_.wal_io_mutex_wait,
+            &impl_->stats_.wal_batch_buffer_build, &impl_->stats_.wal_prepare_write,
+            &impl_->stats_.wal_durable_boundary })
+            stage->SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         // 高频微阶段使用与外层写路径相同的采样间隔；每项独立维护 eligible 分母。
         impl_->stats_.checkpoint_gate_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.completion_prepare.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
@@ -2677,6 +2688,8 @@ namespace lsm {
         if (impl_->bg_error_.load(std::memory_order_acquire))
             return Status::IOError("background maintenance failed; reopen for recovery");
         if (impl_->opt_.lock_free_backpressure) {
+            ScopedDurationRecorder fast_check_timer(impl_->stats_.capacity_fast_check,
+                impl_->opt_.collect_write_path_stats);
             // 快路径：只读原子镜像。无背压时一把互斥锁都不抢，
             // 这是写路径上原来每次 Put 都要付的三把锁（版本集 / 内存表 / 线程池）。
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
@@ -2732,7 +2745,11 @@ namespace lsm {
         // 本身耗时，非轮询粒度），且导致 write_stops 重复计数膨胀，故维持 50ms。
         while (!below_stop()) {
             impl_->stats_.write_stops.fetch_add(1, std::memory_order_relaxed);
-            impl_->memtable_cv_.wait_for(lk, std::chrono::milliseconds(50), below_stop);
+            {
+                ScopedDurationRecorder wait_timer(impl_->stats_.capacity_stop_wait,
+                    impl_->opt_.collect_write_path_stats);
+                impl_->memtable_cv_.wait_for(lk, std::chrono::milliseconds(50), below_stop);
+            }
         }
         if (impl_->shutdown_.load(std::memory_order_acquire))
             return Status::IOError("database is shutting down");
@@ -2752,7 +2769,10 @@ namespace lsm {
             impl_->stats_.write_slowdowns.fetch_add(1, std::memory_order_relaxed);
             const uint32_t delay_ms = WriteSlowdownDelayMs(l0_files, impl_->opt_.level0_trigger,
                 impl_->opt_.write_slowdown_delay_ms);
-            impl_->memtable_cv_.wait_for(lk, std::chrono::milliseconds(delay_ms), [this] {
+            {
+                ScopedDurationRecorder wait_timer(impl_->stats_.capacity_slowdown_wait,
+                    impl_->opt_.collect_write_path_stats);
+                impl_->memtable_cv_.wait_for(lk, std::chrono::milliseconds(delay_ms), [this] {
                 const size_t l0_now = impl_->l0_file_count_.load(std::memory_order_acquire);
                 return !ShouldApplyWriteSlowdown(impl_->immutable_mems_.size(), l0_now,
                         impl_->opt_.immutable_slowdown_threshold, impl_->opt_.level0_trigger) ||
@@ -2761,7 +2781,8 @@ namespace lsm {
                     impl_->superversion_publish_failed_.load(std::memory_order_acquire) ||
                     impl_->bg_error_.load(std::memory_order_acquire) ||
                     impl_->versions_.CommitStateUncertain();
-            });
+                });
+            }
             if (impl_->shutdown_.load(std::memory_order_acquire))
                 return Status::IOError("database is shutting down");
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
@@ -2789,8 +2810,12 @@ namespace lsm {
             };
             if (!backlog_below()) {
                 impl_->stats_.write_slowdowns.fetch_add(1, std::memory_order_relaxed);
-                impl_->memtable_cv_.wait_for(lk,
-                    std::chrono::milliseconds(impl_->opt_.write_slowdown_delay_ms), backlog_below);
+                {
+                    ScopedDurationRecorder wait_timer(impl_->stats_.capacity_compaction_backlog_wait,
+                        impl_->opt_.collect_write_path_stats);
+                    impl_->memtable_cv_.wait_for(lk,
+                        std::chrono::milliseconds(impl_->opt_.write_slowdown_delay_ms), backlog_below);
+                }
                 if (impl_->shutdown_.load(std::memory_order_acquire))
                     return Status::IOError("database is shutting down");
                 if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
@@ -3035,6 +3060,21 @@ namespace lsm {
                     old_wal_stats.cas_completion_wait_ns, std::memory_order_relaxed);
                 impl_->stats_.wal_group_commit_wait.Merge(old_wal_stats.group_commit_wait);
                 impl_->stats_.wal_cas_batch_wait.Merge(old_wal_stats.cas_batch_wait);
+                impl_->stats_.wal_cas_node_acquire.Merge(old_wal_stats.cas_node_acquire);
+                impl_->stats_.wal_cas_enqueue_reserve.Merge(old_wal_stats.cas_enqueue_reserve);
+                impl_->stats_.wal_cas_enqueue_link.Merge(old_wal_stats.cas_enqueue_link);
+                impl_->stats_.wal_cas_queue_drain.Merge(old_wal_stats.cas_queue_drain);
+                impl_->stats_.wal_cas_batch_assemble.Merge(old_wal_stats.cas_batch_assemble);
+                impl_->stats_.wal_io_mutex_wait.Merge(old_wal_stats.io_mutex_wait);
+                impl_->stats_.wal_batch_buffer_build.Merge(old_wal_stats.batch_buffer_build);
+                impl_->stats_.wal_prepare_write.Merge(old_wal_stats.prepare_write);
+                impl_->stats_.wal_durable_boundary.Merge(old_wal_stats.durable_boundary);
+                impl_->stats_.wal_cas_pool_hits.fetch_add(old_wal_stats.cas_pool_hits, std::memory_order_relaxed);
+                impl_->stats_.wal_cas_pool_misses.fetch_add(old_wal_stats.cas_pool_misses, std::memory_order_relaxed);
+                impl_->stats_.wal_cas_queue_reserve_retries.fetch_add(old_wal_stats.cas_queue_reserve_retries, std::memory_order_relaxed);
+                impl_->stats_.wal_cas_leader_contention.fetch_add(old_wal_stats.cas_leader_contention, std::memory_order_relaxed);
+                impl_->stats_.wal_cas_completion_spin_iterations.fetch_add(old_wal_stats.cas_completion_spin_iterations, std::memory_order_relaxed);
+                impl_->stats_.wal_cas_completion_yields.fetch_add(old_wal_stats.cas_completion_yields, std::memory_order_relaxed);
                 impl_->stats_.wal_append_io_ns.fetch_add(old_wal_stats.append_io_ns,
                     std::memory_order_relaxed);
                 impl_->stats_.wal_flush_to_os_ns.fetch_add(old_wal_stats.flush_to_os_ns,
@@ -6327,6 +6367,34 @@ namespace lsm {
             s.write_path.wal_cas_batch_wait.eligible_calls += wal_stats.cas_batch_wait.eligible_calls;
             s.write_path.wal_cas_batch_wait.max_ns = std::max(
                 s.write_path.wal_cas_batch_wait.max_ns, wal_stats.cas_batch_wait.max_ns);
+            const auto merge_duration = [](DurationSnapshot total, const DurationSnapshot& active) {
+                total.total_ns += active.total_ns;
+                total.calls += active.calls;
+                total.eligible_calls += active.eligible_calls;
+                total.max_ns = std::max(total.max_ns, active.max_ns);
+                total.sampling_interval = active.sampling_interval;
+                total.weakly_consistent = true;
+                return total;
+            };
+            s.write_path.wal_cas_node_acquire = merge_duration(impl_->stats_.wal_cas_node_acquire.Snapshot(), wal_stats.cas_node_acquire);
+            s.write_path.wal_cas_enqueue_reserve = merge_duration(impl_->stats_.wal_cas_enqueue_reserve.Snapshot(), wal_stats.cas_enqueue_reserve);
+            s.write_path.wal_cas_enqueue_link = merge_duration(impl_->stats_.wal_cas_enqueue_link.Snapshot(), wal_stats.cas_enqueue_link);
+            s.write_path.wal_cas_queue_drain = merge_duration(impl_->stats_.wal_cas_queue_drain.Snapshot(), wal_stats.cas_queue_drain);
+            s.write_path.wal_cas_batch_assemble = merge_duration(impl_->stats_.wal_cas_batch_assemble.Snapshot(), wal_stats.cas_batch_assemble);
+            s.write_path.wal_io_mutex_wait = merge_duration(impl_->stats_.wal_io_mutex_wait.Snapshot(), wal_stats.io_mutex_wait);
+            s.write_path.wal_batch_buffer_build = merge_duration(impl_->stats_.wal_batch_buffer_build.Snapshot(), wal_stats.batch_buffer_build);
+            s.write_path.wal_prepare_write = merge_duration(impl_->stats_.wal_prepare_write.Snapshot(), wal_stats.prepare_write);
+            s.write_path.wal_durable_boundary = merge_duration(impl_->stats_.wal_durable_boundary.Snapshot(), wal_stats.durable_boundary);
+            s.write_path.wal_cas_pool_hits = impl_->stats_.wal_cas_pool_hits.load(std::memory_order_relaxed) + wal_stats.cas_pool_hits;
+            s.write_path.wal_cas_pool_misses = impl_->stats_.wal_cas_pool_misses.load(std::memory_order_relaxed) + wal_stats.cas_pool_misses;
+            s.write_path.wal_cas_queue_reserve_retries = impl_->stats_.wal_cas_queue_reserve_retries.load(std::memory_order_relaxed) + wal_stats.cas_queue_reserve_retries;
+            s.write_path.wal_cas_leader_contention = impl_->stats_.wal_cas_leader_contention.load(std::memory_order_relaxed) + wal_stats.cas_leader_contention;
+            s.write_path.wal_cas_completion_spin_iterations = impl_->stats_.wal_cas_completion_spin_iterations.load(std::memory_order_relaxed) + wal_stats.cas_completion_spin_iterations;
+            s.write_path.wal_cas_completion_yields = impl_->stats_.wal_cas_completion_yields.load(std::memory_order_relaxed) + wal_stats.cas_completion_yields;
+            s.write_path.capacity_fast_check = impl_->stats_.capacity_fast_check.Snapshot();
+            s.write_path.capacity_stop_wait = impl_->stats_.capacity_stop_wait.Snapshot();
+            s.write_path.capacity_slowdown_wait = impl_->stats_.capacity_slowdown_wait.Snapshot();
+            s.write_path.capacity_compaction_backlog_wait = impl_->stats_.capacity_compaction_backlog_wait.Snapshot();
             s.write_path.wal_append_io_ns = impl_->stats_.wal_append_io_ns.load(std::memory_order_relaxed) +
                 wal_stats.append_io_ns;
             s.write_path.wal_flush_to_os_ns =
