@@ -174,6 +174,7 @@ namespace lsm {
     struct CompactionPhaseMetrics {
         AtomicDurationCounter* input_read = nullptr;       // 输入 Iterator/Prefetch 读取等待
         AtomicDurationCounter* merge_pipeline = nullptr;   // 执行器归并主段（inclusive）
+        AtomicDurationCounter* output_open = nullptr;      // 创建/打开输出 TableBuilder 文件
         AtomicDurationCounter* output_build = nullptr;     // 输出 Add/FinishUnsynced
         AtomicDurationCounter* output_sync = nullptr;      // 输出 SST 设备 Sync/Close
         bool enabled = false;
