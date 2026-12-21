@@ -83,6 +83,21 @@ jobs:
         run: |
           LSM_CAS_BATCH_US=5 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas5.log
           LSM_CAS_BATCH_US=10 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas10.log
+      - name: End-to-end multi-thread write/read/recovery CAS A/B
+        run: |
+          for round in 1 2 3; do
+            case "$round" in
+              1) modes="0 5 10" ;;
+              2) modes="10 0 5" ;;
+              3) modes="5 10 0" ;;
+            esac
+            for mode in $modes; do
+              LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$mode" \
+                ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+                "/tmp/lsm_mt_cas${mode}_r${round}" 0 \
+                | tee "out/ci/mt-cas${mode}-r${round}.log"
+            done
+          done
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
@@ -96,6 +111,7 @@ jobs:
             out/ci/write-contention.log
             out/ci/write-contention-cas5.log
             out/ci/write-contention-cas10.log
+            out/ci/mt-cas*.log
           if-no-files-found: warn
           retention-days: 30
 
