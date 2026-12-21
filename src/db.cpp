@@ -590,6 +590,8 @@ namespace lsm {
         impl_->stats_.completion_prepare.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.completion_publish.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.completion_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.write_batch_accounting.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.read_your_writes_publish.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.memtable_key_encode.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.memtable_shard_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.memtable_skiplist_search.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
@@ -1727,8 +1729,12 @@ namespace lsm {
             }
             bool need_flush = false;
             size_t user_bytes = 0;
-            // 循环意图: 累计本批用户字节数（key+value，不含内部编码开销），供统计。
-            for (const auto& e : entries) user_bytes += e.key.size() + e.value.size();
+            // 批次记账是实际的 O(entries) 遍历，单独测量；不与 WAL 编码或 MemTable 应用混淆。
+            {
+                ScopedDurationRecorder accounting_timer(impl_->stats_.write_batch_accounting,
+                    impl_->opt_.collect_write_path_stats);
+                for (const auto& e : entries) user_bytes += e.key.size() + e.value.size();
+            }
 
             // SkipList 分片自带锁，可并发 Add；AppendOnly 表必须整体串行。
             // Merge operand 保留到此 memtable 的生命周期结束。快照计数不足以
@@ -1801,7 +1807,8 @@ namespace lsm {
                 try {
                     for (const auto& e : entries) {
                         detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                            e.key, e.value, seq);
+                            e.key, e.value, seq, impl_->opt_.collect_write_path_stats
+                                ? &memtable_metrics : nullptr);
                         ++seq;
                     }
                 }
@@ -1831,6 +1838,8 @@ namespace lsm {
                         impl_->wal_->BytesWritten() >= impl_->opt_.max_wal_bytes);
             }
             if (ryw_bound) {
+                ScopedDurationRecorder ryw_timer(impl_->stats_.read_your_writes_publish,
+                    impl_->opt_.collect_write_path_stats);
                 const uint64_t last = s + entries.size() - 1;
                 const uint64_t cur = ryw_bound->load(std::memory_order_relaxed);
                 if (last > cur) ryw_bound->store(last, std::memory_order_relaxed);
@@ -6281,6 +6290,8 @@ namespace lsm {
         s.write_path.completion_prepare = impl_->stats_.completion_prepare.Snapshot();
         s.write_path.completion_publish = impl_->stats_.completion_publish.Snapshot();
         s.write_path.completion_lock_wait = impl_->stats_.completion_lock_wait.Snapshot();
+        s.write_path.write_batch_accounting = impl_->stats_.write_batch_accounting.Snapshot();
+        s.write_path.read_your_writes_publish = impl_->stats_.read_your_writes_publish.Snapshot();
         s.write_path.memtable_key_encode = impl_->stats_.memtable_key_encode.Snapshot();
         s.write_path.memtable_shard_lock_wait = impl_->stats_.memtable_shard_lock_wait.Snapshot();
         s.write_path.memtable_skiplist_search = impl_->stats_.memtable_skiplist_search.Snapshot();

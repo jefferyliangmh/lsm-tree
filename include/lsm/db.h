@@ -151,6 +151,8 @@ namespace lsm {
         DurationSnapshot completion_prepare;
         DurationSnapshot completion_publish;
         DurationSnapshot completion_lock_wait;
+        DurationSnapshot write_batch_accounting;
+        DurationSnapshot read_your_writes_publish;
         DurationSnapshot memtable_key_encode;
         DurationSnapshot memtable_shard_lock_wait;
         DurationSnapshot memtable_skiplist_search;
@@ -864,6 +866,8 @@ namespace lsm {
             AtomicDurationCounter completion_prepare;
             AtomicDurationCounter completion_publish;
             AtomicDurationCounter completion_lock_wait;
+            AtomicDurationCounter write_batch_accounting;
+            AtomicDurationCounter read_your_writes_publish;
             std::atomic<uint64_t> completion_out_of_order_ranges{ 0 };
             std::atomic<uint64_t> completion_pending_ranges_peak{ 0 };
             // MemTable 内部算法阶段。

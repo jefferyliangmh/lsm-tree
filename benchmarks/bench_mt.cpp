@@ -194,11 +194,14 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     }
     std::printf("\n");
     std::printf("[WRITE-COORD] gate=%.0f completion_prepare=%.0f completion_publish=%.0f "
-        "completion_lock=%.0f rotation_lock=%.0f rotation_prepare=%.0f rotation_commit=%.0f est_ns/op\n",
+        "completion_lock=%.0f batch_accounting=%.0f RYW_publish=%.0f "
+        "rotation_lock=%.0f rotation_prepare=%.0f rotation_commit=%.0f est_ns/op\n",
         ns_per_op(EstimatedDurationDelta(before.checkpoint_gate_wait, after.checkpoint_gate_wait)),
         ns_per_op(EstimatedDurationDelta(before.completion_prepare, after.completion_prepare)),
         ns_per_op(EstimatedDurationDelta(before.completion_publish, after.completion_publish)),
         ns_per_op(EstimatedDurationDelta(before.completion_lock_wait, after.completion_lock_wait)),
+        ns_per_op(EstimatedDurationDelta(before.write_batch_accounting, after.write_batch_accounting)),
+        ns_per_op(EstimatedDurationDelta(before.read_your_writes_publish, after.read_your_writes_publish)),
         ns_per_op(EstimatedDurationDelta(before.rotation_lock_wait, after.rotation_lock_wait)),
         ns_per_op(EstimatedDurationDelta(before.rotation_prepare, after.rotation_prepare)),
         ns_per_op(EstimatedDurationDelta(before.rotation_commit, after.rotation_commit)));
@@ -207,6 +210,8 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     PrintDurationCoverage("complete_prepare", before.completion_prepare, after.completion_prepare);
     PrintDurationCoverage("complete_publish", before.completion_publish, after.completion_publish);
     PrintDurationCoverage("complete_lock", before.completion_lock_wait, after.completion_lock_wait);
+    PrintDurationCoverage("batch_accounting", before.write_batch_accounting, after.write_batch_accounting);
+    PrintDurationCoverage("ryw_publish", before.read_your_writes_publish, after.read_your_writes_publish);
     PrintDurationCoverage("rotation_lock", before.rotation_lock_wait, after.rotation_lock_wait);
     PrintDurationCoverage("rotation_prepare", before.rotation_prepare, after.rotation_prepare);
     PrintDurationCoverage("rotation_commit", before.rotation_commit, after.rotation_commit);
