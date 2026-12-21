@@ -685,8 +685,13 @@ int main(int argc, char** argv) {
             std::string wal_line = "[wal_phase] weak_snapshot=1";
             append_duration(&wal_line, "encode", p.wal_encode, q.wal_encode);
             append_duration(&wal_line, "metadata_commit", p.wal_metadata_commit, q.wal_metadata_commit);
-            wal_line += " queue_wait_ms_delta=" + std::to_string(
+            wal_line += " follower_cv_wait_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_queue_wait_ns, q.wal_queue_wait_ns)) / 1.0e6);
+            wal_line += " ticket_order_wait_ms_delta=" + std::to_string(
+                static_cast<double>(delta(p.wal_ticket_wait_ns, q.wal_ticket_wait_ns)) / 1.0e6);
+            wal_line += " cas_batch_completion_wait_ms_delta_inclusive=" + std::to_string(
+                static_cast<double>(delta(p.wal_cas_completion_wait_ns,
+                    q.wal_cas_completion_wait_ns)) / 1.0e6);
             wal_line += " append_total_inclusive_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_append_ns, q.wal_append_ns)) / 1.0e6);
             wal_line += " append_io_ms_delta=" + std::to_string(
@@ -701,6 +706,7 @@ int main(int argc, char** argv) {
             SoakLog(report, "%s\n", wal_line.c_str());
 
             std::string flush_line = "[flush_phase] weak_snapshot=1";
+            append_duration(&flush_line, "builder_open", p.flush_builder_open, q.flush_builder_open);
             append_duration(&flush_line, "iterate_add", p.flush_iterate_add, q.flush_iterate_add);
             append_duration(&flush_line, "finish", p.flush_finish, q.flush_finish);
             append_duration(&flush_line, "file_sync", p.flush_file_sync, q.flush_file_sync);
@@ -718,6 +724,7 @@ int main(int argc, char** argv) {
             append_duration(&compact_line, "input_read", p.compaction_input_read, q.compaction_input_read);
             append_duration(&compact_line, "merge_pipeline_inclusive",
                 p.compaction_merge_pipeline, q.compaction_merge_pipeline);
+            append_duration(&compact_line, "output_open", p.compaction_output_open, q.compaction_output_open);
             append_duration(&compact_line, "output_build", p.compaction_output_build, q.compaction_output_build);
             append_duration(&compact_line, "output_sync", p.compaction_output_sync, q.compaction_output_sync);
             append_duration(&compact_line, "commit_inclusive", p.compaction_commit, q.compaction_commit);
