@@ -426,3 +426,12 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 - Put-only 8 writer：关闭窗口 204,434，自适应 362,370，固定 5µs 452,420 ops/s。
 - 8-thread 50% mixed：关闭窗口 374,180，自适应 179,297，固定 5µs 299,206 ops/s。所有轮次均 1,300,000 条 clean-restart 验证成功，但混合吞吐显著回退。
 - 修正：将 `hardware_concurrency()` 查询移到 WAL 初始化阶段缓存；新增 diagnostics=1 的端到端 decision-path 归因。重新验证之前，不把 adaptive 或固定 5µs 开启为默认。
+
+
+## 18. 估算累计耗时溢出审计（2026-12-21）
+
+- 审计基线分支 HEAD：`e16fa5d1dc273fb5dd5591263cb5e310af49315a`。本轮在该基线上连续提交了指标 API、单元测试与 Soak 输出修正；代码提交分别为 `ba8a65e966865086c2a72bea9ea2bba7e8b2805a`、`5c68438690a1a8ddfb0e2bbb464d19da0e6d162a`、`307b00231c6ae3432551b512ae5ba8701bade867`。
+- 缺口：`EstimatedTotalNs()` 在原始 `total_ns` 未溢出时，仍可能因 `total_ns * eligible_calls / calls` 外推达到 `uint64_t` 上限；旧接口只返回饱和值，Soak 会将其格式化为普通数值。
+- 修正：新增 `EstimatedTotalNsOverflowed()`；Soak 窗口估算与累计估算分别报告饱和状态，任何不可精确估算的耗时均输出 `unavailable`，不再输出貌似精确的毫秒值。原始样本耗时差分仍可在原始累计未溢出时单独保留。
+- 新增测试：原始累计未溢出但外推超限、恰好触及 `UINT64_MAX`、正常估算不溢出。
+- 验证状态：本记录写入时尚未取得本轮最终 HEAD 的 CI 结果；不得将本轮修改标记为验证通过。下一步要求 Linux GCC Release 全量构建/CTest/Soak，以及 Linux TSan metrics 测试通过。开发阶段 Windows 继续按既定策略跳过，主分支合并前恢复三平台验证。
