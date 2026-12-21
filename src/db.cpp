@@ -5905,7 +5905,7 @@ namespace lsm {
             append_kv("wal_cas_batch_completion_wait_inclusive_ns",
                 wp.wal_cas_completion_wait_ns);
             append_kv("wal_group_commit_wait_ns", wp.wal_group_commit_wait.total_ns);
-            append_kv("wal_group_commit_wait_calls", wp.wal_group_commit_wait.calls);
+            // wal_group_commit_wait_calls 由下面的标准 DurationSnapshot 导出生成。
             append_kv("wal_encode_ns", wp.wal_encode.total_ns);
             append_kv("wal_append_io_ns", wp.wal_append_io_ns);
             append_kv("wal_flush_to_os_ns", wp.wal_flush_to_os_ns);
