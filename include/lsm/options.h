@@ -261,7 +261,7 @@ namespace lsm {
         bool        collect_write_path_stats = false;
         // 高频测量采样间隔：0=关闭高频计时（仍统计 eligible），1=全采样，
         // N=每 N 个 eligible 调用采 1 个。默认 64。
-        // 影响 write_latency 分布、写请求的标量耗时、WAL 编码、
+        // 影响 write_latency 分布、写请求的标量耗时、WAL 编码与 legacy/CAS 聚批等待窗口、
         // Compaction 的 input_read/output_build 高频阶段。
         // 低频阶段（Flush/Sync/MANIFEST/发布/回收及 Compaction 任务级阶段）仍全量计时。
         // 非全采样时阶段总耗时按间隔扩展为估计值；快照仍然弱一致。

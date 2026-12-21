@@ -489,9 +489,9 @@ namespace lsm {
             // 入队，批大 → 刷盘/交接次数少（云端批小 ~1.8 条时批固定开销主导）。
             // 自适应：按 ~1µs 片轮询队列序号，连续 ≈2µs 无新写者即提前带队
             // （停增即止，稀疏到达不白付全额窗口）。复查循环的 drain 不聚批。
-            ScopedDurationRecorder cas_batch_wait_timer(
-                cas_batch_wait_duration_, collect_write_path_stats_ && tuning_.cas_batch_us > 0);
             if (tuning_.cas_batch_us > 0) {
+                ScopedDurationRecorder cas_batch_wait_timer(
+                    cas_batch_wait_duration_, collect_write_path_stats_);
                 const auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::microseconds(tuning_.cas_batch_us);
                 uint64_t last_seq = cas_queue_.Seq();

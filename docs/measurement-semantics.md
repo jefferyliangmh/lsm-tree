@@ -18,7 +18,7 @@
 - `ObservedSamplingRatio()`：实际 `count / eligible_count`，报告时同时保留 configured interval 和 observed ratio。
 - P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩或输入百分位为 NaN，标记为 unavailable。
 
-写路径默认 1/64 采样；`write_path_stats_sample_every` 仅控制写延迟直方图；Flush/Compaction 延迟直方图及阶段累计计数在观测开启时全量采集，不按 1/N 抽样。开销基准的 disabled→1/64 对照衡量整体观测开启成本（包括全量阶段计数），1/64→1/1 对照主要衡量写延迟分布采样密度的增量成本。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
+写路径默认 1/64 采样。`write_path_stats_sample_every` 控制选定高频阶段：写延迟直方图、写请求标量计时、WAL 编码、legacy/CAS 聚批等待，以及 Compaction 的 input_read/output_build；各阶段独立维护 eligible 分母和采样序号。Flush/Compaction 整体延迟直方图、Flush 子阶段、Compaction 任务级与提交阶段、WAL 元数据提交等低频阶段在观测开启时全量采集。interval=0 时选定高频阶段只累计 eligible，不读取时钟、不产生时长样本。开销基准的 disabled→1/64 对照衡量整体观测开启成本（包括全量低频阶段计数），1/64→1/1 对照衡量选定高频阶段增加采样密度的增量成本。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
 
 ## 3. 阶段时间与重叠
 
