@@ -981,7 +981,7 @@ namespace lsm {
             }
             Status st;
             {
-                ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                ScopedDurationRecorder output_finish_timer(phase_metrics_.output_finish,
                     phase_metrics_.enabled);
                 st = builder->FinishUnsynced();
             }
@@ -1659,7 +1659,7 @@ namespace lsm {
             }
             Status st;
             {
-                ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                ScopedDurationRecorder output_finish_timer(phase_metrics_.output_finish,
                     phase_metrics_.enabled);
                 st = builder->FinishUnsynced();
             }

@@ -175,9 +175,11 @@ namespace lsm {
         AtomicDurationCounter* input_read = nullptr;       // 输入 Iterator/Prefetch 读取等待
         AtomicDurationCounter* merge_pipeline = nullptr;   // 执行器归并主段（inclusive）
         AtomicDurationCounter* output_open = nullptr;      // 创建/打开输出 TableBuilder 文件
-        AtomicDurationCounter* output_build = nullptr;     // 输出 Add/FinishUnsynced
+        AtomicDurationCounter* output_build = nullptr;     // 输出 SST 逐条 Add（高频采样）
         AtomicDurationCounter* output_sync = nullptr;      // 输出 SST 设备 Sync/Close
         bool enabled = false;
+        // Full-sampled, one-per-output-SST finalization; trailing field preserves aggregates.
+        AtomicDurationCounter* output_finish = nullptr;
     };
 
     // 功能: 按配置枚举创建策略（kSizeTiered/kHybrid/其余含未知值→kLeveled）。

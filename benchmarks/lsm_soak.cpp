@@ -746,6 +746,7 @@ int main(int argc, char** argv) {
                 p.compaction_merge_pipeline, q.compaction_merge_pipeline);
             append_duration(&compact_line, "output_open", p.compaction_output_open, q.compaction_output_open);
             append_duration(&compact_line, "output_build", p.compaction_output_build, q.compaction_output_build);
+            append_duration(&compact_line, "output_finish", p.compaction_output_finish, q.compaction_output_finish);
             append_duration(&compact_line, "output_sync", p.compaction_output_sync, q.compaction_output_sync);
             append_duration(&compact_line, "commit_inclusive", p.compaction_commit, q.compaction_commit);
             append_duration(&compact_line, "directory_sync", p.compaction_directory_sync, q.compaction_directory_sync);

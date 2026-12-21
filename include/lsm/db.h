@@ -105,8 +105,8 @@ namespace lsm {
 
         // 阶段计时快照含 sampled calls、eligible_calls 与 sampling_interval。
         // wal_encode、compaction_input_read、compaction_output_build 按选项采样；
-        // 其它阶段为全量计时。total_ns 是真实样本耗时和，EstimatedTotalNs()
-        // 是按间隔扩展的估计值。并行任务以及 inclusive 父子阶段可能重叠，
+        // compaction_output_finish 与其它阶段为全量计时。total_ns 是真实样本耗时和，
+        // EstimatedTotalNs() 是按间隔扩展的估计值。并行任务以及 inclusive 父子阶段可能重叠，
         // 不可简单相加推导端到端耗时或百分比。
         DurationSnapshot wal_encode;               // WAL 记录编码/CRC（Append、AppendBatch）
         DurationSnapshot wal_metadata_commit;      // WAL durable boundary 元数据提交（MANIFEST）
@@ -125,13 +125,15 @@ namespace lsm {
         DurationSnapshot compaction_input_read;       // Iterator/Prefetch 输入读取（阶段级）
         DurationSnapshot compaction_merge_pipeline;   // 执行器归并主段（inclusive）
         DurationSnapshot compaction_output_open;      // 创建/打开 compaction 输出 TableBuilder
-        DurationSnapshot compaction_output_build;     // 输出 Add/FinishUnsynced
+        DurationSnapshot compaction_output_build;     // 输出 SST 逐条 Add（高频采样）
         DurationSnapshot compaction_output_sync;      // 输出 SST Sync/Close
         DurationSnapshot compaction_commit;           // 提交总段（inclusive）
         DurationSnapshot compaction_directory_sync;  // 输出/回收目录项同步
         DurationSnapshot compaction_reader_open;      // 输出 SST reader 打开
         DurationSnapshot compaction_manifest_commit; // VersionSet::LogAndApply
         DurationSnapshot compaction_reclaim;          // 旧 SST cache eviction + 删除 + 目录同步
+        // 末尾字段，保持旧版 WritePathStats 聚合初始化顺序。
+        DurationSnapshot compaction_output_finish;     // 每个输出 SST 的 FinishUnsynced（全量计时）
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -815,6 +817,7 @@ namespace lsm {
             AtomicDurationCounter compaction_merge_pipeline;
             AtomicDurationCounter compaction_output_open;
             AtomicDurationCounter compaction_output_build;
+            AtomicDurationCounter compaction_output_finish;
             AtomicDurationCounter compaction_output_sync;
             AtomicDurationCounter compaction_commit;
             AtomicDurationCounter compaction_directory_sync;

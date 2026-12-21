@@ -643,6 +643,7 @@ namespace lsm {
         compaction_metrics.output_build = &impl_->stats_.compaction_output_build;
         compaction_metrics.output_sync = &impl_->stats_.compaction_output_sync;
         compaction_metrics.enabled = impl_->opt_.collect_write_path_stats;
+        compaction_metrics.output_finish = &impl_->stats_.compaction_output_finish;
         // 开关分派: pipelined_compaction_io=true（默认）时读下一块与写上一块
         // 流水线重叠；false 走同步 I/O，作 A/B 对照与回退路径。
         if (impl_->opt_.pipelined_compaction_io) {
@@ -5940,6 +5941,7 @@ namespace lsm {
             append_duration("compaction_merge_pipeline_inclusive", wp.compaction_merge_pipeline);
             append_duration("compaction_output_open", wp.compaction_output_open);
             append_duration("compaction_output_build", wp.compaction_output_build);
+            append_duration("compaction_output_finish", wp.compaction_output_finish);
             append_duration("compaction_output_sync", wp.compaction_output_sync);
             append_duration("compaction_commit_inclusive", wp.compaction_commit);
             append_duration("compaction_directory_sync", wp.compaction_directory_sync);
@@ -6107,6 +6109,7 @@ namespace lsm {
         s.write_path.compaction_merge_pipeline = impl_->stats_.compaction_merge_pipeline.Snapshot();
         s.write_path.compaction_output_open = impl_->stats_.compaction_output_open.Snapshot();
         s.write_path.compaction_output_build = impl_->stats_.compaction_output_build.Snapshot();
+        s.write_path.compaction_output_finish = impl_->stats_.compaction_output_finish.Snapshot();
         s.write_path.compaction_output_sync = impl_->stats_.compaction_output_sync.Snapshot();
         s.write_path.compaction_commit = impl_->stats_.compaction_commit.Snapshot();
         s.write_path.compaction_directory_sync = impl_->stats_.compaction_directory_sync.Snapshot();

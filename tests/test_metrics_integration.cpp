@@ -148,6 +148,9 @@ int main() {
         REQUIRE_METRIC(stats.write_path.compaction_output_build.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_output_build.calls ==
             stats.write_path.compaction_output_build.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.compaction_output_finish.calls > 0);
+        REQUIRE_METRIC(stats.write_path.compaction_output_finish.calls ==
+            stats.write_path.compaction_output_finish.eligible_calls);
         REQUIRE_METRIC(stats.write_path.compaction_output_sync.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_commit.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_directory_sync.calls > 0);
