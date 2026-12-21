@@ -162,9 +162,9 @@ struct DurationSnapshot {
     uint64_t total_ns = 0;          // 实际样本耗时和（ns）
     uint64_t calls = 0;             // 实际完成计时的样本数
     uint64_t max_ns = 0;            // 采样子集最大单次耗时（ns）
+    bool weakly_consistent = true;  // 保留原聚合初始化字段顺序
     uint64_t eligible_calls = 0;    // 进入计时器的调用总数
     uint32_t sampling_interval = 1; // 0=关闭高频采样；1=全采样；N=每 N 次采 1 次
-    bool weakly_consistent = true;
 
     double ObservedSamplingRatio() const noexcept {
         return eligible_calls == 0 ? 0.0 :
