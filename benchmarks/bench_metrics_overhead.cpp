@@ -100,12 +100,20 @@ namespace {
         out.compactions = stats.compactions;
         out.flush_stage_calls = stats.write_path.flush_iterate_add.calls +
             stats.write_path.flush_finish.calls + stats.write_path.flush_file_sync.calls;
-        out.compaction_stage_calls = stats.write_path.compaction_run.calls +
-            stats.write_path.compaction_input_read.calls +
+        // 仅统计全量计时阶段；input_read/output_build 的采样数独立输出，
+        // 避免把不同采样率的 calls 相加后误读为同一口径。
+        out.compaction_stage_calls = stats.write_path.compaction_plan.calls +
+            stats.write_path.compaction_prepare.calls +
+            stats.write_path.compaction_run.calls +
             stats.write_path.compaction_merge_pipeline.calls +
-            stats.write_path.compaction_output_build.calls +
+            stats.write_path.compaction_output_open.calls +
             stats.write_path.compaction_output_finish.calls +
-            stats.write_path.compaction_output_sync.calls;
+            stats.write_path.compaction_output_sync.calls +
+            stats.write_path.compaction_commit.calls +
+            stats.write_path.compaction_directory_sync.calls +
+            stats.write_path.compaction_reader_open.calls +
+            stats.write_path.compaction_manifest_commit.calls +
+            stats.write_path.compaction_reclaim.calls;
         out.output_build_eligible = stats.write_path.compaction_output_build.eligible_calls;
         out.output_build_sampled = stats.write_path.compaction_output_build.calls;
         out.output_finish_calls = stats.write_path.compaction_output_finish.calls;

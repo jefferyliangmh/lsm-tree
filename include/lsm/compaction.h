@@ -178,7 +178,8 @@ namespace lsm {
         AtomicDurationCounter* output_build = nullptr;     // 输出 SST 逐条 Add（高频采样）
         AtomicDurationCounter* output_sync = nullptr;      // 输出 SST 设备 Sync/Close
         bool enabled = false;
-        // Full-sampled, one-per-output-SST finalization; trailing field preserves aggregates.
+        // 每个输出 SST 的 FinishUnsynced 内容收尾；该阶段全量计时。
+        // 放在末尾，保持旧版 CompactionPhaseMetrics 聚合初始化顺序。
         AtomicDurationCounter* output_finish = nullptr;
     };
 
