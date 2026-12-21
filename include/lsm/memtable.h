@@ -31,6 +31,7 @@
 #include "lsm/flat_memtable.h"
 #include "lsm/internal_key.h"
 #include "lsm/meta_block.h"
+#include "lsm/metrics.h"
 #include "lsm/options.h"
 #include "lsm/skiplist.h"
 
@@ -100,17 +101,31 @@ namespace lsm {
         // Meta 区域: range tombstone 和 merge operand 的存储
         // 不进入 data 序列（不调用 Add），不影响 CompareInternal 排序
         void AddRangeTombstone(const std::string& begin, const std::string& end,
-            uint64_t seq) {
-            std::lock_guard<std::mutex> lk(meta_mu_);
+            uint64_t seq, MemTableWriteMetrics* metrics = nullptr) {
+            std::unique_lock<std::mutex> lk(meta_mu_, std::defer_lock);
+            {
+                ScopedDurationRecorder wait_timer(metrics ? metrics->meta_lock_wait : nullptr, metrics != nullptr);
+                lk.lock();
+            }
+            ScopedDurationRecorder append_timer(metrics ? metrics->meta_append : nullptr, metrics != nullptr);
             meta_range_tombstones_.push_back({ begin, end, seq });
+            if (metrics && metrics->meta_records)
+                metrics->meta_records->fetch_add(1, std::memory_order_relaxed);
             // meta 统计计入轮转阈值：纯 DeleteRange 表也受 memtable_entries/
             // memtable_bytes 约束（见 size_/bytes_ 旁注释）。
             meta_entries_.fetch_add(1, std::memory_order_relaxed);
             meta_bytes_.fetch_add(begin.size() + end.size(), std::memory_order_relaxed);
         }
         void AddMergeOperand(const std::string& key, const std::string& operand,
-            uint64_t seq) {
-            std::lock_guard<std::mutex> lk(meta_mu_);
+            uint64_t seq, MemTableWriteMetrics* metrics = nullptr) {
+            std::unique_lock<std::mutex> lk(meta_mu_, std::defer_lock);
+            {
+                ScopedDurationRecorder wait_timer(metrics ? metrics->meta_lock_wait : nullptr, metrics != nullptr);
+                lk.lock();
+            }
+            ScopedDurationRecorder append_timer(metrics ? metrics->meta_append : nullptr, metrics != nullptr);
+            if (metrics && metrics->meta_records)
+                metrics->meta_records->fetch_add(1, std::memory_order_relaxed);
             // 历史 operand 发布后不可变。Put/Delete
             // 会按序列号覆盖它们；回收推迟到该 memtable
             // 不再被任何固定读视图可达之后。
@@ -178,33 +193,40 @@ namespace lsm {
         //   （删除时为空）；type kValue/kDeletion。返回: 无。
         // 线程安全: 跳表路径可多线程并发调用；flat 路径需上层串行化。
         void Add(uint64_t seq, const std::string& user_key,
-            const std::string& value, ValueType type) {
-            // 分支：flat 实现整表转发（其内部另有分片索引与快照发布协议）。
+            const std::string& value, ValueType type,
+            MemTableWriteMetrics* metrics = nullptr) {
             if (flat_) {
-                flat_->Add(seq, user_key, value, type);
+                flat_->Add(seq, user_key, value, type, metrics);
                 return;
             }
-            const uint32_t h = ShardOf(user_key);
-            // internal key 在栈上拼好再交给跳表。user_key+8 经常超过 SSO，
-            // 若先做成 std::string 则每条写入多一次堆分配，而跳表自己还会
-            // 再拷进 Arena。大于栈缓冲的长键才落到临时 string。
+            uint32_t h = 0;
             const size_t ikey_len = user_key.size() + 8;
             char stack_ikey[256];
             std::string heap_ikey;
             char* ikey_buf = stack_ikey;
-            if (ikey_len > sizeof(stack_ikey)) {
-                heap_ikey.resize(ikey_len);
-                ikey_buf = heap_ikey.data();
+            {
+                ScopedDurationRecorder key_timer(metrics ? metrics->key_encode : nullptr, metrics != nullptr);
+                h = ShardOf(user_key);
+                if (ikey_len > sizeof(stack_ikey)) {
+                    heap_ikey.resize(ikey_len);
+                    ikey_buf = heap_ikey.data();
+                    if (metrics && metrics->skiplist_key_heap_fallbacks)
+                        metrics->skiplist_key_heap_fallbacks->fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!user_key.empty())
+                    std::memcpy(ikey_buf, user_key.data(), user_key.size());
+                EncodeFixed64BE(ikey_buf + user_key.size(),
+                    (seq << 8) | static_cast<uint8_t>(type));
             }
-            if (!user_key.empty())
-                std::memcpy(ikey_buf, user_key.data(), user_key.size());
-            EncodeFixed64BE(ikey_buf + user_key.size(),
-                (seq << 8) | static_cast<uint8_t>(type));
             const size_t add_bytes = ikey_len + value.size();
             {
-                // 临界区仅覆盖跳表插入；同分片写者在此串行化。
-                std::lock_guard lk(shard_mu_[h]);
-                tables_[h]->Insert(Slice(ikey_buf, ikey_len), Slice(value));
+                std::unique_lock shard_lock(shard_mu_[h], std::defer_lock);
+                {
+                    ScopedDurationRecorder lock_timer(
+                        metrics ? metrics->shard_lock_wait : nullptr, metrics != nullptr);
+                    shard_lock.lock();
+                }
+                tables_[h]->Insert(Slice(ikey_buf, ikey_len), Slice(value), metrics);
             }
             // relaxed 统计：轮转阈值判断允许瞬时误差，无需同步语义。
             size_.fetch_add(1, std::memory_order_relaxed);

@@ -265,6 +265,31 @@ private:
     std::chrono::steady_clock::time_point started_{};
 };
 
+// MemTable 写入微阶段的可选观测指针集合。
+// 指针均指向 DB 生命周期内的原子计数器；nullptr 表示对应观测项未启用。
+// 该结构按调用栈传递，不拥有计数器，也不改变 MemTable 的数据所有权。
+struct MemTableWriteMetrics {
+    AtomicDurationCounter* key_encode = nullptr;
+    AtomicDurationCounter* shard_lock_wait = nullptr;
+    AtomicDurationCounter* skiplist_search = nullptr;
+    AtomicDurationCounter* skiplist_node_create = nullptr;
+    AtomicDurationCounter* skiplist_node_link = nullptr;
+    AtomicDurationCounter* meta_lock_wait = nullptr;
+    AtomicDurationCounter* meta_append = nullptr;
+    AtomicDurationCounter* flat_record_append = nullptr;
+    AtomicDurationCounter* flat_run_merge = nullptr;
+    AtomicDurationCounter* flat_snapshot_publish = nullptr;
+    AtomicDurationCounter* flat_index_accounting = nullptr;
+    std::atomic<uint64_t>* skiplist_node_allocations = nullptr;
+    std::atomic<uint64_t>* skiplist_node_bytes = nullptr;
+    std::atomic<uint64_t>* skiplist_key_heap_fallbacks = nullptr;
+    std::atomic<uint64_t>* skiplist_search_steps = nullptr;
+    std::atomic<uint64_t>* skiplist_comparisons = nullptr;
+    std::atomic<uint64_t>* meta_records = nullptr;
+    std::atomic<uint64_t>* flat_chunk_allocations = nullptr;
+    std::atomic<uint64_t>* flat_run_merge_records = nullptr;
+};
+
 } // namespace lsm
 
 

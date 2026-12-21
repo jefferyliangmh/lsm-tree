@@ -22,6 +22,7 @@
 #include <cstring>
 #include <new>
 #include "lsm/arena.h"
+#include "lsm/metrics.h"
 #include "lsm/slice.h"
 
 namespace lsm {
@@ -136,19 +137,35 @@ namespace lsm {
         //   期望 O(log n)。查找用 acquire，与并发无锁读者一致。
         // 参数: key/value 只在本函数内使用，NewNode 会把字节拷进 Arena。
         // 线程安全: 同一分片内由 shard_mu_ 串行化；不同分片可并行。
-        void Insert(const Slice& key, const Slice& value) {
-            Node* prev[kMaxHeight];  // 每层的插入前驱节点
+        void Insert(const Slice& key, const Slice& value,
+            MemTableWriteMetrics* metrics = nullptr) {
+            Node* prev[kMaxHeight];
             Node* x = head_;
-            // 只下降到当前表高：更高层在头节点上恒为空，逐层走只会多几次
-            // 原子读。表高用 relaxed——写者已被分片锁串行化。
+            uint64_t search_steps = 0;
+            uint64_t comparisons = 0;
             const int cur_height = max_height_.load(std::memory_order_relaxed);
-            for (int i = cur_height - 1; i >= 0; --i) {
-                Node* nx = x->Next(i).load(std::memory_order_acquire);
-                while (nx && cmp_(nx->Key(), key) < 0) {
-                    x = nx;
-                    nx = x->Next(i).load(std::memory_order_acquire);
+            // 查找阶段单独计时；比较/步进先在栈上累加，再一次性写原子。
+            {
+                ScopedDurationRecorder search_timer(
+                    metrics ? metrics->skiplist_search : nullptr, metrics != nullptr);
+                for (int i = cur_height - 1; i >= 0; --i) {
+                    ++search_steps;
+                    Node* nx = x->Next(i).load(std::memory_order_acquire);
+                    while (nx) {
+                        ++comparisons;
+                        if (cmp_(nx->Key(), key) >= 0) break;
+                        x = nx;
+                        ++search_steps;
+                        nx = x->Next(i).load(std::memory_order_acquire);
+                    }
+                    prev[i] = x;
                 }
-                prev[i] = x;
+            }
+            if (metrics) {
+                if (metrics->skiplist_search_steps)
+                    metrics->skiplist_search_steps->fetch_add(search_steps, std::memory_order_relaxed);
+                if (metrics->skiplist_comparisons)
+                    metrics->skiplist_comparisons->fetch_add(comparisons, std::memory_order_relaxed);
             }
 
             int height = RandomHeight();
@@ -160,18 +177,24 @@ namespace lsm {
                 for (int i = cur_height; i < height; ++i) prev[i] = head_;
             }
 
-            Node* nn = NewNode(key, value, height);
-
-            // 链接循环（自低层向高层）：新节点先继承前驱的后继（尚未发布，
-            // relaxed 即可），再以 release store 把新节点挂到前驱之后——
-            // 关键: release 保证 NewNode 写入的全部内容对 acquire 读者可见。
-            for (int i = 0; i < height; ++i) {
-                nn->Next(i).store(prev[i]->Next(i).load(std::memory_order_relaxed),
-                    std::memory_order_relaxed);
-                prev[i]->Next(i).store(nn, std::memory_order_release);
+            Node* nn = nullptr;
+            {
+                ScopedDurationRecorder node_timer(
+                    metrics ? metrics->skiplist_node_create : nullptr, metrics != nullptr);
+                nn = NewNode(key, value, height, metrics);
             }
-            if (height > cur_height)
-                max_height_.store(height, std::memory_order_release);
+            // next 指针链接/发布是独立阶段，不与节点分配、查找计时重叠。
+            {
+                ScopedDurationRecorder link_timer(
+                    metrics ? metrics->skiplist_node_link : nullptr, metrics != nullptr);
+                for (int i = 0; i < height; ++i) {
+                    nn->Next(i).store(prev[i]->Next(i).load(std::memory_order_relaxed),
+                        std::memory_order_relaxed);
+                    prev[i]->Next(i).store(nn, std::memory_order_release);
+                }
+                if (height > cur_height)
+                    max_height_.store(height, std::memory_order_release);
+            }
             // 统计计数 relaxed：仅用于容量/轮转判断，允许瞬时近似值。
             size_.fetch_add(1, std::memory_order_relaxed);
             bytes_.fetch_add(key.size() + value.size(), std::memory_order_relaxed);
@@ -243,7 +266,8 @@ namespace lsm {
         //   的 release store 完成。
         // 参数: key/value 待存内容；height 本节点层高。返回: 新节点指针。
         // 线程安全: 依赖调用方持有分片锁（Arena 本身非线程安全）。
-        Node* NewNode(const Slice& key, const Slice& value, int height) {
+        Node* NewNode(const Slice& key, const Slice& value, int height,
+            MemTableWriteMetrics* metrics = nullptr) {
             size_t next_arr_size = sizeof(std::atomic<Node*>) * height;
             size_t total = sizeof(Node) + next_arr_size + key.size() + value.size();
             // ★ 必须按 16 字节对齐（不是 alignof(Node)=4）：头已补齐到 16 字节，
@@ -252,6 +276,12 @@ namespace lsm {
             //   历史教训：4 字节对齐时 next 槽可落在缓存行边界（addr%64==60），
             //   无锁读者拼出半新半旧指针导致段错误（lsm_soak 60s 档实测捕获）。
             char* buf = arena_->AllocateAligned(total, 16);
+            if (metrics) {
+                if (metrics->skiplist_node_allocations)
+                    metrics->skiplist_node_allocations->fetch_add(1, std::memory_order_relaxed);
+                if (metrics->skiplist_node_bytes)
+                    metrics->skiplist_node_bytes->fetch_add(total, std::memory_order_relaxed);
+            }
 
             // padding_ 显式置 0：聚合初始化本就会值初始化补齐字段，但 GCC
             // -Wmissing-field-initializers 会告警；显式写出消除告警且语义不变。

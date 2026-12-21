@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 #include "lsm/internal_key.h"
+#include "lsm/metrics.h"
 
 namespace lsm {
 
@@ -103,7 +104,8 @@ namespace lsm {
         // 原理: 尾块剩余够则 bump 追加；否则新开块，容量 max(记录长, 4KiB)，
         //   兼顾超大记录与小块开销。已发布块永不改写 → 读者指针安全。
         // 线程安全: 仅写者线程（上层串行化）。
-        const char* AppendRecord(const std::string& key, const std::string& value) {
+        const char* AppendRecord(const std::string& key, const std::string& value,
+            MemTableWriteMetrics* metrics = nullptr) {
             const size_t need = 8 + key.size() + value.size();
             // 快路径：尾块空间足够，直接追加。
             if (!chunks_.empty()) {
@@ -118,6 +120,8 @@ namespace lsm {
             // 慢路径：新开块；超大记录按需扩容，普通块 4KiB。
             const size_t cap = std::max(need, static_cast<size_t>(4096));
             chunks_.push_back(std::make_unique<Chunk>(cap));
+            if (metrics && metrics->flat_chunk_allocations)
+                metrics->flat_chunk_allocations->fetch_add(1, std::memory_order_relaxed);
             memory_bytes_.fetch_add(cap, std::memory_order_relaxed);
             Chunk& created = *chunks_.back();
             char* dest = created.data.get();
@@ -173,28 +177,51 @@ namespace lsm {
         // 参数: seq 全局序列号；user_key/value 键值；type kValue/kDeletion。
         // 线程安全: 仅单写者（上层 DB::memtable_mu_ 串行化）；读者可并发 Get。
         void Add(uint64_t seq, const std::string& user_key,
-            const std::string& value, ValueType type) {
-            const std::string ikey = MakeInternalKey(user_key, seq, type);
-            const char* rec = AppendRecord(ikey, value);
+            const std::string& value, ValueType type,
+            MemTableWriteMetrics* metrics = nullptr) {
+            std::string ikey;
+            {
+                ScopedDurationRecorder key_timer(
+                    metrics ? metrics->key_encode : nullptr, metrics != nullptr);
+                ikey = MakeInternalKey(user_key, seq, type);
+            }
+            const char* rec = nullptr;
+            {
+                ScopedDurationRecorder append_timer(
+                    metrics ? metrics->flat_record_append : nullptr, metrics != nullptr);
+                rec = AppendRecord(ikey, value, metrics);
+            }
             const uint32_t shard = ShardOf(user_key);
 
             auto& runs = runs_[shard];
-            const size_t before_bytes = IndexBytesOf(runs);
-            runs.push_back(std::make_shared<const KeyArray>(KeyArray{ rec }));
-
-            // 二进制计数器归并：末尾两个 run 等长就合并，摊销 O(log N)。
-            // 关键: 只合并年龄相邻的 run，保持各 run 的 sequence 区间
-            // 互不相交且从旧到新递增——这是 Get 从新往旧扫可提前返回的前提。
-            while (runs.size() >= 2 &&
-                runs[runs.size() - 1]->size() == runs[runs.size() - 2]->size()) {
-                RunPtr merged = MergeRuns(*runs[runs.size() - 2], *runs[runs.size() - 1]);
-                runs.pop_back();
-                runs.pop_back();
-                runs.push_back(std::move(merged));
+            size_t before_bytes = 0, after_bytes = 0;
+            {
+                ScopedDurationRecorder timer(
+                    metrics ? metrics->flat_index_accounting : nullptr, metrics != nullptr);
+                before_bytes = IndexBytesOf(runs);
             }
-
-            // 索引内存核算：归并可能增减指针数组总字节，按差值更新。
-            const size_t after_bytes = IndexBytesOf(runs);
+            {
+                ScopedDurationRecorder merge_timer(
+                    metrics ? metrics->flat_run_merge : nullptr, metrics != nullptr);
+                runs.push_back(std::make_shared<const KeyArray>(KeyArray{ rec }));
+                // 二进制计数器归并只合并年龄相邻 run，以保持序列号区间不相交。
+                while (runs.size() >= 2 &&
+                    runs[runs.size() - 1]->size() == runs[runs.size() - 2]->size()) {
+                    const size_t merged_records =
+                        runs[runs.size() - 1]->size() + runs[runs.size() - 2]->size();
+                    RunPtr merged = MergeRuns(*runs[runs.size() - 2], *runs[runs.size() - 1]);
+                    if (metrics && metrics->flat_run_merge_records)
+                        metrics->flat_run_merge_records->fetch_add(merged_records, std::memory_order_relaxed);
+                    runs.pop_back();
+                    runs.pop_back();
+                    runs.push_back(std::move(merged));
+                }
+            }
+            {
+                ScopedDurationRecorder timer(
+                    metrics ? metrics->flat_index_accounting : nullptr, metrics != nullptr);
+                after_bytes = IndexBytesOf(runs);
+            }
             if (after_bytes >= before_bytes)
                 memory_bytes_.fetch_add(after_bytes - before_bytes, std::memory_order_relaxed);
             else
@@ -203,10 +230,14 @@ namespace lsm {
             // 关键: 快照发布协议——复制当前快照（浅拷贝 32 个 shared_ptr），
             // 替换本分片后 release store；读者 acquire load 拿到的是完整
             // 一致的不可变视图，写者永不改写已发布内容。
-            auto current = published_.load(std::memory_order_acquire);
-            auto next = std::make_shared<Snapshot>(*current);
-            next->shards[shard] = std::make_shared<const ShardRuns>(ShardRuns{ runs });
-            published_.store(std::move(next), std::memory_order_release);
+            {
+                ScopedDurationRecorder publish_timer(
+                    metrics ? metrics->flat_snapshot_publish : nullptr, metrics != nullptr);
+                auto current = published_.load(std::memory_order_acquire);
+                auto next = std::make_shared<Snapshot>(*current);
+                next->shards[shard] = std::make_shared<const ShardRuns>(ShardRuns{ runs });
+                published_.store(std::move(next), std::memory_order_release);
+            }
             size_.fetch_add(1, std::memory_order_relaxed);
             bytes_.fetch_add(ikey.size() + value.size(), std::memory_order_relaxed);
         }

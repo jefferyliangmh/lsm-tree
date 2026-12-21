@@ -28,23 +28,23 @@ namespace lsm {
 
         // 写原语：应用一条写操作到 memtable，维护数据区 + meta 区联动。
         inline void ApplyWrite(MemTable* mem, RecordType type, const std::string& key,
-            const std::string& value, uint64_t seq) {
+            const std::string& value, uint64_t seq, MemTableWriteMetrics* metrics = nullptr) {
             switch (type) {
             case RecordType::kRangeDeletion:
-                mem->AddRangeTombstone(key, value, seq);
+                mem->AddRangeTombstone(key, value, seq, metrics);
                 break;
             case RecordType::kMerge:
-                mem->AddMergeOperand(key, value, seq);
+                mem->AddMergeOperand(key, value, seq, metrics);
                 break;
             case RecordType::kDeletion:
                 // 保持旧 meta 不变：隐式 Get/MultiGet 读者会固定
                 // SuperVersion 与 completed watermark，且不会注册 Snapshot。
-                mem->Add(seq, key, value, ValueType::kDeletion);
+                mem->Add(seq, key, value, ValueType::kDeletion, metrics);
                 break;
             default:  // RecordType::kValue（Put）
                 // 新的 base seq 会在读路径中排除更早的 operand。
                 // 在此回收它们会与固定在旧 seq 上的读者产生竞态。
-                mem->Add(seq, key, value, ValueType::kValue);
+                mem->Add(seq, key, value, ValueType::kValue, metrics);
                 break;
             }
         }
