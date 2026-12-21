@@ -1603,7 +1603,7 @@ namespace lsm {
         // WR-D6：粘滞的后台维护失败拒绝新写入；已确认数据留在 WAL 中，
         // 重开即可恢复实例。
         if (impl_->bg_error_.load(std::memory_order_acquire))
-            return finish_write_request(Status::IOError("background maintenance failed; reopen for recovery");
+            return finish_write_request(Status::IOError("background maintenance failed; reopen for recovery"));
         if (entries.empty()) return finish_write_request(Status::OK());
         // 背压重试循环: 每轮先等容量再抢共享锁复核；终止于写入成功或出错。
         try {
@@ -1650,13 +1650,13 @@ namespace lsm {
                 continue;
             }
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
-                return finish_write_request(Status::IOError("WAL/MemTable write path failed; reopen for recovery");
+                return finish_write_request(Status::IOError("WAL/MemTable write path failed; reopen for recovery"));
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 return finish_write_request(Status::IOError("reopen required"));
             // WR-D6：在写锁内重新检查；后台工作者可能在容量等待与准入之间
             // 冻结了维护。
             if (impl_->bg_error_.load(std::memory_order_acquire))
-                return finish_write_request(Status::IOError("background maintenance failed; reopen for recovery");
+                return finish_write_request(Status::IOError("background maintenance failed; reopen for recovery"));
             // 拿到锁后复核 stop 阈值（默认 4）：WaitForWriteCapacity 到这里
             // 之间队列可能又被别的写者填满。
             bool capacity_available;
