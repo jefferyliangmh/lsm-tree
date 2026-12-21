@@ -17,11 +17,18 @@ on:
   pull_request:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      run_windows:
+        description: 'Run the full Windows MSVC validation before merging to master'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   windows-msvc:
-    # 开发分支 push 不启动 Windows 构建；PR 指向 master 时自动恢复完整验证。
-    if: github.ref == 'refs/heads/master' || github.base_ref == 'master'
+    # 开发期 push/PR 均跳过 Windows；合并前由 workflow_dispatch 显式勾选 run_windows。
+    # master 上的 push 仍自动执行 Windows，避免主分支缺少平台门禁。
+    if: github.ref == 'refs/heads/master' || (github.event_name == 'workflow_dispatch' && inputs.run_windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
