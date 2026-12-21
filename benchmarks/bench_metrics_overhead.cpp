@@ -37,6 +37,7 @@ namespace {
         uint64_t output_build_eligible = 0, output_build_sampled = 0;
         uint64_t output_finish_calls = 0, output_finish_eligible_calls = 0;
         uint32_t output_build_sample_every = 1;
+        uint32_t write_sample_every = 0;
     };
 
     double Median(std::vector<double> values) {
@@ -61,9 +62,8 @@ namespace {
         opt.sync_wal = false;
         opt.collect_write_path_stats = enabled;
         opt.write_path_stats_sample_every = sample_every;
-        // 小 memtable + 低 L0 trigger，确保每种模式都走 Flush 和真实 Compaction；
-        // 维护阶段也纳入计时，避免只量到 Put 热路径而漏掉后台观测成本。
-        // 写入计时区间不应因后台轮转节奏不同而混入不同数量的 Flush/Compaction。
+        // 通过大 MemTable 避免 Put 计时区间触发后台轮转；维护路径在计时外显式排空。
+        // 真实后台 Flush/Compaction 计时覆盖由 metrics_integration 独立验证。
         // 当前轮结束后显式 Flush/Compact，相关维护不计入 Put throughput。
         opt.memtable_bytes = std::max<size_t>(512ull * 1024,
             static_cast<size_t>(operations) * 512ull);
@@ -141,6 +141,7 @@ namespace {
         out.eligible = stats.write_path.write_latency.eligible_count;
         out.sampled = stats.write_path.write_latency.count;
         out.sampling_ratio = stats.write_path.write_latency.ObservedSamplingRatio();
+        out.write_sample_every = stats.write_path.write_latency.sampling_interval;
         out.flushes = stats.flushes;
         out.compactions = stats.compactions;
         // sampled calls 表示真正进入延迟样本的次数；eligible calls 表示阶段被执行次数。
@@ -199,7 +200,7 @@ namespace {
              stats.write_path.write_latency.eligible_count != operations ||
              stats.write_path.write_latency.sampling_interval != sample_every ||
              (sample_every == 0 && stats.write_path.write_latency.count != 0) ||
-             (sample_every > 0 && stats.write_path.write_latency.count == 0)))) {
+             (sample_every > 0 && stats.write_path.write_latency.count != operations / sample_every)))) {
             std::fprintf(stderr,
                 "mode=%s repeat=%d Put sampling or explicit Flush coverage is invalid\\n",
                 mode, repeat);
@@ -263,14 +264,14 @@ int main(int argc, char** argv) {
                 results[m].push_back(r);
                 std::printf("[run] threads=%u mode=%s repeat=%d order_slot=%zu "
                     "elapsed_ms=%.3f ns_per_op=%.1f effective_put_ops_per_sec=%.0f "
-                    "eligible=%llu sampled=%llu observed_ratio=%.6f "
+                    "eligible=%llu sampled=%llu sample_every=%u observed_ratio=%.6f "
                     "flushes=%llu compactions=%llu flush_stage_eligible=%llu flush_stage_sampled=%llu "
                     "compaction_stage_eligible=%llu compaction_stage_sampled=%llu "
                     "output_build_eligible=%llu output_build_sampled=%llu output_build_sample_every=%u "
                     "output_build_ratio=%.6f output_finish_eligible=%llu output_finish_sampled=%llu\n",
                     writer_threads, modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op,
                     r.ops_per_sec, static_cast<unsigned long long>(r.eligible),
-                    static_cast<unsigned long long>(r.sampled), r.sampling_ratio,
+                    static_cast<unsigned long long>(r.sampled), r.write_sample_every, r.sampling_ratio,
                     static_cast<unsigned long long>(r.flushes),
                     static_cast<unsigned long long>(r.compactions),
                     static_cast<unsigned long long>(r.flush_stage_eligible_calls),
