@@ -138,8 +138,14 @@ namespace {
         uint64_t background_flush_ns = 0, background_flushes = 0;
         uint64_t flush_mutex_wait_ns = 0, immutable_publish_ns = 0;
         uint64_t compaction_lock_hold_ns = 0;
-        lsm::LatencyHistogramSnapshot write_latency, flush_latency;
-        lsm::LatencyHistogramSnapshot flush_build_latency, compaction_latency;
+        uint64_t flush_submitted = 0, flush_started = 0, flush_completed = 0;
+        uint64_t compaction_submitted = 0, compaction_started = 0, compaction_completed = 0;
+        uint64_t flush_queue_wait_ns = 0, compaction_queue_wait_ns = 0;
+        uint64_t flush_task_run_ns = 0, compaction_task_run_ns = 0;
+        uint64_t flush_queue_oldest_age_ns = 0, compaction_queue_oldest_age_ns = 0;
+        uint64_t flush_inflight_oldest_age_ns = 0, compaction_inflight_oldest_age_ns = 0;
+        size_t flush_inflight = 0, compaction_inflight = 0;
+        lsm::WritePathStats write_path;
     };
 
     // ---------------- 平台采样 ----------------
@@ -553,10 +559,23 @@ int main(int argc, char** argv) {
         s.flush_mutex_wait_ns = st.write_path.flush_mutex_wait_ns;
         s.immutable_publish_ns = st.write_path.immutable_publish_ns;
         s.compaction_lock_hold_ns = st.write_path.compaction_lock_hold_ns;
-        s.write_latency = st.write_path.write_latency;
-        s.flush_latency = st.write_path.flush_latency;
-        s.flush_build_latency = st.write_path.flush_build_latency;
-        s.compaction_latency = st.write_path.compaction_latency;
+        s.write_path = st.write_path;
+        s.flush_submitted = st.flush_tasks_submitted;
+        s.flush_started = st.flush_tasks_started;
+        s.flush_completed = st.scheduler_flush_tasks;
+        s.compaction_submitted = st.compaction_tasks_submitted;
+        s.compaction_started = st.compaction_tasks_started;
+        s.compaction_completed = st.scheduler_compaction_tasks;
+        s.flush_inflight = st.flush_tasks_inflight;
+        s.compaction_inflight = st.compaction_tasks_inflight;
+        s.flush_queue_wait_ns = st.flush_queue_wait_ns;
+        s.compaction_queue_wait_ns = st.compaction_queue_wait_ns;
+        s.flush_task_run_ns = st.flush_task_run_ns;
+        s.compaction_task_run_ns = st.compaction_task_run_ns;
+        s.flush_queue_oldest_age_ns = st.flush_queue_oldest_age_ns;
+        s.compaction_queue_oldest_age_ns = st.compaction_queue_oldest_age_ns;
+        s.flush_inflight_oldest_age_ns = st.flush_inflight_oldest_age_ns;
+        s.compaction_inflight_oldest_age_ns = st.compaction_inflight_oldest_age_ns;
         samples.push_back(s);
         SoakLog(report, "[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
             s.elapsed_s,
@@ -577,58 +596,160 @@ int main(int argc, char** argv) {
         if (cfg.profile) {
             const Sample empty{};
             const Sample& prev = samples.size() > 1 ? samples[samples.size() - 2] : empty;
-            const uint64_t flush_wait_delta = s.flush_mutex_wait_ns - prev.flush_mutex_wait_ns;
-            const uint64_t publish_delta = s.immutable_publish_ns - prev.immutable_publish_ns;
+            const double window_s = std::max(1.0e-9, s.elapsed_s - prev.elapsed_s);
+            auto delta = [](uint64_t now, uint64_t before) -> uint64_t {
+                return now >= before ? now - before : 0;
+            };
+            const uint64_t flush_wait_delta = delta(s.flush_mutex_wait_ns, prev.flush_mutex_wait_ns);
+            const uint64_t publish_delta = delta(s.immutable_publish_ns, prev.immutable_publish_ns);
             const uint64_t compact_hold_delta =
-                s.compaction_lock_hold_ns - prev.compaction_lock_hold_ns;
-            const uint64_t bg_flush_ns_delta = s.background_flush_ns - prev.background_flush_ns;
-            const uint64_t bg_flush_count_delta = s.background_flushes - prev.background_flushes;
+                delta(s.compaction_lock_hold_ns, prev.compaction_lock_hold_ns);
+            const uint64_t bg_flush_ns_delta = delta(s.background_flush_ns, prev.background_flush_ns);
+            const uint64_t bg_flush_count_delta = delta(s.background_flushes, prev.background_flushes);
             const double bg_flush_avg_ms = bg_flush_count_delta
                 ? static_cast<double>(bg_flush_ns_delta) /
                     static_cast<double>(bg_flush_count_delta) / 1.0e6
                 : 0.0;
             SoakLog(report,
-                "[profile] flush_mu_wait_ms=%.3f immutable_publish_ms=%.3f "
-                "compaction_lock_hold_ms=%.3f background_flush_avg_ms=%.3f "
-                "background_flushes=%llu\n",
+                "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f immutable_publish_delta_ms=%.3f "
+                "compaction_lock_hold_delta_ms=%.3f background_flush_avg_ms=%.3f "
+                "background_flushes_delta=%llu\\n",
                 static_cast<double>(flush_wait_delta) / 1.0e6,
                 static_cast<double>(publish_delta) / 1.0e6,
                 static_cast<double>(compact_hold_delta) / 1.0e6,
                 bg_flush_avg_ms,
                 static_cast<unsigned long long>(bg_flush_count_delta));
+
+            const uint64_t flush_submitted_delta = delta(s.flush_submitted, prev.flush_submitted);
+            const uint64_t flush_started_delta = delta(s.flush_started, prev.flush_started);
+            const uint64_t flush_completed_delta = delta(s.flush_completed, prev.flush_completed);
+            const uint64_t compact_submitted_delta = delta(s.compaction_submitted, prev.compaction_submitted);
+            const uint64_t compact_started_delta = delta(s.compaction_started, prev.compaction_started);
+            const uint64_t compact_completed_delta = delta(s.compaction_completed, prev.compaction_completed);
+            const uint64_t flush_wait_window = delta(s.flush_queue_wait_ns, prev.flush_queue_wait_ns);
+            const uint64_t compact_wait_window = delta(s.compaction_queue_wait_ns, prev.compaction_queue_wait_ns);
+            const double flush_mean_wait_ms = flush_started_delta
+                ? static_cast<double>(flush_wait_window) / flush_started_delta / 1.0e6 : 0.0;
+            const double compact_mean_wait_ms = compact_started_delta
+                ? static_cast<double>(compact_wait_window) / compact_started_delta / 1.0e6 : 0.0;
+            const auto backlog_delta = [](size_t now, size_t before) -> long long {
+                return static_cast<long long>(now) - static_cast<long long>(before);
+            };
             SoakLog(report,
-                "[latency_cumulative] write_state=%s write_eligible=%llu write_sampled=%llu write_every=%u "
-                "write_p50_us=%.3f write_p95_us=%.3f write_p99_us=%.3f write_max_us=%.3f "
-                "flush_state=%s flush_eligible=%llu flush_sampled=%llu flush_every=%u "
-                "flush_p50_ms=%.3f flush_p95_ms=%.3f flush_p99_ms=%.3f "
-                "flush_build_state=%s flush_build_eligible=%llu flush_build_sampled=%llu "
-                "flush_build_p95_ms=%.3f compaction_state=%s compaction_eligible=%llu "
-                "compaction_sampled=%llu compaction_p95_ms=%.3f\n",
-                s.write_latency.sampling_interval == 0 ? "disabled" :
-                    (s.write_latency.count == 0 ? "enabled_no_samples" : "sampled"),
-                static_cast<unsigned long long>(s.write_latency.eligible_count),
-                static_cast<unsigned long long>(s.write_latency.count), s.write_latency.sampling_interval,
-                s.write_latency.PercentileNs(50) / 1000.0,
-                s.write_latency.PercentileNs(95) / 1000.0,
-                s.write_latency.PercentileNs(99) / 1000.0,
-                s.write_latency.max_ns / 1000.0,
-                s.flush_latency.sampling_interval == 0 ? "disabled" :
-                    (s.flush_latency.count == 0 ? "enabled_no_samples" : "sampled"),
-                static_cast<unsigned long long>(s.flush_latency.eligible_count),
-                static_cast<unsigned long long>(s.flush_latency.count), s.flush_latency.sampling_interval,
-                s.flush_latency.PercentileNs(50) / 1.0e6,
-                s.flush_latency.PercentileNs(95) / 1.0e6,
-                s.flush_latency.PercentileNs(99) / 1.0e6,
-                s.flush_build_latency.sampling_interval == 0 ? "disabled" :
-                    (s.flush_build_latency.count == 0 ? "enabled_no_samples" : "sampled"),
-                static_cast<unsigned long long>(s.flush_build_latency.eligible_count),
-                static_cast<unsigned long long>(s.flush_build_latency.count),
-                s.flush_build_latency.PercentileNs(95) / 1.0e6,
-                s.compaction_latency.sampling_interval == 0 ? "disabled" :
-                    (s.compaction_latency.count == 0 ? "enabled_no_samples" : "sampled"),
-                static_cast<unsigned long long>(s.compaction_latency.eligible_count),
-                static_cast<unsigned long long>(s.compaction_latency.count),
-                s.compaction_latency.PercentileNs(95) / 1.0e6);
+                "[queue] window_s=%.3f flush_backlog=%zu backlog_delta=%lld inflight=%zu "
+                "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu completed_delta=%llu "
+                "mean_wait_ms=%.3f oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
+                "run_ms_delta=%.3f\\n",
+                window_s, s.flush_q, backlog_delta(s.flush_q, prev.flush_q), s.flush_inflight,
+                static_cast<unsigned long long>(flush_submitted_delta),
+                flush_submitted_delta / window_s,
+                static_cast<unsigned long long>(flush_started_delta),
+                static_cast<unsigned long long>(flush_completed_delta), flush_mean_wait_ms,
+                s.flush_queue_oldest_age_ns / 1.0e6, s.flush_inflight_oldest_age_ns / 1.0e6,
+                static_cast<double>(delta(s.flush_task_run_ns, prev.flush_task_run_ns)) / 1.0e6);
+            SoakLog(report,
+                "[compaction_queue] backlog=%zu backlog_delta=%lld inflight=%zu "
+                "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu completed_delta=%llu "
+                "mean_wait_ms=%.3f oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
+                "run_ms_delta=%.3f\\n",
+                s.compact_q, backlog_delta(s.compact_q, prev.compact_q), s.compaction_inflight,
+                static_cast<unsigned long long>(compact_submitted_delta),
+                compact_submitted_delta / window_s,
+                static_cast<unsigned long long>(compact_started_delta),
+                static_cast<unsigned long long>(compact_completed_delta), compact_mean_wait_ms,
+                s.compaction_queue_oldest_age_ns / 1.0e6,
+                s.compaction_inflight_oldest_age_ns / 1.0e6,
+                static_cast<double>(delta(s.compaction_task_run_ns, prev.compaction_task_run_ns)) / 1.0e6);
+
+            auto append_duration = [&](std::string* line, const char* name,
+                const lsm::DurationSnapshot& now, const lsm::DurationSnapshot& before) {
+                *line += " ";
+                *line += name;
+                *line += "_calls_delta=" + std::to_string(delta(now.calls, before.calls));
+                *line += " ";
+                *line += name;
+                *line += "_ms_delta=" + std::to_string(
+                    static_cast<double>(delta(now.total_ns, before.total_ns)) / 1.0e6);
+                *line += " ";
+                *line += name;
+                *line += "_total_ms=" + std::to_string(static_cast<double>(now.total_ns) / 1.0e6);
+            };
+            const auto& p = s.write_path;
+            const auto& q = prev.write_path;
+            std::string wal_line = "[wal_phase] weak_snapshot=1";
+            append_duration(&wal_line, "encode", p.wal_encode, q.wal_encode);
+            append_duration(&wal_line, "metadata_commit", p.wal_metadata_commit, q.wal_metadata_commit);
+            wal_line += " queue_wait_ms_delta=" + std::to_string(
+                static_cast<double>(delta(p.wal_queue_wait_ns, q.wal_queue_wait_ns)) / 1.0e6);
+            wal_line += " append_ms_delta=" + std::to_string(
+                static_cast<double>(delta(p.wal_append_io_ns, q.wal_append_io_ns)) / 1.0e6);
+            wal_line += " sync_ms_delta=" + std::to_string(
+                static_cast<double>(delta(p.wal_sync_ns, q.wal_sync_ns)) / 1.0e6);
+            SoakLog(report, "%s\\n", wal_line.c_str());
+
+            std::string flush_line = "[flush_phase] weak_snapshot=1";
+            append_duration(&flush_line, "iterate_add", p.flush_iterate_add, q.flush_iterate_add);
+            append_duration(&flush_line, "finish", p.flush_finish, q.flush_finish);
+            append_duration(&flush_line, "file_sync", p.flush_file_sync, q.flush_file_sync);
+            append_duration(&flush_line, "directory_sync", p.flush_directory_sync, q.flush_directory_sync);
+            append_duration(&flush_line, "reader_open", p.flush_reader_open, q.flush_reader_open);
+            append_duration(&flush_line, "manifest", p.flush_manifest_commit, q.flush_manifest_commit);
+            append_duration(&flush_line, "publish", p.flush_publish, q.flush_publish);
+            append_duration(&flush_line, "reclaim", p.flush_reclaim, q.flush_reclaim);
+            SoakLog(report, "%s\\n", flush_line.c_str());
+
+            std::string compact_line = "[compaction_phase] weak_snapshot=1";
+            append_duration(&compact_line, "plan", p.compaction_plan, q.compaction_plan);
+            append_duration(&compact_line, "prepare", p.compaction_prepare, q.compaction_prepare);
+            append_duration(&compact_line, "run_inclusive", p.compaction_run, q.compaction_run);
+            append_duration(&compact_line, "commit_inclusive", p.compaction_commit, q.compaction_commit);
+            append_duration(&compact_line, "directory_sync", p.compaction_directory_sync, q.compaction_directory_sync);
+            append_duration(&compact_line, "reader_open", p.compaction_reader_open, q.compaction_reader_open);
+            append_duration(&compact_line, "manifest", p.compaction_manifest_commit, q.compaction_manifest_commit);
+            append_duration(&compact_line, "reclaim", p.compaction_reclaim, q.compaction_reclaim);
+            SoakLog(report, "%s\\n", compact_line.c_str());
+
+            const auto write_p50 = p.write_latency.PercentileBounds(50);
+            const auto write_p95 = p.write_latency.PercentileBounds(95);
+            const auto write_p99 = p.write_latency.PercentileBounds(99);
+            const auto flush_p95 = p.flush_latency.PercentileBounds(95);
+            const auto build_p95 = p.flush_build_latency.PercentileBounds(95);
+            const auto compact_p95 = p.compaction_latency.PercentileBounds(95);
+            SoakLog(report,
+                "[latency_cumulative] weak_snapshot=1 "
+                "write_eligible=%llu write_sampled=%llu write_ratio=%.6f write_every=%u "
+                "write_p50_us_approx=[%.3f,%.3f] write_p95_us_approx=[%.3f,%.3f] "
+                "write_p99_us_approx=[%.3f,%.3f] write_max_us=%.3f "
+                "flush_eligible=%llu flush_sampled=%llu flush_ratio=%.6f flush_every=%u "
+                "flush_p95_ms_approx=[%.3f,%.3f] "
+                "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_p95_ms_approx=[%.3f,%.3f] "
+                "compaction_eligible=%llu compaction_sampled=%llu compaction_ratio=%.6f "
+                "compaction_p95_ms_approx=[%.3f,%.3f]\\n",
+                static_cast<unsigned long long>(p.write_latency.eligible_count),
+                static_cast<unsigned long long>(p.write_latency.count), p.write_latency.ObservedSamplingRatio(),
+                p.write_latency.sampling_interval,
+                write_p50.available ? write_p50.lower_bound_ns / 1000.0 : 0.0,
+                write_p50.available ? write_p50.upper_bound_ns / 1000.0 : 0.0,
+                write_p95.available ? write_p95.lower_bound_ns / 1000.0 : 0.0,
+                write_p95.available ? write_p95.upper_bound_ns / 1000.0 : 0.0,
+                write_p99.available ? write_p99.lower_bound_ns / 1000.0 : 0.0,
+                write_p99.available ? write_p99.upper_bound_ns / 1000.0 : 0.0,
+                p.write_latency.max_ns / 1000.0,
+                static_cast<unsigned long long>(p.flush_latency.eligible_count),
+                static_cast<unsigned long long>(p.flush_latency.count),
+                p.flush_latency.ObservedSamplingRatio(), p.flush_latency.sampling_interval,
+                flush_p95.available ? flush_p95.lower_bound_ns / 1.0e6 : 0.0,
+                flush_p95.available ? flush_p95.upper_bound_ns / 1.0e6 : 0.0,
+                static_cast<unsigned long long>(p.flush_build_latency.eligible_count),
+                static_cast<unsigned long long>(p.flush_build_latency.count),
+                p.flush_build_latency.ObservedSamplingRatio(),
+                build_p95.available ? build_p95.lower_bound_ns / 1.0e6 : 0.0,
+                build_p95.available ? build_p95.upper_bound_ns / 1.0e6 : 0.0,
+                static_cast<unsigned long long>(p.compaction_latency.eligible_count),
+                static_cast<unsigned long long>(p.compaction_latency.count),
+                p.compaction_latency.ObservedSamplingRatio(),
+                compact_p95.available ? compact_p95.lower_bound_ns / 1.0e6 : 0.0,
+                compact_p95.available ? compact_p95.upper_bound_ns / 1.0e6 : 0.0);
         }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。
