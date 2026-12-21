@@ -84,6 +84,18 @@ int main() {
             stats.write_path.write_latency.eligible_count);
         assert(stats.write_path.write_latency.sampling_interval == 1);
         assert(stats.write_path.write_latency.ObservedSamplingRatio() == 1.0);
+        // 后台分布采样是全采样；每个分布都要报告 eligible 与真实样本数。
+        assert(stats.write_path.flush_latency.eligible_count > 0);
+        assert(stats.write_path.flush_latency.count == stats.write_path.flush_latency.eligible_count);
+        assert(stats.write_path.flush_latency.sampling_interval == 1);
+        assert(stats.write_path.flush_build_latency.eligible_count > 0);
+        assert(stats.write_path.flush_build_latency.count ==
+            stats.write_path.flush_build_latency.eligible_count);
+        assert(stats.write_path.flush_build_latency.sampling_interval == 1);
+        assert(stats.write_path.compaction_latency.eligible_count > 0);
+        assert(stats.write_path.compaction_latency.count ==
+            stats.write_path.compaction_latency.eligible_count);
+        assert(stats.write_path.compaction_latency.sampling_interval == 1);
 
         // WAL：编码/CRC 与 durable metadata 提交分开计数；Append/Sync 仍使用
         // WAL 自身的 queue_wait / append_io / sync 累计字段。

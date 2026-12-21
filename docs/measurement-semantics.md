@@ -18,7 +18,7 @@
 - `ObservedSamplingRatio()`：实际 `count / eligible_count`，报告时同时保留 configured interval 和 observed ratio。
 - P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩，标记为 unavailable。
 
-写路径默认 1/64 采样；后台 Flush 和 Compaction 延迟直方图全采样。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
+写路径默认 1/64 采样；`write_path_stats_sample_every` 仅控制写延迟直方图；Flush/Compaction 延迟直方图及阶段累计计数在观测开启时全量采集，不按 1/N 抽样。开销基准的 disabled→1/64 对照衡量整体观测开启成本（包括全量阶段计数），1/64→1/1 对照主要衡量写延迟分布采样密度的增量成本。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
 
 ## 3. 阶段时间与重叠
 

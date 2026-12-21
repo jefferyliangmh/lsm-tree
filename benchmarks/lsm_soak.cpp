@@ -740,9 +740,10 @@ int main(int argc, char** argv) {
                 "write_p99_us_approx=[%.3f,%.3f] write_max_us=%.3f "
                 "flush_eligible=%llu flush_sampled=%llu flush_ratio=%.6f flush_every=%u "
                 "flush_p95_ms_approx=[%.3f,%.3f] "
-                "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_p95_ms_approx=[%.3f,%.3f] "
+                "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_every=%u "
+                "build_p95_ms_approx=[%.3f,%.3f] "
                 "compaction_eligible=%llu compaction_sampled=%llu compaction_ratio=%.6f "
-                "compaction_p95_ms_approx=[%.3f,%.3f]\n",
+                "compaction_every=%u compaction_p95_ms_approx=[%.3f,%.3f]\n",
                 static_cast<unsigned long long>(p.write_latency.eligible_count),
                 static_cast<unsigned long long>(p.write_latency.count), p.write_latency.ObservedSamplingRatio(),
                 p.write_latency.sampling_interval,
@@ -760,12 +761,12 @@ int main(int argc, char** argv) {
                 flush_p95.available ? flush_p95.upper_bound_ns / 1.0e6 : 0.0,
                 static_cast<unsigned long long>(p.flush_build_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_build_latency.count),
-                p.flush_build_latency.ObservedSamplingRatio(),
+                p.flush_build_latency.ObservedSamplingRatio(), p.flush_build_latency.sampling_interval,
                 build_p95.available ? build_p95.lower_bound_ns / 1.0e6 : 0.0,
                 build_p95.available ? build_p95.upper_bound_ns / 1.0e6 : 0.0,
                 static_cast<unsigned long long>(p.compaction_latency.eligible_count),
                 static_cast<unsigned long long>(p.compaction_latency.count),
-                p.compaction_latency.ObservedSamplingRatio(),
+                p.compaction_latency.ObservedSamplingRatio(), p.compaction_latency.sampling_interval,
                 compact_p95.available ? compact_p95.lower_bound_ns / 1.0e6 : 0.0,
                 compact_p95.available ? compact_p95.upper_bound_ns / 1.0e6 : 0.0);
         }

@@ -5887,8 +5887,13 @@ namespace lsm {
             append_kv("write_latency_sampling_interval", wp.write_latency.sampling_interval);
             append_kv("flush_latency_eligible", wp.flush_latency.eligible_count);
             append_kv("flush_latency_sampled", wp.flush_latency.count);
+            append_kv("flush_latency_sampling_interval", wp.flush_latency.sampling_interval);
+            append_kv("flush_build_latency_eligible", wp.flush_build_latency.eligible_count);
+            append_kv("flush_build_latency_sampled", wp.flush_build_latency.count);
+            append_kv("flush_build_latency_sampling_interval", wp.flush_build_latency.sampling_interval);
             append_kv("compaction_latency_eligible", wp.compaction_latency.eligible_count);
             append_kv("compaction_latency_sampled", wp.compaction_latency.count);
+            append_kv("compaction_latency_sampling_interval", wp.compaction_latency.sampling_interval);
             auto append_percentile = [&](const char* name,
                 const LatencyHistogramSnapshot& histogram, double percentile) {
                 const auto bounds = histogram.PercentileBounds(percentile);
