@@ -269,5 +269,21 @@ int main() {
         REQUIRE_METRIC(s.eligible_count == 0);
         REQUIRE_METRIC(s.count == 0);
     }
+    {
+        AtomicDurationCounter duration;
+        {
+            ScopedDurationRecorder timer(&duration, true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            timer.Stop();
+            const auto stopped = duration.Snapshot();
+            REQUIRE_METRIC(stopped.calls == 1 && stopped.total_ns > 0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            timer.Stop();
+            const auto repeated = duration.Snapshot();
+            REQUIRE_METRIC(repeated.calls == 1);
+            REQUIRE_METRIC(repeated.total_ns == stopped.total_ns);
+        }
+        REQUIRE_METRIC(duration.Snapshot().calls == 1);
+    }
     return 0;
 }

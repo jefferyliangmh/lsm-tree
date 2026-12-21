@@ -243,6 +243,12 @@ namespace lsm {
         uint64_t ryw_cache_misses = 0;
         uint64_t wal_cas_hole_wait_timeouts = 0;
         uint64_t wal_cas_hole_wait_wakeups = 0;
+        // 锁持有区间与等待区间严格分离；所有 hold 计时在真实 unlock 前结算。
+        DurationSnapshot write_lock_hold;
+        DurationSnapshot memtable_lock_hold;
+        DurationSnapshot completion_lock_hold;
+        uint64_t flush_mutex_hold_ns = 0;
+        uint64_t compaction_mutex_wait_ns = 0;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -901,8 +907,10 @@ namespace lsm {
             AtomicDurationCounter capacity_slowdown_wait;
             AtomicDurationCounter capacity_compaction_backlog_wait;
             AtomicDurationCounter write_lock_wait;
+            AtomicDurationCounter write_lock_hold;
             AtomicDurationCounter wal_append;
             AtomicDurationCounter memtable_lock_wait;
+            AtomicDurationCounter memtable_lock_hold;
             AtomicDurationCounter memtable_add;
             AtomicDurationCounter rotation;
             // 写入准入和顺序完成水位。
@@ -912,6 +920,7 @@ namespace lsm {
             AtomicDurationCounter completion_prepare_reserve;
             AtomicDurationCounter completion_publish;
             AtomicDurationCounter completion_lock_wait;
+            AtomicDurationCounter completion_lock_hold;
             AtomicDurationCounter completion_range_update;
             AtomicDurationCounter ryw_cache_miss_lock_wait;
             std::atomic<uint64_t> write_loop_attempts{ 0 };
@@ -1016,7 +1025,9 @@ namespace lsm {
             std::atomic<uint64_t> background_flush_ns{ 0 };   // 后台 flush 耗时（ns）
             std::atomic<uint64_t> background_flushes{ 0 };    // 后台 flush 轮次（次）
             std::atomic<uint64_t> flush_mutex_wait_ns{ 0 };   // flush_mu_ 获取等待（ns，C2）
-            std::atomic<uint64_t> immutable_publish_ns{ 0 };  // immutable 入队→发布延迟（ns，C2）
+            std::atomic<uint64_t> flush_mutex_hold_ns{ 0 };   // flush_mu_ 实际持有区间（ns，C2）
+            std::atomic<uint64_t> immutable_publish_ns{ 0 };
+            std::atomic<uint64_t> compaction_mutex_wait_ns{ 0 }; // compaction_mu_ 获取等待（ns）  // immutable 入队→发布延迟（ns，C2）
             std::atomic<uint64_t> compaction_lock_hold_ns{ 0 }; // compaction_mu_ 持有时长（ns，C2）
             AtomicLatencyHistogram write_latency;
             AtomicLatencyHistogram flush_latency;

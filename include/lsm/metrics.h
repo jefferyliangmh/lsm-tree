@@ -290,11 +290,16 @@ public:
     ScopedDurationRecorder(AtomicDurationCounter& counter, bool enabled) noexcept
         : ScopedDurationRecorder(&counter, enabled) {}
 
-    ~ScopedDurationRecorder() {
+    ~ScopedDurationRecorder() { Stop(); }
+
+    // 提前结算计时区间，适用于锁在作用域结束前显式 unlock 的路径。
+    // Stop 可重复调用；只有第一次会记录样本，避免把解锁后的时间计入 hold。
+    void Stop() noexcept {
         if (!counter_ || !sampled_) return;
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - started_).count();
         counter_->Record(ns > 0 ? static_cast<uint64_t>(ns) : 0);
+        sampled_ = false;
     }
 
     ScopedDurationRecorder(const ScopedDurationRecorder&) = delete;
