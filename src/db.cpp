@@ -136,13 +136,27 @@ namespace lsm {
         // （只计等待，不含临界区）；析构只放锁。
         struct TimedFlushLock {
             std::unique_lock<std::mutex> lk;
-            TimedFlushLock(std::mutex& m, std::atomic<uint64_t>& c, bool collect_stats)
-                : lk(m, std::defer_lock) {
-                const auto started = collect_stats ? std::chrono::steady_clock::now()
+            std::atomic<uint64_t>& hold_counter;
+            std::chrono::steady_clock::time_point hold_started{};
+            bool collect = false;
+
+            TimedFlushLock(std::mutex& m, std::atomic<uint64_t>& wait,
+                std::atomic<uint64_t>& hold, bool collect_stats)
+                : lk(m, std::defer_lock), hold_counter(hold), collect(collect_stats) {
+                const auto wait_started = collect
+                    ? std::chrono::steady_clock::now()
                     : std::chrono::steady_clock::time_point{};
                 lk.lock();
-                if (collect_stats)
-                    c.fetch_add(ElapsedNanos(started), std::memory_order_relaxed);
+                if (collect) {
+                    wait.fetch_add(ElapsedNanos(wait_started), std::memory_order_relaxed);
+                    hold_started = std::chrono::steady_clock::now();
+                }
+            }
+
+            ~TimedFlushLock() {
+                if (collect)
+                    hold_counter.fetch_add(ElapsedNanos(hold_started),
+                        std::memory_order_relaxed);
             }
         };
 
@@ -569,6 +583,9 @@ namespace lsm {
         impl_->stats_.capacity_slowdown_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_compaction_backlog_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.write_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.write_lock_hold.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_lock_hold.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.completion_lock_hold.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_append.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.memtable_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.memtable_add.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
@@ -1282,7 +1299,9 @@ namespace lsm {
                     flush_status.ToString().c_str());
                 return;
             }
-            TimedCompactionLock lk(impl_->compaction_mu_, impl_->stats_.compaction_lock_hold_ns,
+            TimedCompactionLock lk(impl_->compaction_mu_,
+                impl_->stats_.compaction_lock_hold_ns,
+                impl_->stats_.compaction_mutex_wait_ns,
                 impl_->opt_.collect_write_path_stats);
             Status compact_status = CompactLocked(&lk);
             if (!compact_status.ok())
@@ -1579,12 +1598,16 @@ namespace lsm {
                     impl_->opt_.collect_write_path_stats);
                 write_lk.lock();
             }
+            ScopedDurationRecorder write_lock_hold_timer(impl_->stats_.write_lock_hold,
+                impl_->opt_.collect_write_path_stats);
             // CreateCheckpoint 使用独占 write_mu_ 获取，在发布 checkpoint_active_
             // 之前排空所有更早的写者。之后到达的写者在等待前先放弃共享锁，
             // 因此不会阻塞检查点的 Flush/轮转。
             if (impl_->checkpoint_active_.load(std::memory_order_acquire)) {
                 if (impl_->opt_.collect_write_path_stats)
                     impl_->stats_.write_checkpoint_retries.fetch_add(1, std::memory_order_relaxed);
+                write_lock_hold_timer.Stop();
+                write_lock_hold_timer.Stop();
                 write_lk.unlock();
                 std::unique_lock gate_lock(impl_->checkpoint_gate_mu_);
                 {
@@ -1628,6 +1651,8 @@ namespace lsm {
                     impl_->stats_.write_capacity_retries.fetch_add(1, std::memory_order_relaxed);
                 // 容量又满: 放掉共享锁回到循环开头重新走背压等待，
                 // 避免持锁睡眠挡住轮转的独占端。
+                write_lock_hold_timer.Stop();
+                write_lock_hold_timer.Stop();
                 write_lk.unlock();
                 continue;
             }
@@ -1858,6 +1883,8 @@ namespace lsm {
                         impl_->opt_.collect_write_path_stats);
                     lk.lock();
                 }
+                ScopedDurationRecorder memtable_lock_hold_timer(impl_->stats_.memtable_lock_hold,
+                    impl_->opt_.collect_write_path_stats);
                 // 锁等待由 memtable_lock_wait_ns 单独归因，Add 计时从拿到锁后开始。
                 {
                     ScopedDurationRecorder add_timer(impl_->stats_.memtable_add,
@@ -1916,6 +1943,8 @@ namespace lsm {
                 // 关键: 先放掉共享锁再轮转——RotateMemtable 的指针替换段要
                 // 取独占端，持共享锁去等独占会自死锁。本批数据已插入旧表，
                 // 放锁不影响其可见性。
+                write_lock_hold_timer.Stop();
+                write_lock_hold_timer.Stop();
                 write_lk.unlock();
                 Status rotate_status;
                 {
@@ -2000,6 +2029,8 @@ namespace lsm {
                 impl_->opt_.collect_write_path_stats);
             watermark_lock.lock();
         }
+        ScopedDurationRecorder completion_lock_hold_timer(impl_->stats_.completion_lock_hold,
+            impl_->opt_.collect_write_path_stats);
         uint64_t range_scan_steps = 0;
         uint64_t range_shifted_pairs = 0;
         uint64_t ranges_absorbed = 0;
@@ -4059,7 +4090,8 @@ namespace lsm {
         }
 
         // C2: impl_->flush_mu_ 获取等待计时（collect 关闭时零开销）。
-        TimedFlushLock flush_lock(impl_->flush_mu_, impl_->stats_.flush_mutex_wait_ns,
+        TimedFlushLock flush_lock(impl_->flush_mu_,
+            impl_->stats_.flush_mutex_wait_ns, impl_->stats_.flush_mutex_hold_ns,
             impl_->opt_.collect_write_path_stats);
         bool has_immutable = false;
         {
@@ -4218,7 +4250,9 @@ namespace lsm {
 #endif
         impl_->compaction_pending_.store(false, std::memory_order_release);
         // C2: impl_->compaction_mu_ 持有时长计时（获取等待 + 单轮归并全程）。
-        TimedCompactionLock lk(impl_->compaction_mu_, impl_->stats_.compaction_lock_hold_ns,
+        TimedCompactionLock lk(impl_->compaction_mu_,
+            impl_->stats_.compaction_lock_hold_ns,
+            impl_->stats_.compaction_mutex_wait_ns,
             impl_->opt_.collect_write_path_stats);
         if (impl_->shutdown_.load(std::memory_order_acquire) ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
@@ -4293,6 +4327,7 @@ namespace lsm {
                 std::this_thread::yield();
             TimedCompactionLock lk(impl_->compaction_mu_,
                 impl_->stats_.compaction_lock_hold_ns,
+                impl_->stats_.compaction_mutex_wait_ns,
                 impl_->opt_.collect_write_path_stats);
             while (impl_->compaction_inflight_.load(std::memory_order_acquire)) {
                 lk.UnlockForParallelRun();
@@ -4804,7 +4839,8 @@ namespace lsm {
             Status st = RotateMemtable();
             if (!st.ok()) return st;
             // C2: impl_->flush_mu_ 获取等待计时（与后台工单同一计数器）。
-            TimedFlushLock flush_lock(impl_->flush_mu_, impl_->stats_.flush_mutex_wait_ns,
+            TimedFlushLock flush_lock(impl_->flush_mu_,
+                impl_->stats_.flush_mutex_wait_ns, impl_->stats_.flush_mutex_hold_ns,
                 impl_->opt_.collect_write_path_stats);
             while (true) {
                 {
@@ -5032,9 +5068,12 @@ namespace lsm {
         // flush_mu_ 挡后台刷盘（防元数据在复制窗口内变动）。检查点创建期间写者等待，
         // 避免将 Flush 之后的 WAL 元数据与空 WAL 占位文件拼成不一致快照。
         // C2: 冻结段两把锁同样计时；声明顺序保持 compaction→flush 锁序。
-        TimedCompactionLock comp_lk(impl_->compaction_mu_, impl_->stats_.compaction_lock_hold_ns,
+        TimedCompactionLock comp_lk(impl_->compaction_mu_,
+            impl_->stats_.compaction_lock_hold_ns,
+            impl_->stats_.compaction_mutex_wait_ns,
             impl_->opt_.collect_write_path_stats);
-        TimedFlushLock flush_lk(impl_->flush_mu_, impl_->stats_.flush_mutex_wait_ns,
+        TimedFlushLock flush_lk(impl_->flush_mu_,
+            impl_->stats_.flush_mutex_wait_ns, impl_->stats_.flush_mutex_hold_ns,
             impl_->opt_.collect_write_path_stats);
 
         std::vector<uint64_t> live;
@@ -6186,8 +6225,13 @@ namespace lsm {
             append_kv("wal_append_total_inclusive_ns", wp.wal_append_ns);
             append_kv("background_flush_ns", wp.background_flush_ns);
             append_kv("flush_mutex_wait_ns", wp.flush_mutex_wait_ns);
+            append_kv("flush_mutex_hold_ns", wp.flush_mutex_hold_ns);
+            append_kv("compaction_mutex_wait_ns", wp.compaction_mutex_wait_ns);
             append_kv("immutable_publish_ns", wp.immutable_publish_ns);
             append_kv("compaction_lock_hold_ns", wp.compaction_lock_hold_ns);
+            append_kv("write_lock_hold_est_ns", wp.write_lock_hold.EstimatedTotalNs());
+            append_kv("memtable_lock_hold_est_ns", wp.memtable_lock_hold.EstimatedTotalNs());
+            append_kv("completion_lock_hold_est_ns", wp.completion_lock_hold.EstimatedTotalNs());
             append_kv("wal_mutex_wait_ns", wp.wal_mutex_wait_ns);
             append_kv("wal_follower_cv_wait_ns", wp.wal_queue_wait_ns);
             append_kv("wal_ticket_order_wait_ns", wp.wal_ticket_wait_ns);
@@ -6399,6 +6443,9 @@ namespace lsm {
         s.write_path.capacity_recheck_lock_wait = impl_->stats_.capacity_recheck_lock_wait.Snapshot();
         s.write_path.capacity_wait_ns = s.write_path.capacity_wait.EstimatedTotalNs();
         s.write_path.write_lock_wait = impl_->stats_.write_lock_wait.Snapshot();
+        s.write_path.write_lock_hold = impl_->stats_.write_lock_hold.Snapshot();
+        s.write_path.memtable_lock_hold = impl_->stats_.memtable_lock_hold.Snapshot();
+        s.write_path.completion_lock_hold = impl_->stats_.completion_lock_hold.Snapshot();
         s.write_path.write_lock_wait_ns = s.write_path.write_lock_wait.EstimatedTotalNs();
         s.write_path.wal_append = impl_->stats_.wal_append.Snapshot();
         s.write_path.wal_append_ns = s.write_path.wal_append.EstimatedTotalNs();
@@ -6479,6 +6526,8 @@ namespace lsm {
         s.write_path.background_flush_ns = impl_->stats_.background_flush_ns.load(std::memory_order_relaxed);
         s.write_path.background_flushes = impl_->stats_.background_flushes.load(std::memory_order_relaxed);
         s.write_path.flush_mutex_wait_ns = impl_->stats_.flush_mutex_wait_ns.load(std::memory_order_relaxed);
+        s.write_path.flush_mutex_hold_ns = impl_->stats_.flush_mutex_hold_ns.load(std::memory_order_relaxed);
+        s.write_path.compaction_mutex_wait_ns = impl_->stats_.compaction_mutex_wait_ns.load(std::memory_order_relaxed);
         s.write_path.immutable_publish_ns = impl_->stats_.immutable_publish_ns.load(std::memory_order_relaxed);
         s.write_path.compaction_lock_hold_ns =
             impl_->stats_.compaction_lock_hold_ns.load(std::memory_order_relaxed);

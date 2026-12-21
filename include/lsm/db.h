@@ -637,24 +637,60 @@ namespace lsm {
         //   保证任何时刻只有一个守卫自认所有者。
         struct TimedCompactionLock {
             std::unique_lock<std::mutex> lk;
-            std::atomic<uint64_t>& counter;
-            std::chrono::steady_clock::time_point started;
-            bool collect;
-            TimedCompactionLock(std::mutex& m, std::atomic<uint64_t>& c, bool collect_stats)
-                : lk(m), counter(c),
-                started(collect_stats ? std::chrono::steady_clock::now()
-                    : std::chrono::steady_clock::time_point{}),
-                collect(collect_stats) {
-            }
-            ~TimedCompactionLock() {
+            std::atomic<uint64_t>& hold_counter;
+            std::atomic<uint64_t>& wait_counter;
+            std::chrono::steady_clock::time_point hold_started{};
+            bool collect = false;
+            bool holding = false;
+
+            TimedCompactionLock(std::mutex& m, std::atomic<uint64_t>& hold,
+                std::atomic<uint64_t>& wait, bool collect_stats)
+                : lk(m, std::defer_lock), hold_counter(hold), wait_counter(wait),
+                  collect(collect_stats) {
+                const auto wait_started = collect
+                    ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{};
+                lk.lock();
                 if (collect) {
-                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - started).count();
-                    counter.fetch_add(static_cast<uint64_t>(ns), std::memory_order_relaxed);
+                    wait_counter.fetch_add(static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - wait_started).count()),
+                        std::memory_order_relaxed);
+                    hold_started = std::chrono::steady_clock::now();
+                    holding = true;
                 }
             }
-            void UnlockForParallelRun() { lk.unlock(); }
-            void RelockAfterParallelRun() { lk.lock(); }
+
+            void FinishHoldSegment() noexcept {
+                if (!collect || !holding) return;
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - hold_started).count();
+                hold_counter.fetch_add(ns > 0 ? static_cast<uint64_t>(ns) : 0,
+                    std::memory_order_relaxed);
+                holding = false;
+            }
+
+            ~TimedCompactionLock() { FinishHoldSegment(); }
+
+            void UnlockForParallelRun() {
+                FinishHoldSegment();
+                lk.unlock();
+            }
+
+            void RelockAfterParallelRun() {
+                const auto wait_started = collect
+                    ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{};
+                lk.lock();
+                if (collect) {
+                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - wait_started).count();
+                    wait_counter.fetch_add(ns > 0 ? static_cast<uint64_t>(ns) : 0,
+                        std::memory_order_relaxed);
+                    hold_started = std::chrono::steady_clock::now();
+                    holding = true;
+                }
+            }
         };
 
         // B.6 全量构造（私有）：read_only=true 走只读分支——跳过建目录/LOCK/
