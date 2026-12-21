@@ -193,3 +193,9 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 - 触及上限采用保守不可精确报告语义，即使数学结果恰好等于 `UINT64_MAX`，也不把它当作可区分于饱和的普通精确值。
 
 测试覆盖原始累计未溢出但外推超限、精确触及上限以及普通估算路径。
+
+## 14. WAL-CAS completion wait 的自旋预算
+
+`wal_cas_completion_spin_iterations` 控制 CAS follower 等待 leader 完成时的自旋预算：每次未完成轮询先递增迭代计数，迭代数小于预算时执行 `CpuRelax()`，达到预算后调用 `std::this_thread::yield()`；预算为 0 时立即 yield。默认 4000，保持原实现逐次迭代行为。它只改变 CPU 等待策略，不改变 completion 的 acquire/release 条件、WAL 顺序或持久化边界。
+
+库选项可经 JSON 使用 `wal_cas_completion_spin_iterations` 配置；基准进程可用 `LSM_CAS_COMPLETION_SPINS` 覆盖。该环境变量不由库代码读取。Put-only sweep 比较 0/250/1000/2000/4000/8000；端到端 8-thread 50% mixed 比较 250/1000/4000，并归档 completion_spin_iterations/yields。优化判定必须同时看 no-stats 吞吐、P50/P95/P99、错误数与 650,000 条 clean-restart 验证；诊断模式只用于检查 spin/yield 分布。

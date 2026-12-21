@@ -313,6 +313,7 @@ namespace lsm {
             num("wal_group_commit_us", opt.wal_group_commit_us);
             num("wal_cas_batch_us", opt.wal_cas_batch_us);
             boolean("wal_cas_batch_adaptive", opt.wal_cas_batch_adaptive);
+            num("wal_cas_completion_spin_iterations", opt.wal_cas_completion_spin_iterations);
             num("wal_preallocate_bytes", static_cast<double>(opt.wal_preallocate_bytes));
             str("wal_recovery_mode", WalRecoveryModeName(opt.wal_recovery_mode));
             str("manifest_recovery_mode", ManifestRecoveryModeName(opt.manifest_recovery_mode));
@@ -431,6 +432,7 @@ namespace lsm {
             set_u32("wal_group_commit_us", &opt->wal_group_commit_us);
             set_u32("wal_cas_batch_us", &opt->wal_cas_batch_us);
             set_bool("wal_cas_batch_adaptive", &opt->wal_cas_batch_adaptive);
+            set_u32("wal_cas_completion_spin_iterations", &opt->wal_cas_completion_spin_iterations);
             set_size("wal_preallocate_bytes", &opt->wal_preallocate_bytes);
             if (detail::GetString(m, "wal_recovery_mode", &str)) {
                 if (str == "tolerate-tail") opt->wal_recovery_mode = WalRecoveryMode::kTolerateCorruptedTail;

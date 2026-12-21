@@ -626,15 +626,21 @@ namespace lsm {
 
         // 等 done（短自旋 + 长等待 yield，避免饿死）。分别统计忙等与让出 CPU 的次数，
         // 这两者是不同的 CPU 消耗来源；completion_wait 仍覆盖二者与 leader I/O。
-        int spins = 0;
+        uint64_t spins = 0;
+        uint64_t yields = 0;
         while (!node->value.done.load(std::memory_order_acquire)) {
-            if (++spins < 4000) port::CpuRelax();
-            else std::this_thread::yield();
+            ++spins;
+            if (wal_internal::ShouldCpuRelaxForCasCompletion(
+                spins, tuning_.cas_completion_spin_iterations)) {
+                port::CpuRelax();
+            } else {
+                ++yields;
+                std::this_thread::yield();
+            }
         }
         if (collect_write_path_stats_) {
-            cas_completion_spin_iterations_.fetch_add(static_cast<uint64_t>(spins), std::memory_order_relaxed);
-            if (spins >= 4000)
-                cas_completion_yields_.fetch_add(static_cast<uint64_t>(spins - 3999), std::memory_order_relaxed);
+            cas_completion_spin_iterations_.fetch_add(spins, std::memory_order_relaxed);
+            cas_completion_yields_.fetch_add(yields, std::memory_order_relaxed);
         }
         const bool ok = node->value.ok;
         if (collect_write_path_stats_)
@@ -1069,13 +1075,20 @@ namespace lsm {
             uint64_t completion_spins = 0;
             uint64_t completion_yields = 0;
             for (auto* n : nodes) {
-                int spins = 0;
+                uint64_t spins = 0;
+                uint64_t yields = 0;
                 while (!n->value.done.load(std::memory_order_acquire)) {
-                    if (++spins < 4000) port::CpuRelax();
-                    else std::this_thread::yield();
+                    ++spins;
+                    if (wal_internal::ShouldCpuRelaxForCasCompletion(
+                        spins, tuning_.cas_completion_spin_iterations)) {
+                        port::CpuRelax();
+                    } else {
+                        ++yields;
+                        std::this_thread::yield();
+                    }
                 }
-                completion_spins += static_cast<uint64_t>(spins);
-                if (spins >= 4000) completion_yields += static_cast<uint64_t>(spins - 3999);
+                completion_spins += spins;
+                completion_yields += yields;
                 if (!n->value.ok) any_bad = true;
                 if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     RecycleCasNode(n);

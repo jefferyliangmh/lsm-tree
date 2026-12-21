@@ -161,7 +161,8 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             "memtable_entries=%zu memtable_bytes=%zu level0_trigger=%d "
             "wal_cas=%d wal_direct_encode=%d wal_spin_ns=%u write_buffer_bytes=%zu "
             "lock_free_backpressure=%d async_rotation_io=%d wal_group_commit_us=%u "
-            "wal_cas_batch_us=%u wal_cas_batch_adaptive=%d wal_sync_interval_us=%u wal_bytes_per_sync=%zu\n",
+            "wal_cas_batch_us=%u wal_cas_batch_adaptive=%d cas_completion_spin_iterations=%u "
+            "wal_sync_interval_us=%u wal_bytes_per_sync=%zu\n",
             opt.sync_wal ? 1 : 0, collect_stats ? 1 : 0, memtable_type.c_str(), opt.memtable_shards,
             opt.memtable_entries, opt.memtable_bytes, opt.level0_trigger,
             opt.wal_cas ? 1 : 0, opt.wal_direct_encode ? 1 : 0,
@@ -169,6 +170,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             opt.lock_free_backpressure ? 1 : 0, opt.async_rotation_io ? 1 : 0,
             opt.wal_group_commit_us, opt.wal_cas_batch_us,
             opt.wal_cas_batch_adaptive ? 1 : 0,
+            opt.wal_cas_completion_spin_iterations,
             opt.wal_sync_interval_us, opt.wal_bytes_per_sync);
         const std::string value = "value";
         std::vector<std::vector<std::string>> keys(static_cast<size_t>(threads));
@@ -250,7 +252,8 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             "wal_batches=%llu wal_records=%llu avg_batch=%.3f "
             "write_lock_wait_est_ns_per_op=%.1f write_lock_hold_est_ns_per_op=%.1f "
             "memtable_add_est_ns_per_op=%.1f wal_append_est_ns_per_op=%.1f "
-            "wal_append_io_ns_per_op=%.1f wal_sync_ns_per_op=%.1f adaptive_skips=%llu",
+            "wal_append_io_ns_per_op=%.1f wal_sync_ns_per_op=%.1f adaptive_skips=%llu "
+            "completion_spin_iterations=%llu completion_yields=%llu",
             sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeat,
             static_cast<unsigned long long>(total_operations),
             result->elapsed_ms, result->ops_per_sec,
@@ -272,7 +275,9 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             static_cast<double>(wp.wal_append_ns) / total_operations,
             static_cast<double>(wp.wal_append_io_ns) / total_operations,
             static_cast<double>(wp.wal_sync_ns) / total_operations,
-            static_cast<unsigned long long>(wp.wal_cas_batch_adaptive_skips));
+            static_cast<unsigned long long>(wp.wal_cas_batch_adaptive_skips),
+            static_cast<unsigned long long>(wp.wal_cas_completion_spin_iterations),
+            static_cast<unsigned long long>(wp.wal_cas_completion_yields));
         PrintPercentile("write_p50", wp.write_latency, 50.0);
         PrintPercentile("write_p95", wp.write_latency, 95.0);
         PrintPercentile("write_p99", wp.write_latency, 99.0);

@@ -435,3 +435,45 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 - 修正：新增 `EstimatedTotalNsOverflowed()`；Soak 窗口估算与累计估算分别报告饱和状态，任何不可精确估算的耗时均输出 `unavailable`，不再输出貌似精确的毫秒值。原始样本耗时差分仍可在原始累计未溢出时单独保留。
 - 新增测试：原始累计未溢出但外推超限、恰好触及 `UINT64_MAX`、正常估算不溢出。
 - 验证状态：本记录写入时尚未取得本轮最终 HEAD 的 CI 结果；不得将本轮修改标记为验证通过。下一步要求 Linux GCC Release 全量构建/CTest/Soak，以及 Linux TSan metrics 测试通过。开发阶段 Windows 继续按既定策略跳过，主分支合并前恢复三平台验证。
+
+
+## 17. CAS 完成等待预算 A/B 下一阶段
+
+Run `50779277331`（commit `e16fa5d1dc273fb5dd5591263cb5e310af49315a`）完整通过 Linux GCC、Linux TSan；Windows 按开发策略跳过。
+
+### 自适应聚批缓存修正结果
+
+测试环境为 Ubuntu 26.04.1、Linux 7.0.0-1024-azure、AMD EPYC 7763 64-Core Processor（当前 runner online CPU=4）、GCC 15.2、Release、ext4。所有 Put-only 结果为 6 轮中位数，collect_stats=0：
+
+| writer threads | disabled 0µs | fixed 5µs | adaptive 5µs |
+|---:|---:|---:|---:|
+| 1 | 1,878,574 | 600,200 | 1,832,234 |
+| 2 | 1,489,194 | 445,781 | 1,475,290 |
+| 4 | 1,128,638 | 590,497 | 1,117,527 |
+| 8 | 151,302 | 378,438 | 315,628 |
+
+相对 disabled，缓存修正后的 adaptive 在 1/2/4 writer 分别约 -2.5%/-0.9%/-1.0%，8 writer +108.6%。固定 5µs 在低并发严重损失，不作为默认候选。
+
+### 端到端 8 writer A/B
+
+三轮交错、每轮 800,000 写或 800,000 混合读写操作；每次重启校验 1,300,000 条记录，全部通过。吞吐和延迟 P50/P95/P99 取三轮中位数：
+
+- disabled: 纯写 222,046 ops/s（2/241/282µs）；mixed 249,998 ops/s（3/175/255µs）。
+- fixed 5µs: 纯写 349,605 ops/s（6/121/323µs）；mixed 233,885 ops/s（10/131/217µs）。
+- adaptive 5µs: 纯写 338,081 ops/s（3/124/307µs）；mixed 261,654 ops/s（3/170/261µs）。
+
+adaptive 相对 disabled：纯写 +52.3%，mixed +4.7%；mixed P50/P95 基本持平略好，P99 约 +2.4%。它显著优于固定 5µs 的 mixed 负收益。诊断表明纯写阶段 8 writer 下 leader 会发生实际聚批；mixed 阶段绝大多数 leader 跳过窗口，避免固定等待。此结果支持保留 opt-in adaptive 档，但样本仅来自 4 online CPU 的 Linux runner，不足以将其作为跨硬件库默认值；`wal_cas_batch_us=0`、`wal_cas_batch_adaptive=false` 仍维持。
+
+### Flush builder 与结构参数结果
+
+Flush builder 1/2/4 的五轮端到端中位数：
+- builder1：纯写 282,177 ops/s；mixed 258,218 ops/s。
+- builder2：纯写 251,237 ops/s；mixed 258,828 ops/s。
+- builder4：纯写 250,447 ops/s；mixed 257,034 ops/s。
+没有证明提高 builder 数可提升稳态吞吐，因此默认仍为 1。四种持续 Soak (4/8 writers × 1/4 builders) 的 load 阶段 flush 数均远高于最小 4 次；所有场景错误数为 0，live/reopen 100,000-key verification 通过，RSS 和 handle 的前后半程趋势稳定。
+- 禁用 WAL-CAS 的 Put-only（sync=0）吞吐 1/2/4/8 threads 为 1,703,773/1,114,382/348,344/19,285 ops/s；CAS leader 是高并发关键能力。
+- shards4 相对 auto 的吞吐 1/2/4/8 为 1,853,292/1,393,356/1,029,420/167,031；shards8 为 1,880,623/1,507,397/1,143,179/160,891。没有稳定优于自动 shard 的跨线程结果，保持 auto。
+
+### 后续目标：完成等待自旋预算实验
+
+写路径归因显示 completion_wait 明显高于 WAL append_io 和 Sync；继续把等待成本拆成自旋与 yield，新增 `wal_cas_completion_spin_iterations`，默认 4000（保持旧行为），基准覆盖 0/250/1000/2000/4000/8000；端到端用交错顺序比较 250/1000/4000。未通过两类负载的综合验收前不改默认。

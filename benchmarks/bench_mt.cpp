@@ -405,13 +405,15 @@ int main(int argc, char** argv) {
     std::printf(
         "[BENCH-OPTIONS] preset=%s wal_spin_ns=%u wal_direct_encode=%d "
         "lock_free_backpressure=%d write_buffer_bytes=%zu async_rotation_io=%d "
-        "wal_cas=%d wal_cas_batch_us=%u wal_cas_batch_adaptive=%d wal_group_commit_us=%u "
+        "wal_cas=%d wal_cas_batch_us=%u wal_cas_batch_adaptive=%d "
+        "cas_completion_spin_iterations=%u wal_group_commit_us=%u "
         "memtable_shards_config=%d memtable_bytes=%zu memtable_entries=%zu "
         "level0_trigger=%d parallel_flush_builders=%d flush_threads=%d\n",
         bench::P1ModeName(), opt.wal_spin_ns, opt.wal_direct_encode ? 1 : 0,
         opt.lock_free_backpressure ? 1 : 0, opt.write_buffer_bytes,
         opt.async_rotation_io ? 1 : 0, opt.wal_cas ? 1 : 0,
         opt.wal_cas_batch_us, opt.wal_cas_batch_adaptive ? 1 : 0,
+        opt.wal_cas_completion_spin_iterations,
         opt.wal_group_commit_us, opt.memtable_shards,
         opt.memtable_bytes, opt.memtable_entries, opt.level0_trigger,
         opt.parallel_flush_builders, opt.flush_threads);

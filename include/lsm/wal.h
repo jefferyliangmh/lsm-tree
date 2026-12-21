@@ -32,6 +32,13 @@ namespace lsm {
     // 旧模式（adaptive=false）必须保留原固定窗口语义；自适应模式下，
     // 显式 sync 请求不额外等待，仅在活跃写者数严格超过硬件并发数时等待。
     namespace wal_internal {
+        // iteration 从 1 开始；预算内继续 CpuRelax，预算耗尽后让出 CPU。
+        // budget=0 表示每次未完成轮询都 yield，不做自旋。
+        inline bool ShouldCpuRelaxForCasCompletion(uint64_t iteration,
+            uint32_t spin_budget) noexcept {
+            return iteration < spin_budget;
+        }
+
         inline bool ShouldWaitForCasBatch(bool adaptive, bool sync_requested,
             uint64_t active_writers, uint32_t hardware_threads) noexcept {
             if (!adaptive) return true;
@@ -175,6 +182,9 @@ namespace lsm {
             // 自适应：仅 writer admission count 超过硬件并发数才执行 CAS 聚批。
             // 追加于末尾，保持旧版 Tuning 聚合初始化字段顺序。
             bool cas_batch_adaptive = false;
+            // CAS follower 等待完成的 CpuRelax 迭代预算；0=立即 yield，默认 4000。
+            // 追加于末尾，保持旧版 Tuning 聚合初始化字段顺序。
+            uint32_t cas_completion_spin_iterations = 4000;
         };
 
         // 三个构造重载逐级委托到最全版本。sync=true 时每批 Append 后 fsync。

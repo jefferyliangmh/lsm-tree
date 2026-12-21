@@ -108,6 +108,7 @@ namespace lsm {
             tuning.cas_leader = opt.wal_cas;
             tuning.cas_batch_us = opt.wal_cas_batch_us;
             tuning.cas_batch_adaptive = opt.wal_cas_batch_adaptive;
+            tuning.cas_completion_spin_iterations = opt.wal_cas_completion_spin_iterations;
             return tuning;
         }
 

@@ -473,6 +473,11 @@ namespace lsm {
         // 或前台 Compact 成功，或重开。契约见 BackgroundErrorCallback 注释：
         // 回调内禁止再入 DB 写接口。
         BackgroundErrorCallback background_error_handler;
+
+        // CAS follower 等待 leader 完成时的 CPU 自旋预算（迭代数）。达到预算后 yield。
+        // 0 表示不自旋、立即 yield；默认 4000 保持既有行为。仅作为实验/高级调优项，
+        // 不能改变 WAL 顺序、完成条件或持久化边界。
+        uint32_t    wal_cas_completion_spin_iterations = 4000;
     };
 
     // 功能: 枚举 → 展示名（统计/日志用）。未知值回落 "leveled"。无状态，可并发。
