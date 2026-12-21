@@ -2973,6 +2973,9 @@ namespace lsm {
                 std::fprintf(stderr, "[lsm] failed to remove incomplete SST: %s\n",
                     cleanup.ToString().c_str());
         };
+        {
+        ScopedDurationRecorder flush_iterate_add_timer(impl_->stats_.flush_iterate_add,
+            impl_->opt_.collect_write_path_stats);
         bool first = true;
         auto it = pending.memtable->NewIterator();
         // 循环意图: 按 internal_key 升序（user_key 升序、seq 降序）全量
@@ -3032,16 +3035,31 @@ namespace lsm {
             for (const auto& mo : mos)
                 builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
         }
+        }
         // 三个错误分支统一走 cleanup_output：收尾失败 / SyncDir 失败 /
         // reader 打开失败都删半成品，绝不把不完整文件留给提交阶段。
         // defer_sync: 内容收尾后把设备落盘推迟给调用方（批量集中同步）；
         // 默认路径 Finish 立即落盘，与历史行为逐字节一致。
-        Status st = defer_sync ? builder->FinishUnsynced() : builder->Finish();
+        Status st;
+        {
+            ScopedDurationRecorder flush_finish_timer(impl_->stats_.flush_finish,
+                impl_->opt_.collect_write_path_stats);
+            st = defer_sync ? builder->FinishUnsynced() : builder->Finish();
+        }
         if (!st.ok()) { cleanup_output(); return st; }
-        st = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
+        {
+            ScopedDurationRecorder flush_dir_sync_timer(impl_->stats_.flush_directory_sync,
+                impl_->opt_.collect_write_path_stats);
+            st = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
+        }
         if (!st.ok()) { cleanup_output(); return st; }
-        auto reader = TableReader::Open(path, impl_->block_cache_, impl_->opt_.use_mmap_reads,
-            impl_->opt_.use_direct_io_reads);
+        std::shared_ptr<TableReader> reader;
+        {
+            ScopedDurationRecorder flush_reader_timer(impl_->stats_.flush_reader_open,
+                impl_->opt_.collect_write_path_stats);
+            reader = TableReader::Open(path, impl_->block_cache_, impl_->opt_.use_mmap_reads,
+                impl_->opt_.use_direct_io_reads);
+        }
         if (!reader) {
             cleanup_output();
             return Status::IOError("cannot open flushed SST: " + path);
@@ -3123,7 +3141,11 @@ namespace lsm {
                 st = Status::IOError("reopen required");
             else {
                 st = impl_->AddWalObsoleteGenerations(&edit, next_log_number);
-                if (st.ok()) st = impl_->versions_.LogAndApply(&edit, { reader });
+                if (st.ok()) {
+                    ScopedDurationRecorder manifest_timer(impl_->stats_.flush_manifest_commit,
+                        impl_->opt_.collect_write_path_stats);
+                    st = impl_->versions_.LogAndApply(&edit, { reader });
+                }
             }
             if (st.ok()) {
                 version_committed = true;
@@ -3137,8 +3159,16 @@ namespace lsm {
                 impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
                 impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
                 impl_->immutable_bytes_.fetch_sub(pending.memtable->Bytes(), std::memory_order_release);
-                if (!PublishSuperVersionLocked())
-                    st = Status::IOError("reopen required");
+                {
+                    ScopedDurationRecorder publish_timer(impl_->stats_.flush_publish,
+                        impl_->opt_.collect_write_path_stats);
+                    {
+                        ScopedDurationRecorder publish_timer(impl_->stats_.flush_publish,
+                            impl_->opt_.collect_write_path_stats);
+                        if (!PublishSuperVersionLocked())
+                            st = Status::IOError("reopen required");
+                    }
+                }
             }
         }
         if (!st.ok()) {
@@ -3157,7 +3187,11 @@ namespace lsm {
         impl_->stats_.flushes.fetch_add(1, std::memory_order_relaxed);
         impl_->stats_.flush_bytes.fetch_add(sst_size, std::memory_order_relaxed);
         // 本表数据已固化，其对应旧 WAL 可删；再触发 compaction 消化新 L0。
-        st = CleanupObsoleteWals(next_log_number);
+        {
+            ScopedDurationRecorder reclaim_timer(impl_->stats_.flush_reclaim,
+                impl_->opt_.collect_write_path_stats);
+            st = CleanupObsoleteWals(next_log_number);
+        }
         if (!st.ok()) return st;
         ScheduleCompaction();
         return Status::OK();
@@ -3252,7 +3286,11 @@ namespace lsm {
                         &j.smallest, &j.largest, &j.size, &j.reader,
                         /*defer_sync=*/true, &j.builder);
                     if (adaptive && j.build_status.ok() && j.builder) {
-                        j.build_status = j.builder->SyncAndClose();
+                        {
+                            ScopedDurationRecorder sync_timer(impl_->stats_.flush_file_sync,
+                                impl_->opt_.collect_write_path_stats);
+                            j.build_status = j.builder->SyncAndClose();
+                        }
                         j.builder.reset();
                     }
                 }
@@ -3344,7 +3382,11 @@ namespace lsm {
                     if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                         return Status::IOError("reopen required");
                     st = impl_->AddWalObsoleteGenerations(&edit, j.next_log_number);
-                    if (st.ok()) st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                    if (st.ok()) {
+                        ScopedDurationRecorder manifest_timer(impl_->stats_.flush_manifest_commit,
+                            impl_->opt_.collect_write_path_stats);
+                        st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                    }
                     if (!st.ok()) return st;
                     *version_committed = true;
                     if (impl_->opt_.collect_write_path_stats && j.pending.enqueued_ms > 0) {
@@ -3357,13 +3399,21 @@ namespace lsm {
                     impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
                     impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
                     impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
-                    if (!PublishSuperVersionLocked())
-                        return Status::IOError("reopen required");
+                    {
+                        ScopedDurationRecorder publish_timer(impl_->stats_.flush_publish,
+                            impl_->opt_.collect_write_path_stats);
+                        if (!PublishSuperVersionLocked())
+                            return Status::IOError("reopen required");
+                    }
                 }
                 impl_->memtable_cv_.notify_all();
                 impl_->stats_.flushes.fetch_add(1, std::memory_order_relaxed);
                 impl_->stats_.flush_bytes.fetch_add(j.size, std::memory_order_relaxed);
-                return CleanupObsoleteWals(j.next_log_number);
+                {
+                    ScopedDurationRecorder reclaim_timer(impl_->stats_.flush_reclaim,
+                        impl_->opt_.collect_write_path_stats);
+                    return CleanupObsoleteWals(j.next_log_number);
+                }
             };
 
             if (workers <= 1) {
@@ -3387,7 +3437,12 @@ namespace lsm {
                         return j.build_status;
                     }
                     if (j.builder) {
-                        Status st = j.builder->SyncAndClose();
+                        Status st;
+                        {
+                            ScopedDurationRecorder sync_timer(impl_->stats_.flush_file_sync,
+                                impl_->opt_.collect_write_path_stats);
+                            st = j.builder->SyncAndClose();
+                        }
                         j.builder.reset();
                         if (!st.ok()) {
                             // 这个自适应串行循环中更早的任务可能已提交并被 MANIFEST
@@ -3435,7 +3490,12 @@ namespace lsm {
         // 版本日志提交）。任一失败整批放弃，未提交文件删除。
         for (size_t i = 0; i < jobs.size(); ++i) {
             if (jobs[i].builder) {
-                Status st = jobs[i].builder->SyncAndClose();
+                Status st;
+                {
+                    ScopedDurationRecorder sync_timer(impl_->stats_.flush_file_sync,
+                        impl_->opt_.collect_write_path_stats);
+                    st = jobs[i].builder->SyncAndClose();
+                }
                 jobs[i].builder.reset();
                 if (!st.ok()) {
                     if (!impl_->versions_.CommitStateUncertain()) drop_built_files(0);
@@ -3503,7 +3563,11 @@ namespace lsm {
             impl_->memtable_cv_.notify_all();
             impl_->stats_.flushes.fetch_add(1, std::memory_order_relaxed);
             impl_->stats_.flush_bytes.fetch_add(j.size, std::memory_order_relaxed);
-            st = CleanupObsoleteWals(j.next_log_number);
+            {
+                ScopedDurationRecorder reclaim_timer(impl_->stats_.flush_reclaim,
+                    impl_->opt_.collect_write_path_stats);
+                st = CleanupObsoleteWals(j.next_log_number);
+            }
             if (!st.ok()) return st;
         }
         ScheduleCompaction();
