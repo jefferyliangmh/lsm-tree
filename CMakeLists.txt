@@ -410,6 +410,12 @@ target_link_libraries(lsm_metrics_test PRIVATE lsm)
 set_platform_options(lsm_metrics_test)
 add_test(NAME metrics COMMAND lsm_metrics_test)
 
+# DB 级测量集成测试：验证真实后台 Flush/Compaction 阶段确实执行并产生样本。
+add_executable(lsm_metrics_integration_test tests/test_metrics_integration.cpp)
+target_link_libraries(lsm_metrics_integration_test PRIVATE lsm)
+set_platform_options(lsm_metrics_integration_test)
+add_test(NAME metrics_integration COMMAND lsm_metrics_integration_test)
+
 # ---------------------------------------------------------------------------
 # 基准测试（不注册 CTest: 耗时且输出是性能数据而非通过/失败）
 # ---------------------------------------------------------------------------
