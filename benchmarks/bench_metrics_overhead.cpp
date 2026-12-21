@@ -138,6 +138,15 @@ namespace {
         out.ns_per_op = elapsed_ns / static_cast<double>(operations);
         out.ops_per_sec = static_cast<double>(operations) * 1.0e9 / elapsed_ns;
         const auto stats = db.GetStats();
+        if (stats.write_calls != operations || stats.write_successes != operations ||
+            stats.write_failures != 0) {
+            std::fprintf(stderr,
+                "mode=%s repeat=%d write request accounting mismatch calls=%llu success=%llu fail=%llu\\n",
+                mode, repeat, static_cast<unsigned long long>(stats.write_calls),
+                static_cast<unsigned long long>(stats.write_successes),
+                static_cast<unsigned long long>(stats.write_failures));
+            std::exit(1);
+        }
         out.eligible = stats.write_path.write_latency.eligible_count;
         out.sampled = stats.write_path.write_latency.count;
         out.sampling_ratio = stats.write_path.write_latency.ObservedSamplingRatio();

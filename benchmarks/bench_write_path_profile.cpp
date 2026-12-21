@@ -412,6 +412,8 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     c("write_successes","写入请求","write_api_successes",before_stats.write_successes,after_stats.write_successes,"request","降低失败重试与准入阻塞","Status::OK 请求数");
     c("write_failures","写入请求","write_api_failures",before_stats.write_failures,after_stats.write_failures,"request","定位失败路径，不可隐藏失败换吞吐","所有非 OK Status");
     c("write_error_io","写入错误","write_io_errors",before_stats.write_error_io,after_stats.write_error_io,"error","定位 WAL/维护/只读等 I/O 类失败","Status::kIOError");
+    c("write_error_not_found","写入错误","write_not_found_errors",before_stats.write_error_not_found,after_stats.write_error_not_found,"error","区分不存在类错误与 I/O/损坏","Status::kNotFound");
+
     c("write_error_corruption","写入错误","write_corruption_errors",before_stats.write_error_corruption,after_stats.write_error_corruption,"error","必须优先修复正确性错误","Status::kCorruption");
     c("write_error_invalid_argument","写入错误","write_invalid_argument_errors",before_stats.write_error_invalid_argument,after_stats.write_error_invalid_argument,"error","区分调用方参数错误与内部故障","Status::kInvalidArgument");
     c("write_error_busy","写入错误","write_busy_errors",before_stats.write_error_busy,after_stats.write_error_busy,"error","观察可重试冲突","Status::kBusy");

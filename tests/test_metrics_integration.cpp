@@ -425,6 +425,9 @@ int main() {
         for (int i = 0; i < 32; ++i)
             REQUIRE_METRIC(disabled_db.Put("disabled-" + std::to_string(i), "v").ok());
         const auto disabled_stats = disabled_db.GetStats();
+        REQUIRE_METRIC(disabled_stats.write_calls == 0);
+        REQUIRE_METRIC(disabled_stats.write_successes == 0);
+        REQUIRE_METRIC(disabled_stats.write_failures == 0);
         REQUIRE_METRIC(disabled_stats.write_path.write_latency.count == 0);
         REQUIRE_METRIC(disabled_stats.write_path.write_latency.eligible_count == 0);
         REQUIRE_METRIC(disabled_stats.write_path.memtable_add.calls == 0);
@@ -445,6 +448,9 @@ int main() {
         for (int i = 0; i < 32; ++i)
             REQUIRE_METRIC(count_only_db.Put("count-only-" + std::to_string(i), "v").ok());
         const auto count_only_stats = count_only_db.GetStats();
+        REQUIRE_METRIC(count_only_stats.write_calls == 32);
+        REQUIRE_METRIC(count_only_stats.write_successes == 32);
+        REQUIRE_METRIC(count_only_stats.write_failures == 0);
         REQUIRE_METRIC(count_only_stats.write_path.capacity_wait.sampling_interval == 0);
         REQUIRE_METRIC(count_only_stats.write_path.capacity_wait.eligible_calls >= 32);
         REQUIRE_METRIC(count_only_stats.write_path.capacity_wait.calls == 0);

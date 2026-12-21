@@ -242,7 +242,8 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
 
         std::printf(
             "[write_run] sync=%d threads=%d repeat=%d operations=%llu elapsed_ms=%.3f "
-            "ops_per_sec=%.0f puts=%llu memtable=%s sample_every=%u sampled=%llu eligible=%llu "
+            "ops_per_sec=%.0f puts=%llu write_calls=%llu write_successes=%llu write_failures=%llu "
+            "write_error_io=%llu write_error_corruption=%llu memtable=%s sample_every=%u sampled=%llu eligible=%llu "
             "wal_batches=%llu wal_records=%llu avg_batch=%.3f "
             "write_lock_wait_est_ns_per_op=%.1f write_lock_hold_est_ns_per_op=%.1f "
             "memtable_add_est_ns_per_op=%.1f wal_append_est_ns_per_op=%.1f "
@@ -251,6 +252,11 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
             static_cast<unsigned long long>(total_operations),
             result->elapsed_ms, result->ops_per_sec,
             static_cast<unsigned long long>(stats.puts),
+            static_cast<unsigned long long>(stats.write_calls),
+            static_cast<unsigned long long>(stats.write_successes),
+            static_cast<unsigned long long>(stats.write_failures),
+            static_cast<unsigned long long>(stats.write_error_io),
+            static_cast<unsigned long long>(stats.write_error_corruption),
             stats.memtable_type.c_str(),
             wp.write_latency.sampling_interval,
             static_cast<unsigned long long>(wp.write_latency.count),
