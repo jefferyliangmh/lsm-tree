@@ -417,3 +417,12 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 - 新增 benchmark 环境覆盖 `LSM_CAS_BATCH_ADAPTIVE`，并在 `bench_mt` / `bench_write_contention` 配置行输出实际值；新增确定性边界测试 case54。
 - CI 采用交错顺序比较无等待、固定 5µs、自适应 5µs；包括 Put-only 1/2/4/8 writer 矩阵与 8-thread 端到端写/读/mixed/clean-restart 验证。
 - 在新一轮 Linux GCC/TSan 完成前不宣称自适应策略可用或开启默认；失败的 A/B 结果应作为否决依据而非调参到单项胜出。
+
+
+## 16. 自适应 CAS 首轮性能回退与热路径修正
+
+- Run `50776925315`（commit `cd394779278ded88ee4f296f9e5e594c468b6074`）Linux GCC/TSan 全通过，但首轮自适应 A/B 未达到性能验收。
+- Put-only 1 writer：关闭窗口 2,560,664 ops/s，自适应 5µs 158,610 ops/s；1 writer 自适应统计显示 10,000/10,000 leader 都跳过等待，故巨大损失来自判定路径额外开销，而非实际聚批等待。
+- Put-only 8 writer：关闭窗口 204,434，自适应 362,370，固定 5µs 452,420 ops/s。
+- 8-thread 50% mixed：关闭窗口 374,180，自适应 179,297，固定 5µs 299,206 ops/s。所有轮次均 1,300,000 条 clean-restart 验证成功，但混合吞吐显著回退。
+- 修正：将 `hardware_concurrency()` 查询移到 WAL 初始化阶段缓存；新增 diagnostics=1 的端到端 decision-path 归因。重新验证之前，不把 adaptive 或固定 5µs 开启为默认。

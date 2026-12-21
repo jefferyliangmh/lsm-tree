@@ -162,7 +162,7 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 
 ## 13. WAL-CAS 自适应聚批策略的验证口径
 
-`wal_cas_batch_us` 是固定聚批窗口；固定模式保留旧语义，即窗口非零时每个 leader 都执行等待。实验性 `wal_cas_batch_adaptive=true` 在固定窗口之上增加准入压力门控：只有已准入 WAL writer 数严格超过 `std::thread::hardware_concurrency()` 且本次不是显式同步请求，才执行窗口；否则 leader 立即 drain。硬件并发数未知时按 1 作为保守下限。
+`wal_cas_batch_us` 是固定聚批窗口；固定模式保留旧语义，即窗口非零时每个 leader 都执行等待。实验性 `wal_cas_batch_adaptive=true` 在固定窗口之上增加准入压力门控：只有已准入 WAL writer 数严格超过 WAL 初始化时缓存的硬件并发数且本次不是显式同步请求，才执行窗口；否则 leader 立即 drain。硬件并发数未知时按 1 作为保守下限。硬件并发数只在 WAL 初始化时查询一次，不允许每个 Append/leader 热路径调用 `std::thread::hardware_concurrency()`。
 
 该门控只影响 CAS leader 的可选微批等待，不改变 WAL 顺序、Append/Sync、durable-boundary 或返回语义。默认仍为 `wal_cas_batch_us=0`、`wal_cas_batch_adaptive=false`；不因单次微基准提升而开启。benchmark 专用环境变量 `LSM_CAS_BATCH_ADAPTIVE=1` 仅用于实验，不由库代码读取。
 
@@ -172,3 +172,12 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 - `adaptive_skips` 与实际 batch wait 覆盖，确认纯写超订阅时有足够 leader 执行等待、混合读写时未错误触发；
 - 所有运行的错误数、clean-restart 逐键验证，以及同步写请求不被额外延迟。
 固定 5µs 只有在 8 writer Put-only 有收益，但 4 writer / mixed 有损失时，不足以修改默认值；应以同轮交错的 adaptive-vs-disabled 端到端结果作为决策依据。
+
+
+### 自适应 CAS 首轮 A/B 的反例（Run 50776925315）
+
+首轮实现把 `std::thread::hardware_concurrency()` 放在每次 CAS leader 判定内。归档中的 Put-only 结果表明：1 writer 自适应策略跳过了 10,000/10,000 次等待，但吞吐仅 158,610 ops/s，远低于关闭窗口 2,560,664 ops/s；这说明“跳过等待”仍承担了热路径判定成本。8 writer 自适应吞吐 362,370 ops/s，高于无窗口 204,434，但低于固定 5µs 的 452,420。
+
+端到端 8-thread 50% mixed 负载中，自适应吞吐中位数为 179,297 ops/s，低于无窗口 374,180，也低于固定 5µs 的 299,206。所有三组均成功验证 1,300,000 条记录，数据正确性未受影响，但混合吞吐不能接受。
+
+该实现因此不具备生产默认资格。后续把 CPU 并发数移到 WAL 初始化阶段缓存，并新增 diagnostics=1 决策路径日志，重新测量其纯写和混合负载。此轮失败数据保留作为回归基准，不能删除或只挑选 8 writer 的单项收益。

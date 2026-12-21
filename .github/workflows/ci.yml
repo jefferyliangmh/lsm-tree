@@ -119,6 +119,11 @@ jobs:
                 | tee "out/ci/mt-cas${mode}-r${round}.log"
             done
           done
+      - name: CAS adaptive decision-path diagnostic (not a throughput comparison)
+        run: |
+          LSM_WAL_CAS=1 LSM_CAS_BATCH_US=5 LSM_CAS_BATCH_ADAPTIVE=1 \
+            ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+            /tmp/lsm_mt_casadaptive5_diag 1 | tee out/ci/mt-casadaptive5-diagnostic.log
       - name: Flush parallel-builder end-to-end A/B (1/2/4 builders, 5 repeats)
         run: |
           for round in 1 2 3 4 5; do
@@ -177,6 +182,7 @@ jobs:
             out/ci/write-contention-cas10.log
             out/ci/write-contention-cas-adaptive5.log
             out/ci/mt-casadaptive5-r*.log
+            out/ci/mt-casadaptive5-diagnostic.log
             out/ci/mt-cas*.log
             out/ci/mt-flush*.log
             out/ci/soak-flush*.log

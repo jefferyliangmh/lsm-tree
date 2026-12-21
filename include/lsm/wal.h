@@ -387,6 +387,8 @@ namespace lsm {
         bool        budget_mode_ = false;     // true=后台按时间/字节刷盘，写者不等 fsync
         bool        collect_write_path_stats_;  // 统计开关（关闭时零开销）
         Tuning      tuning_;                  // 写路径调优（默认全关=旧行为）
+        // 自适应聚批所需 CPU 并发数只在 WAL 初始化时查询一次，绝不放在 Append 热路径。
+        uint32_t    cas_batch_hardware_threads_ = 0;
         MetadataCallbacks metadata_callbacks_;
         std::atomic<uint64_t> bytes_{ 0 };    // 本轮累计写入字节（轮转依据）
         // 以下为分段统计计数器：relaxed 原子累加，仅统计开关打开时更新。

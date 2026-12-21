@@ -173,6 +173,10 @@ namespace lsm {
         // 带序号 tail：CAS 路径的 seq 由入队序号分配，基线 = initial_sequence-1，
         // 首个 PushReserve 的 seq = initial_sequence（与 next_sequence_ 口径一致）。
         cas_queue_.SetBaseSeq(initial_sequence - 1);
+        // hardware_concurrency() 可能进入平台查询路径，不能对每条 WAL 写重复调用。
+        // 自适应窗口只在初始化时缓存一次；0 仍由纯策略函数按单核保守处理。
+        if (tuning_.cas_batch_adaptive)
+            cas_batch_hardware_threads_ = std::thread::hardware_concurrency();
         // WAL 编码是高频热路径；按 DB 选项采样，Flush/Sync 等 I/O 阶段保持全量。
         encoding_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         group_commit_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
@@ -569,7 +573,7 @@ namespace lsm {
                 const uint64_t active_writers =
                     writer_admission_state_.load(std::memory_order_acquire) &
                     kWriterAdmissionCountMask;
-                const uint32_t hardware_threads = std::thread::hardware_concurrency();
+                const uint32_t hardware_threads = cas_batch_hardware_threads_;
                 const bool durable_request = sync || (sync_ && !budget_mode_);
                 execute_cas_batch_wait = wal_internal::ShouldWaitForCasBatch(
                     true, durable_request, active_writers, hardware_threads);
