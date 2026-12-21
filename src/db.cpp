@@ -3044,9 +3044,16 @@ namespace lsm {
         // 默认路径 Finish 立即落盘，与历史行为逐字节一致。
         Status st;
         {
+            // FinishUnsynced 只覆盖数据块、过滤器、索引、Footer 与 meta 的内容收尾；
+            // 设备 Sync 在下一个独立阶段执行，避免把文件同步延迟混进构建耗时。
             ScopedDurationRecorder flush_finish_timer(impl_->stats_.flush_finish,
                 impl_->opt_.collect_write_path_stats);
-            st = defer_sync ? builder->FinishUnsynced() : builder->Finish();
+            st = builder->FinishUnsynced();
+        }
+        if (st.ok() && !defer_sync) {
+            ScopedDurationRecorder flush_file_sync_timer(impl_->stats_.flush_file_sync,
+                impl_->opt_.collect_write_path_stats);
+            st = builder->SyncAndClose();
         }
         if (!st.ok()) { cleanup_output(); return st; }
         {
