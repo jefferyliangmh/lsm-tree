@@ -107,6 +107,7 @@ namespace lsm {
             tuning.stats_sample_every = opt.write_path_stats_sample_every;
             tuning.cas_leader = opt.wal_cas;
             tuning.cas_batch_us = opt.wal_cas_batch_us;
+            tuning.cas_batch_adaptive = opt.wal_cas_batch_adaptive;
             return tuning;
         }
 
@@ -3267,6 +3268,7 @@ namespace lsm {
                 impl_->stats_.wal_cas_pool_misses.fetch_add(old_wal_stats.cas_pool_misses, std::memory_order_relaxed);
                 impl_->stats_.wal_cas_queue_reserve_retries.fetch_add(old_wal_stats.cas_queue_reserve_retries, std::memory_order_relaxed);
                 impl_->stats_.wal_cas_leader_contention.fetch_add(old_wal_stats.cas_leader_contention, std::memory_order_relaxed);
+                impl_->stats_.wal_cas_batch_adaptive_skips.fetch_add(old_wal_stats.cas_batch_adaptive_skips, std::memory_order_relaxed);
                 impl_->stats_.wal_cas_completion_spin_iterations.fetch_add(old_wal_stats.cas_completion_spin_iterations, std::memory_order_relaxed);
                 impl_->stats_.wal_cas_completion_yields.fetch_add(old_wal_stats.cas_completion_yields, std::memory_order_relaxed);
                 impl_->stats_.wal_append_io_ns.fetch_add(old_wal_stats.append_io_ns,
@@ -6279,6 +6281,7 @@ namespace lsm {
                 wp.wal_cas_completion_wait_ns);
             append_kv("wal_group_commit_wait_ns", wp.wal_group_commit_wait.total_ns);
             append_kv("wal_cas_batch_wait_ns", wp.wal_cas_batch_wait.total_ns);
+            append_kv("wal_cas_batch_adaptive_skips", wp.wal_cas_batch_adaptive_skips);
             append_kv("wal_encode_ns", wp.wal_encode.total_ns);
             append_kv("wal_append_io_ns", wp.wal_append_io_ns);
             append_kv("wal_append_io_calls", wp.wal_append_io_calls);
@@ -6661,6 +6664,7 @@ namespace lsm {
             s.write_path.wal_cas_pool_misses = impl_->stats_.wal_cas_pool_misses.load(std::memory_order_relaxed) + wal_stats.cas_pool_misses;
             s.write_path.wal_cas_queue_reserve_retries = impl_->stats_.wal_cas_queue_reserve_retries.load(std::memory_order_relaxed) + wal_stats.cas_queue_reserve_retries;
             s.write_path.wal_cas_leader_contention = impl_->stats_.wal_cas_leader_contention.load(std::memory_order_relaxed) + wal_stats.cas_leader_contention;
+            s.write_path.wal_cas_batch_adaptive_skips = impl_->stats_.wal_cas_batch_adaptive_skips.load(std::memory_order_relaxed) + wal_stats.cas_batch_adaptive_skips;
             s.write_path.wal_cas_completion_spin_iterations = impl_->stats_.wal_cas_completion_spin_iterations.load(std::memory_order_relaxed) + wal_stats.cas_completion_spin_iterations;
             s.write_path.wal_cas_completion_yields = impl_->stats_.wal_cas_completion_yields.load(std::memory_order_relaxed) + wal_stats.cas_completion_yields;
             s.write_path.capacity_fast_check = impl_->stats_.capacity_fast_check.Snapshot();

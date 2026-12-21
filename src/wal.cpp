@@ -562,7 +562,21 @@ namespace lsm {
             // 入队，批大 → 刷盘/交接次数少（云端批小 ~1.8 条时批固定开销主导）。
             // 自适应：按 ~1µs 片轮询队列序号，连续 ≈2µs 无新写者即提前带队
             // （停增即止，稀疏到达不白付全额窗口）。复查循环的 drain 不聚批。
-            if (tuning_.cas_batch_us > 0) {
+            bool execute_cas_batch_wait = tuning_.cas_batch_us > 0;
+            if (execute_cas_batch_wait && tuning_.cas_batch_adaptive) {
+                // admission count 包含已准入但尚未链接入 MPSC 队列的 writer，
+                // 能提前反映并发写者压力；读取是观测，不参与准入正确性。
+                const uint64_t active_writers =
+                    writer_admission_state_.load(std::memory_order_acquire) &
+                    kWriterAdmissionCountMask;
+                const uint32_t hardware_threads = std::thread::hardware_concurrency();
+                const bool durable_request = sync || (sync_ && !budget_mode_);
+                execute_cas_batch_wait = wal_internal::ShouldWaitForCasBatch(
+                    true, durable_request, active_writers, hardware_threads);
+                if (!execute_cas_batch_wait && collect_write_path_stats_)
+                    cas_batch_adaptive_skips_.fetch_add(1, std::memory_order_relaxed);
+            }
+            if (execute_cas_batch_wait) {
                 ScopedDurationRecorder cas_batch_wait_timer(
                     cas_batch_wait_duration_, collect_write_path_stats_);
                 const auto deadline = std::chrono::steady_clock::now() +
@@ -2226,6 +2240,7 @@ namespace lsm {
         stats.cas_pool_misses = cas_pool_misses_.load(std::memory_order_relaxed);
         stats.cas_queue_reserve_retries = cas_queue_reserve_retries_.load(std::memory_order_relaxed);
         stats.cas_leader_contention = cas_leader_contention_.load(std::memory_order_relaxed);
+        stats.cas_batch_adaptive_skips = cas_batch_adaptive_skips_.load(std::memory_order_relaxed);
         stats.cas_completion_spin_iterations = cas_completion_spin_iterations_.load(std::memory_order_relaxed);
         stats.cas_completion_yields = cas_completion_yields_.load(std::memory_order_relaxed);
         stats.batches = batches_.load(std::memory_order_relaxed);
