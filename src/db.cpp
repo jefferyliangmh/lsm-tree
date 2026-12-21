@@ -625,6 +625,13 @@ namespace lsm {
         // C.2: 后台写限速（0=不限速，默认既有行为）。
         impl_->rate_limiter_.SetRate(impl_->opt_.background_write_rate);
         impl_->compaction_io_->SetRateLimiter(&impl_->rate_limiter_);
+        CompactionPhaseMetrics compaction_metrics;
+        compaction_metrics.input_read = &impl_->stats_.compaction_input_read;
+        compaction_metrics.merge_pipeline = &impl_->stats_.compaction_merge_pipeline;
+        compaction_metrics.output_build = &impl_->stats_.compaction_output_build;
+        compaction_metrics.output_sync = &impl_->stats_.compaction_output_sync;
+        compaction_metrics.enabled = impl_->opt_.collect_write_path_stats;
+        impl_->compaction_io_->SetPhaseMetrics(compaction_metrics);
         // D.1: 无回调且设了 log_path 时构造文件 logger（打开失败内部回退 stderr）。
         if (!impl_->opt_.logger && !impl_->opt_.log_path.empty())
             impl_->file_logger_ = std::make_unique<FileLogger>(impl_->opt_.log_path);
@@ -5858,7 +5865,11 @@ namespace lsm {
             append_duration("flush_reclaim", wp.flush_reclaim);
             append_duration("compaction_plan", wp.compaction_plan);
             append_duration("compaction_prepare", wp.compaction_prepare);
-            append_duration("compaction_run_inclusive", wp.compaction_run);
+            append_duration("compaction_run_task_inclusive", wp.compaction_run);
+            append_duration("compaction_input_read", wp.compaction_input_read);
+            append_duration("compaction_merge_pipeline_inclusive", wp.compaction_merge_pipeline);
+            append_duration("compaction_output_build", wp.compaction_output_build);
+            append_duration("compaction_output_sync", wp.compaction_output_sync);
             append_duration("compaction_commit_inclusive", wp.compaction_commit);
             append_duration("compaction_directory_sync", wp.compaction_directory_sync);
             append_duration("compaction_reader_open", wp.compaction_reader_open);
@@ -5871,6 +5882,27 @@ namespace lsm {
             append_kv("flush_latency_sampled", wp.flush_latency.count);
             append_kv("compaction_latency_eligible", wp.compaction_latency.eligible_count);
             append_kv("compaction_latency_sampled", wp.compaction_latency.count);
+            auto append_percentile = [&](const char* name,
+                const LatencyHistogramSnapshot& histogram, double percentile) {
+                const auto bounds = histogram.PercentileBounds(percentile);
+                const std::string prefix(name);
+                append_kv((prefix + "_available").c_str(), bounds.available ? 1 : 0);
+                append_kv((prefix + "_rank").c_str(), bounds.rank);
+                append_kv((prefix + "_lower_ns").c_str(), bounds.lower_bound_ns);
+                append_kv((prefix + "_upper_ns").c_str(), bounds.upper_bound_ns);
+            };
+            std::snprintf(buf, sizeof(buf),
+                "write_latency_sampling_ratio=%.6f\nflush_latency_sampling_ratio=%.6f\n"
+                "flush_build_latency_sampling_ratio=%.6f\ncompaction_latency_sampling_ratio=%.6f\n",
+                wp.write_latency.ObservedSamplingRatio(), wp.flush_latency.ObservedSamplingRatio(),
+                wp.flush_build_latency.ObservedSamplingRatio(), wp.compaction_latency.ObservedSamplingRatio());
+            out += buf;
+            append_percentile("write_latency_p50_approx", wp.write_latency, 50);
+            append_percentile("write_latency_p95_approx", wp.write_latency, 95);
+            append_percentile("write_latency_p99_approx", wp.write_latency, 99);
+            append_percentile("flush_latency_p95_approx", wp.flush_latency, 95);
+            append_percentile("flush_build_latency_p95_approx", wp.flush_build_latency, 95);
+            append_percentile("compaction_latency_p95_approx", wp.compaction_latency, 95);
             append_kv("background_flushes", wp.background_flushes);
         } else if (name == "lsm.compaction") {
             append_kv("compaction_input_bytes", s.compaction_input_bytes);
@@ -5994,6 +6026,10 @@ namespace lsm {
         s.write_path.compaction_plan = impl_->stats_.compaction_plan.Snapshot();
         s.write_path.compaction_prepare = impl_->stats_.compaction_prepare.Snapshot();
         s.write_path.compaction_run = impl_->stats_.compaction_run.Snapshot();
+        s.write_path.compaction_input_read = impl_->stats_.compaction_input_read.Snapshot();
+        s.write_path.compaction_merge_pipeline = impl_->stats_.compaction_merge_pipeline.Snapshot();
+        s.write_path.compaction_output_build = impl_->stats_.compaction_output_build.Snapshot();
+        s.write_path.compaction_output_sync = impl_->stats_.compaction_output_sync.Snapshot();
         s.write_path.compaction_commit = impl_->stats_.compaction_commit.Snapshot();
         s.write_path.compaction_directory_sync = impl_->stats_.compaction_directory_sync.Snapshot();
         s.write_path.compaction_reader_open = impl_->stats_.compaction_reader_open.Snapshot();

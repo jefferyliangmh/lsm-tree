@@ -637,26 +637,32 @@ int main(int argc, char** argv) {
             };
             SoakLog(report,
                 "[queue] window_s=%.3f flush_backlog=%zu backlog_delta=%lld inflight=%zu "
-                "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu completed_delta=%llu "
-                "mean_wait_ms=%.3f oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
+                "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
+                "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
+                "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
                 "run_ms_delta=%.3f\n",
                 window_s, s.flush_q, backlog_delta(s.flush_q, prev.flush_q), s.flush_inflight,
                 static_cast<unsigned long long>(flush_submitted_delta),
                 flush_submitted_delta / window_s,
                 static_cast<unsigned long long>(flush_started_delta),
-                static_cast<unsigned long long>(flush_completed_delta), flush_mean_wait_ms,
+                flush_started_delta / window_s,
+                static_cast<unsigned long long>(flush_completed_delta),
+                flush_completed_delta / window_s, flush_mean_wait_ms,
                 s.flush_queue_oldest_age_ns / 1.0e6, s.flush_inflight_oldest_age_ns / 1.0e6,
                 static_cast<double>(delta(s.flush_task_run_ns, prev.flush_task_run_ns)) / 1.0e6);
             SoakLog(report,
                 "[compaction_queue] backlog=%zu backlog_delta=%lld inflight=%zu "
-                "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu completed_delta=%llu "
-                "mean_wait_ms=%.3f oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
+                "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
+                "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
+                "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
                 "run_ms_delta=%.3f\n",
                 s.compact_q, backlog_delta(s.compact_q, prev.compact_q), s.compaction_inflight,
                 static_cast<unsigned long long>(compact_submitted_delta),
                 compact_submitted_delta / window_s,
                 static_cast<unsigned long long>(compact_started_delta),
-                static_cast<unsigned long long>(compact_completed_delta), compact_mean_wait_ms,
+                compact_started_delta / window_s,
+                static_cast<unsigned long long>(compact_completed_delta),
+                compact_completed_delta / window_s, compact_mean_wait_ms,
                 s.compaction_queue_oldest_age_ns / 1.0e6,
                 s.compaction_inflight_oldest_age_ns / 1.0e6,
                 static_cast<double>(delta(s.compaction_task_run_ns, prev.compaction_task_run_ns)) / 1.0e6);
@@ -681,10 +687,17 @@ int main(int argc, char** argv) {
             append_duration(&wal_line, "metadata_commit", p.wal_metadata_commit, q.wal_metadata_commit);
             wal_line += " queue_wait_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_queue_wait_ns, q.wal_queue_wait_ns)) / 1.0e6);
-            wal_line += " append_ms_delta=" + std::to_string(
+            wal_line += " append_total_inclusive_ms_delta=" + std::to_string(
+                static_cast<double>(delta(p.wal_append_ns, q.wal_append_ns)) / 1.0e6);
+            wal_line += " append_io_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_append_io_ns, q.wal_append_io_ns)) / 1.0e6);
             wal_line += " sync_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_sync_ns, q.wal_sync_ns)) / 1.0e6);
+            wal_line += " batches_delta=" + std::to_string(delta(p.wal_batches, q.wal_batches));
+            wal_line += " records_delta=" + std::to_string(delta(p.wal_records, q.wal_records));
+            for (size_t i = 1; i < 9; ++i)
+                wal_line += " batch_size_" + std::to_string(i) + "_delta=" +
+                    std::to_string(delta(p.wal_batch_hist[i], q.wal_batch_hist[i]));
             SoakLog(report, "%s\n", wal_line.c_str());
 
             std::string flush_line = "[flush_phase] weak_snapshot=1";
@@ -701,7 +714,12 @@ int main(int argc, char** argv) {
             std::string compact_line = "[compaction_phase] weak_snapshot=1";
             append_duration(&compact_line, "plan", p.compaction_plan, q.compaction_plan);
             append_duration(&compact_line, "prepare", p.compaction_prepare, q.compaction_prepare);
-            append_duration(&compact_line, "run_inclusive", p.compaction_run, q.compaction_run);
+            append_duration(&compact_line, "run_task_inclusive", p.compaction_run, q.compaction_run);
+            append_duration(&compact_line, "input_read", p.compaction_input_read, q.compaction_input_read);
+            append_duration(&compact_line, "merge_pipeline_inclusive",
+                p.compaction_merge_pipeline, q.compaction_merge_pipeline);
+            append_duration(&compact_line, "output_build", p.compaction_output_build, q.compaction_output_build);
+            append_duration(&compact_line, "output_sync", p.compaction_output_sync, q.compaction_output_sync);
             append_duration(&compact_line, "commit_inclusive", p.compaction_commit, q.compaction_commit);
             append_duration(&compact_line, "directory_sync", p.compaction_directory_sync, q.compaction_directory_sync);
             append_duration(&compact_line, "reader_open", p.compaction_reader_open, q.compaction_reader_open);

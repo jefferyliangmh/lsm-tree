@@ -1,0 +1,54 @@
+# 测量口径与报告解释
+
+本文说明 `collect_write_path_stats`、`DB::GetStats()`、`lsm_soak --profile` 和测量开销基准的统计口径。所有统计均为观测数据，不参与序列号分配、WAL 持久化、MANIFEST 提交、版本发布或事务正确性判断。
+
+## 1. 快照一致性
+
+`DB::GetStats()` 中多个 relaxed 原子字段、线程池计数、当前 WAL 指针和层级状态不是通过一个全局锁同时读取的。因此 `Stats::weakly_consistent=true`：它是弱一致观测快照，不是线性化快照，不得用于事务正确性、崩溃持久性或数据一致性判定。短窗口中，submitted/started/completed 等字段可能暂时不满足精确相等关系。
+
+相邻快照做窗口差分时使用非负差值。快照读取之间发生并发时，窗口值存在轻微时间边界误差；应与窗口长度、当前 backlog 和 oldest age 一起判读。
+
+## 2. 延迟直方图
+
+延迟直方图使用固定 64 桶指数边界，内存占用恒定。桶近似覆盖 `[0,1]`、`[2,3]`、`[4,7]`、……、`[2^62,2^63-1]`、`[2^63,UINT64_MAX]` 纳秒。
+
+- `eligible_count`：进入计时点的调用数。
+- `count`：真正计时并写入直方图的样本数。
+- `sampling_interval`：1 表示全采样，N 表示每 N 个该直方图 eligible 调用采一个；0 表示未启用/未配置。
+- `ObservedSamplingRatio()`：实际 `count / eligible_count`，报告时同时保留 configured interval 和 observed ratio。
+- P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩，标记为 unavailable。
+
+写路径默认 1/64 采样；后台 Flush 和 Compaction 延迟直方图全采样。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
+
+## 3. 阶段时间与重叠
+
+所有 `DurationSnapshot` 提供 calls、total_ns、max_ns。soak 的 `*_delta` 是相邻观测窗口累计值的差分，`*_total` 是截至当前采样点的累计值。
+
+阶段时间不构成可加总的时间分解：
+- 父阶段与子阶段采用 inclusive 计时，子阶段包含在父阶段中。
+- 并行任务的累计阶段耗时会相加；多个工作线程同时运行时，总和可以大于墙钟窗口时长。
+- 流水线 Compaction 的 Prefetch、Iterator 读取、归并与输出可能重叠。
+
+因此属性接口不再输出阶段百分比；禁止把 WAL Append 与 queue/encode/append/Sync 子项、Flush/Compaction 父子阶段或并行任务耗时简单相加以推导总耗时。
+
+## 4. WAL、Flush、Compaction 的阶段定义
+
+**WAL**：DB 侧 Append/AppendBatch 总耗时（inclusive）；组提交锁等待、票号/队列等待、编码与 CRC、leader Append I/O、Sync、durable-boundary/segment 元数据提交；组提交批次数、记录数和批大小直方图。WAL 代际轮转时转存累计值，活跃 WAL 的即时值由 GetStats 合并。
+
+**Flush**：immutable 遍历与 TableBuilder Add/meta 构建、FinishUnsynced 内容收尾、SyncAndClose 文件同步、SST 目录 SyncDir、TableReader 打开、MANIFEST LogAndApply、SuperVersion 发布、旧 WAL 回收。每个计时点对应实际生产路径；并行批量 Flush 的 worker sync 与串行提交均纳入。
+
+**Compaction**：策略规划、任务 Prepare、任务级 Run、执行器归并主段、输入 Iterator/Prefetch 读取、输出 Add/FinishUnsynced、输出 SST SyncAndClose、提交总段、目录同步、输出 Reader 打开、MANIFEST 提交和旧 SST 回收。输入读取/归并/输出阶段是执行器内部阶段，Run 为任务级 inclusive 计时；三者之间可能重叠。Subcompaction 的并行段按任务累计，不能直接当作墙钟耗时。
+
+## 5. 队列、速率和积压趋势
+
+Flush/Compaction backlog 定义为 queued + running，各任务状态计数分别给出 submitted、started、completed、running。累计 queue_wait_ns 和 run_ns 在窗口中做差；平均排队等待约为窗口 queue_wait_ns 增量除以 started 增量。soak 同时报告 submit/start/complete 每秒速率、backlog 增量、当前最老排队年龄和最老在途年龄。
+
+`run_ns` 是所有工作线程任务运行时间的累计和，并非队列的墙钟耗时。Oldest queue/inflight age 是当前年龄，而不是窗口累计量；队列空时为 0。
+
+## 6. 量化测量开销
+
+`lsm_bench_metrics_overhead [operations] [repeats]` 在相同键值负载、关闭 WAL Sync 的条件下，分别比较统计关闭、1/64 写延迟采样和 1/1 全采样。输出每轮 elapsed_ms、ns/op、ops/s，以及中位数和相对关闭模式的差值。计时仅覆盖 Put 循环；建库、最终 Flush、析构和目录清理不计入计时区间。结果会受 OS 调度、页缓存、CPU 频率和存储设备状态影响，应看多轮中位数，不用单轮值作结论。
+
+## 7. 测试有效性
+
+`metrics_integration` 使用小 memtable 与低 L0 trigger 触发真实后台 Flush/Compaction，并断言后台任务已提交/开始以及 WAL、Flush、Compaction 阶段调用数均大于 0。仅检查 profile 进程退出码不算阶段覆盖证明。

@@ -112,7 +112,11 @@ namespace lsm {
         DurationSnapshot flush_reclaim;               // 旧 WAL 回收
         DurationSnapshot compaction_plan;             // PickCompaction 规划（每轮）
         DurationSnapshot compaction_prepare;          // 输入 reader/快照/建表参数准备
-        DurationSnapshot compaction_run;              // RunCompactionJob 归并（inclusive）
+        DurationSnapshot compaction_run;              // RunCompactionJob 任务级（inclusive）
+        DurationSnapshot compaction_input_read;       // Iterator/Prefetch 输入读取（阶段级）
+        DurationSnapshot compaction_merge_pipeline;   // 执行器归并主段（inclusive）
+        DurationSnapshot compaction_output_build;     // 输出 Add/FinishUnsynced
+        DurationSnapshot compaction_output_sync;      // 输出 SST Sync/Close
         DurationSnapshot compaction_commit;           // 提交总段（inclusive）
         DurationSnapshot compaction_directory_sync;  // 输出/回收目录项同步
         DurationSnapshot compaction_reader_open;      // 输出 SST reader 打开
@@ -792,6 +796,10 @@ namespace lsm {
             AtomicDurationCounter compaction_plan;
             AtomicDurationCounter compaction_prepare;
             AtomicDurationCounter compaction_run;
+            AtomicDurationCounter compaction_input_read;
+            AtomicDurationCounter compaction_merge_pipeline;
+            AtomicDurationCounter compaction_output_build;
+            AtomicDurationCounter compaction_output_sync;
             AtomicDurationCounter compaction_commit;
             AtomicDurationCounter compaction_directory_sync;
             AtomicDurationCounter compaction_reader_open;

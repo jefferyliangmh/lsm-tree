@@ -30,6 +30,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "lsm/metrics.h"
 #include "lsm/options.h"
 #include "lsm/sstable.h"
 #include "lsm/version_set.h"
@@ -167,6 +168,17 @@ namespace lsm {
         mutable std::atomic<uint64_t> conflict_blocked_{ 0 };
     };
 
+    // Compaction 阶段测量接收器。指针指向 DB::AtomicStats 中的长生命周期原子计数器；
+    // Sink 本身只在 DB 构造完成后设置一次，后台并行任务并发写入这些 atomic。
+    // enabled=false 时 RAII 计时器不读取时钟；自定义 CompactionIO 可忽略该扩展。
+    struct CompactionPhaseMetrics {
+        AtomicDurationCounter* input_read = nullptr;       // 输入 Iterator/Prefetch 读取等待
+        AtomicDurationCounter* merge_pipeline = nullptr;   // 执行器归并主段（inclusive）
+        AtomicDurationCounter* output_build = nullptr;     // 输出 Add/FinishUnsynced
+        AtomicDurationCounter* output_sync = nullptr;      // 输出 SST 设备 Sync/Close
+        bool enabled = false;
+    };
+
     // 功能: 按配置枚举创建策略（kSizeTiered/kHybrid/其余含未知值→kLeveled）。
     // 返回: 新分配策略对象。线程安全: 纯工厂，可并发。
     std::unique_ptr<CompactionPolicy> MakeCompactionPolicy(CompactionStyle style);
@@ -193,6 +205,8 @@ namespace lsm {
         virtual std::string Name() const = 0;   // 执行器名（日志/诊断用）
         // C.2: 注入后台写限速器（可空=不限速）。默认忽略（自定义执行器可不实现）。
         virtual void SetRateLimiter(RateLimiter*) {}
+        // 注入阶段计时器（默认忽略，保持外部自定义执行器扩展兼容）。
+        virtual void SetPhaseMetrics(const CompactionPhaseMetrics&) {}
     };
 
     // 同步执行器：逐条取最小 internal key 归并。
@@ -215,9 +229,13 @@ namespace lsm {
         std::string Name() const override { return "sync"; }
         // C.2: 注入后台写限速器（可空=不限速）；DB 打开时经基类指针设置一次。
         void SetRateLimiter(RateLimiter* limiter) override { rate_limiter_ = limiter; }
+        void SetPhaseMetrics(const CompactionPhaseMetrics& metrics) override {
+            phase_metrics_ = metrics;
+        }
 
     protected:
         RateLimiter* rate_limiter_ = nullptr;   // C.2 后台写限速（可空）
+        CompactionPhaseMetrics phase_metrics_{};
         // subcompaction：L0→L1 全量下推按 key 均匀分 N 段、N 线程并行归并
         //（归并占 compaction 99%+ 耗时，分区并行是 L0→L1 唯一加速手段）。
         Status RunSubcompaction(const CompactionPolicy::Input& input,
@@ -258,8 +276,13 @@ namespace lsm {
         std::string Name() const override { return "pipelined-async"; }
         // C.2: 透传限速器给内部同步执行器。
         void SetRateLimiter(RateLimiter* limiter) override { sync_.SetRateLimiter(limiter); }
+        void SetPhaseMetrics(const CompactionPhaseMetrics& metrics) override {
+            phase_metrics_ = metrics;
+            sync_.SetPhaseMetrics(metrics);
+        }
 
     private:
+        CompactionPhaseMetrics phase_metrics_{};
         SyncCompactionIO sync_;   // 实际归并执行器（无状态，可安全复用）
     };
 

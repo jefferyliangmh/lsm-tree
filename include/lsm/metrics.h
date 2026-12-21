@@ -197,10 +197,13 @@ private:
 // 阶段计时采用全量累计，不做采样；高频操作的采样分布仍由 ScopedLatencyTimer 提供。
 class ScopedDurationRecorder {
 public:
+    ScopedDurationRecorder(AtomicDurationCounter* counter, bool enabled) noexcept
+        : counter_(enabled ? counter : nullptr),
+          started_(counter_ ? std::chrono::steady_clock::now()
+                            : std::chrono::steady_clock::time_point{}) {}
+
     ScopedDurationRecorder(AtomicDurationCounter& counter, bool enabled) noexcept
-        : counter_(enabled ? &counter : nullptr),
-          started_(enabled ? std::chrono::steady_clock::now()
-                           : std::chrono::steady_clock::time_point{}) {}
+        : ScopedDurationRecorder(&counter, enabled) {}
 
     ~ScopedDurationRecorder() {
         if (!counter_) return;

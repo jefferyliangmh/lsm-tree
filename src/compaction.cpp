@@ -679,6 +679,9 @@ namespace lsm {
         if (!allocate_file_number)
             return Status::InvalidArgument("missing file number allocator");
 
+        ScopedDurationRecorder merge_pipeline_timer(
+            phase_metrics_.merge_pipeline, phase_metrics_.enabled);
+
         // subcompaction：L0→L1 全量下推按 key 均匀分 N 段、N 线程并行归并
         //（归并占 compaction 99%+ 耗时，分区并行是 L0→L1 唯一加速手段——
         // L0 文件 key 重叠不能多任务并行，只能分段）。
@@ -698,7 +701,11 @@ namespace lsm {
         // 为空或迭代器初始化出错立即失败返回（尚未产出任何输出文件）。
         for (auto& r : readers) {
             if (!r) return Status::InvalidArgument("null compaction input reader");
-            cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
+            {
+                ScopedDurationRecorder input_timer(phase_metrics_.input_read,
+                    phase_metrics_.enabled);
+                cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
+            }
             if (!cands.back().it->status().ok())
                 return cands.back().it->status();
         }
@@ -860,8 +867,12 @@ namespace lsm {
                             include_meta_key(rt.begin_key, rt.seq);
                             include_meta_key(rt.end_key, rt.seq);
                         }
-                        for (const auto& rt : all_rts)
-                            builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            for (const auto& rt : all_rts)
+                                builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                        }
                         output_has_meta = true;
                     }
                 }
@@ -935,15 +946,23 @@ namespace lsm {
                             }
                             if (all_merged) {
                                 // 合并后 seq 用最大的（最新），保持 newest-wins 语义。
-                                builder->AddMergeOperand(key, cur, kept.front().seq);
+                                {
+                                    ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                        phase_metrics_.enabled);
+                                    builder->AddMergeOperand(key, cur, kept.front().seq);
+                                }
                                 output_has_meta = true;
                                 i = j;
                                 continue;
                             }
                         }
                         // 不合并（无 merge_op / PartialMerge 不支持 / 有快照）：原样写（seq 降序）。
-                        for (const auto& mo : kept)
-                            builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            for (const auto& mo : kept)
+                                builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                        }
                         output_has_meta = true;
                         i = j;
                     }
@@ -955,7 +974,17 @@ namespace lsm {
                 Status empty_st = FileSystem::Default()->DeleteFile(out_path);
                 return empty_st.IsNotFound() ? Status::OK() : empty_st;
             }
-            Status st = builder->Finish();
+            Status st;
+            {
+                ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                    phase_metrics_.enabled);
+                st = builder->FinishUnsynced();
+            }
+            if (st.ok()) {
+                ScopedDurationRecorder output_sync_timer(phase_metrics_.output_sync,
+                    phase_metrics_.enabled);
+                st = builder->SyncAndClose();
+            }
             if (!st.ok()) return st;
             VersionEdit::FileMeta m;
             m.level = input.to_level;
@@ -1128,7 +1157,11 @@ namespace lsm {
                         }
                         out_largest.assign(c.Key().data(), c.Key().size());
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;  // C3
-                        builder->Add(c.Key(), c.Value());
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            builder->Add(c.Key(), c.Value());
+                        }
                         ++total_written;
                     }
                     else if (!input.is_bottommost || !snaps.empty()) {
@@ -1144,7 +1177,11 @@ namespace lsm {
                         }
                         out_largest = tombstone_ikey;
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;
-                        builder->Add(Slice(tombstone_ikey), Slice());
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            builder->Add(Slice(tombstone_ikey), Slice());
+                        }
                         ++total_written;
                     }
                 }
@@ -1158,7 +1195,11 @@ namespace lsm {
                         }
                         out_largest.assign(c.Key().data(), c.Key().size());
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;  // C3
-                        builder->Add(c.Key(), c.Value());
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            builder->Add(c.Key(), c.Value());
+                        }
                         ++total_written;
                     }
                     else {
@@ -1170,7 +1211,11 @@ namespace lsm {
                 }
             }
             // 推进胜出迭代器；出错立即清理全部输出并返回（不留半成品）。
-            c.Next();
+            {
+                ScopedDurationRecorder input_timer(phase_metrics_.input_read,
+                    phase_metrics_.enabled);
+                c.Next();
+            }
             if (!c.status().ok()) {
                 Status st = c.status();
                 cleanup_outputs();
@@ -1210,6 +1255,8 @@ namespace lsm {
         std::vector<std::string> bounds;
         for (const auto& r : readers) {
             if (!r) continue;
+            ScopedDurationRecorder input_timer(phase_metrics_.input_read,
+                phase_metrics_.enabled);
             TableReader::Iterator it(r.get());
             if (it.Valid() && it.status().ok()) {
                 Slice uk0 = UserKeyOf(it.Key());
@@ -1356,11 +1403,18 @@ namespace lsm {
         cands.reserve(readers.size());
         for (auto& r : readers) {
             if (!r) continue;
-            cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
+            {
+                ScopedDurationRecorder input_timer(phase_metrics_.input_read,
+                    phase_metrics_.enabled);
+                cands.push_back({ std::make_unique<TableReader::Iterator>(r.get()) });
+            }
             if (!cands.back().it->status().ok())
                 return cands.back().it->status();
-            if (has_seg_start)
+            if (has_seg_start) {
+                ScopedDurationRecorder input_timer(phase_metrics_.input_read,
+                    phase_metrics_.enabled);
                 cands.back().it->Seek(Slice(seg_start));
+            }
         }
 
         uint64_t out_number = 0;
@@ -1498,8 +1552,12 @@ namespace lsm {
                             include_meta_key(rt.begin_key, rt.seq);
                             include_meta_key(rt.end_key, rt.seq);
                         }
-                        for (const auto& rt : all_rts)
-                            builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            for (const auto& rt : all_rts)
+                                builder->AddRangeTombstone(rt.begin_key, rt.end_key, rt.seq);
+                        }
                         output_has_meta = true;
                     }
                 }
@@ -1558,14 +1616,22 @@ namespace lsm {
                                 else { all_merged = false; break; }
                             }
                             if (all_merged) {
-                                builder->AddMergeOperand(key, cur, kept.front().seq);
+                                {
+                                    ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                        phase_metrics_.enabled);
+                                    builder->AddMergeOperand(key, cur, kept.front().seq);
+                                }
                                 output_has_meta = true;
                                 i = j;
                                 continue;
                             }
                         }
-                        for (const auto& mo : kept)
-                            builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            for (const auto& mo : kept)
+                                builder->AddMergeOperand(mo.user_key, mo.operand, mo.seq);
+                        }
                         output_has_meta = true;
                         i = j;
                     }
@@ -1577,7 +1643,17 @@ namespace lsm {
                 Status empty_st = FileSystem::Default()->DeleteFile(out_path);
                 return empty_st.IsNotFound() ? Status::OK() : empty_st;
             }
-            Status st = builder->Finish();
+            Status st;
+            {
+                ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                    phase_metrics_.enabled);
+                st = builder->FinishUnsynced();
+            }
+            if (st.ok()) {
+                ScopedDurationRecorder output_sync_timer(phase_metrics_.output_sync,
+                    phase_metrics_.enabled);
+                st = builder->SyncAndClose();
+            }
             if (!st.ok()) return st;
             VersionEdit::FileMeta m;
             m.level = input.to_level;
@@ -1671,7 +1747,11 @@ namespace lsm {
                         }
                         out_largest.assign(c.Key().data(), c.Key().size());
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;
-                        builder->Add(c.Key(), c.Value());
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            builder->Add(c.Key(), c.Value());
+                        }
                         ++total_written;
                     }
                     else if (!input.is_bottommost || !snaps.empty()) {
@@ -1687,7 +1767,11 @@ namespace lsm {
                         }
                         out_largest = tombstone_ikey;
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;
-                        builder->Add(Slice(tombstone_ikey), Slice());
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            builder->Add(Slice(tombstone_ikey), Slice());
+                        }
                         ++total_written;
                     }
                 } else {
@@ -1707,7 +1791,11 @@ namespace lsm {
                         }
                         out_largest.assign(c.Key().data(), c.Key().size());
                         if (cur_seq > out_max_seq) out_max_seq = cur_seq;
-                        builder->Add(c.Key(), c.Value());
+                        {
+                            ScopedDurationRecorder output_timer(phase_metrics_.output_build,
+                                phase_metrics_.enabled);
+                            builder->Add(c.Key(), c.Value());
+                        }
                         ++total_written;
                     } else {
                         auto& dropped = dropped_tombstone_keys[uk_str];
@@ -1715,7 +1803,11 @@ namespace lsm {
                     }
                 }
             }
-            c.Next();
+            {
+                ScopedDurationRecorder input_timer(phase_metrics_.input_read,
+                    phase_metrics_.enabled);
+                c.Next();
+            }
             if (!c.status().ok()) {
                 Status st = c.status();
                 cleanup_outputs();
@@ -1756,7 +1848,12 @@ namespace lsm {
             for (const auto& reader : readers) {
                 if (!reader) continue;
                 reader->EnablePrivatePrefetch(true);
-                Status st = reader->PrefetchDataBlocks(io);
+                Status st;
+                {
+                    ScopedDurationRecorder input_timer(phase_metrics_.input_read,
+                        phase_metrics_.enabled);
+                    st = reader->PrefetchDataBlocks(io);
+                }
                 // 分支: 预取失败 → 仅提示降级，不中断归并（后续 ReadBlock
                 // 未命中会走同步读盘，正确性不受影响）。
                 if (!st.ok()) {

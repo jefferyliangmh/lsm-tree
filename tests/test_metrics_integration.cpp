@@ -107,6 +107,10 @@ int main() {
         assert(stats.write_path.compaction_plan.calls > 0);
         assert(stats.write_path.compaction_prepare.calls > 0);
         assert(stats.write_path.compaction_run.calls > 0);
+        assert(stats.write_path.compaction_input_read.calls > 0);
+        assert(stats.write_path.compaction_merge_pipeline.calls > 0);
+        assert(stats.write_path.compaction_output_build.calls > 0);
+        assert(stats.write_path.compaction_output_sync.calls > 0);
         assert(stats.write_path.compaction_commit.calls > 0);
         assert(stats.write_path.compaction_directory_sync.calls > 0);
         assert(stats.write_path.compaction_reader_open.calls > 0);
