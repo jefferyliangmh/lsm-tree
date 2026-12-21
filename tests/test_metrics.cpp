@@ -164,6 +164,9 @@ int main() {
         const auto saturated = duration.Snapshot();
         REQUIRE_METRIC(saturated.total_ns == std::numeric_limits<uint64_t>::max());
         REQUIRE_METRIC(saturated.total_ns_overflow);
+        REQUIRE_METRIC(saturated.EstimatedTotalNsOverflowed());
+        REQUIRE_METRIC(saturated.EstimatedTotalNs() ==
+            (std::numeric_limits<uint64_t>::max)());
         REQUIRE_METRIC(saturated.calls == 3);
 
         AtomicDurationCounter merged;
@@ -171,6 +174,7 @@ int main() {
         const auto merged_snapshot = merged.Snapshot();
         REQUIRE_METRIC(merged_snapshot.total_ns == std::numeric_limits<uint64_t>::max());
         REQUIRE_METRIC(merged_snapshot.total_ns_overflow);
+        REQUIRE_METRIC(merged_snapshot.EstimatedTotalNsOverflowed());
         REQUIRE_METRIC(merged_snapshot.calls == 3);
     }
     {
