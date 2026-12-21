@@ -698,7 +698,9 @@ int main(int argc, char** argv) {
                 static_cast<double>(delta(p.wal_append_ns, q.wal_append_ns)) / 1.0e6);
             wal_line += " append_io_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_append_io_ns, q.wal_append_io_ns)) / 1.0e6);
-            wal_line += " sync_ms_delta=" + std::to_string(
+            wal_line += " flush_to_os_ms_delta=" + std::to_string(
+                static_cast<double>(delta(p.wal_flush_to_os_ns, q.wal_flush_to_os_ns)) / 1.0e6);
+            wal_line += " durable_sync_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_sync_ns, q.wal_sync_ns)) / 1.0e6);
             wal_line += " batches_delta=" + std::to_string(delta(p.wal_batches, q.wal_batches));
             wal_line += " records_delta=" + std::to_string(delta(p.wal_records, q.wal_records));
