@@ -36,7 +36,8 @@ int main() {
         histogram.Record(std::numeric_limits<uint64_t>::max());
         const auto s = histogram.Snapshot();
         REQUIRE_METRIC(s.count == 6);
-        REQUIRE_METRIC(s.total_ns == 1 + 2 + 3 + 4 + std::numeric_limits<uint64_t>::max());
+        REQUIRE_METRIC(s.total_ns == std::numeric_limits<uint64_t>::max());
+        REQUIRE_METRIC(s.total_ns_overflow);
         const auto p0 = s.PercentileBounds(0);
         REQUIRE_METRIC(p0.available);
         REQUIRE_METRIC(p0.rank == 1);
@@ -147,10 +148,30 @@ int main() {
         duration.Record(30);
         const auto d = duration.Snapshot();
         REQUIRE_METRIC(d.calls == 2 && d.total_ns == 40 && d.max_ns == 30);
+        REQUIRE_METRIC(!d.total_ns_overflow);
         AtomicDurationCounter merged;
         merged.Merge(d);
         const auto m = merged.Snapshot();
         REQUIRE_METRIC(m.calls == 2 && m.total_ns == 40 && m.max_ns == 30);
+        REQUIRE_METRIC(!m.total_ns_overflow);
+    }
+    {
+        // 累计耗时达到 uint64 上限后饱和，不允许回绕成较小的“正常”耗时。
+        AtomicDurationCounter duration;
+        duration.Record(std::numeric_limits<uint64_t>::max() - 7);
+        duration.Record(8);
+        duration.Record(1);
+        const auto saturated = duration.Snapshot();
+        REQUIRE_METRIC(saturated.total_ns == std::numeric_limits<uint64_t>::max());
+        REQUIRE_METRIC(saturated.total_ns_overflow);
+        REQUIRE_METRIC(saturated.calls == 3);
+
+        AtomicDurationCounter merged;
+        merged.Merge(saturated);
+        const auto merged_snapshot = merged.Snapshot();
+        REQUIRE_METRIC(merged_snapshot.total_ns == std::numeric_limits<uint64_t>::max());
+        REQUIRE_METRIC(merged_snapshot.total_ns_overflow);
+        REQUIRE_METRIC(merged_snapshot.calls == 3);
     }
     {
         // 阶段计时器独立验证 N 次 eligible 采 1 次：未采中不读取时钟，
