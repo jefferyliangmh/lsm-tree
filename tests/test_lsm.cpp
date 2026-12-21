@@ -394,6 +394,20 @@ static void TestWritePathDiagnostics() {
         CHECK(stats.write_path.wal_append_ns > 0);
         CHECK(stats.write_path.wal_append_io_ns > 0);
         CHECK(stats.write_path.memtable_add_ns > 0);
+
+        // 属性接口必须完整披露 WAL DurationSnapshot 的样本量和采样口径，
+        // 不能只暴露实际样本耗时和而遗漏 eligible 分母/估算总量。
+        std::string write_path_property;
+        CHECK(db.GetProperty("lsm.write-path", &write_path_property).ok());
+        CHECK(write_path_property.find("wal_group_commit_wait_eligible_calls=") != std::string::npos);
+        CHECK(write_path_property.find("wal_group_commit_wait_sampling_interval=") != std::string::npos);
+        CHECK(write_path_property.find("wal_group_commit_wait_estimated_total_ns=") != std::string::npos);
+        CHECK(write_path_property.find("wal_encode_eligible_calls=") != std::string::npos);
+        CHECK(write_path_property.find("wal_encode_sampling_interval=") != std::string::npos);
+        CHECK(write_path_property.find("wal_encode_estimated_total_ns=") != std::string::npos);
+        CHECK(write_path_property.find("wal_metadata_commit_eligible_calls=") != std::string::npos);
+        CHECK(write_path_property.find("wal_metadata_commit_sampling_interval=") != std::string::npos);
+        CHECK(write_path_property.find("wal_metadata_commit_estimated_total_ns=") != std::string::npos);
     }
     SafeRemoveAll(path);
 }

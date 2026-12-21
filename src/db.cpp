@@ -5929,6 +5929,11 @@ namespace lsm {
                 append_kv((std::string(prefix) + "_estimated_total_ns").c_str(),
                     duration.EstimatedTotalNs());
             };
+            // WAL 阶段也必须输出采样分母、样本数和扩展估算值；
+            // 仅输出 total_ns 会让属性读取者无法判断采样覆盖率。
+            append_duration("wal_group_commit_wait", wp.wal_group_commit_wait);
+            append_duration("wal_encode", wp.wal_encode);
+            append_duration("wal_metadata_commit", wp.wal_metadata_commit);
             append_duration("flush_builder_open", wp.flush_builder_open);
             append_duration("flush_iterate_add", wp.flush_iterate_add);
             append_duration("flush_finish", wp.flush_finish);

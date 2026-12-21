@@ -84,7 +84,7 @@ namespace lsm {
         DurationSnapshot wal_group_commit_wait; // legacy leader 主动聚批窗口，可能与 follower 等待重叠
         uint64_t wal_append_io_ns = 0;       // leader WritableFile::Append（ns）
         uint64_t wal_flush_to_os_ns = 0;     // WritableFile::Flush，排空用户态缓冲到 OS（ns）
-        uint64_t wal_sync_ns = 0;            // WritableFile::Sync 持久化同步（ns）
+        uint64_t wal_sync_ns = 0;            // 活跃 WAL 数据段的 WritableFile::Sync（不含空预建段初始化）（ns）
         uint64_t wal_batches = 0;            // WAL 批次数（批）；records/batches = 平均批聚合度
         uint64_t wal_records = 0;            // WAL 记录数（条）
         // WAL 批次大小直方图：wal_batch_hist[i] = 恰好 i 条的批次数（i=1..7），
@@ -109,7 +109,7 @@ namespace lsm {
         // EstimatedTotalNs() 是按间隔扩展的估计值。并行任务以及 inclusive 父子阶段可能重叠，
         // 不可简单相加推导端到端耗时或百分比。
         DurationSnapshot wal_encode;               // WAL 记录编码/CRC（Append、AppendBatch）
-        DurationSnapshot wal_metadata_commit;      // WAL durable boundary 元数据提交（MANIFEST）
+        DurationSnapshot wal_metadata_commit;      // WAL durable boundary 与段范围发布的 MANIFEST 元数据提交
         DurationSnapshot flush_builder_open;         // 创建/打开 flush TableBuilder 输出文件
         DurationSnapshot flush_iterate_add;           // immutable 遍历、Add 与 meta block 构建
         DurationSnapshot flush_finish;              // TableBuilder Finish/FinishUnsynced 内容收尾

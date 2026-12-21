@@ -61,7 +61,7 @@ namespace lsm {
             uint64_t cas_completion_wait_ns = 0; // CAS 写者从入队到本批完成的时间；与 Append/Sync 重叠
             uint64_t append_io_ns = 0;    // 文件 Append 系统调用累计纳秒
             uint64_t flush_to_os_ns = 0;  // WritableFile::Flush：排空用户态缓冲到 OS（ns）
-            uint64_t sync_ns = 0;         // WritableFile::Sync：持久化同步（ns）
+            uint64_t sync_ns = 0;         // 活跃 WAL 数据段 WritableFile::Sync；不含空预建段初始化（ns）
             uint64_t batches = 0;         // leader 实际刷盘批次数
             uint64_t records = 0;         // 累计入队记录条数
             uint64_t segment_dirs = 0;    // 预算换段时的目录同步次数（不是每段一次）
