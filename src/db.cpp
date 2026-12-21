@@ -1500,6 +1500,12 @@ namespace lsm {
             // 直到函数返回（或轮转前主动 unlock）。轮转指针替换取独占端时，
             // 所有在途写者都已完成，保证 Add 与 shared_ptr 赋值不竞争。
             std::shared_lock write_lk(impl_->write_mu_);
+            // 只统计获取 write_mu_ 的等待；checkpoint gate 的等待发生在解锁之后，
+            // 属于独立准入等待，不混入锁等待阶段。
+            if (sample_write_path)
+                impl_->stats_.write_lock_wait_ns.fetch_add(
+                    SampleWeightedElapsedNanos(write_lock_started, write_path_sample_weight),
+                    std::memory_order_relaxed);
             // CreateCheckpoint 使用独占 write_mu_ 获取，在发布 checkpoint_active_
             // 之前排空所有更早的写者。之后到达的写者在等待前先放弃共享锁，
             // 因此不会阻塞检查点的 Flush/轮转。
@@ -1511,10 +1517,6 @@ namespace lsm {
                 });
                 continue;
             }
-            if (sample_write_path)
-                impl_->stats_.write_lock_wait_ns.fetch_add(
-                    SampleWeightedElapsedNanos(write_lock_started, write_path_sample_weight),
-                    std::memory_order_relaxed);
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
                 return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
