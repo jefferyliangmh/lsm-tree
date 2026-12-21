@@ -574,6 +574,11 @@ add_executable(lsm_bench_write_contention benchmarks/bench_write_contention.cpp)
 target_link_libraries(lsm_bench_write_contention PRIVATE lsm)
 set_platform_options(lsm_bench_write_contention)
 
+# 测量观测开销 A/B：关闭、1/64 低采样、1/1 全采样。
+add_executable(lsm_bench_metrics_overhead benchmarks/bench_metrics_overhead.cpp)
+target_link_libraries(lsm_bench_metrics_overhead PRIVATE lsm)
+set_platform_options(lsm_bench_metrics_overhead)
+
 # 写路径 I/O 核算基准：引擎统计与 OS 进程 I/O 计数器双口径核算磁盘流量、
 # 写放大与物理带宽占用（验证"~50%带宽"判断），并量化轮转/flush 分段成本。
 add_executable(lsm_bench_io_account benchmarks/bench_io_account.cpp)
