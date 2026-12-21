@@ -4027,7 +4027,12 @@ namespace lsm {
             const int max_tasks = (impl_->opt_.max_parallel_compactions > 1 &&
                 impl_->opt_.compaction_threads > 1)
                 ? std::min(impl_->opt_.max_parallel_compactions, impl_->opt_.compaction_threads) : 1;
-            auto inputs = impl_->policy_->PickCompaction(*current, pick_opt, max_tasks);
+            std::vector<CompactionPolicy::Input> inputs;
+            {
+                ScopedDurationRecorder plan_timer(impl_->stats_.compaction_plan,
+                    impl_->opt_.collect_write_path_stats);
+                inputs = impl_->policy_->PickCompaction(*current, pick_opt, max_tasks);
+            }
             if (inputs.empty()) break;
 
             bool intra_l0 = false;
@@ -4195,6 +4200,8 @@ namespace lsm {
                 std::lock_guard lk(impl_->memtable_mu_);
                 if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                     return Status::IOError("reopen required");
+                ScopedDurationRecorder manifest_timer(impl_->stats_.compaction_manifest_commit,
+                    impl_->opt_.collect_write_path_stats);
                 st = impl_->versions_.LogAndApply(&edit, { meta->reader });
             }
             if (!st.ok()) {
@@ -4221,6 +4228,8 @@ namespace lsm {
     // C.1: 准备段——建文件号索引、收集输入 reader、注入活跃快照、派生建表
     // 选项。不执行归并 I/O。调用方持 impl_->compaction_mu_（读版本与快照注册表）。
     Status DB::PrepareCompactionJob(const CompactionPolicy::Input& input, CompactionJob* job) {
+        ScopedDurationRecorder prepare_timer(impl_->stats_.compaction_prepare,
+            impl_->opt_.collect_write_path_stats);
         auto current = impl_->versions_.Current();
         job->input = input;
         // B.3: 注入活跃快照列表（升序瞬时拷贝）——归并须保留每个快照可见
@@ -4263,6 +4272,10 @@ namespace lsm {
     // C.1: 执行段——锁外跑 impl_->compaction_io_->Run。多任务文件集互不相交可并行；
     // 取号回调内部短持 impl_->file_number_mu_，block cache 自身线程安全。
     void DB::RunCompactionJob(CompactionJob* job) {
+        // 此区间覆盖输入迭代、归并与输出 SST 构建；内部存在流水线和并行 I/O，
+        // 不可与读取/写出字节计数或其它 inclusive 阶段直接相加。
+        ScopedDurationRecorder run_timer(impl_->stats_.compaction_run,
+            impl_->opt_.collect_write_path_stats);
         auto allocate = [this](uint64_t* number) -> Status {
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 return Status::IOError("reopen required");
@@ -4307,13 +4320,20 @@ namespace lsm {
     // C.1: 提交段——SyncDir → 打开输出 reader → LogAndApply → 清理旧 SST。
     // 调用方持 impl_->compaction_mu_（MANIFEST 提交串行）。失败保留输入输出由恢复裁决。
     Status DB::CommitCompactionJob(CompactionJob* job) {
+        ScopedDurationRecorder commit_timer(impl_->stats_.compaction_commit,
+            impl_->opt_.collect_write_path_stats);
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         const auto& input = job->input;
         auto& outputs = job->outputs;
         // 关键: 提交前先 SyncDir 固化输出文件目录项；失败则删全部输出回滚
         // （尚未提交，输入文件仍在版本中，删除输出是安全的）。
-        Status st = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
+        Status st;
+        {
+            ScopedDurationRecorder dir_sync_timer(impl_->stats_.compaction_directory_sync,
+                impl_->opt_.collect_write_path_stats);
+            st = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
+        }
         if (!st.ok()) {
             for (const auto& output : outputs)
                 (void)FileSystem::Default()->DeleteFile(impl_->opt_.db_path + "/" +
@@ -4325,8 +4345,13 @@ namespace lsm {
         for (auto& m : outputs) {
             std::string path = impl_->opt_.db_path + "/" +
                 std::to_string(m.file_number) + ".sst";
-            auto r = TableReader::Open(path, impl_->block_cache_, impl_->opt_.use_mmap_reads,
-                impl_->opt_.use_direct_io_reads);
+            std::shared_ptr<TableReader> r;
+            {
+                ScopedDurationRecorder reader_timer(impl_->stats_.compaction_reader_open,
+                    impl_->opt_.collect_write_path_stats);
+                r = TableReader::Open(path, impl_->block_cache_, impl_->opt_.use_mmap_reads,
+                    impl_->opt_.use_direct_io_reads);
+            }
             if (!r) {
                 std::fprintf(stderr,
                     "[DoCompaction] cannot reopen output SST %s\n", path.c_str());
@@ -4358,7 +4383,11 @@ namespace lsm {
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 return Status::IOError("reopen required");
             // 同 trivial move：归并不抬高已刷盘水位（见上）。
-            st = impl_->versions_.LogAndApply(&edit, out_readers);
+            {
+                ScopedDurationRecorder manifest_timer(impl_->stats_.compaction_manifest_commit,
+                    impl_->opt_.collect_write_path_stats);
+                st = impl_->versions_.LogAndApply(&edit, out_readers);
+            }
         }
         if (!st.ok()) {
             std::fprintf(stderr,
@@ -4367,6 +4396,8 @@ namespace lsm {
             return st;
         }
         // 清理旧 SST：先逐出缓存块再删文件；删除失败只告警（孤儿可被恢复识别）。
+        ScopedDurationRecorder reclaim_timer(impl_->stats_.compaction_reclaim,
+            impl_->opt_.collect_write_path_stats);
         bool deleted_any = false;
         for (uint64_t num : input.input_file_numbers) {
             if (impl_->block_cache_) impl_->block_cache_->EvictFile(num);
@@ -4383,6 +4414,8 @@ namespace lsm {
         // 但删除的持久化预期需要目录同步兑现。失败仅告警——与删除失败同
         // 口径：提交已完成，回收可由下次打开幂等重试。
         if (deleted_any) {
+            ScopedDurationRecorder reclaim_dir_sync_timer(impl_->stats_.compaction_directory_sync,
+                impl_->opt_.collect_write_path_stats);
             Status sync_status = FileSystem::Default()->SyncDir(impl_->opt_.db_path);
             if (!sync_status.ok())
                 std::fprintf(stderr, "[DoCompaction] obsolete SST directory sync failed: %s\n",
