@@ -33,7 +33,8 @@ namespace util {
     class ThreadPool {
     public:
         // 功能: 创建并启动 threads 个工作线程（<1 钳到 1）。name 池名（诊断用）。
-        ThreadPool(int threads, std::string name, bool collect_metrics = false);
+        ThreadPool(int threads, std::string name);
+        ThreadPool(int threads, std::string name, bool collect_metrics);
         // 功能: 等价 Shutdown()：置停止位、唤醒并 join 全部线程（drain 已入队任务）。
         ~ThreadPool();
 

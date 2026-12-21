@@ -13,6 +13,9 @@ namespace lsm {
 namespace util {
 
     // 功能: 创建线程池并立即启动 threads 个工作线程（<1 钳到 1）。
+    ThreadPool::ThreadPool(int threads, std::string name)
+        : ThreadPool(threads, std::move(name), false) {}
+
     ThreadPool::ThreadPool(int threads, std::string name, bool collect_metrics)
         : name_(std::move(name)), collect_metrics_(collect_metrics) {
         if (threads < 1) threads = 1;

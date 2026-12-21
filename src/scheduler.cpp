@@ -17,6 +17,9 @@
 namespace lsm {
 
     // 功能: 构造双池调度器。flush_threads/compaction_threads 默认各 1。
+    BackgroundScheduler::BackgroundScheduler(int flush_threads, int compaction_threads)
+        : BackgroundScheduler(flush_threads, compaction_threads, false) {}
+
     BackgroundScheduler::BackgroundScheduler(int flush_threads, int compaction_threads,
         bool collect_metrics)
         : flush_(flush_threads, "lsm-flush", collect_metrics),

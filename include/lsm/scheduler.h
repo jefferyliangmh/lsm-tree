@@ -41,8 +41,8 @@ namespace lsm {
     class BackgroundScheduler {
     public:
         // 功能: 建两个池。flush_threads / compaction_threads 各池线程数（<1 按 1）。
-        BackgroundScheduler(int flush_threads, int compaction_threads,
-            bool collect_metrics = false);
+        BackgroundScheduler(int flush_threads, int compaction_threads);
+        BackgroundScheduler(int flush_threads, int compaction_threads, bool collect_metrics);
         // 功能: 依次 Shutdown 两个池（先 flush 后 compaction），drain 已入队任务。
         ~BackgroundScheduler();
 
