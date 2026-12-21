@@ -284,8 +284,8 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
 }
 
 void RunMatrix(bool sync, uint64_t ops_per_thread, int repeats) {
-    std::printf("\\n[write_matrix] sync_wal=%d ops_per_thread=%llu repeats=%d "
-        "measurement=Put_only key_prebuilt=1 stats_modes=disabled,1/64 order=alternating\\n",
+    std::printf("\n[write_matrix] sync_wal=%d ops_per_thread=%llu repeats=%d "
+        "measurement=Put_only key_prebuilt=1 stats_modes=disabled,1/64 order=alternating\n",
         sync ? 1 : 0, static_cast<unsigned long long>(ops_per_thread), repeats);
     for (int threads : { 1, 2, 4, 8 }) {
         std::vector<double> throughput[2];
@@ -306,7 +306,7 @@ void RunMatrix(bool sync, uint64_t ops_per_thread, int repeats) {
             const bool collect_stats = mode == 1;
             const auto& values = throughput[mode];
             std::printf("[write_median] sync=%d collect_stats=%d threads=%d repeats=%d "
-                "median_ops_per_sec=%.0f min_ops_per_sec=%.0f max_ops_per_sec=%.0f\\n",
+                "median_ops_per_sec=%.0f min_ops_per_sec=%.0f max_ops_per_sec=%.0f\n",
                 sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeats, Median(values),
                 *std::min_element(values.begin(), values.end()),
                 *std::max_element(values.begin(), values.end()));
