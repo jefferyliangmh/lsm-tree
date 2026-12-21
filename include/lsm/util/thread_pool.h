@@ -15,6 +15,7 @@
 #pragma once
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -32,7 +33,7 @@ namespace util {
     class ThreadPool {
     public:
         // 功能: 创建并启动 threads 个工作线程（<1 钳到 1）。name 池名（诊断用）。
-        ThreadPool(int threads, std::string name);
+        ThreadPool(int threads, std::string name, bool collect_metrics = false);
         // 功能: 等价 Shutdown()：置停止位、唤醒并 join 全部线程（drain 已入队任务）。
         ~ThreadPool();
 
@@ -57,6 +58,13 @@ namespace util {
         uint64_t Completed() const noexcept {
             return completed_.load(std::memory_order_relaxed);
         }
+        uint64_t Submitted() const noexcept { return submitted_.load(std::memory_order_relaxed); }
+        uint64_t Started() const noexcept { return started_.load(std::memory_order_relaxed); }
+        uint64_t Running() const noexcept { return running_.load(std::memory_order_relaxed); }
+        uint64_t QueueWaitNs() const noexcept { return queue_wait_ns_.load(std::memory_order_relaxed); }
+        uint64_t RunNs() const noexcept { return run_ns_.load(std::memory_order_relaxed); }
+        uint64_t OldestQueuedAgeNs() const;
+        uint64_t OldestInflightAgeNs() const;
 
     private:
         // 工作线程主循环：cv 等待 → 锁内取单 → 锁外执行 → 计数。
@@ -65,10 +73,18 @@ namespace util {
         std::string name_;                          // 池名（构造后不变，只读）
         mutable std::mutex mu_;                     // 保护 queue_/stopping_
         std::condition_variable cv_;                // 任务到达/停止时唤醒工作者
-        std::queue<std::function<void()>> queue_;   // 待执行任务 FIFO；受 mu_ 保护
+        struct Task {
+            std::function<void()> fn;
+            std::chrono::steady_clock::time_point enqueued_at{};
+        };
+        std::queue<Task> queue_;                    // 待执行任务 FIFO；受 mu_ 保护
+        std::vector<std::chrono::steady_clock::time_point> inflight_started_;
         std::vector<std::jthread> threads_;         // 工作线程表（jthread：析构自动 join 兜底）
         bool stopping_ = false;                     // 停止位；受 mu_ 保护
         std::atomic<uint64_t> completed_{ 0 };      // 已完成任务数；relaxed，纯统计
+        const bool collect_metrics_ = false;
+        std::atomic<uint64_t> submitted_{ 0 }, started_{ 0 }, running_{ 0 };
+        std::atomic<uint64_t> queue_wait_ns_{ 0 }, run_ns_{ 0 };
         // queue_.size() 的原子镜像：入队 +1、出队 -1，均在 mu_ 内更新。
         std::atomic<int64_t> queued_{ 0 };
     };
