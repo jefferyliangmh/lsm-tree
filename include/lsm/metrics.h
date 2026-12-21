@@ -27,6 +27,12 @@ namespace lsm {
 
 // 固定 64 桶的近似延迟直方图。桶边界按 2 的幂次增长，百分位返回桶上界，
 // 明确这是近似值而非伪精确值；不保存逐请求样本，内存占用恒定。
+struct LatencyPercentileBounds {
+    uint64_t rank = 0;             // 最近秩定义下的 1-based 样本秩
+    uint64_t lower_bound_ns = 0;   // 命中桶的下界（包含）
+    uint64_t upper_bound_ns = 0;   // 命中桶的上界（包含）；P 值只可报告为近似值
+};
+
 struct LatencyHistogramSnapshot {
     std::array<uint64_t, 64> buckets{};
     uint64_t count = 0;
@@ -35,10 +41,19 @@ struct LatencyHistogramSnapshot {
     // eligible_count 是进入计时点的调用数；count 是真正完成计时并入桶的样本数。
     // 二者不同：采样率为 1/N 时，count 不是请求总数。
     uint64_t eligible_count = 0;
-    uint32_t sampling_interval = 0; // 0=未配置；1=全量；N=每 N 个 eligible 采一个
+    uint32_t sampling_interval = 0; // 0=未配置/未采样；1=全量；N=每 N 个该直方图 eligible 调用采一个
+    bool weakly_consistent = true;  // 各原子字段 relaxed 读取，不构成同一时刻的原子快照
 
-    uint64_t PercentileNs(double percentile) const noexcept {
-        if (count == 0) return 0;
+    // 实际样本覆盖率。并发快照可能短暂出现 count 与 eligible_count 的读时差。
+    double ObservedSamplingRatio() const noexcept {
+        return eligible_count == 0 ? 0.0 :
+            static_cast<double>(count) / static_cast<double>(eligible_count);
+    }
+
+    // 返回分位数命中的桶边界，而不是伪精确单点。
+    // 固定桶为 [0,1]、[2,3]、[4,7]……[2^62,2^63-1]、[2^63,UINT64_MAX]。
+    LatencyPercentileBounds PercentileBounds(double percentile) const noexcept {
+        if (count == 0) return {};
         percentile = std::clamp(percentile, 0.0, 100.0);
         // 最近秩定义：rank=max(1, ceil(p*N/100))。因此 P0 与 P1
         // 都落在最小样本桶；P100 落在最大样本桶（返回保守桶上界）。
@@ -49,15 +64,21 @@ struct LatencyHistogramSnapshot {
         for (size_t i = 0; i < buckets.size(); ++i) {
             cumulative += buckets[i];
             if (cumulative >= rank) {
-                // Record() 将 [2^i, 2^(i+1)-1] 映射到 i 桶；因此必须
-                // 返回该桶真正的上界。i=63 的上界超出有符号范围，
-                // 直接饱和为 UINT64_MAX，避免移位 64 位的未定义行为。
-                if (i == 0) return 1;
-                if (i == 63) return UINT64_MAX;
-                return (uint64_t{1} << (i + 1)) - 1;
+                // Record() 将 [2^i, 2^(i+1)-1] 映射到 i 桶；
+                // i=63 单独饱和，避免移位 64 位。
+                const uint64_t lower = i == 0 ? 0 : (uint64_t{1} << i);
+                const uint64_t upper = i == 0 ? 1 :
+                    (i == 63 ? UINT64_MAX : (uint64_t{1} << (i + 1)) - 1);
+                return {rank, lower, upper};
             }
         }
-        return max_ns;
+        // relaxed 并发读取时桶计数可能暂时与 count 不匹配；不编造分位数。
+        return {rank, max_ns, max_ns};
+    }
+
+    // 兼容便捷接口：返回桶上界；报告中应使用“≈”并同时披露桶区间。
+    uint64_t PercentileNs(double percentile) const noexcept {
+        return PercentileBounds(percentile).upper_bound_ns;
     }
 };
 
@@ -74,9 +95,11 @@ public:
             old, ns, std::memory_order_relaxed, std::memory_order_relaxed)) {}
     }
 
-    void MarkEligible(uint32_t sample_every) noexcept {
-        eligible_count_.fetch_add(1, std::memory_order_relaxed);
+    uint64_t MarkEligible(uint32_t sample_every) noexcept {
+        const uint64_t ordinal =
+            eligible_count_.fetch_add(1, std::memory_order_relaxed) + 1;
         sampling_interval_.store(sample_every, std::memory_order_relaxed);
+        return ordinal;
     }
 
     LatencyHistogramSnapshot Snapshot() const noexcept {
@@ -105,9 +128,10 @@ public:
     ScopedLatencyTimer(AtomicLatencyHistogram& histogram, bool enabled,
         uint32_t sample_every = 64) noexcept : histogram_(enabled ? &histogram : nullptr) {
         if (!histogram_ || sample_every == 0) return;
-        histogram_->MarkEligible(sample_every);
-        static thread_local uint64_t sequence = 0;
-        sampled_ = (++sequence % sample_every) == 0;
+        // 按“本直方图”的 eligible 序号采样，不与其他直方图共享线程局部序号。
+        // MarkEligible 原本就要执行一次原子递增，因此不额外增加热路径原子操作。
+        const uint64_t ordinal = histogram_->MarkEligible(sample_every);
+        sampled_ = (ordinal % sample_every) == 0;
         if (sampled_) started_ = std::chrono::steady_clock::now();
     }
     ~ScopedLatencyTimer() {
@@ -121,6 +145,64 @@ public:
 private:
     AtomicLatencyHistogram* histogram_ = nullptr;
     bool sampled_ = false;
+    std::chrono::steady_clock::time_point started_{};
+};
+
+// 累计阶段计时：与延迟直方图分开，记录真实调用数、累计时间和最大单次时间。
+// 适用于阶段归因与窗口增量；它不提供分布/百分位，不能替代延迟直方图。
+struct DurationSnapshot {
+    uint64_t total_ns = 0;
+    uint64_t calls = 0;
+    uint64_t max_ns = 0;
+    bool weakly_consistent = true;
+};
+
+class AtomicDurationCounter {
+public:
+    void Record(uint64_t ns) noexcept {
+        total_ns_.fetch_add(ns, std::memory_order_relaxed);
+        calls_.fetch_add(1, std::memory_order_relaxed);
+        uint64_t old = max_ns_.load(std::memory_order_relaxed);
+        while (old < ns && !max_ns_.compare_exchange_weak(
+            old, ns, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    }
+
+    DurationSnapshot Snapshot() const noexcept {
+        return {
+            total_ns_.load(std::memory_order_relaxed),
+            calls_.load(std::memory_order_relaxed),
+            max_ns_.load(std::memory_order_relaxed),
+            true
+        };
+    }
+
+private:
+    std::atomic<uint64_t> total_ns_{0};
+    std::atomic<uint64_t> calls_{0};
+    std::atomic<uint64_t> max_ns_{0};
+};
+
+// RAII 阶段计时器。关闭时不读取时钟；析构时仅更新纯观测原子。
+// 阶段计时采用全量累计，不做采样；高频操作的采样分布仍由 ScopedLatencyTimer 提供。
+class ScopedDurationRecorder {
+public:
+    ScopedDurationRecorder(AtomicDurationCounter& counter, bool enabled) noexcept
+        : counter_(enabled ? &counter : nullptr),
+          started_(enabled ? std::chrono::steady_clock::now()
+                           : std::chrono::steady_clock::time_point{}) {}
+
+    ~ScopedDurationRecorder() {
+        if (!counter_) return;
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started_).count();
+        counter_->Record(ns > 0 ? static_cast<uint64_t>(ns) : 0);
+    }
+
+    ScopedDurationRecorder(const ScopedDurationRecorder&) = delete;
+    ScopedDurationRecorder& operator=(const ScopedDurationRecorder&) = delete;
+
+private:
+    AtomicDurationCounter* counter_ = nullptr;
     std::chrono::steady_clock::time_point started_{};
 };
 
