@@ -280,6 +280,8 @@ namespace lsm {
         uint64_t block_cache_hits = 0;           // 缓存命中（次，进程级）
         uint64_t prefetch_blocks = 0;            // 预取块数（块，进程级）
         uint64_t prefetch_bytes = 0;             // 预取字节（字节，进程级）
+        uint64_t iterator_direct_read_calls = 0; // Iterator 直接文件读取请求数（次，进程级）
+        uint64_t iterator_direct_read_bytes = 0; // Iterator 直接读取返回字节（字节，含预读窗口，进程级）
         uint64_t filter_lookups = 0;             // 过滤器查询数（次，本库累计）
         uint64_t filter_rejects = 0;             // 过滤器判不存在（次，当前窗口）
         uint64_t filter_false_positives = 0;     // 假阳性（次，当前窗口）；fpr = fp/(fp+rejects)
