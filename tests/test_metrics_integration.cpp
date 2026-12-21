@@ -17,7 +17,7 @@
 
 #define REQUIRE_METRIC(condition) do { \
     if (!(condition)) { \
-        std::fprintf(stderr, "metrics integration check failed: %s (%s:%d)\\n", \
+        std::fprintf(stderr, "metrics integration check failed: %s (%s:%d)\n", \
             #condition, __FILE__, __LINE__); \
         return 1; \
     } \
