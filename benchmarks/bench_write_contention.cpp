@@ -118,8 +118,8 @@ void PrintPercentile(const char* name,
         static_cast<unsigned long long>(bounds.upper_bound_ns));
 }
 
-bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
-    RunResult* result) {
+bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_thread,
+    int repeat, RunResult* result) {
     const std::string suffix = std::string(sync ? "sync" : "async") +
         "_t" + std::to_string(threads) + "_r" + std::to_string(repeat);
 
@@ -128,14 +128,14 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
     opt.sync_wal = sync;
     opt.wal_bytes_per_sync = 1ull * 1024 * 1024;
     opt.wal_sync_interval_us = 10000;
-    opt.collect_write_path_stats = true;
+    opt.collect_write_path_stats = collect_stats;
     opt.write_path_stats_sample_every = 64;
 
     // 允许通过基准专用环境变量调整 WAL/MemTable 算法选项。
     // 但本矩阵的 sync 契约与无后台轮转边界固定，防止环境变量悄悄改变实验口径。
     bench::ApplyP1Tuning(&opt);
     opt.sync_wal = sync;
-    opt.collect_write_path_stats = true;
+    opt.collect_write_path_stats = collect_stats;
     opt.write_path_stats_sample_every = 64;
     opt.memtable_entries = 10'000'000;
     opt.memtable_bytes = 1ull * 1024 * 1024 * 1024;
@@ -157,12 +157,12 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
         lsm::DB db(opt);
         const std::string memtable_type = lsm::MemTableTypeName(opt.memtable_type);
         std::printf(
-            "[write_config] sync_wal=%d memtable_type=%s memtable_shards_config=%d "
+            "[write_config] sync_wal=%d collect_stats=%d memtable_type=%s memtable_shards_config=%d "
             "memtable_entries=%zu memtable_bytes=%zu level0_trigger=%d "
             "wal_cas=%d wal_direct_encode=%d wal_spin_ns=%u write_buffer_bytes=%zu "
             "lock_free_backpressure=%d async_rotation_io=%d wal_group_commit_us=%u "
             "wal_cas_batch_us=%u wal_sync_interval_us=%u wal_bytes_per_sync=%zu\\n",
-            opt.sync_wal ? 1 : 0, memtable_type.c_str(), opt.memtable_shards,
+            opt.sync_wal ? 1 : 0, collect_stats ? 1 : 0, memtable_type.c_str(), opt.memtable_shards,
             opt.memtable_entries, opt.memtable_bytes, opt.level0_trigger,
             opt.wal_cas ? 1 : 0, opt.wal_direct_encode ? 1 : 0,
             opt.wal_spin_ns, opt.write_buffer_bytes,
@@ -221,8 +221,10 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
         if (elapsed_seconds <= 0.0) return false;
 
         const lsm::Stats stats = db.GetStats();
-        if (stats.puts != total_operations || stats.write_calls != total_operations ||
-            stats.write_successes != total_operations || stats.write_failures != 0) {
+        if (stats.puts != total_operations ||
+            (collect_stats && (stats.write_calls != total_operations ||
+                stats.write_successes != total_operations || stats.write_failures != 0)) ||
+            (!collect_stats && stats.write_calls != 0)) {
             std::fprintf(stderr,
                 "[write_bench] write count mismatch: expected=%llu actual=%llu\n",
                 static_cast<unsigned long long>(total_operations),
@@ -241,14 +243,14 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
             static_cast<double>(wp.wal_records) / static_cast<double>(wp.wal_batches);
 
         std::printf(
-            "[write_run] sync=%d threads=%d repeat=%d operations=%llu elapsed_ms=%.3f "
+            "[write_run] sync=%d collect_stats=%d threads=%d repeat=%d operations=%llu elapsed_ms=%.3f "
             "ops_per_sec=%.0f puts=%llu write_calls=%llu write_successes=%llu write_failures=%llu "
             "write_error_io=%llu write_error_corruption=%llu memtable=%s sample_every=%u sampled=%llu eligible=%llu "
             "wal_batches=%llu wal_records=%llu avg_batch=%.3f "
             "write_lock_wait_est_ns_per_op=%.1f write_lock_hold_est_ns_per_op=%.1f "
             "memtable_add_est_ns_per_op=%.1f wal_append_est_ns_per_op=%.1f "
             "wal_append_io_ns_per_op=%.1f wal_sync_ns_per_op=%.1f",
-            sync ? 1 : 0, threads, repeat,
+            sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeat,
             static_cast<unsigned long long>(total_operations),
             result->elapsed_ms, result->ops_per_sec,
             static_cast<unsigned long long>(stats.puts),
@@ -290,13 +292,13 @@ void RunMatrix(bool sync, uint64_t ops_per_thread, int repeats) {
         throughput.reserve(static_cast<size_t>(repeats));
         for (int repeat = 0; repeat < repeats; ++repeat) {
             RunResult result;
-            if (!RunBench(threads, sync, ops_per_thread, repeat, &result))
+            if (!RunBench(threads, sync, collect_stats, ops_per_thread, repeat, &result))
                 std::exit(1);
             throughput.push_back(result.ops_per_sec);
         }
-        std::printf("[write_median] sync=%d threads=%d repeats=%d median_ops_per_sec=%.0f "
+        std::printf("[write_median] sync=%d collect_stats=%d threads=%d repeats=%d median_ops_per_sec=%.0f "
             "min_ops_per_sec=%.0f max_ops_per_sec=%.0f\n",
-            sync ? 1 : 0, threads, repeats, Median(throughput),
+            sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeats, Median(throughput),
             *std::min_element(throughput.begin(), throughput.end()),
             *std::max_element(throughput.begin(), throughput.end()));
     }
@@ -324,7 +326,11 @@ int main(int argc, char** argv) {
         LSM_PROFILE_COMPILER_VERSION, LSM_PROFILE_BUILD_TYPE,
         OsName(), ArchName(), std::thread::hardware_concurrency(), bench::P1ModeName());
 
-    RunMatrix(false, async_ops, repeats);
-    RunMatrix(true, sync_ops, repeats);
+    // 每种持久化契约都同时跑生产默认观测关闭与 1/64 归因两档，
+    // 生产吞吐以 collect_stats=0 为主，不能用插桩吞吐替代。
+    RunMatrix(false, false, async_ops, repeats);
+    RunMatrix(false, true, async_ops, repeats);
+    RunMatrix(true, false, sync_ops, repeats);
+    RunMatrix(true, true, sync_ops, repeats);
     return 0;
 }
