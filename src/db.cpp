@@ -6040,11 +6040,12 @@ namespace lsm {
         if (impl_->scheduler_) {
             s.scheduler_flush_tasks = impl_->scheduler_->FlushCompleted();
             s.scheduler_compaction_tasks = impl_->scheduler_->CompactionCompleted();
-            s.flush_queue_depth = impl_->scheduler_->FlushQueued();
-            // compaction 深度 = 排队 + 在途(0/1)，与背压 backlog 同口径。
+            // backlog 统一定义为排队 + 正在执行；不再把逻辑 in-flight 标志
+            // 与线程池 running 重复计数。两个计数器分别保留，便于诊断状态偏差。
+            s.flush_queue_depth = impl_->scheduler_->FlushQueued() +
+                static_cast<size_t>(impl_->scheduler_->FlushRunning());
             s.compaction_queue_depth = impl_->scheduler_->CompactionQueued() +
-                static_cast<size_t>(impl_->scheduler_->CompactionRunning()) +
-                (impl_->compaction_inflight_.load(std::memory_order_relaxed) ? 1 : 0);
+                static_cast<size_t>(impl_->scheduler_->CompactionRunning());
             s.flush_tasks_submitted = impl_->scheduler_->FlushSubmitted();
             s.compaction_tasks_submitted = impl_->scheduler_->CompactionSubmitted();
             s.flush_tasks_started = impl_->scheduler_->FlushStarted();
