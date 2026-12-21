@@ -16,13 +16,15 @@
 - `count`：真正计时并写入直方图的样本数。
 - `sampling_interval`：1 表示全采样，N 表示每 N 个该直方图 eligible 调用采一个；0 表示关闭桶采样。观测开启且 interval=0 时仍计入 eligible_count，但不读取时钟、不写桶，count 保持 0。
 - `ObservedSamplingRatio()`：实际 `count / eligible_count`，报告时同时保留 configured interval 和 observed ratio。
+- `total_ns` 使用原子饱和加法；累计值达到 `UINT64_MAX` 后保持上限，并通过 `total_ns_overflow` 明确标记，不允许无声回绕。
+- 当区间起点或终点的 `total_ns_overflow=1` 时，无法再从累计值恢复真实窗口差分；报告必须将该窗口耗时标为 unavailable，不能把饱和值解释为精确延迟。
 - P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩或输入百分位为 NaN，标记为 unavailable。
 
 写路径默认 1/64 采样。`write_path_stats_sample_every` 控制选定高频阶段：写延迟直方图、写请求标量计时、WAL 编码、legacy/CAS 聚批等待，以及 Compaction 的 input_read/output_build；各阶段独立维护 eligible 分母和采样序号。Flush/Compaction 整体延迟直方图、Flush 子阶段、Compaction 任务级与提交阶段、WAL 元数据提交等低频阶段在观测开启时全量采集。interval=0 时选定高频阶段只累计 eligible，不读取时钟、不产生时长样本。开销基准的 disabled→1/64 对照衡量整体观测开启成本（包括全量低频阶段计数），1/64→1/1 对照衡量选定高频阶段增加采样密度的增量成本。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
 
 ## 3. 阶段时间与重叠
 
-所有 `DurationSnapshot` 提供 calls、total_ns、max_ns。soak 的 `*_delta` 是相邻观测窗口累计值的差分，`*_total` 是截至当前采样点的累计值。
+所有 `DurationSnapshot` 提供 calls、total_ns、max_ns 和 `total_ns_overflow`。累计耗时饱和后 `EstimatedTotalNs()` 只返回上限作为饱和标记；调用方必须同时检查溢出位。soak 的 `*_delta` 是相邻观测窗口累计值的差分，`*_total` 是截至当前采样点的累计值；任一端已溢出时窗口差分标为 unavailable，累计值标为 saturated。
 
 阶段时间不构成可加总的时间分解：
 - 父阶段与子阶段采用 inclusive 计时，子阶段包含在父阶段中。
