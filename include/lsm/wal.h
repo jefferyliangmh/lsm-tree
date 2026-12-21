@@ -56,7 +56,9 @@ namespace lsm {
         // 用途：定位写瓶颈在抢锁、排队、Append 还是 Sync。
         struct WriteStats {
             uint64_t mutex_wait_ns = 0;   // 等待组提交锁 mu_ 的累计纳秒
-            uint64_t queue_wait_ns = 0;   // 等待自己票号被发布的累计纳秒
+            uint64_t queue_wait_ns = 0;   // 传统组提交 follower 在 cv 上等待票号发布的时间
+            uint64_t ticket_wait_ns = 0;  // 等待前序编码者释放 append_ticket_ 的时间（自旋+cv）
+            uint64_t cas_completion_wait_ns = 0; // CAS 写者从入队到本批完成的时间；与 Append/Sync 重叠
             uint64_t append_io_ns = 0;    // 文件 Append 系统调用累计纳秒
             uint64_t sync_ns = 0;         // fsync/FlushFileBuffers 累计纳秒
             uint64_t batches = 0;         // leader 实际刷盘批次数
@@ -339,6 +341,8 @@ namespace lsm {
         // 以下为分段统计计数器：relaxed 原子累加，仅统计开关打开时更新。
         std::atomic<uint64_t> mutex_wait_ns_{ 0 };
         std::atomic<uint64_t> queue_wait_ns_{ 0 };
+        std::atomic<uint64_t> ticket_wait_ns_{ 0 };
+        std::atomic<uint64_t> cas_completion_wait_ns_{ 0 };
         std::atomic<uint64_t> append_io_ns_{ 0 };
         std::atomic<uint64_t> sync_ns_{ 0 };
         std::atomic<uint64_t> sync_calls_{ 0 };
