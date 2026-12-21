@@ -176,6 +176,15 @@ public:
         };
     }
 
+    // 将已轮转 WAL 的累计值并入 DB 级计数；仅观测数据，无同步语义。
+    void Merge(const DurationSnapshot& other) noexcept {
+        total_ns_.fetch_add(other.total_ns, std::memory_order_relaxed);
+        calls_.fetch_add(other.calls, std::memory_order_relaxed);
+        uint64_t old = max_ns_.load(std::memory_order_relaxed);
+        while (old < other.max_ns && !max_ns_.compare_exchange_weak(
+            old, other.max_ns, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    }
+
 private:
     std::atomic<uint64_t> total_ns_{0};
     std::atomic<uint64_t> calls_{0};
