@@ -90,6 +90,48 @@ int main() {
         REQUIRE_METRIC(pool.Completed() == 1);
     }
     {
+        // 确定性制造一个在途任务和一个排队任务，验证队列年龄/在途年龄、
+        // 排队等待累计与任务运行累计均来自真实线程池执行边界。
+        util::ThreadPool pool(1, "metrics-queue-test", true);
+        std::promise<void> first_started;
+        std::promise<void> release_first;
+        std::promise<void> second_started;
+        auto first_started_future = first_started.get_future();
+        auto release_first_future = release_first.get_future().share();
+        auto second_started_future = second_started.get_future();
+
+        REQUIRE_METRIC(pool.Submit([&] {
+            first_started.set_value();
+            release_first_future.wait();
+        }));
+        REQUIRE_METRIC(first_started_future.wait_for(std::chrono::seconds(2)) ==
+            std::future_status::ready);
+        REQUIRE_METRIC(pool.Submit([&] { second_started.set_value(); }));
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        REQUIRE_METRIC(pool.Queued() == 1);
+        REQUIRE_METRIC(pool.Running() == 1);
+        REQUIRE_METRIC(pool.Submitted() == 2);
+        REQUIRE_METRIC(pool.Started() == 1);
+        REQUIRE_METRIC(pool.OldestQueuedAgeNs() > 0);
+        REQUIRE_METRIC(pool.OldestInflightAgeNs() > 0);
+
+        release_first.set_value();
+        REQUIRE_METRIC(second_started_future.wait_for(std::chrono::seconds(2)) ==
+            std::future_status::ready);
+        pool.Shutdown();
+
+        REQUIRE_METRIC(pool.Queued() == 0);
+        REQUIRE_METRIC(pool.Running() == 0);
+        REQUIRE_METRIC(pool.Submitted() == 2);
+        REQUIRE_METRIC(pool.Started() == 2);
+        REQUIRE_METRIC(pool.Completed() == 2);
+        REQUIRE_METRIC(pool.QueueWaitNs() > 0);
+        REQUIRE_METRIC(pool.RunNs() > 0);
+        REQUIRE_METRIC(pool.OldestQueuedAgeNs() == 0);
+        REQUIRE_METRIC(pool.OldestInflightAgeNs() == 0);
+    }
+    {
         AtomicLatencyHistogram histogram;
         AtomicDurationCounter duration;
         duration.Record(10);
