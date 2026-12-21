@@ -1069,7 +1069,8 @@ namespace lsm {
         // 也不允许它们写文件）；impl_->scheduler_ 保持 nullptr，GetStats 已判空。
         if (!impl_->read_only_) {
             impl_->scheduler_ = std::make_unique<BackgroundScheduler>(
-                impl_->opt_.flush_threads, impl_->opt_.compaction_threads);
+                impl_->opt_.flush_threads, impl_->opt_.compaction_threads,
+                impl_->opt_.collect_write_path_stats);
             // 此处任何失败都经 CtorLockGuard 回滚，它按正确顺序释放 OS 锁
             // 与进程内预占。
             impl_->bg_ = std::jthread([this] { BackgroundLoop(); });
@@ -1423,7 +1424,8 @@ namespace lsm {
     Status DB::WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync) {
         // 纯观测计时，不参与写入、持久化或调度决策。
         ScopedLatencyTimer write_latency_timer(impl_->stats_.write_latency,
-            impl_->opt_.collect_write_path_stats, 64);
+            impl_->opt_.collect_write_path_stats,
+            impl_->opt_.write_path_stats_sample_every);
         // 只跟踪这个区间：WAL 可能已提交，而对应的 MemTable 应用/完成发布
         // 尚未结束。该窗口内的意外异常必须冻结 DB，并让连续读水位停留在
         // 该批之前。
@@ -5817,6 +5819,24 @@ namespace lsm {
         s.write_path.flush_latency = impl_->stats_.flush_latency.Snapshot();
         s.write_path.flush_build_latency = impl_->stats_.flush_build_latency.Snapshot();
         s.write_path.compaction_latency = impl_->stats_.compaction_latency.Snapshot();
+        s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
+        s.write_path.wal_metadata_commit = impl_->stats_.wal_metadata_commit.Snapshot();
+        s.write_path.flush_iterate_add = impl_->stats_.flush_iterate_add.Snapshot();
+        s.write_path.flush_finish = impl_->stats_.flush_finish.Snapshot();
+        s.write_path.flush_file_sync = impl_->stats_.flush_file_sync.Snapshot();
+        s.write_path.flush_directory_sync = impl_->stats_.flush_directory_sync.Snapshot();
+        s.write_path.flush_reader_open = impl_->stats_.flush_reader_open.Snapshot();
+        s.write_path.flush_manifest_commit = impl_->stats_.flush_manifest_commit.Snapshot();
+        s.write_path.flush_publish = impl_->stats_.flush_publish.Snapshot();
+        s.write_path.flush_reclaim = impl_->stats_.flush_reclaim.Snapshot();
+        s.write_path.compaction_plan = impl_->stats_.compaction_plan.Snapshot();
+        s.write_path.compaction_prepare = impl_->stats_.compaction_prepare.Snapshot();
+        s.write_path.compaction_run = impl_->stats_.compaction_run.Snapshot();
+        s.write_path.compaction_commit = impl_->stats_.compaction_commit.Snapshot();
+        s.write_path.compaction_directory_sync = impl_->stats_.compaction_directory_sync.Snapshot();
+        s.write_path.compaction_reader_open = impl_->stats_.compaction_reader_open.Snapshot();
+        s.write_path.compaction_manifest_commit = impl_->stats_.compaction_manifest_commit.Snapshot();
+        s.write_path.compaction_reclaim = impl_->stats_.compaction_reclaim.Snapshot();
         {
             // 共享锁保障 impl_->wal_ 指针读取与轮转的独占替换互斥。
             std::shared_lock write_lk(impl_->write_mu_);
@@ -5914,7 +5934,22 @@ namespace lsm {
             s.flush_queue_depth = impl_->scheduler_->FlushQueued();
             // compaction 深度 = 排队 + 在途(0/1)，与背压 backlog 同口径。
             s.compaction_queue_depth = impl_->scheduler_->CompactionQueued() +
+                static_cast<size_t>(impl_->scheduler_->CompactionRunning()) +
                 (impl_->compaction_inflight_.load(std::memory_order_relaxed) ? 1 : 0);
+            s.flush_tasks_submitted = impl_->scheduler_->FlushSubmitted();
+            s.compaction_tasks_submitted = impl_->scheduler_->CompactionSubmitted();
+            s.flush_tasks_started = impl_->scheduler_->FlushStarted();
+            s.compaction_tasks_started = impl_->scheduler_->CompactionStarted();
+            s.flush_tasks_inflight = static_cast<size_t>(impl_->scheduler_->FlushRunning());
+            s.compaction_tasks_inflight = static_cast<size_t>(impl_->scheduler_->CompactionRunning());
+            s.flush_queue_wait_ns = impl_->scheduler_->FlushQueueWaitNs();
+            s.compaction_queue_wait_ns = impl_->scheduler_->CompactionQueueWaitNs();
+            s.flush_task_run_ns = impl_->scheduler_->FlushRunNs();
+            s.compaction_task_run_ns = impl_->scheduler_->CompactionRunNs();
+            s.flush_queue_oldest_age_ns = impl_->scheduler_->FlushOldestQueueAgeNs();
+            s.compaction_queue_oldest_age_ns = impl_->scheduler_->CompactionOldestQueueAgeNs();
+            s.flush_inflight_oldest_age_ns = impl_->scheduler_->FlushOldestInflightAgeNs();
+            s.compaction_inflight_oldest_age_ns = impl_->scheduler_->CompactionOldestInflightAgeNs();
         }
         return s;
     }
