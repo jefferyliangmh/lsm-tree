@@ -7,11 +7,16 @@
 # ============================================================================
 name: ci
 
+# 同一分支只保留最新一轮验证，避免连续推送导致多套完整构建并发占用 runner。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   # Feature branches with an open PR are validated by pull_request synchronize;
   # avoid running the same full matrix again for the matching push event.
-  # correctness 分支开发期优先执行 Linux GCC/TSan；Windows MSVC 仅在 master
-  # 本身或目标为 master 的 PR 上执行，作为合并前的跨平台整体门禁。
+  # correctness 分支开发期优先执行 Linux GCC/TSan；Windows 开发期跳过，合并前由
+  # workflow_dispatch 的 run_windows 显式启用；master push 自动执行 Windows。
   push:
     branches: [master, 'correctness/**']
   pull_request:
