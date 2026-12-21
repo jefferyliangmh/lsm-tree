@@ -181,3 +181,15 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 端到端 8-thread 50% mixed 负载中，自适应吞吐中位数为 179,297 ops/s，低于无窗口 374,180，也低于固定 5µs 的 299,206。所有三组均成功验证 1,300,000 条记录，数据正确性未受影响，但混合吞吐不能接受。
 
 该实现因此不具备生产默认资格。后续把 CPU 并发数移到 WAL 初始化阶段缓存，并新增 diagnostics=1 决策路径日志，重新测量其纯写和混合负载。此轮失败数据保留作为回归基准，不能删除或只挑选 8 writer 的单项收益。
+
+
+## 14. 估算累计耗时的二次饱和语义（2026-12-21）
+
+`DurationSnapshot::total_ns` 是实际计时样本耗时和；`EstimatedTotalNs()` 按本阶段 `eligible_calls / calls` 外推，二者具有不同的溢出边界。即使原始 `total_ns_overflow=false`，外推乘法仍可能达到 `uint64_t` 上限。
+
+- `EstimatedTotalNsOverflowed()` 必须与 `EstimatedTotalNs()` 配对使用；返回 true 表示原始累计已经溢出，或外推估算触及可表示上限。
+- Soak 的 `*_sampled_ms_delta` 仅在原始样本和可差分时输出；`*_ms_delta` 只在原始差分与估算均未饱和时输出数值，否则为 `unavailable`。
+- Soak 同时输出 `*_total_ns_overflow`、`*_estimate_overflow` 和 `*_total_estimate_overflow`，分别区分原始累计溢出、当前窗口估算溢出和累计估算溢出。
+- 触及上限采用保守不可精确报告语义，即使数学结果恰好等于 `UINT64_MAX`，也不把它当作可区分于饱和的普通精确值。
+
+测试覆盖原始累计未溢出但外推超限、精确触及上限以及普通估算路径。
