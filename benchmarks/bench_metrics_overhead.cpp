@@ -98,8 +98,16 @@ namespace {
         out.sampling_ratio = stats.write_path.write_latency.ObservedSamplingRatio();
         out.flushes = stats.flushes;
         out.compactions = stats.compactions;
-        out.flush_stage_calls = stats.write_path.flush_iterate_add.calls +
-            stats.write_path.flush_finish.calls + stats.write_path.flush_file_sync.calls;
+        // 仅汇总全量计时的 Flush 阶段；与 Compaction 同一统计口径。
+        out.flush_stage_calls = stats.write_path.flush_builder_open.calls +
+            stats.write_path.flush_iterate_add.calls +
+            stats.write_path.flush_finish.calls +
+            stats.write_path.flush_file_sync.calls +
+            stats.write_path.flush_directory_sync.calls +
+            stats.write_path.flush_reader_open.calls +
+            stats.write_path.flush_manifest_commit.calls +
+            stats.write_path.flush_publish.calls +
+            stats.write_path.flush_reclaim.calls;
         // 仅统计全量计时阶段；input_read/output_build 的采样数独立输出，
         // 避免把不同采样率的 calls 相加后误读为同一口径。
         out.compaction_stage_calls = stats.write_path.compaction_plan.calls +
