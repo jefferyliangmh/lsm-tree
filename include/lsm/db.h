@@ -280,8 +280,6 @@ namespace lsm {
         uint64_t block_cache_hits = 0;           // 缓存命中（次，进程级）
         uint64_t prefetch_blocks = 0;            // 预取块数（块，进程级）
         uint64_t prefetch_bytes = 0;             // 预取字节（字节，进程级）
-        uint64_t iterator_direct_read_calls = 0; // Iterator 直接文件读取请求数（次，进程级）
-        uint64_t iterator_direct_read_bytes = 0; // Iterator 直接读取返回字节（字节，含预读窗口，进程级）
         uint64_t filter_lookups = 0;             // 过滤器查询数（次，本库累计）
         uint64_t filter_rejects = 0;             // 过滤器判不存在（次，当前窗口）
         uint64_t filter_false_positives = 0;     // 假阳性（次，当前窗口）；fpr = fp/(fp+rejects)
@@ -327,6 +325,9 @@ namespace lsm {
         // 历史 *_queue_depth 字段保留并继续等于 backlog。
         size_t flush_queued_tasks = 0, compaction_queued_tasks = 0;
         size_t flush_backlog_depth = 0, compaction_backlog_depth = 0;
+        // 新增观测字段追加在末尾，保持旧版 Stats 聚合初始化顺序。
+        uint64_t iterator_direct_read_calls = 0; // Iterator 直接文件读取请求数（次，进程级）
+        uint64_t iterator_direct_read_bytes = 0; // Iterator 直接读取返回字节（字节，含预读窗口，进程级）
     };
 
     // 执行期完整性检查的范围。可按位组合。kFull 只表示下面三种检查都跑完，
