@@ -45,6 +45,7 @@ struct LatencyHistogramSnapshot {
     uint64_t eligible_count = 0;
     uint32_t sampling_interval = 0; // 0=未配置/未采样；1=全量；N=每 N 个该直方图 eligible 调用采一个
     bool weakly_consistent = true;  // 各原子字段 relaxed 读取，不构成同一时刻的原子快照
+    bool total_ns_overflow = false;  // true 表示累计耗时已饱和到 UINT64_MAX
 
     // 实际样本覆盖率。并发快照可能短暂出现 count 与 eligible_count 的读时差。
     double ObservedSamplingRatio() const noexcept {
@@ -92,7 +93,7 @@ public:
         for (uint64_t v = ns; v > 1 && bucket < 63; v >>= 1) ++bucket;
         buckets_[bucket].fetch_add(1, std::memory_order_relaxed);
         count_.fetch_add(1, std::memory_order_relaxed);
-        total_ns_.fetch_add(ns, std::memory_order_relaxed);
+        SaturatingAdd(total_ns_, ns, total_ns_overflow_);
         uint64_t old = max_ns_.load(std::memory_order_relaxed);
         while (old < ns && !max_ns_.compare_exchange_weak(
             old, ns, std::memory_order_relaxed, std::memory_order_relaxed)) {}
@@ -109,6 +110,7 @@ public:
         LatencyHistogramSnapshot out;
         out.count = count_.load(std::memory_order_relaxed);
         out.total_ns = total_ns_.load(std::memory_order_relaxed);
+        out.total_ns_overflow = total_ns_overflow_.load(std::memory_order_relaxed);
         out.max_ns = max_ns_.load(std::memory_order_relaxed);
         out.eligible_count = eligible_count_.load(std::memory_order_relaxed);
         out.sampling_interval = sampling_interval_.load(std::memory_order_relaxed);
@@ -118,8 +120,24 @@ public:
     }
 
 private:
+    static void SaturatingAdd(std::atomic<uint64_t>& target, uint64_t value,
+        std::atomic<bool>& overflow) noexcept {
+        uint64_t current = target.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint64_t next =
+                value > UINT64_MAX - current ? UINT64_MAX : current + value;
+            if (target.compare_exchange_weak(current, next,
+                std::memory_order_relaxed, std::memory_order_relaxed)) {
+                if (next == UINT64_MAX && value != 0 && value > UINT64_MAX - current)
+                    overflow.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
     std::array<std::atomic<uint64_t>, 64> buckets_{};
     std::atomic<uint64_t> count_{0}, total_ns_{0}, max_ns_{0}, eligible_count_{0};
+    std::atomic<bool> total_ns_overflow_{false};
     std::atomic<uint32_t> sampling_interval_{0};
 };
 
@@ -165,6 +183,7 @@ struct DurationSnapshot {
     bool weakly_consistent = true;  // 保留原聚合初始化字段顺序
     uint64_t eligible_calls = 0;    // 进入计时器的调用总数
     uint32_t sampling_interval = 1; // 0=关闭高频采样；1=全采样；N=每 N 次采 1 次
+    bool total_ns_overflow = false;  // true 表示累计耗时已饱和到 UINT64_MAX
 
     double ObservedSamplingRatio() const noexcept {
         return eligible_calls == 0 ? 0.0 :
@@ -200,7 +219,7 @@ public:
     }
 
     void Record(uint64_t ns) noexcept {
-        total_ns_.fetch_add(ns, std::memory_order_relaxed);
+        SaturatingAdd(total_ns_, ns, total_ns_overflow_);
         calls_.fetch_add(1, std::memory_order_relaxed);
         uint64_t old = max_ns_.load(std::memory_order_relaxed);
         while (old < ns && !max_ns_.compare_exchange_weak(
@@ -210,6 +229,7 @@ public:
     DurationSnapshot Snapshot() const noexcept {
         DurationSnapshot out;
         out.total_ns = total_ns_.load(std::memory_order_relaxed);
+        out.total_ns_overflow = total_ns_overflow_.load(std::memory_order_relaxed);
         out.calls = calls_.load(std::memory_order_relaxed);
         out.max_ns = max_ns_.load(std::memory_order_relaxed);
         out.eligible_calls = eligible_calls_.load(std::memory_order_relaxed);
@@ -219,7 +239,9 @@ public:
 
     // 将已轮转 WAL 的累计值并入 DB 级计数；仅观测数据，无同步语义。
     void Merge(const DurationSnapshot& other) noexcept {
-        total_ns_.fetch_add(other.total_ns, std::memory_order_relaxed);
+        SaturatingAdd(total_ns_, other.total_ns, total_ns_overflow_);
+        if (other.total_ns_overflow)
+            total_ns_overflow_.store(true, std::memory_order_relaxed);
         calls_.fetch_add(other.calls, std::memory_order_relaxed);
         eligible_calls_.fetch_add(other.eligible_calls, std::memory_order_relaxed);
         uint64_t old = max_ns_.load(std::memory_order_relaxed);
@@ -228,8 +250,23 @@ public:
     }
 
 private:
+    static void SaturatingAdd(std::atomic<uint64_t>& target, uint64_t value,
+        std::atomic<bool>& overflow) noexcept {
+        uint64_t current = target.load(std::memory_order_relaxed);
+        for (;;) {
+            const bool would_overflow = value > UINT64_MAX - current;
+            const uint64_t next = would_overflow ? UINT64_MAX : current + value;
+            if (target.compare_exchange_weak(current, next,
+                std::memory_order_relaxed, std::memory_order_relaxed)) {
+                if (would_overflow) overflow.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
     uint32_t sampling_interval_ = 1; // 构造完成后只读，先配置再启动并发工作线程
     std::atomic<uint64_t> total_ns_{0};
+    std::atomic<bool> total_ns_overflow_{false};
     std::atomic<uint64_t> calls_{0};
     std::atomic<uint64_t> max_ns_{0};
     std::atomic<uint64_t> eligible_calls_{0};
