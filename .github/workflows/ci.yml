@@ -76,6 +76,9 @@ jobs:
         run: |
           mkdir -p out/ci
           ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
+      - name: Actual DB write performance matrix (repeated)
+        run: |
+          ./build-linux/lsm_bench_write_contention 20000 5 2000 | tee out/ci/write-contention.log
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
@@ -86,6 +89,7 @@ jobs:
             out/ci/write-path-profile-baseline.tsv
             out/ci/soak-profile.log
             out/ci/metrics-overhead.log
+            out/ci/write-contention.log
           if-no-files-found: warn
           retention-days: 30
 

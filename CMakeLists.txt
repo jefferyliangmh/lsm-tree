@@ -573,6 +573,12 @@ set_platform_options(lsm_bench_external)
 add_executable(lsm_bench_write_contention benchmarks/bench_write_contention.cpp)
 target_link_libraries(lsm_bench_write_contention PRIVATE lsm)
 set_platform_options(lsm_bench_write_contention)
+target_compile_definitions(lsm_bench_write_contention PRIVATE
+    LSM_PROFILE_GIT_COMMIT_SHA="${LSM_PROFILE_GIT_COMMIT_SHA}"
+    LSM_PROFILE_COMPILER_ID="${CMAKE_CXX_COMPILER_ID}"
+    LSM_PROFILE_COMPILER_VERSION="${CMAKE_CXX_COMPILER_VERSION}"
+    LSM_PROFILE_BUILD_TYPE="${LSM_PROFILE_BUILD_TYPE}"
+)
 
 # 前台 Put-only 测量观测开销校准：关闭、热路径仅计数、1/64、1/1；维护在计时外。
 add_executable(lsm_bench_metrics_overhead benchmarks/bench_metrics_overhead.cpp)
