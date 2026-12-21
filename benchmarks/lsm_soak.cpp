@@ -703,12 +703,18 @@ int main(int argc, char** argv) {
                 const lsm::DurationSnapshot& now, const lsm::DurationSnapshot& before) {
                 const uint64_t sampled_calls = delta(now.calls, before.calls);
                 const uint64_t eligible_calls = delta(now.eligible_calls, before.eligible_calls);
-                const uint64_t sampled_ns = delta(now.total_ns, before.total_ns);
+                const bool total_ns_overflow =
+                    now.total_ns_overflow || before.total_ns_overflow;
+                // 一旦窗口任一端累计值已饱和，就无法通过差分恢复真实窗口耗时。
+                // 此时明确输出 unavailable，不能把饱和值或回绕差值当作真实延迟。
+                const uint64_t sampled_ns = total_ns_overflow
+                    ? 0 : delta(now.total_ns, before.total_ns);
                 lsm::DurationSnapshot window_snapshot;
                 window_snapshot.total_ns = sampled_ns;
                 window_snapshot.calls = sampled_calls;
                 window_snapshot.eligible_calls = eligible_calls;
                 window_snapshot.sampling_interval = now.sampling_interval;
+                window_snapshot.total_ns_overflow = total_ns_overflow;
                 const uint64_t estimated_delta_ns = window_snapshot.EstimatedTotalNs();
                 *line += " ";
                 *line += name;
@@ -725,12 +731,17 @@ int main(int argc, char** argv) {
                     static_cast<double>(sampled_ns) / 1.0e6);
                 *line += " ";
                 *line += name;
-                *line += "_ms_delta=" + std::to_string(
-                    static_cast<double>(estimated_delta_ns) / 1.0e6);
+                *line += "_total_ns_overflow=" + std::to_string(total_ns_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
-                *line += "_total_ms=" + std::to_string(
-                    static_cast<double>(now.EstimatedTotalNs()) / 1.0e6);
+                *line += "_ms_delta=" + (total_ns_overflow
+                    ? std::string("unavailable")
+                    : std::to_string(static_cast<double>(estimated_delta_ns) / 1.0e6));
+                *line += " ";
+                *line += name;
+                *line += "_total_ms=" + (now.total_ns_overflow
+                    ? std::string("saturated")
+                    : std::to_string(static_cast<double>(now.EstimatedTotalNs()) / 1.0e6));
             };
             const auto& p = s.write_path;
             const auto& q = prev.write_path;
@@ -819,12 +830,13 @@ int main(int argc, char** argv) {
                 "write_p50_us_approx=[%.3f,%.3f] write_p50_available=%d "
                 "write_p95_us_approx=[%.3f,%.3f] write_p95_available=%d "
                 "write_p99_us_approx=[%.3f,%.3f] write_p99_available=%d write_max_sampled_us=%.3f "
+                "write_total_ns_overflow=%d "
                 "flush_eligible=%llu flush_sampled=%llu flush_ratio=%.6f flush_every=%u "
-                "flush_p95_ms_approx=[%.3f,%.3f] flush_p95_available=%d "
+                "flush_p95_ms_approx=[%.3f,%.3f] flush_p95_available=%d flush_total_ns_overflow=%d "
                 "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_every=%u "
-                "build_p95_ms_approx=[%.3f,%.3f] build_p95_available=%d "
+                "build_p95_ms_approx=[%.3f,%.3f] build_p95_available=%d build_total_ns_overflow=%d "
                 "compaction_eligible=%llu compaction_sampled=%llu compaction_ratio=%.6f "
-                "compaction_every=%u compaction_p95_ms_approx=[%.3f,%.3f] compaction_p95_available=%d\n",
+                "compaction_every=%u compaction_p95_ms_approx=[%.3f,%.3f] compaction_p95_available=%d compaction_total_ns_overflow=%d\n",
                 static_cast<unsigned long long>(p.write_latency.eligible_count),
                 static_cast<unsigned long long>(p.write_latency.count), p.write_latency.ObservedSamplingRatio(),
                 p.write_latency.sampling_interval,
@@ -838,24 +850,28 @@ int main(int argc, char** argv) {
                 write_p99.available ? write_p99.upper_bound_ns / 1000.0 : 0.0,
                 write_p99.available ? 1 : 0,
                 p.write_latency.max_ns / 1000.0,
+                p.write_latency.total_ns_overflow ? 1 : 0,
                 static_cast<unsigned long long>(p.flush_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_latency.count),
                 p.flush_latency.ObservedSamplingRatio(), p.flush_latency.sampling_interval,
                 flush_p95.available ? flush_p95.lower_bound_ns / 1.0e6 : 0.0,
                 flush_p95.available ? flush_p95.upper_bound_ns / 1.0e6 : 0.0,
                 flush_p95.available ? 1 : 0,
+                p.flush_latency.total_ns_overflow ? 1 : 0,
                 static_cast<unsigned long long>(p.flush_build_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_build_latency.count),
                 p.flush_build_latency.ObservedSamplingRatio(), p.flush_build_latency.sampling_interval,
                 build_p95.available ? build_p95.lower_bound_ns / 1.0e6 : 0.0,
                 build_p95.available ? build_p95.upper_bound_ns / 1.0e6 : 0.0,
                 build_p95.available ? 1 : 0,
+                p.flush_build_latency.total_ns_overflow ? 1 : 0,
                 static_cast<unsigned long long>(p.compaction_latency.eligible_count),
                 static_cast<unsigned long long>(p.compaction_latency.count),
                 p.compaction_latency.ObservedSamplingRatio(), p.compaction_latency.sampling_interval,
                 compact_p95.available ? compact_p95.lower_bound_ns / 1.0e6 : 0.0,
                 compact_p95.available ? compact_p95.upper_bound_ns / 1.0e6 : 0.0,
-                compact_p95.available ? 1 : 0);
+                compact_p95.available ? 1 : 0,
+                p.compaction_latency.total_ns_overflow ? 1 : 0);
         }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。
