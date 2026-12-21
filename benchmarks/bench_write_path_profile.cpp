@@ -80,6 +80,9 @@ uint64_t Delta(uint64_t before, uint64_t after) {
 
 uint64_t EstimatedNs(const lsm::DurationSnapshot& before,
     const lsm::DurationSnapshot& after) {
+    // 饱和累计值无法做窗口差分或样本均值扩展；必须报告不可用，不能把
+    // UINT64_MAX 当成精确窗口耗时。
+    if (before.total_ns_overflow || after.total_ns_overflow) return 0;
     const uint64_t calls = Delta(before.calls, after.calls);
     const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
     if (calls == 0 || eligible == 0) return 0;
@@ -99,7 +102,8 @@ void AddDuration(std::vector<ProfileRow>* rows, const char* key,
     const uint64_t calls = Delta(before.calls, after.calls);
     const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
     const uint64_t estimate = EstimatedNs(before, after);
-    const bool valid = operations > 0 && calls > 0 && eligible > 0;
+    const bool overflow = before.total_ns_overflow || after.total_ns_overflow;
+    const bool valid = operations > 0 && calls > 0 && eligible > 0 && !overflow;
     const double ns_per_op = valid
         ? static_cast<double>(estimate) / static_cast<double>(operations) : 0.0;
 
@@ -110,6 +114,7 @@ void AddDuration(std::vector<ProfileRow>* rows, const char* key,
         << (eligible == 0 ? 0.0 : static_cast<double>(calls) /
             static_cast<double>(eligible));
     if (note && *note) details << "; " << note;
+    if (overflow) details << "; OVERFLOW_TOTAL_NS_SATURATED; WINDOW_ESTIMATE_INVALID";
     if (eligible == 0) details << "; NOT_TRIGGERED";
     else if (calls == 0) details << "; NO_SAMPLES_NOT_ZERO_COST";
     rows->push_back({ key, node, metric, ns_per_op, valid, method, details.str() });
