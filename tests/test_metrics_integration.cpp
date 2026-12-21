@@ -92,6 +92,17 @@ int main() {
         } while (std::chrono::steady_clock::now() < deadline);
 
         stats = db.GetStats();
+        // 在任何前台 Flush/Compact 之前先独立证明后台任务真实执行了
+        // 内容构建、Finish 与 Compaction 输出；这份证据不受后续前台调用污染。
+        REQUIRE_METRIC(background_stages_executed(stats));
+
+        // compaction_latency 定义为 CompactLocked 同步轮次时延，不是后台
+        // scheduler task 的 wall time；后台任务另由 compaction_run/子阶段计时。
+        // 此处仅为该同步直方图制造真实样本，后台覆盖证明已经先行完成。
+        REQUIRE_METRIC(db.Flush().ok());
+        REQUIRE_METRIC(db.Compact().ok());
+        stats = db.GetStats();
+
         REQUIRE_METRIC(stats.weakly_consistent);
         REQUIRE_METRIC(stats.puts >= 257);
         REQUIRE_METRIC(stats.flushes > 0);
@@ -187,9 +198,6 @@ int main() {
         REQUIRE_METRIC(stats.compaction_tasks_started > 0);
         REQUIRE_METRIC(stats.scheduler_compaction_tasks > 0);
 
-        // 后台阶段证据全部取得后，才执行前台收尾；收尾数据不参与上面的证明。
-        REQUIRE_METRIC(db.Flush().ok());
-        REQUIRE_METRIC(db.Compact().ok());
     }
 
     fs::remove_all(dir, ec);
