@@ -75,7 +75,7 @@ namespace lsm {
         uint64_t write_lock_wait_ns = 0;     // 估计的 write_mu_ 共享锁等待（ns）
         uint64_t wal_append_ns = 0;          // 估计的 WAL Append/AppendBatch 全程（ns）
         uint64_t memtable_lock_wait_ns = 0;  // 估计的 memtable_mu_ 等待（ns）
-        uint64_t memtable_add_ns = 0;        // 估计的 memtable Add 累计（ns）
+        uint64_t memtable_add_ns = 0;        // 估计的 MemTable Add/ApplyWrite 循环；不含慢路径锁等待（ns）
         uint64_t rotation_ns = 0;            // 估计的前台轮转耗时（ns）
         uint64_t wal_mutex_wait_ns = 0;      // WAL 组提交锁等待（ns）
         uint64_t wal_queue_wait_ns = 0;      // 传统组提交 follower 的 cv 等待（ns；与 Append/Sync 可能重叠）
@@ -774,7 +774,7 @@ namespace lsm {
             std::atomic<uint64_t> write_lock_wait_ns{ 0 };    // write_mu_ 共享锁等待（ns）
             std::atomic<uint64_t> wal_append_ns{ 0 };         // WAL Append 全程（ns）
             std::atomic<uint64_t> memtable_lock_wait_ns{ 0 }; // memtable_mu_ 等待（ns）
-            std::atomic<uint64_t> memtable_add_ns{ 0 };       // memtable Add 累计（ns）
+            std::atomic<uint64_t> memtable_add_ns{ 0 };       // Add/ApplyWrite 循环（ns；不含慢路径锁等待）
             std::atomic<uint64_t> rotation_ns{ 0 };           // 前台轮转耗时（ns）
             // 以下 WAL 细分项在轮转时从旧 WAL 收割累计；活跃 WAL 的实时值
             // 由 GetStats 现场相加，避免每次 Append 跨对象累加。

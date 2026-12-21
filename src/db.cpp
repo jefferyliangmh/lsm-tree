@@ -1663,8 +1663,6 @@ namespace lsm {
             for (const auto& e : entries) user_bytes += e.key.size() + e.value.size();
 
             // SkipList 分片自带锁，可并发 Add；AppendOnly 表必须整体串行。
-            const auto add_started = sample_write_path
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // Merge operand 保留到此 memtable 的生命周期结束。快照计数不足以
             // 作为回收判据：隐式 Get 与 MultiGet 读者会 pin 住 SuperVersion
             // 和 completed_seq，但不登记到 SnapshotRegistry。
@@ -1672,6 +1670,9 @@ namespace lsm {
             if (impl_->mutable_mem_->IsThreadSafeAdd()) {
                 // 快路径（SkipList 分片表）: 不抢 impl_->memtable_mu_，分片内部锁
                 // 已保证并发安全，实测 memtable_lock 等待恒 0。
+                // 只测实际 MemTable 插入循环，不包含 WAL Append 和序列水位发布。
+                const auto add_started = sample_write_path
+                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 uint64_t seq = s;
                 // 任一异常意味着 WAL 已包含完整批次、MemTable 可能只有前缀；
                 // 冻结当前代际，禁止 Flush/轮转清理 WAL，交由重开重放。
@@ -1724,6 +1725,9 @@ namespace lsm {
                     impl_->stats_.memtable_lock_wait_ns.fetch_add(
                         SampleWeightedElapsedNanos(lock_started, write_path_sample_weight),
                         std::memory_order_relaxed);
+                // 锁等待由 memtable_lock_wait_ns 单独归因，Add 计时从拿到锁后开始。
+                const auto add_started = sample_write_path
+                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 uint64_t seq = s;
                 // WAL 含有完整批次，而 MemTable 可能只含其前缀。
                 // 冻结此代际并保留 WAL 以供重放。
