@@ -17,6 +17,7 @@
 #include <thread>
 #include <vector>
 #include "lsm/crc32c.h"
+#include "lsm/metrics.h"
 #include "lsm/internal_key.h"
 #include "lsm/options.h"
 #include "lsm/status.h"
@@ -67,6 +68,8 @@ namespace lsm {
             uint64_t batch_size_hist[9] = { 0 };
             // 追加在末尾以保持既有聚合初始化的字段顺序。
             uint64_t sync_calls = 0;       // 实际 Sync 调用次数（用于确定性验证预算刷盘）
+            DurationSnapshot encoding;     // 编码与 CRC 阶段，含锁内/锁外编码
+            DurationSnapshot metadata_commit; // durable boundary/segment 发布到 MANIFEST 的阶段
         };
 
         struct MetadataCallbacks {
@@ -339,6 +342,8 @@ namespace lsm {
         std::atomic<uint64_t> append_io_ns_{ 0 };
         std::atomic<uint64_t> sync_ns_{ 0 };
         std::atomic<uint64_t> sync_calls_{ 0 };
+        AtomicDurationCounter encoding_duration_;
+        AtomicDurationCounter metadata_commit_duration_;
         std::atomic<uint64_t> batches_{ 0 };
         std::atomic<uint64_t> records_{ 0 };
         // 批次大小直方图：batch_size_hist_[i] = 恰好 i 条的批次数（i=1..7），
