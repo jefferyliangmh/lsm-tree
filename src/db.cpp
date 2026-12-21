@@ -5824,15 +5824,53 @@ namespace lsm {
             }
         } else if (name == "lsm.write-path") {
             const auto& wp = s.write_path;
-            const uint64_t sum = wp.capacity_wait_ns + wp.write_lock_wait_ns +
-                wp.wal_append_ns + wp.memtable_lock_wait_ns + wp.memtable_add_ns +
-                wp.rotation_ns;
-            const double d = sum > 0 ? static_cast<double>(sum) : 1.0;
-            std::snprintf(buf, sizeof(buf),
-                "capacity_pct=%.1f\nwal_pct=%.1f\nadd_pct=%.1f\nrotation_pct=%.1f\n",
-                100.0 * wp.capacity_wait_ns / d, 100.0 * wp.wal_append_ns / d,
-                100.0 * wp.memtable_add_ns / d, 100.0 * wp.rotation_ns / d);
-            out += buf;
+            // 不输出阶段百分比：WAL Append 与其 queue/encode/append/Sync 子项、
+            // Flush/Compaction 父子阶段以及并行任务可能重叠，不能构造一个可加总分母。
+            out += "snapshot_consistency=weak\\nattribution=overlapping_not_additive\\n";
+            append_kv("capacity_wait_ns", wp.capacity_wait_ns);
+            append_kv("write_lock_wait_ns", wp.write_lock_wait_ns);
+            append_kv("wal_append_total_inclusive_ns", wp.wal_append_ns);
+            append_kv("wal_mutex_wait_ns", wp.wal_mutex_wait_ns);
+            append_kv("wal_queue_wait_ns", wp.wal_queue_wait_ns);
+            append_kv("wal_encode_ns", wp.wal_encode.total_ns);
+            append_kv("wal_append_io_ns", wp.wal_append_io_ns);
+            append_kv("wal_sync_ns", wp.wal_sync_ns);
+            append_kv("wal_metadata_commit_ns", wp.wal_metadata_commit.total_ns);
+            append_kv("memtable_lock_wait_ns", wp.memtable_lock_wait_ns);
+            append_kv("memtable_add_ns", wp.memtable_add_ns);
+            append_kv("rotation_ns", wp.rotation_ns);
+            auto append_duration = [&](const char* prefix,
+                const DurationSnapshot& duration) {
+                std::string calls(prefix); calls += "_calls";
+                std::string total(prefix); total += "_total_ns";
+                std::string maximum(prefix); maximum += "_max_ns";
+                append_kv(calls.c_str(), duration.calls);
+                append_kv(total.c_str(), duration.total_ns);
+                append_kv(maximum.c_str(), duration.max_ns);
+            };
+            append_duration("flush_iterate_add", wp.flush_iterate_add);
+            append_duration("flush_finish", wp.flush_finish);
+            append_duration("flush_file_sync", wp.flush_file_sync);
+            append_duration("flush_directory_sync", wp.flush_directory_sync);
+            append_duration("flush_reader_open", wp.flush_reader_open);
+            append_duration("flush_manifest_commit", wp.flush_manifest_commit);
+            append_duration("flush_publish", wp.flush_publish);
+            append_duration("flush_reclaim", wp.flush_reclaim);
+            append_duration("compaction_plan", wp.compaction_plan);
+            append_duration("compaction_prepare", wp.compaction_prepare);
+            append_duration("compaction_run_inclusive", wp.compaction_run);
+            append_duration("compaction_commit_inclusive", wp.compaction_commit);
+            append_duration("compaction_directory_sync", wp.compaction_directory_sync);
+            append_duration("compaction_reader_open", wp.compaction_reader_open);
+            append_duration("compaction_manifest_commit", wp.compaction_manifest_commit);
+            append_duration("compaction_reclaim", wp.compaction_reclaim);
+            append_kv("write_latency_eligible", wp.write_latency.eligible_count);
+            append_kv("write_latency_sampled", wp.write_latency.count);
+            append_kv("write_latency_sampling_interval", wp.write_latency.sampling_interval);
+            append_kv("flush_latency_eligible", wp.flush_latency.eligible_count);
+            append_kv("flush_latency_sampled", wp.flush_latency.count);
+            append_kv("compaction_latency_eligible", wp.compaction_latency.eligible_count);
+            append_kv("compaction_latency_sampled", wp.compaction_latency.count);
             append_kv("background_flushes", wp.background_flushes);
         } else if (name == "lsm.compaction") {
             append_kv("compaction_input_bytes", s.compaction_input_bytes);
@@ -5851,9 +5889,27 @@ namespace lsm {
                 out += buf;
             }
         } else if (name == "lsm.pending") {
+            out += "snapshot_consistency=weak\\n";
             append_kv("pending_compaction_bytes", s.pending_compaction_bytes);
             append_kv("write_stops", s.write_stops);
-            append_kv("compaction_queue_depth", s.compaction_queue_depth);
+            append_kv("flush_backlog_queued_plus_running", s.flush_queue_depth);
+            append_kv("compaction_backlog_queued_plus_running", s.compaction_queue_depth);
+            append_kv("flush_tasks_submitted", s.flush_tasks_submitted);
+            append_kv("flush_tasks_started", s.flush_tasks_started);
+            append_kv("flush_tasks_completed", s.scheduler_flush_tasks);
+            append_kv("flush_tasks_running", s.flush_tasks_inflight);
+            append_kv("flush_queue_wait_ns", s.flush_queue_wait_ns);
+            append_kv("flush_task_run_ns", s.flush_task_run_ns);
+            append_kv("flush_queue_oldest_age_ns", s.flush_queue_oldest_age_ns);
+            append_kv("flush_inflight_oldest_age_ns", s.flush_inflight_oldest_age_ns);
+            append_kv("compaction_tasks_submitted", s.compaction_tasks_submitted);
+            append_kv("compaction_tasks_started", s.compaction_tasks_started);
+            append_kv("compaction_tasks_completed", s.scheduler_compaction_tasks);
+            append_kv("compaction_tasks_running", s.compaction_tasks_inflight);
+            append_kv("compaction_queue_wait_ns", s.compaction_queue_wait_ns);
+            append_kv("compaction_task_run_ns", s.compaction_task_run_ns);
+            append_kv("compaction_queue_oldest_age_ns", s.compaction_queue_oldest_age_ns);
+            append_kv("compaction_inflight_oldest_age_ns", s.compaction_inflight_oldest_age_ns);
         } else {
             return Status::InvalidArgument("unknown property: " + name);
         }
