@@ -413,7 +413,8 @@ int main(int argc, char** argv) {
     }
     if (argc > 7) cfg.baseline_file = argv[7];
     if (argc > 8) cfg.db_path = argv[8];
-    if (cfg.db_path.empty()) {
+    const bool owns_temporary_db_path = cfg.db_path.empty();
+    if (owns_temporary_db_path) {
         const auto id = Clock::now().time_since_epoch().count();
         cfg.db_path = (std::filesystem::temp_directory_path() /
             ("lsm_write_path_profile_" + std::to_string(id))).string();
@@ -421,10 +422,22 @@ int main(int argc, char** argv) {
 
     const uint64_t total_ops = static_cast<uint64_t>(cfg.threads) * cfg.ops_per_thread;
     std::error_code ec;
-    std::filesystem::remove_all(cfg.db_path, ec);
+    const bool db_path_exists = std::filesystem::exists(cfg.db_path, ec);
     if (ec) {
-        std::fprintf(stderr, "cannot clean DB path: %s\n", ec.message().c_str());
+        std::fprintf(stderr, "cannot inspect DB path: %s\\n", ec.message().c_str());
         return 2;
+    }
+    if (db_path_exists) {
+        if (!std::filesystem::is_directory(cfg.db_path, ec) || ec) {
+            std::fprintf(stderr, "DB path exists and is not a directory; refusing to modify it: %s\\n",
+                cfg.db_path.c_str());
+            return 2;
+        }
+        if (!std::filesystem::is_empty(cfg.db_path, ec) || ec) {
+            std::fprintf(stderr, "DB path must be empty; refusing to delete or overwrite existing data: %s\\n",
+                cfg.db_path.c_str());
+            return 2;
+        }
     }
 
     lsm::Options opt;
@@ -523,9 +536,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (cfg.baseline_file.empty()) {
+    if (owns_temporary_db_path) {
         std::error_code remove_error;
         std::filesystem::remove_all(cfg.db_path, remove_error);
+        if (remove_error)
+            std::fprintf(stderr, "warning: cannot remove temporary DB path: %s\\n",
+                remove_error.message().c_str());
     }
     return 0;
 }

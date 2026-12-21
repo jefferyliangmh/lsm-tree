@@ -2000,14 +2000,11 @@ namespace lsm {
                 impl_->opt_.collect_write_path_stats);
             watermark_lock.lock();
         }
-        {
-        ScopedDurationRecorder range_update_timer(impl_->stats_.completion_range_update,
-            impl_->opt_.collect_write_path_stats);
         uint64_t range_scan_steps = 0;
         uint64_t range_shifted_pairs = 0;
         uint64_t ranges_absorbed = 0;
         // 每个调用方都持有一个预预约槽。在与新预约相同的 mutex 下递减，
-        // 以保持容量不变量。
+        // 以保持容量不变量；此步骤不属于乱序区间容器维护成本。
         if (impl_->completion_slots_inflight_ > 0)
             --impl_->completion_slots_inflight_;
         if (g_fail_next_completion_after_slot_release.exchange(
@@ -2015,41 +2012,44 @@ namespace lsm {
             throw std::bad_alloc();
         if (last > impl_->seq_.load(std::memory_order_relaxed))
             impl_->seq_.store(last, std::memory_order_release);
-        // 与水位相接（含正好接上、以及已经落在水位左侧的区间）直接前进。
-        // 这是单线程和顺序完成的快路径，不进挂起表。
-        if (first <= impl_->next_expected_) {
-            if (last + 1 > impl_->next_expected_) impl_->next_expected_ = last + 1;
-        }
-        else {
-            impl_->stats_.completion_out_of_order_ranges.fetch_add(1, std::memory_order_relaxed);
-            // 容量在发出对应 WAL 序列区间之前就已预约。
-            // 这里的插入只移动 trivial pair，不会分配。
-            auto it = impl_->completed_ranges_.begin();
-            while (it != impl_->completed_ranges_.end() && it->first < first) {
-                ++it;
-                ++range_scan_steps;
+        {
+            ScopedDurationRecorder range_update_timer(impl_->stats_.completion_range_update,
+                impl_->opt_.collect_write_path_stats);
+            // 与水位相接（含正好接上、以及已经落在水位左侧的区间）直接前进。
+            // 这是单线程和顺序完成的快路径，不进挂起表。
+            if (first <= impl_->next_expected_) {
+                if (last + 1 > impl_->next_expected_) impl_->next_expected_ = last + 1;
             }
-            range_shifted_pairs += static_cast<uint64_t>(impl_->completed_ranges_.end() - it);
-            impl_->completed_ranges_.insert(it, std::make_pair(first, last));
-            size_t peak = impl_->stats_.completion_pending_ranges_peak.load(std::memory_order_relaxed);
-            while (peak < impl_->completed_ranges_.size() &&
-                !impl_->stats_.completion_pending_ranges_peak.compare_exchange_weak(
-                    peak, impl_->completed_ranges_.size(), std::memory_order_relaxed)) {}
-        }
-        // 循环意图: 从水位边界起吸收所有已就绪的连续区间；遇到空洞即停。
-        while (!impl_->completed_ranges_.empty() &&
-            impl_->completed_ranges_.front().first <= impl_->next_expected_) {
-            if (impl_->completed_ranges_.front().second + 1 > impl_->next_expected_)
-                impl_->next_expected_ = impl_->completed_ranges_.front().second + 1;
-            range_shifted_pairs += static_cast<uint64_t>(impl_->completed_ranges_.size() - 1);
-            ++ranges_absorbed;
-            impl_->completed_ranges_.erase(impl_->completed_ranges_.begin());
+            else {
+                impl_->stats_.completion_out_of_order_ranges.fetch_add(1, std::memory_order_relaxed);
+                // 容量在发出对应 WAL 序列区间之前就已预约。
+                // 这里的插入只移动 trivial pair，不会分配。
+                auto it = impl_->completed_ranges_.begin();
+                while (it != impl_->completed_ranges_.end() && it->first < first) {
+                    ++it;
+                    ++range_scan_steps;
+                }
+                range_shifted_pairs += static_cast<uint64_t>(impl_->completed_ranges_.end() - it);
+                impl_->completed_ranges_.insert(it, std::make_pair(first, last));
+                size_t peak = impl_->stats_.completion_pending_ranges_peak.load(std::memory_order_relaxed);
+                while (peak < impl_->completed_ranges_.size() &&
+                    !impl_->stats_.completion_pending_ranges_peak.compare_exchange_weak(
+                        peak, impl_->completed_ranges_.size(), std::memory_order_relaxed)) {}
+            }
+            // 从水位边界起吸收所有已就绪的连续区间；遇到空洞即停。
+            while (!impl_->completed_ranges_.empty() &&
+                impl_->completed_ranges_.front().first <= impl_->next_expected_) {
+                if (impl_->completed_ranges_.front().second + 1 > impl_->next_expected_)
+                    impl_->next_expected_ = impl_->completed_ranges_.front().second + 1;
+                range_shifted_pairs += static_cast<uint64_t>(impl_->completed_ranges_.size() - 1);
+                ++ranges_absorbed;
+                impl_->completed_ranges_.erase(impl_->completed_ranges_.begin());
+            }
         }
         if (impl_->opt_.collect_write_path_stats) {
             impl_->stats_.completion_range_search_steps.fetch_add(range_scan_steps, std::memory_order_relaxed);
             impl_->stats_.completion_range_shifted_pairs.fetch_add(range_shifted_pairs, std::memory_order_relaxed);
             impl_->stats_.completion_ranges_absorbed.fetch_add(ranges_absorbed, std::memory_order_relaxed);
-        }
         }
         impl_->completed_seq_.store(impl_->next_expected_ - 1, std::memory_order_release);
         // WR-D1：唤醒等待水位覆盖自身已确认写入的隐式读者。
