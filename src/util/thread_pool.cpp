@@ -5,6 +5,7 @@
 // ============================================================================
 #include "lsm/util/thread_pool.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <utility>
 
@@ -12,9 +13,11 @@ namespace lsm {
 namespace util {
 
     // 功能: 创建线程池并立即启动 threads 个工作线程（<1 钳到 1）。
-    ThreadPool::ThreadPool(int threads, std::string name) : name_(std::move(name)) {
+    ThreadPool::ThreadPool(int threads, std::string name, bool collect_metrics)
+        : name_(std::move(name)), collect_metrics_(collect_metrics) {
         if (threads < 1) threads = 1;
         threads_.reserve(static_cast<size_t>(threads));
+        if (collect_metrics_) inflight_started_.reserve(static_cast<size_t>(threads));
         try {
             for (int i = 0; i < threads; ++i)
                 threads_.emplace_back([this] { Worker(); });
@@ -46,8 +49,13 @@ namespace util {
         {
             std::lock_guard lk(mu_);
             if (stopping_) return false;
-            queue_.push(std::move(fn));
+            Task task;
+            task.fn = std::move(fn);
+            if (collect_metrics_)
+                task.enqueued_at = std::chrono::steady_clock::now();
+            queue_.push(std::move(task));
             queued_.fetch_add(1, std::memory_order_relaxed);
+            if (collect_metrics_) submitted_.fetch_add(1, std::memory_order_relaxed);
         }
         cv_.notify_one();
         return true;
@@ -76,9 +84,29 @@ namespace util {
     // 功能: 工作线程主循环：等待任务 → 锁内取单 → 锁外执行 → 计数。
     // 原理: 执行 fn() 时不持 mu_；谓词等待防丢通知与伪唤醒；
     //   终止条件: 队列空且 stopping_（先排空再退）。
+    uint64_t ThreadPool::OldestQueuedAgeNs() const {
+        if (!collect_metrics_) return 0;
+        std::lock_guard lk(mu_);
+        if (queue_.empty()) return 0;
+        const auto age = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - queue_.front().enqueued_at).count();
+        return age > 0 ? static_cast<uint64_t>(age) : 0;
+    }
+
+    uint64_t ThreadPool::OldestInflightAgeNs() const {
+        if (!collect_metrics_) return 0;
+        std::lock_guard lk(mu_);
+        if (inflight_started_.empty()) return 0;
+        const auto oldest = *std::min_element(inflight_started_.begin(), inflight_started_.end());
+        const auto age = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - oldest).count();
+        return age > 0 ? static_cast<uint64_t>(age) : 0;
+    }
+
     void ThreadPool::Worker() {
         while (true) {
-            std::function<void()> fn;
+            Task task;
+            std::chrono::steady_clock::time_point started_at{};
             {
                 std::unique_lock lk(mu_);
                 cv_.wait(lk, [this] { return stopping_ || !queue_.empty(); });
@@ -86,19 +114,43 @@ namespace util {
                     if (stopping_) return;
                     continue;
                 }
-                fn = std::move(queue_.front());
+                task = std::move(queue_.front());
                 queue_.pop();
                 queued_.fetch_sub(1, std::memory_order_relaxed);
+                if (collect_metrics_) {
+                    started_at = std::chrono::steady_clock::now();
+                    const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        started_at - task.enqueued_at).count();
+                    queue_wait_ns_.fetch_add(waited > 0 ? static_cast<uint64_t>(waited) : 0,
+                        std::memory_order_relaxed);
+                    started_.fetch_add(1, std::memory_order_relaxed);
+                    running_.fetch_add(1, std::memory_order_relaxed);
+                    inflight_started_.push_back(started_at);
+                }
             }
             // 异常兜底：任务异常若逃逸线程函数会 std::terminate，这里拦下。
             try {
-                fn();
+                task.fn();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[lsm] pool %s task exception: %s\n",
                     name_.c_str(), e.what());
             } catch (...) {
                 std::fprintf(stderr, "[lsm] pool %s task unknown exception\n",
                     name_.c_str());
+            }
+            if (collect_metrics_) {
+                const auto finished_at = std::chrono::steady_clock::now();
+                const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    finished_at - started_at).count();
+                run_ns_.fetch_add(elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0,
+                    std::memory_order_relaxed);
+                {
+                    std::lock_guard lk(mu_);
+                    const auto it = std::find(inflight_started_.begin(),
+                        inflight_started_.end(), started_at);
+                    if (it != inflight_started_.end()) inflight_started_.erase(it);
+                }
+                running_.fetch_sub(1, std::memory_order_relaxed);
             }
             completed_.fetch_add(1, std::memory_order_relaxed);
         }
