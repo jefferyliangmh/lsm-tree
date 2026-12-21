@@ -330,7 +330,13 @@ namespace lsm {
                 port::CpuRelax();
             }
             lk.lock();
-            if (append_ticket_.load(std::memory_order_relaxed) == my_ticket) return;
+            if (append_ticket_.load(std::memory_order_relaxed) == my_ticket) {
+                // 自旋阶段直接取得票号也必须计入；不能只统计进入 cv 的等待者。
+                if (waited && collect_write_path_stats_)
+                    ticket_wait_ns_.fetch_add(NanosSince(wait_started),
+                        std::memory_order_relaxed);
+                return;
+            }
             // ★ 标记 cv waiter：编码路径只在 cv_waiters_>0 时才 notify，
             //   避免每条记录都无条件 cv_.notify_all（8线程下 ~7 次无效唤醒/条）。
             cv_waiters_.fetch_add(1, std::memory_order_relaxed);
