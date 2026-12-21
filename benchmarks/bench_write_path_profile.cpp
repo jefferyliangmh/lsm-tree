@@ -211,6 +211,52 @@ void AddDerivedRatio(std::vector<ProfileRow>* rows, const char* key,
     rows->push_back({ key, node, metric, value, valid, method, details, 2 });
 }
 
+void AddLatencyPercentiles(std::vector<ProfileRow>* rows, const char* prefix,
+    const char* node, const lsm::LatencyHistogramSnapshot& before,
+    const lsm::LatencyHistogramSnapshot& after) {
+    // 直方图桶不可直接对累计快照做百分位；先逐桶做窗口差分，再按窗口样本数求最近秩。
+    // 任一端溢出后无法恢复桶的真实差分，必须输出 N/A。
+    lsm::LatencyHistogramSnapshot window;
+    window.weakly_consistent = true;
+    window.sampling_interval = after.sampling_interval;
+    window.total_ns_overflow = before.total_ns_overflow || after.total_ns_overflow;
+    window.count = Delta(before.count, after.count);
+    window.eligible_count = Delta(before.eligible_count, after.eligible_count);
+    for (size_t i = 0; i < window.buckets.size(); ++i)
+        window.buckets[i] = Delta(before.buckets[i], after.buckets[i]);
+
+    const char* names[] = { "p50", "p95", "p99" };
+    const double percentiles[] = { 50.0, 95.0, 99.0 };
+    for (size_t i = 0; i < 3; ++i) {
+        const auto bounds = window.PercentileBounds(percentiles[i]);
+        const bool valid = !window.total_ns_overflow &&
+            window.count > 0 && window.eligible_count > 0 && bounds.available;
+        std::ostringstream details;
+        details << "approx_ns; samples=" << window.count
+            << "; eligible=" << window.eligible_count
+            << "; sample_every=" << window.sampling_interval
+            << "; observed_ratio=" << std::fixed << std::setprecision(4)
+            << (window.eligible_count == 0 ? 0.0 :
+                static_cast<double>(window.count) / window.eligible_count);
+        if (valid) {
+            details << "; bucket=[" << bounds.lower_bound_ns << ","
+                << bounds.upper_bound_ns << "]; rank=" << bounds.rank
+                << "; value_is_bucket_upper_bound";
+        } else if (window.total_ns_overflow) {
+            details << "; OVERFLOW; WINDOW_PERCENTILE_UNAVAILABLE";
+        } else if (window.count == 0) {
+            details << "; NO_SAMPLES_NOT_ZERO_LATENCY";
+        } else {
+            details << "; WEAK_SNAPSHOT_BUCKETS_INCOMPLETE";
+        }
+        const std::string key = std::string(prefix) + "_" + names[i];
+        const std::string metric = std::string(prefix) + "_" + names[i] + "_approx_ns";
+        rows->push_back({ key, node, metric.c_str(),
+            valid ? static_cast<double>(bounds.upper_bound_ns) : 0.0,
+            valid, "最近秩近似百分位（桶上界）", details.str(), 0 });
+    }
+}
+
 std::string Number(double value, int precision) {
     std::ostringstream out;
     out << std::fixed << std::setprecision(precision) << value;
@@ -325,7 +371,11 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     const auto& b = before_stats.write_path;
     const auto& a = after_stats.write_path;
     std::vector<ProfileRow> rows;
-    rows.reserve(160);
+    rows.reserve(180);
+    AddLatencyPercentiles(&rows, "write_latency", "前台写入", b.write_latency, a.write_latency);
+    AddLatencyPercentiles(&rows, "flush_latency", "Flush", b.flush_latency, a.flush_latency);
+    AddLatencyPercentiles(&rows, "flush_build_latency", "Flush 构建", b.flush_build_latency, a.flush_build_latency);
+    AddLatencyPercentiles(&rows, "compaction_latency", "前台 Compaction", b.compaction_latency, a.compaction_latency);
     auto d = [&](const char* key, const char* node, const char* metric,
         const lsm::DurationSnapshot& x, const lsm::DurationSnapshot& y,
         const char* method, const char* note = "") {
