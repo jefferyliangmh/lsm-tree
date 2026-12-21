@@ -158,6 +158,10 @@ namespace lsm {
         // 批大 → 刷盘/交接次数少。0=关（默认，就绪即刷）。仅基准/实验用，
         // 生产默认关（写者延迟换吞吐的权衡）。
         uint32_t    wal_cas_batch_us = 0;
+        // 实验性自适应 CAS 聚批：仅当当前已准入 WAL 写者数超过硬件并发数时，
+        // 才执行上面的聚批窗口；单个显式 sync 写请求不额外等待。
+        // 默认 false，完全保留 wal_cas_batch_us 的旧语义；需用 A/B 证明后再考虑启用。
+        bool        wal_cas_batch_adaptive = false;
         // WAL 预分配粒度（字节），不改变逻辑文件长度。降低每次 fsync 的盘区分配成本。
         // 0 = 关闭。默认 1MiB。
         size_t      wal_preallocate_bytes = 1u << 20;

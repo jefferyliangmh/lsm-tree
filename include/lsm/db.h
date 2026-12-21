@@ -249,6 +249,8 @@ namespace lsm {
         DurationSnapshot completion_lock_hold;
         uint64_t flush_mutex_hold_ns = 0;
         uint64_t compaction_mutex_wait_ns = 0;
+        // 活跃写者未超过硬件并发数（或显式 sync 请求）时跳过自适应聚批窗口。
+        uint64_t wal_cas_batch_adaptive_skips = 0;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -1059,6 +1061,7 @@ namespace lsm {
             std::atomic<uint64_t> wal_cas_pool_misses{ 0 };
             std::atomic<uint64_t> wal_cas_queue_reserve_retries{ 0 };
             std::atomic<uint64_t> wal_cas_leader_contention{ 0 };
+            std::atomic<uint64_t> wal_cas_batch_adaptive_skips{ 0 };
             std::atomic<uint64_t> wal_cas_completion_spin_iterations{ 0 };
             std::atomic<uint64_t> wal_cas_completion_yields{ 0 };
             std::atomic<uint64_t> wal_append_io_ns{ 0 };      // WritableFile::Append（ns，同上）

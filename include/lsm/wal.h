@@ -27,6 +27,20 @@
 
 namespace lsm {
 
+    // CAS 自适应聚批策略的纯判定函数：不读取时钟、不访问共享状态，
+    // 便于对临界条件做确定性单测。
+    // 旧模式（adaptive=false）必须保留原固定窗口语义；自适应模式下，
+    // 显式 sync 请求不额外等待，仅在活跃写者数严格超过硬件并发数时等待。
+    namespace wal_internal {
+        inline bool ShouldWaitForCasBatch(bool adaptive, bool sync_requested,
+            uint64_t active_writers, uint32_t hardware_threads) noexcept {
+            if (!adaptive) return true;
+            if (sync_requested) return false;
+            const uint64_t concurrency_limit = hardware_threads == 0 ? 1 : hardware_threads;
+            return active_writers > concurrency_limit;
+        }
+    } // namespace wal_internal
+
     // WAL 记录：u32 len | u32 crc32c | payload
     // payload：u8 marker | u8 version | u8 type | u64 seq | u32 klen | u32 vlen | key | value
     //
@@ -96,6 +110,7 @@ namespace lsm {
             uint64_t cas_pool_misses = 0;
             uint64_t cas_queue_reserve_retries = 0;
             uint64_t cas_leader_contention = 0;
+            uint64_t cas_batch_adaptive_skips = 0; // 自适应判断后未执行聚批窗口的 leader 次数
             uint64_t cas_completion_spin_iterations = 0;
             uint64_t cas_completion_yields = 0;
         };
@@ -157,6 +172,9 @@ namespace lsm {
             // WAL 编码耗时采样间隔；0=只统计 eligible，1=全量，N=每 N 次采 1 次。
             // 置于原字段之后，保持既有聚合初始化参数顺序。
             uint32_t stats_sample_every = 1;
+            // 自适应：仅 writer admission count 超过硬件并发数才执行 CAS 聚批。
+            // 追加于末尾，保持旧版 Tuning 聚合初始化字段顺序。
+            bool cas_batch_adaptive = false;
         };
 
         // 三个构造重载逐级委托到最全版本。sync=true 时每批 Append 后 fsync。
@@ -403,6 +421,7 @@ namespace lsm {
         std::atomic<uint64_t> cas_pool_misses_{ 0 };
         std::atomic<uint64_t> cas_queue_reserve_retries_{ 0 };
         std::atomic<uint64_t> cas_leader_contention_{ 0 };
+        std::atomic<uint64_t> cas_batch_adaptive_skips_{ 0 };
         std::atomic<uint64_t> cas_completion_spin_iterations_{ 0 };
         std::atomic<uint64_t> cas_completion_yields_{ 0 };
         std::atomic<uint64_t> batches_{ 0 };
