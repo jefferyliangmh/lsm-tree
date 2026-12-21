@@ -221,6 +221,8 @@ int main() {
             stats.cas_batch_wait.calls == stats.cas_batch_wait.eligible_calls &&
             stats.cas_batch_wait.sampling_interval == 1,
             "CAS leader batch-wait timer executed and captured every eligible window");
+        Check(stats.cas_completion_wait_ns > 0,
+            "CAS enqueue-to-completion wait timer recorded samples");
     }
 
     {

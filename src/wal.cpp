@@ -566,7 +566,7 @@ namespace lsm {
         }
 
         // 等 done（短自旋 + 长等待 yield，避免饿死）。
-        // 写者释放引用：ref 归零则 delete（消费者可能已先释放）。
+        // 写者释放引用：ref 归零后回收到有界池；池满或池操作异常才 delete。
         int spins = 0;
         while (!node->value.done.load(std::memory_order_acquire)) {
             if (++spins < 4000) port::CpuRelax();

@@ -117,6 +117,15 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     };
     const uint64_t batches = Delta(before.wal_batches, after.wal_batches);
     const uint64_t records = Delta(before.wal_records, after.wal_records);
+    const uint64_t cas_completion_wait = Delta(
+        before.wal_cas_completion_wait_ns, after.wal_cas_completion_wait_ns);
+    const uint64_t cas_batch_wait_ns = Delta(
+        before.wal_cas_batch_wait.total_ns, after.wal_cas_batch_wait.total_ns);
+    const uint64_t cas_batch_wait_calls = Delta(
+        before.wal_cas_batch_wait.calls, after.wal_cas_batch_wait.calls);
+    const uint64_t cas_batch_wait_eligible = Delta(
+        before.wal_cas_batch_wait.eligible_calls, after.wal_cas_batch_wait.eligible_calls);
+    const uint32_t cas_batch_wait_interval = after.wal_cas_batch_wait.sampling_interval;
     const uint64_t flushes = Delta(before.background_flushes, after.background_flushes);
     const uint64_t flush_ns = Delta(before.background_flush_ns, after.background_flush_ns);
     std::printf("[WRITE-PATH] measured-stage sum=%.3f ms; avg ns/op: "
@@ -135,6 +144,20 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
         ns_per_op(Delta(before.wal_sync_ns, after.wal_sync_ns)),
         (unsigned long long)batches, (unsigned long long)records,
         batches == 0 ? 0.0 : static_cast<double>(records) / batches);
+    // CAS completion wait is per writer and includes leader Append/Sync; it overlaps
+    // those stages. Leader batch wait is a separate sampled interval, not additive.
+    std::printf("[WAL-CAS] completion_wait_avg_ns/op=%.0f inclusive_overlap=1; "
+        "leader_batch_wait_sampled_ms=%.3f avg_sample_ns=%.0f calls=%llu eligible=%llu "
+        "sampling_interval=%u observed_ratio=%.4f weak_snapshot=1\n",
+        ns_per_op(cas_completion_wait),
+        static_cast<double>(cas_batch_wait_ns) / 1.0e6,
+        cas_batch_wait_calls == 0 ? 0.0 :
+            static_cast<double>(cas_batch_wait_ns) / cas_batch_wait_calls,
+        (unsigned long long)cas_batch_wait_calls,
+        (unsigned long long)cas_batch_wait_eligible,
+        cas_batch_wait_interval,
+        cas_batch_wait_eligible == 0 ? 0.0 :
+            static_cast<double>(cas_batch_wait_calls) / cas_batch_wait_eligible);
     // 批次大小直方图：真实跟踪组提交聚合度（i=1..7 精确，8 表示 >=8）。
     std::printf("[WAL-HIST]");
     for (int i = 1; i <= 8; ++i) {

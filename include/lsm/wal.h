@@ -262,8 +262,9 @@ namespace lsm {
             // 编码失败（通常是内存不足）：序列号已经取走，必须入队占位，
             // 否则 leader 会永远等这个空洞，所有写者卡死。占位记录不落字节。
             bool        abandon = false;
-            // 引用计数：写者 new=1，消费者 drain 时 +1；双方释放各 -1，归零 delete。
-            // 避免「写者读 done」与「消费者释放节点」的 use-after-free 竞态。
+            // 引用计数：写者从 AcquireCasNode 获得节点时持有 1 个引用，
+            // 消费者 drain 时 +1；双方释放各 -1。归零后才进入有界复用池
+            //（池满或池操作异常时 delete），避免 done 读取与释放之间的 UAF。
             std::atomic<int> ref{ 1 };
         };
 
