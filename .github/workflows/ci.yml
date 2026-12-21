@@ -63,7 +63,7 @@ jobs:
       - name: Metrics overhead calibration (repeated A/B)
         run: |
           mkdir -p out/ci
-          ./build-linux/lsm_bench_metrics_overhead 5000 3 | tee out/ci/metrics-overhead.log
+          ./build-linux/lsm_bench_metrics_overhead 5000 4 | tee out/ci/metrics-overhead.log
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
