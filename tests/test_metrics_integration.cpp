@@ -192,6 +192,12 @@ int main() {
         REQUIRE_METRIC(stats.write_failures == 0);
         REQUIRE_METRIC(stats.flushes > 0);
         REQUIRE_METRIC(stats.compactions > 0);
+        // Compaction 的 SST 顺序迭代器绕过 ReadBlock/cache；必须单独证明
+        // 逻辑块读取与迭代器实际文件读取请求均进入 I/O 计数。
+        REQUIRE_METRIC(stats.block_reads > 0);
+        REQUIRE_METRIC(stats.block_read_bytes > 0);
+        REQUIRE_METRIC(stats.iterator_direct_read_calls > 0);
+        REQUIRE_METRIC(stats.iterator_direct_read_bytes > 0);
 
         // 延迟直方图：全采样间隔为 1，实际样本必须覆盖所有 eligible 调用。
         REQUIRE_METRIC(stats.write_path.write_latency.eligible_count >= 257);
