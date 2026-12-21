@@ -185,6 +185,35 @@ int main() {
         REQUIRE_METRIC(off.EstimatedTotalNs() == 0);
     }
     {
+        // 多线程同时进入同一计时器：eligible 与 sampled 必须无丢失，
+        // 且采样序号在所有线程之间共享，精确保持每 8 次抽取 1 次。
+        AtomicDurationCounter concurrent;
+        concurrent.SetSamplingInterval(8);
+        constexpr uint64_t kPerThread = 10000;
+        auto record_samples = [&concurrent] {
+            for (uint64_t i = 0; i < kPerThread; ++i) {
+                if (concurrent.MarkEligible()) concurrent.Record(7);
+            }
+        };
+        std::thread t1(record_samples);
+        std::thread t2(record_samples);
+        std::thread t3(record_samples);
+        std::thread t4(record_samples);
+        t1.join();
+        t2.join();
+        t3.join();
+        t4.join();
+
+        const auto snapshot = concurrent.Snapshot();
+        REQUIRE_METRIC(snapshot.eligible_calls == 4 * kPerThread);
+        REQUIRE_METRIC(snapshot.calls == (4 * kPerThread) / 8);
+        REQUIRE_METRIC(snapshot.sampling_interval == 8);
+        REQUIRE_METRIC(snapshot.total_ns == ((4 * kPerThread) / 8) * 7);
+        REQUIRE_METRIC(snapshot.max_ns == 7);
+        REQUIRE_METRIC(snapshot.EstimatedTotalNs() ==
+            (4 * kPerThread) * 7);
+    }
+    {
         AtomicLatencyHistogram histogram;
         for (int i = 0; i < 128; ++i) {
             ScopedLatencyTimer disabled_distribution(histogram, true, 0);
