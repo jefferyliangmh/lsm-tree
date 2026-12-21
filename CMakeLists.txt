@@ -643,8 +643,31 @@ if(MSVC)
 endif()
 
 # 写路径节点归因工具：单次诊断采集 + 可持久化的相对基准，不执行吞吐 A/B。
+# 将配置时 Git SHA 与工具链信息固化到诊断程序，避免归档结果脱离构建来源。
+execute_process(
+    COMMAND git rev-parse --verify HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE LSM_PROFILE_GIT_COMMIT_SHA
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET
+)
+if(NOT LSM_PROFILE_GIT_COMMIT_SHA)
+    set(LSM_PROFILE_GIT_COMMIT_SHA "unknown")
+endif()
+if(NOT CMAKE_BUILD_TYPE)
+    set(LSM_PROFILE_BUILD_TYPE "multi-config/unspecified")
+else()
+    set(LSM_PROFILE_BUILD_TYPE "${CMAKE_BUILD_TYPE}")
+endif()
+
 add_executable(lsm_write_path_profile benchmarks/bench_write_path_profile.cpp)
 target_link_libraries(lsm_write_path_profile PRIVATE lsm)
+target_compile_definitions(lsm_write_path_profile PRIVATE
+    LSM_PROFILE_GIT_COMMIT_SHA="${LSM_PROFILE_GIT_COMMIT_SHA}"
+    LSM_PROFILE_COMPILER_ID="${CMAKE_CXX_COMPILER_ID}"
+    LSM_PROFILE_COMPILER_VERSION="${CMAKE_CXX_COMPILER_VERSION}"
+    LSM_PROFILE_BUILD_TYPE="${LSM_PROFILE_BUILD_TYPE}"
+)
 set_platform_options(lsm_write_path_profile)
 if(MSVC)
     target_compile_definitions(lsm_write_path_profile PRIVATE _CRT_SECURE_NO_WARNINGS)

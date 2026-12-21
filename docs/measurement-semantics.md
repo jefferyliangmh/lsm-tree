@@ -54,3 +54,10 @@ Flush/Compaction backlog 定义为 queued + running，各任务状态计数分�
 ## 7. 测试有效性
 
 `metrics_integration` 使用小 memtable 与低 L0 trigger 触发真实后台 Flush/Compaction，并断言后台任务已提交/开始以及 WAL、Flush、Compaction 阶段调用数均大于 0。仅检查 profile 进程退出码不算阶段覆盖证明。
+
+
+## 8. Profile 构建元数据与观测开销校准
+
+`lsm_write_path_profile` 在启动时输出构建元数据行：完整 Git commit SHA、CMake 检测到的编译器 ID/版本、构建类型、OS 家族、CPU 架构和硬件并发线程数。该信息用于识别归档结果的构建来源；它不替代 CPU 型号/频率、内核版本、文件系统、存储设备、挂载参数等运行环境记录，这些字段仍需由测量执行环境补充。
+
+`lsm_bench_metrics_overhead` 的观测模式包括 disabled、counters_only（`sample_every=0`，只累计 eligible，不读取时钟/不记录延迟样本）、low_1_64 和 full_1_1。比较时必须同时检查阶段 eligible 覆盖与 sampled 数，不能把 counters_only 的零样本解释为零耗时。CI 归档每轮原始数据及中位数；结果只用于量化测量扰动，不设置不具备硬件可迁移性的固定性能阈值。

@@ -31,6 +31,47 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+#ifndef LSM_PROFILE_GIT_COMMIT_SHA
+#define LSM_PROFILE_GIT_COMMIT_SHA "unknown"
+#endif
+#ifndef LSM_PROFILE_COMPILER_ID
+#define LSM_PROFILE_COMPILER_ID "unknown"
+#endif
+#ifndef LSM_PROFILE_COMPILER_VERSION
+#define LSM_PROFILE_COMPILER_VERSION "unknown"
+#endif
+#ifndef LSM_PROFILE_BUILD_TYPE
+#define LSM_PROFILE_BUILD_TYPE "unknown"
+#endif
+
+const char* ProfileOsName() noexcept {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#else
+    return "unknown";
+#endif
+}
+
+const char* ProfileArchName() noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    return "x86_64";
+#elif defined(_M_IX86) || defined(__i386__)
+    return "x86";
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    return "arm64";
+#elif defined(_M_ARM) || defined(__arm__)
+    return "arm";
+#else
+    return "unknown";
+#endif
+}
+
 struct Config {
     int threads = 4;
     uint64_t ops_per_thread = 20000;
@@ -525,6 +566,11 @@ int main(int argc, char** argv) {
         ";lock_free_bp=" + std::to_string(opt.lock_free_backpressure ? 1 : 0) +
         ";async_rotation=" + std::to_string(opt.async_rotation_io ? 1 : 0);
 
+    std::printf("[PROFILE-ENV] commit=%s compiler=%s compiler_version=%s build_type=%s "
+        "os=%s arch=%s hardware_threads=%u\\n",
+        LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,
+        LSM_PROFILE_COMPILER_VERSION, LSM_PROFILE_BUILD_TYPE,
+        ProfileOsName(), ProfileArchName(), std::thread::hardware_concurrency());
     std::printf("[PROFILE-CONFIG] threads=%d ops_per_thread=%llu total_ops=%llu value_bytes=%zu "
         "sync_wal=%d measure=%d sample_every=%u baseline=%s db=%s\n",
         cfg.threads, static_cast<unsigned long long>(cfg.ops_per_thread),
