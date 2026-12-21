@@ -31,6 +31,7 @@ struct LatencyPercentileBounds {
     uint64_t rank = 0;             // 最近秩定义下的 1-based 样本秩
     uint64_t lower_bound_ns = 0;   // 命中桶的下界（包含）
     uint64_t upper_bound_ns = 0;   // 命中桶的上界（包含）；P 值只可报告为近似值
+    bool available = false;        // 弱一致快照下若桶累计不足目标秩，则边界不可用
 };
 
 struct LatencyHistogramSnapshot {
@@ -69,16 +70,17 @@ struct LatencyHistogramSnapshot {
                 const uint64_t lower = i == 0 ? 0 : (uint64_t{1} << i);
                 const uint64_t upper = i == 0 ? 1 :
                     (i == 63 ? UINT64_MAX : (uint64_t{1} << (i + 1)) - 1);
-                return {rank, lower, upper};
+                return {rank, lower, upper, true};
             }
         }
         // relaxed 并发读取时桶计数可能暂时与 count 不匹配；不编造分位数。
-        return {rank, max_ns, max_ns};
+        return {rank, 0, 0, false};
     }
 
     // 兼容便捷接口：返回桶上界；报告中应使用“≈”并同时披露桶区间。
     uint64_t PercentileNs(double percentile) const noexcept {
-        return PercentileBounds(percentile).upper_bound_ns;
+        const auto bounds = PercentileBounds(percentile);
+        return bounds.available ? bounds.upper_bound_ns : 0;
     }
 };
 
