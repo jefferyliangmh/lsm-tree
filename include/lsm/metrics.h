@@ -191,19 +191,29 @@ struct DurationSnapshot {
             static_cast<double>(calls) / static_cast<double>(eligible_calls);
     }
 
+    // true 表示原始累计值已溢出，或按 eligible_calls/calls 外推时触及
+    // uint64_t 表示上限。两种情况都不能把返回的 UINT64_MAX 当作精确耗时。
+    bool EstimatedTotalNsOverflowed() const noexcept {
+        if (total_ns_overflow) return true;
+        if (sampling_interval == 0 || calls == 0 || eligible_calls == 0) return false;
+        const long double estimate =
+            static_cast<long double>(total_ns) *
+            static_cast<long double>(eligible_calls) /
+            static_cast<long double>(calls);
+        return estimate >= static_cast<long double>(
+            (std::numeric_limits<uint64_t>::max)());
+    }
+
     uint64_t EstimatedTotalNs() const noexcept {
-        // 累计值已饱和时，返回上限仅表示“至少达到上限”，调用方必须同时检查
-        // total_ns_overflow，不能把它解释为精确估算值。
-        if (total_ns_overflow) return (std::numeric_limits<uint64_t>::max)();
         // 固定乘 sampling_interval 在短窗口/不完整周期中会系统性低估；
         // 用本阶段自己的 calls/eligible_calls，不能借用其它阶段的分母。
+        if (EstimatedTotalNsOverflowed())
+            return (std::numeric_limits<uint64_t>::max)();
         if (sampling_interval == 0 || calls == 0 || eligible_calls == 0) return 0;
         const long double estimate =
             static_cast<long double>(total_ns) *
             static_cast<long double>(eligible_calls) /
             static_cast<long double>(calls);
-        const uint64_t maximum = ~uint64_t{ 0 };
-        if (estimate >= static_cast<long double>(maximum)) return maximum;
         return static_cast<uint64_t>(estimate);
     }
 };
