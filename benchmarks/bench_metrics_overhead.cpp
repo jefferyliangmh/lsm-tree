@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -43,6 +44,8 @@ namespace {
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
 
+        Result out;
+        {
         lsm::Options opt;
         opt.db_path = dir.string();
         opt.sync_wal = false;
@@ -80,9 +83,10 @@ namespace {
 
         const lsm::Status flush = db.Flush();
         if (!flush.ok()) {
-            std::fprintf(stderr, "mode=%s repeat=%d final Flush failed: %s\n",
+            std::fprintf(stderr, "mode=%s repeat=%d final Flush failed: %s\\n",
                 mode, repeat, flush.ToString().c_str());
             std::exit(1);
+        }
         }
         std::filesystem::remove_all(dir, ec);
         return out;
