@@ -219,7 +219,6 @@ void AddLatencyPercentiles(std::vector<ProfileRow>* rows, const char* prefix,
     lsm::LatencyHistogramSnapshot window;
     window.weakly_consistent = true;
     window.sampling_interval = after.sampling_interval;
-    window.total_ns_overflow = before.total_ns_overflow || after.total_ns_overflow;
     window.count = Delta(before.count, after.count);
     window.eligible_count = Delta(before.eligible_count, after.eligible_count);
     for (size_t i = 0; i < window.buckets.size(); ++i)
@@ -229,8 +228,7 @@ void AddLatencyPercentiles(std::vector<ProfileRow>* rows, const char* prefix,
     const double percentiles[] = { 50.0, 95.0, 99.0 };
     for (size_t i = 0; i < 3; ++i) {
         const auto bounds = window.PercentileBounds(percentiles[i]);
-        const bool valid = !window.total_ns_overflow &&
-            window.count > 0 && window.eligible_count > 0 && bounds.available;
+        const bool valid = window.count > 0 && window.eligible_count > 0 && bounds.available;
         std::ostringstream details;
         details << "approx_ns; samples=" << window.count
             << "; eligible=" << window.eligible_count
@@ -242,8 +240,6 @@ void AddLatencyPercentiles(std::vector<ProfileRow>* rows, const char* prefix,
             details << "; bucket=[" << bounds.lower_bound_ns << ","
                 << bounds.upper_bound_ns << "]; rank=" << bounds.rank
                 << "; value_is_bucket_upper_bound";
-        } else if (window.total_ns_overflow) {
-            details << "; OVERFLOW; WINDOW_PERCENTILE_UNAVAILABLE";
         } else if (window.count == 0) {
             details << "; NO_SAMPLES_NOT_ZERO_LATENCY";
         } else {
