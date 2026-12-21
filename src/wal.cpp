@@ -1814,7 +1814,11 @@ namespace lsm {
             std::lock_guard<std::mutex> io(io_mu_);
             if (!file_) return;
             if (unsynced_bytes_.load(std::memory_order_relaxed) == 0) return;
+            const auto flush_started = collect_write_path_stats_
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             failed = file_->Flush();
+            if (collect_write_path_stats_)
+                flush_to_os_ns_.fetch_add(NanosSince(flush_started), std::memory_order_relaxed);
             if (!failed.ok()) {
                 // 排空失败就留在原文件上，下一次再试。
             }
