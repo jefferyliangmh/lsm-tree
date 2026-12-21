@@ -602,26 +602,12 @@ namespace lsm {
                     while (std::chrono::steady_clock::now() < slice_end) port::CpuRelax();
                 }
             }
+            // 只负责本轮 drain，随后释放 leader。不能在仍持有 leader 时
+            // 先检查队列为空再清标志：生产者可能在检查后入队、看到 leader=true
+            // 而放弃接管，随后旧 leader 清标志退出，造成永久无人 drain。
+            // 等待者在 done 轮询中会尝试接管（TryHelpCasLeader），关闭该窗口。
             DrainCasGuarded();
             cas_leader_.store(false, std::memory_order_release);
-            // 复查：反复 CAS 成为 leader；IsEmpty()/CAS hold 链只在持有 leader
-            // 期间访问（head_ 是消费者私有，非 leader 读与 leader 写即数据竞争
-            // ——TSan 实测崩溃根因）。空则退出，非空则继续 drain 防漏。
-            for (;;) {
-                bool e = false;
-                if (!cas_leader_.compare_exchange_strong(e, true,
-                    std::memory_order_acq_rel)) {
-                    if (collect_write_path_stats_)
-                        cas_leader_contention_.fetch_add(1, std::memory_order_relaxed);
-                    break;
-                }   // 别的写者已接手
-                if (cas_queue_.IsEmpty() && cas_hold_head_ == nullptr) {
-                    cas_leader_.store(false, std::memory_order_release);
-                    break;
-                }
-                DrainCasGuarded();
-                cas_leader_.store(false, std::memory_order_release);
-            }
         }
 
         // 等 done（短自旋 + 长等待 yield，避免饿死）。分别统计忙等与让出 CPU 的次数，
@@ -635,6 +621,7 @@ namespace lsm {
                 port::CpuRelax();
             } else {
                 ++yields;
+                TryHelpCasLeader();
                 std::this_thread::yield();
             }
         }
@@ -656,6 +643,19 @@ namespace lsm {
             err = last_error_;
         }
         return err.ok() ? Status::IOError("WAL append failed") : err;
+    }
+
+    // 等待中的写者协助接管 leader。生产者入队后若看到旧 leader 仍持有
+    // 标志，会在 done 等待循环中重新检查；旧 leader 释放后，等待者可接管。
+    // 仅在成功取得 leader 后访问消费者私有的 cas_hold_* / MPSC head_。
+    void WAL::TryHelpCasLeader() noexcept {
+        if (cas_leader_.load(std::memory_order_acquire)) return;
+        bool expected = false;
+        if (!cas_leader_.compare_exchange_strong(expected, true,
+            std::memory_order_acq_rel, std::memory_order_acquire))
+            return;
+        DrainCasGuarded();
+        cas_leader_.store(false, std::memory_order_release);
     }
 
     // WR-D4：DrainCas 的异常守卫。任何逃逸异常（如缓冲扩容 OOM）都必须
@@ -1050,25 +1050,10 @@ namespace lsm {
             if (!became_leader && collect_write_path_stats_)
                 cas_leader_contention_.fetch_add(1, std::memory_order_relaxed);
             if (became_leader) {
+                // 与单条 Append 使用同一交接规则：完成一次 drain 后立即
+                // 释放 leader；等待中的任一写者可在观察到空闲时接管剩余队列。
                 DrainCasGuarded();
                 cas_leader_.store(false, std::memory_order_release);
-                // 复查（与 AppendCasLeader 同协议）：IsEmpty/cas_hold_ 仅在
-                // 持有 leader 期间访问，非 leader 读 head_ 即数据竞争。
-                for (;;) {
-                    bool e = false;
-                    if (!cas_leader_.compare_exchange_strong(e, true,
-                        std::memory_order_acq_rel)) {
-                        if (collect_write_path_stats_)
-                            cas_leader_contention_.fetch_add(1, std::memory_order_relaxed);
-                        break;
-                    }
-                    if (cas_queue_.IsEmpty() && cas_hold_head_ == nullptr) {
-                        cas_leader_.store(false, std::memory_order_release);
-                        break;
-                    }
-                    DrainCasGuarded();
-                    cas_leader_.store(false, std::memory_order_release);
-                }
             }
 
             bool any_bad = false;
@@ -1084,6 +1069,7 @@ namespace lsm {
                         port::CpuRelax();
                     } else {
                         ++yields;
+                        TryHelpCasLeader();
                         std::this_thread::yield();
                     }
                 }

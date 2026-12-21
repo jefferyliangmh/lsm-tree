@@ -343,6 +343,8 @@ namespace lsm {
         Status AppendCasLeader(const std::string& key, const std::string& value,
             RecordType type, uint64_t* sequence, bool sync);
         void DrainCas();
+        // 等待者在 leader 释放后协助接管，避免队列非空但无人 drain。
+        void TryHelpCasLeader() noexcept;
         // WR-D4：DrainCas 异常守卫——完成在途节点、置 sticky、防 leader 卡死。
         void DrainCasGuarded() noexcept;
         using CasQNode = MpscQueue<CasNode>::Node;

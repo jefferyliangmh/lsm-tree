@@ -513,6 +513,74 @@ static void TestWalResetDuringCasWrites() {
     SafeRemoveAll(path);
 }
 
+// 复现高并发同步 WAL + 1/64 统计采样下的 CAS leader 交接压力。
+// 单条 Append 与 AppendBatch 并发运行；每个已入队节点都必须最终被 drain。
+static void TestWalCasLeaderHandoffProgress() {
+    constexpr int kRounds = 4;
+    constexpr int kThreads = 8;
+    constexpr int kWritesPerThread = 500;
+    for (int round = 0; round < kRounds; ++round) {
+        const std::string path = FreshPath(
+            "wal_cas_leader_handoff_" + std::to_string(round) + ".log");
+        {
+            lsm::WAL::Tuning tuning;
+            tuning.cas_leader = true;
+            tuning.cas_batch_us = 10;
+            tuning.cas_completion_spin_iterations = 4000;
+            lsm::WAL wal(path, true, 1, true, tuning);
+            std::atomic<int> ready{ 0 };
+            std::atomic<int> append_failures{ 0 };
+            std::atomic<bool> start{ false };
+            std::vector<std::thread> writers;
+            writers.reserve(kThreads);
+            for (int t = 0; t < kThreads; ++t) {
+                writers.emplace_back([&, t] {
+                    ready.fetch_add(1, std::memory_order_release);
+                    while (!start.load(std::memory_order_acquire))
+                        std::this_thread::yield();
+                    if ((t & 1) == 0) {
+                        for (int i = 0; i < kWritesPerThread; ++i) {
+                            const auto status = wal.Append(
+                                "handoff_" + std::to_string(t) + "_" + std::to_string(i),
+                                "value", lsm::RecordType::kValue, nullptr, false);
+                            if (!status.ok()) {
+                                append_failures.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    } else {
+                        for (int base = 0; base < kWritesPerThread; base += 10) {
+                            std::vector<lsm::WriteBatch::Entry> entries;
+                            entries.reserve(10);
+                            for (int i = 0; i < 10; ++i) {
+                                const int index = base + i;
+                                entries.push_back({ lsm::RecordType::kValue,
+                                    "handoff_" + std::to_string(t) + "_" + std::to_string(index),
+                                    "value" });
+                            }
+                            if (!wal.AppendBatch(entries, nullptr, false).ok()) {
+                                append_failures.fetch_add(1, std::memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            while (ready.load(std::memory_order_acquire) != kThreads)
+                std::this_thread::yield();
+            start.store(true, std::memory_order_release);
+            for (auto& writer : writers) writer.join();
+
+            CHECK(append_failures.load(std::memory_order_relaxed) == 0);
+            const auto records = wal.Recover();
+            CHECK(records.size() == static_cast<size_t>(kThreads * kWritesPerThread));
+            for (size_t i = 0; i < records.size(); ++i)
+                CHECK(records[i].sequence == i + 1);
+        }
+        SafeRemoveAll(path);
+    }
+}
+
 // CAS drain 使用 intrusive hold 链；同时覆盖超出 64KiB 的单条记录直接写入，
 // 以及多记录 AppendBatch 跨 64KiB 批次边界的顺序与恢复。
 static void TestWalCasLargeRecordsAndBatches() {
@@ -1905,6 +1973,7 @@ int main() {
     RunTest("Write-path diagnostics", TestWritePathDiagnostics);
     RunTest("WAL reset during writes", TestWalResetDuringWrites);
     RunTest("WAL reset during CAS writes", TestWalResetDuringCasWrites);
+    RunTest("WAL CAS leader handoff progress", TestWalCasLeaderHandoffProgress);
     RunTest("WAL CAS oversized records and batches", TestWalCasLargeRecordsAndBatches);
     RunTest("CRUD and restart", TestCrudAndRestart);
     RunTest("Compaction preservation", TestCompactionPreservesUninvolved);

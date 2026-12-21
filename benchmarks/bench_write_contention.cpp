@@ -183,6 +183,8 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
 
         std::atomic<int> ready{ 0 };
         std::atomic<bool> start{ false };
+        std::atomic<uint64_t> completed_operations{ 0 };
+        std::atomic<int> finished_workers{ 0 };
         std::vector<std::string> errors(static_cast<size_t>(threads));
         std::vector<std::thread> workers;
         workers.reserve(static_cast<size_t>(threads));
@@ -199,7 +201,9 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
                             "key=" + key + " status=" + status.ToString();
                         break;
                     }
+                    completed_operations.fetch_add(1, std::memory_order_relaxed);
                 }
+                finished_workers.fetch_add(1, std::memory_order_release);
             });
         }
         while (ready.load(std::memory_order_acquire) != threads)
@@ -207,6 +211,22 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
 
         const auto begin = Clock::now();
         start.store(true, std::memory_order_release);
+        auto last_heartbeat = Clock::now();
+        while (finished_workers.load(std::memory_order_acquire) != threads) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const auto now = Clock::now();
+            if (now - last_heartbeat >= std::chrono::seconds(10)) {
+                std::printf("[write_progress] sync=%d collect_stats=%d threads=%d repeat=%d "
+                    "completed_operations=%llu/%llu finished_workers=%d/%d\n",
+                    sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeat,
+                    static_cast<unsigned long long>(
+                        completed_operations.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(total_operations),
+                    finished_workers.load(std::memory_order_relaxed), threads);
+                std::fflush(stdout);
+                last_heartbeat = now;
+            }
+        }
         for (auto& worker : workers) worker.join();
         const auto end = Clock::now();
 

@@ -95,9 +95,9 @@ jobs:
           ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention.log
       - name: WAL CAS batch-window tuning A/B
         run: |
-          LSM_CAS_BATCH_US=5 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas5.log
-          LSM_CAS_BATCH_US=10 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas10.log
-          LSM_CAS_BATCH_US=5 LSM_CAS_BATCH_ADAPTIVE=1 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas-adaptive5.log
+          timeout --signal=TERM --kill-after=30s 10m env LSM_CAS_BATCH_US=5 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas5.log
+          timeout --signal=TERM --kill-after=30s 10m env LSM_CAS_BATCH_US=10 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas10.log
+          timeout --signal=TERM --kill-after=30s 10m env LSM_CAS_BATCH_US=5 LSM_CAS_BATCH_ADAPTIVE=1 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas-adaptive5.log
       - name: End-to-end multi-thread write/read/recovery CAS A/B (fixed vs adaptive)
         run: |
           for round in 1 2 3; do
