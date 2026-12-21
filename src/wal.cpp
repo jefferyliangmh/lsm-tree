@@ -439,6 +439,7 @@ namespace lsm {
         if (sequence) *sequence = seq;
         node->value.seq = seq;
         try {
+            ScopedDurationRecorder encoding_timer(encoding_duration_, collect_write_path_stats_);
             EncodeRecord(&node->value.record, seq, type, key, value);
         }
         catch (...) {
@@ -826,6 +827,8 @@ namespace lsm {
                 nodes[i]->value.ok = false;
             }
             bool encode_failed = false;
+            {
+            ScopedDurationRecorder encoding_timer(encoding_duration_, collect_write_path_stats_);
             for (size_t i = 0; i < entries.size(); ++i) {
                 auto* node = nodes[i];
                 if (!encode_failed) {
@@ -841,6 +844,7 @@ namespace lsm {
                 else {
                     node->value.abandon = true;
                 }
+            }
             }
             if (encode_failed) {
                 // 与单条 CAS 路径同理（WAL-D1）：号段已预留而编码失败，
@@ -938,6 +942,7 @@ namespace lsm {
             std::string* combined = nullptr;
             lk.unlock();
             try {
+                ScopedDurationRecorder encoding_timer(encoding_duration_, collect_write_path_stats_);
                 std::string& encoded = WalEncodeBuf();
                 uint64_t seq = first;
                 for (const auto& e : entries)
@@ -968,6 +973,7 @@ namespace lsm {
             if (!last_error_.ok())
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             try {
+                ScopedDurationRecorder encoding_timer(encoding_duration_, collect_write_path_stats_);
                 uint64_t seq = first;
                 for (const auto& e : entries)
                     EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
@@ -983,6 +989,7 @@ namespace lsm {
             // legacy 编码路径：逐条编码再拼接成 combined，输出字节与就地路径相同。
             Status encode_error(Code::kIOError);
             try {
+                ScopedDurationRecorder encoding_timer(encoding_duration_, collect_write_path_stats_);
                 std::string combined;
                 uint64_t seq = first;
                 size_t total = 0;
@@ -1187,6 +1194,7 @@ namespace lsm {
             std::string* record = nullptr;
             lk.unlock();
             try {
+                ScopedDurationRecorder encoding_timer(encoding_duration_, collect_write_path_stats_);
                 std::string& encoded = WalEncodeBuf();
                 EncodeRecord(&encoded, assigned_sequence, type, key, value);
                 record = &encoded;
@@ -1212,6 +1220,7 @@ namespace lsm {
         else {
             Status encode_error(Code::kIOError);
             try {
+                ScopedDurationRecorder encoding_timer(encoding_duration_, collect_write_path_stats_);
                 std::string payload;
                 payload.reserve(static_cast<size_t>(payload_size));
                 payload.push_back(static_cast<char>(kWalV2Marker));
@@ -1485,6 +1494,7 @@ namespace lsm {
     // 10ms 窗口都建文件并 SyncDir。已经写入的段不覆盖、不删除，恢复还要读。
     Status WAL::CommitSegmentRange(uint32_t first_segment, uint32_t last_segment) {
         if (!metadata_callbacks_.publish_segments) return Status::OK();
+        ScopedDurationRecorder metadata_timer(metadata_commit_duration_, collect_write_path_stats_);
         try { return metadata_callbacks_.publish_segments(first_segment, last_segment); }
         catch (const std::exception& e) {
             return Status::IOError(std::string("WAL segment metadata callback threw: ") + e.what());
@@ -1528,6 +1538,7 @@ namespace lsm {
                 return g_boundary_pause_release.load(std::memory_order_acquire);
             });
         }
+        ScopedDurationRecorder metadata_timer(metadata_commit_duration_, collect_write_path_stats_);
         try { return metadata_callbacks_.durable_boundary(segment, durable_size, last_sequence); }
         catch (const std::exception& e) {
             return Status::IOError(std::string("WAL durable-boundary callback threw: ") + e.what());
@@ -1981,6 +1992,8 @@ namespace lsm {
         stats.append_io_ns = append_io_ns_.load(std::memory_order_relaxed);
         stats.sync_ns = sync_ns_.load(std::memory_order_relaxed);
         stats.sync_calls = sync_calls_.load(std::memory_order_relaxed);
+        stats.encoding = encoding_duration_.Snapshot();
+        stats.metadata_commit = metadata_commit_duration_.Snapshot();
         stats.batches = batches_.load(std::memory_order_relaxed);
         stats.records = records_.load(std::memory_order_relaxed);
         stats.segment_dirs = segment_dirs_.load(std::memory_order_relaxed);
