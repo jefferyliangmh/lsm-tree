@@ -2000,6 +2000,7 @@ namespace lsm {
                 impl_->opt_.collect_write_path_stats);
             watermark_lock.lock();
         }
+        {
         ScopedDurationRecorder range_update_timer(impl_->stats_.completion_range_update,
             impl_->opt_.collect_write_path_stats);
         uint64_t range_scan_steps = 0;
@@ -2048,6 +2049,7 @@ namespace lsm {
             impl_->stats_.completion_range_search_steps.fetch_add(range_scan_steps, std::memory_order_relaxed);
             impl_->stats_.completion_range_shifted_pairs.fetch_add(range_shifted_pairs, std::memory_order_relaxed);
             impl_->stats_.completion_ranges_absorbed.fetch_add(ranges_absorbed, std::memory_order_relaxed);
+        }
         }
         impl_->completed_seq_.store(impl_->next_expected_ - 1, std::memory_order_release);
         // WR-D1：唤醒等待水位覆盖自身已确认写入的隐式读者。

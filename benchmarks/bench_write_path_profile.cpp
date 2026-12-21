@@ -6,6 +6,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -247,7 +248,7 @@ void BuildAndPrintAttribution(const lsm::WritePathStats& b,
     const lsm::WritePathStats& a, uint64_t operations, const Config& config,
     const std::string& signature) {
     std::vector<ProfileRow> rows;
-    rows.reserve(80);
+    rows.reserve(128);
     auto d = [&](const char* key, const char* node, const char* metric,
         const lsm::DurationSnapshot& x, const lsm::DurationSnapshot& y,
         const char* method, const char* note = "") {
@@ -352,6 +353,38 @@ void BuildAndPrintAttribution(const lsm::WritePathStats& b,
     d("flush_schedule_submit","后台投递","flush_scheduler_submit",b.flush_schedule_submit,a.flush_schedule_submit,"降低重复 submit/调度开销","不含排队和任务执行");
     d("compaction_schedule_submit","后台投递","compaction_scheduler_submit",b.compaction_schedule_submit,a.compaction_schedule_submit,"降低重复 submit/调度开销","不含任务执行");
 
+    // 写入诱发的后台 Flush/Compaction 阶段；累计工作量可能并行重叠。
+    d("flush_builder_open","Flush","builder_open",b.flush_builder_open,a.flush_builder_open,"减少 builder/file open 分配和系统调用","按 immutable/SST 计");
+    d("flush_iterate_add","Flush","immutable_iterate_and_sst_add",b.flush_iterate_add,a.flush_iterate_add,"优化 immutable 扫描、InternalKey 转换与 SST block 编码","主要 CPU 子阶段");
+    d("flush_finish","Flush","table_builder_finish",b.flush_finish,a.flush_finish,"减少 Finish 阶段元数据/索引收尾工作","与 file sync/reader open 等子阶段重叠");
+    d("flush_file_sync","Flush-I/O","sst_file_sync",b.flush_file_sync,a.flush_file_sync,"批量化文件同步但不改变 durability 要求","仅延迟同步路径");
+    d("flush_directory_sync","Flush-I/O","sst_directory_sync",b.flush_directory_sync,a.flush_directory_sync,"减少重复目录同步/合并安全同步边界","持久性保障不得跳过");
+    d("flush_reader_open","Flush","new_sst_reader_open",b.flush_reader_open,a.flush_reader_open,"降低新 SST reader 初始化/索引读取","每个输出文件");
+    d("flush_manifest_commit","Flush-Metadata","manifest_log_and_apply",b.flush_manifest_commit,a.flush_manifest_commit,"减少 MANIFEST 元数据提交频率/锁争用","顺序提交不可省略");
+    d("flush_publish","Flush-Publish","immutable_pop_and_superversion_publish",b.flush_publish,a.flush_publish,"缩短 memtable 队列和读视图发布临界区","写入可见性边界");
+    d("flush_reclaim","Flush-Reclaim","obsolete_wal_reclaim",b.flush_reclaim,a.flush_reclaim,"降低旧 WAL 扫描/删除和目录清理开销","旧 WAL 安全回收");
+
+    d("compaction_plan","Compaction","pick_compaction_plan",b.compaction_plan,a.compaction_plan,"降低选文件与范围/大小计算成本","每轮规划");
+    d("compaction_prepare","Compaction","input_reader_snapshot_builder_prepare",b.compaction_prepare,a.compaction_prepare,"减少输入 reader、快照和 builder 重复准备","任务准备");
+    d("compaction_run","Compaction","run_compaction_job_inclusive",b.compaction_run,a.compaction_run,"按最大内部阶段重构任务执行","任务级 inclusive");
+    d("compaction_input_read","Compaction-I/O","input_iterator_prefetch_read",b.compaction_input_read,a.compaction_input_read,"优化预读窗口、块缓存命中和读取批量","高频采样；可能包含 I/O wait");
+    d("compaction_merge_pipeline","Compaction","merge_pipeline_inclusive",b.compaction_merge_pipeline,a.compaction_merge_pipeline,"按 input/merge/output 最大成本设计重构","inclusive 子树");
+    d("compaction_output_open","Compaction-Output","output_table_builder_open",b.compaction_output_open,a.compaction_output_open,"降低输出文件创建与 builder 初始化","每个 output SST");
+    d("compaction_output_build","Compaction-Output","output_sst_add_records",b.compaction_output_build,a.compaction_output_build,"减少重编码/重写、过滤和 block builder 成本","高频采样");
+    d("compaction_output_finish","Compaction-Output","output_sst_finish",b.compaction_output_finish,a.compaction_output_finish,"优化 index/filter/properties 收尾","全量计时");
+    d("compaction_output_sync","Compaction-I/O","output_sst_sync",b.compaction_output_sync,a.compaction_output_sync,"批量化同步但保持输出文件耐久性","输出文件 I/O");
+    d("compaction_commit","Compaction-Commit","version_install_inclusive",b.compaction_commit,a.compaction_commit,"减少提交临界区中的无效准备/等待","inclusive 子阶段");
+    d("compaction_directory_sync","Compaction-Commit","directory_entry_sync",b.compaction_directory_sync,a.compaction_directory_sync,"减少重复目录项同步，保持 crash consistency","同步保障");
+    d("compaction_reader_open","Compaction-Commit","output_reader_open",b.compaction_reader_open,a.compaction_reader_open,"降低新文件 reader 初始化成本","发布前打开");
+    d("compaction_manifest_commit","Compaction-Commit","manifest_log_and_apply",b.compaction_manifest_commit,a.compaction_manifest_commit,"减少 MANIFEST 提交锁/I/O 成本","版本提交边界");
+    d("compaction_reclaim","Compaction-Reclaim","old_sst_cache_evict_delete_sync",b.compaction_reclaim,a.compaction_reclaim,"降低 cache eviction/删除/目录清理成本","回收阶段");
+
+    AddRawNanos(&rows,"background_flush_ns","后台 Flush","background_flush_worker_run",b.background_flush_ns,a.background_flush_ns,operations,"提升 Flush 消化能力，降低写端背压","累计 worker run time；并行任务可重叠");
+    c("background_flushes","后台 Flush","background_flush_completed",b.background_flushes,a.background_flushes,"flush","减少小文件/过度轮转，同时保持内存上限","completed flushes per user write");
+    AddRawNanos(&rows,"flush_mutex_wait_ns","后台 Flush","flush_mu_lock_wait",b.flush_mutex_wait_ns,a.flush_mutex_wait_ns,operations,"减少 Flush 串行锁等待","前台/后台 Flush");
+    AddRawNanos(&rows,"immutable_publish_ns","后台 Flush","immutable_enqueue_to_publish",b.immutable_publish_ns,a.immutable_publish_ns,operations,"减少封存队列与读视图发布等待","按 immutable 计");
+    AddRawNanos(&rows,"compaction_lock_hold_ns","后台 Compaction","compaction_mu_lock_hold",b.compaction_lock_hold_ns,a.compaction_lock_hold_ns,operations,"缩短 Compaction 锁持有，减少写端背压耦合","持锁时间不等同锁等待");
+
     c("completion_range_search_steps","序列完成","pending_range_search_steps",b.completion_range_search_steps,a.completion_range_search_steps,"step","若扫描高，评估更合适的区间容器","乱序插入搜索");
     c("completion_range_shifted_pairs","序列完成","pending_range_vector_pairs_moved",b.completion_range_shifted_pairs,a.completion_range_shifted_pairs,"pair_move_estimate","若搬移高，避免 vector 中部 insert/erase","根据位置估算");
     c("completion_ranges_absorbed","序列完成","pending_ranges_absorbed",b.completion_ranges_absorbed,a.completion_ranges_absorbed,"range","与 out-of-order 峰值结合判断","算法工作量");
@@ -400,8 +433,9 @@ int main(int argc, char** argv) {
     opt.collect_write_path_stats = cfg.measure;
     opt.write_path_stats_sample_every = cfg.sample_every;
     // 诊断档用较小的确定阈值，使 Flush/Backpressure 确实有机会进入观测窗口。
-    opt.memtable_entries = 8192;
-    opt.memtable_bytes = 8ull * 1024 * 1024;
+    opt.memtable_entries = 2048;
+    opt.memtable_bytes = 2ull * 1024 * 1024;
+    opt.level0_trigger = 2;
 
     const std::string signature =
         "threads=" + std::to_string(cfg.threads) +
@@ -411,6 +445,7 @@ int main(int argc, char** argv) {
         ";sample_every=" + std::to_string(cfg.sample_every) +
         ";memtable_entries=" + std::to_string(opt.memtable_entries) +
         ";memtable_bytes=" + std::to_string(opt.memtable_bytes) +
+        ";level0_trigger=" + std::to_string(opt.level0_trigger) +
         ";memtable_type=" + std::string(lsm::MemTableTypeName(opt.memtable_type)) +
         ";wal_cas=" + std::to_string(opt.wal_cas ? 1 : 0) +
         ";wal_direct_encode=" + std::to_string(opt.wal_direct_encode ? 1 : 0) +
@@ -446,14 +481,32 @@ int main(int argc, char** argv) {
         }
         for (auto& writer : writers) writer.join();
         const double elapsed_s = std::chrono::duration<double>(Clock::now() - started).count();
+        if (failures.load(std::memory_order_relaxed) != 0) {
+            std::fprintf(stderr, "concurrent write failures=%llu\n",
+                static_cast<unsigned long long>(failures.load(std::memory_order_relaxed)));
+            return 1;
+        }
+
+        // 在统计快照前显式排空本轮触发的维护工作：基准窗口包含用户写入、
+        // 尾部 Flush 和 Compaction 收敛，因此后台阶段样本不会被未完成任务截断。
+        const auto flush_status = db.Flush();
+        if (!flush_status.ok()) {
+            std::fprintf(stderr, "final Flush failed: %s\n", flush_status.ToString().c_str());
+            return 1;
+        }
+        const auto compact_status = db.Compact();
+        if (!compact_status.ok()) {
+            std::fprintf(stderr, "final Compact failed: %s\n", compact_status.ToString().c_str());
+            return 1;
+        }
         const auto after_stats = db.GetStats();
         const auto& after = after_stats.write_path;
 
-        std::printf("[PROFILE-LOAD] writes=%llu failures=%llu elapsed_s=%.3f ops_s=%.0f "
-            "puts_snapshot=%llu flushes=%llu compactions=%llu imm_peak=%zu stops=%llu slowdowns=%llu\n",
-            static_cast<unsigned long long>(total_ops),
-            static_cast<unsigned long long>(failures.load(std::memory_order_relaxed)),
-            elapsed_s, elapsed_s > 0.0 ? static_cast<double>(total_ops) / elapsed_s : 0.0,
+        std::printf("[PROFILE-LOAD] writes=%llu failures=0 write_elapsed_s=%.3f write_ops_s=%.0f "
+            "profile_window=write+Flush+Compact puts_snapshot=%llu flushes=%llu compactions=%llu "
+            "imm_peak=%zu stops=%llu slowdowns=%llu\n",
+            static_cast<unsigned long long>(total_ops), elapsed_s,
+            elapsed_s > 0.0 ? static_cast<double>(total_ops) / elapsed_s : 0.0,
             static_cast<unsigned long long>(after_stats.puts),
             static_cast<unsigned long long>(after_stats.flushes),
             static_cast<unsigned long long>(after_stats.compactions),
@@ -465,13 +518,6 @@ int main(int argc, char** argv) {
             BuildAndPrintAttribution(before, after, total_ops, cfg, signature);
         else
             std::printf("[WRITE-PATH-ATTRIBUTION] measurement disabled; no stage clocks/counters were collected\n");
-
-        if (failures.load(std::memory_order_relaxed) != 0) return 1;
-        const auto flush_status = db.Flush();
-        if (!flush_status.ok()) {
-            std::fprintf(stderr, "final Flush failed: %s\n", flush_status.ToString().c_str());
-            return 1;
-        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "diagnostic profile failed: %s\n", e.what());
         return 1;
