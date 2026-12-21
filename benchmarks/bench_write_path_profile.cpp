@@ -392,12 +392,16 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     d("capacity_mutex_wait","写入准入","capacity_mutex_wait",b.capacity_mutex_wait,a.capacity_mutex_wait,"降低慢路径 memtable_mu_ 争用","capacity_wait 子项");
     d("capacity_recheck_lock_wait","写入准入","capacity_recheck_lock_wait",b.capacity_recheck_lock_wait,a.capacity_recheck_lock_wait,"避免不必要的加锁复核","只在非 lock-free 镜像路径触发");
     d("write_lock_wait","写者协调","write_mu_shared_lock_wait",b.write_lock_wait,a.write_lock_wait,"缩短轮转独占区和共享锁持有区间","获取共享锁等待");
+    d("write_lock_hold","写者协调","write_mu_shared_lock_hold",b.write_lock_hold,a.write_lock_hold,"缩短写者共享锁临界区","只计真实持有区间；显式 unlock 前结算");
+
     d("checkpoint_gate_wait","写者协调","checkpoint_gate_wait",b.checkpoint_gate_wait,a.checkpoint_gate_wait,"缩短 checkpoint drain/publish 窗口","checkpoint 等待");
     d("completion_prepare","序列完成","completion_prepare",b.completion_prepare,a.completion_prepare,"优化 RYW 槽/完成区间预约开销","父项");
     d("completion_prepare_lock_wait","序列完成","watermark_mutex_wait",b.completion_prepare_lock_wait,a.completion_prepare_lock_wait,"降低 watermark_mu_ 预约竞争","completion_prepare 子项");
     d("completion_prepare_reserve","序列完成","pending_ranges_vector_reserve",b.completion_prepare_reserve,a.completion_prepare_reserve,"预留/分块完成区间容器，避免热路径扩容","容量不足时才触发");
     d("completion_publish","序列完成","completion_publish",b.completion_publish,a.completion_publish,"依据区间维护工作量评估结构重构","父项，包含锁与区间更新");
     d("completion_lock_wait","序列完成","watermark_publish_lock_wait",b.completion_lock_wait,a.completion_lock_wait,"缩短水位锁竞争","completion_publish 子项");
+    d("completion_lock_hold","序列完成","watermark_publish_lock_hold",b.completion_lock_hold,a.completion_lock_hold,"缩短连续完成水位临界区","不含锁等待");
+
     d("completion_range_update","序列完成","range_vector_update",b.completion_range_update,a.completion_range_update,"若 vector 搬移占比高，改为可高效合并区间的数据结构","completion_publish 子项");
     d("ryw_cache_miss_lock_wait","序列完成","ryw_mu_cache_miss_wait",b.ryw_cache_miss_lock_wait,a.ryw_cache_miss_lock_wait,"减少线程首次注册 RYW 槽的锁竞争","只在 cache miss");
     d("write_batch_accounting","写入记账","write_batch_bytes_scan",b.write_batch_accounting,a.write_batch_accounting,"复用已有字节统计，避免重复 O(batch) 遍历","entries 线性扫描");
@@ -430,6 +434,11 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     AddRawNanos(&rows,"wal_append_io_ns","WAL-I/O","WritableFile_Append",b.wal_append_io_ns,a.wal_append_io_ns,operations,"优化批写/系统调用频率","Append call");
     AddRawNanos(&rows,"wal_flush_to_os_ns","WAL-I/O","WritableFile_Flush",b.wal_flush_to_os_ns,a.wal_flush_to_os_ns,operations,"优化缓冲排空频率","不等于 fsync");
     AddRawNanos(&rows,"wal_sync_ns","WAL-I/O","WritableFile_Sync",b.wal_sync_ns,a.wal_sync_ns,operations,"合理批量化 Sync，不改变 sync 契约","durability");
+    AddRawNanos(&rows,"flush_mutex_wait_ns","Flush","flush_mu_wait",b.flush_mutex_wait_ns,a.flush_mutex_wait_ns,operations,"减少 Flush 串行等待","lock wait only");
+    AddRawNanos(&rows,"flush_mutex_hold_ns","Flush","flush_mu_hold",b.flush_mutex_hold_ns,a.flush_mutex_hold_ns,operations,"缩短 Flush 临界区","actual owned hold; excludes wait");
+    AddRawNanos(&rows,"compaction_mutex_wait_ns","Compaction","compaction_mu_wait",b.compaction_mutex_wait_ns,a.compaction_mutex_wait_ns,operations,"降低 Compaction 锁竞争","lock wait only");
+    AddRawNanos(&rows,"compaction_lock_hold_ns","Compaction","compaction_mu_hold",b.compaction_lock_hold_ns,a.compaction_lock_hold_ns,operations,"缩短 Compaction 锁持有区间","parallel unlocked intervals excluded");
+
     c("wal_cas_completion_spin_iterations","WAL-CAS","completion_spin_iterations",b.wal_cas_completion_spin_iterations,a.wal_cas_completion_spin_iterations,"iteration","调整 spin/yield 分界","非 CPU cycles");
     c("wal_cas_completion_yields","WAL-CAS","completion_yields",b.wal_cas_completion_yields,a.wal_cas_completion_yields,"yield","减少无效 yield/唤醒","非上下文切换计数");
     c("wal_cas_queue_reserve_retries","WAL-CAS","MPSC_tail_reserve_retries",b.wal_cas_queue_reserve_retries,a.wal_cas_queue_reserve_retries,"retry","降低多生产者 tail 冲突","retry/写");
@@ -441,6 +450,8 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     d("memtable_add","MemTable","memtable_add_inclusive",b.memtable_add,a.memtable_add,"针对最大子项重构","包含 MemTable 子阶段");
     d("memtable_key_encode","MemTable","hash_internal_key_encode",b.memtable_key_encode,a.memtable_key_encode,"降低重复 hash/编码和长 key 临时内存","SkipList");
     d("memtable_shard_lock_wait","MemTable","shard_mutex_wait",b.memtable_shard_lock_wait,a.memtable_shard_lock_wait,"优化 shard 分布/锁粒度","等待");
+    d("memtable_lock_hold","MemTable","memtable_mu_owned_hold",b.memtable_lock_hold,a.memtable_lock_hold,"缩短 Flat MemTable 串行临界区","SkipList 分片路径不使用该锁");
+
     d("memtable_skiplist_search","SkipList","insert_predecessor_search",b.memtable_skiplist_search,a.memtable_skiplist_search,"减少比较次数/层内移动","算法搜索");
     d("memtable_skiplist_node_create","SkipList","node_create_inclusive",b.memtable_skiplist_node_create,a.memtable_skiplist_node_create,"降低初始化/复制/Arena 成本","包含下列 node/allocator 子项");
     d("memtable_skiplist_node_link","SkipList","release_link_publish",b.memtable_skiplist_node_link,a.memtable_skiplist_node_link,"减少链接层数，保持 acquire/release","可见性边界");

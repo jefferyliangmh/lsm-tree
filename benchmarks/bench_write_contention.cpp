@@ -243,8 +243,9 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
             "[write_run] sync=%d threads=%d repeat=%d operations=%llu elapsed_ms=%.3f "
             "ops_per_sec=%.0f puts=%llu memtable=%s sample_every=%u sampled=%llu eligible=%llu "
             "wal_batches=%llu wal_records=%llu avg_batch=%.3f "
-            "write_lock_wait_est_ns_per_op=%.1f memtable_add_est_ns_per_op=%.1f "
-            "wal_append_est_ns_per_op=%.1f wal_append_io_ns_per_op=%.1f wal_sync_ns_per_op=%.1f",
+            "write_lock_wait_est_ns_per_op=%.1f write_lock_hold_est_ns_per_op=%.1f "
+            "memtable_add_est_ns_per_op=%.1f wal_append_est_ns_per_op=%.1f "
+            "wal_append_io_ns_per_op=%.1f wal_sync_ns_per_op=%.1f",
             sync ? 1 : 0, threads, repeat,
             static_cast<unsigned long long>(total_operations),
             result->elapsed_ms, result->ops_per_sec,
@@ -256,6 +257,7 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
             static_cast<unsigned long long>(wp.wal_batches),
             static_cast<unsigned long long>(wp.wal_records), result->avg_batch,
             static_cast<double>(wp.write_lock_wait_ns) / total_operations,
+            static_cast<double>(wp.write_lock_hold.EstimatedTotalNs()) / total_operations,
             static_cast<double>(wp.memtable_add_ns) / total_operations,
             static_cast<double>(wp.wal_append_ns) / total_operations,
             static_cast<double>(wp.wal_append_io_ns) / total_operations,

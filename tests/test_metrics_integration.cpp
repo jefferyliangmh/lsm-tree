@@ -124,6 +124,9 @@ int main() {
                 duration_complete(value.write_path.capacity_slowdown_wait) &&
                 duration_complete(value.write_path.capacity_compaction_backlog_wait) &&
                 duration_complete(value.write_path.write_lock_wait) &&
+                duration_complete(value.write_path.write_lock_hold) &&
+                duration_complete(value.write_path.memtable_lock_hold) &&
+                duration_complete(value.write_path.completion_lock_hold) &&
                 duration_complete(value.write_path.wal_append) &&
                 duration_complete(value.write_path.memtable_add) &&
                 duration_complete(value.write_path.rotation) &&
@@ -196,6 +199,12 @@ int main() {
         REQUIRE_METRIC(stats.write_path.capacity_wait.calls == stats.write_path.capacity_wait.eligible_calls);
         REQUIRE_METRIC(stats.write_path.write_lock_wait.calls > 0);
         REQUIRE_METRIC(stats.write_path.write_lock_wait.calls == stats.write_path.write_lock_wait.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.write_lock_hold.calls > 0);
+        REQUIRE_METRIC(stats.write_path.write_lock_hold.calls == stats.write_path.write_lock_hold.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.completion_lock_hold.calls > 0);
+        REQUIRE_METRIC(stats.write_path.completion_lock_hold.calls == stats.write_path.completion_lock_hold.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.flush_mutex_hold_ns > 0);
+        REQUIRE_METRIC(stats.write_path.compaction_lock_hold_ns > 0);
         REQUIRE_METRIC(stats.write_path.wal_append.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_append.calls == stats.write_path.wal_append.eligible_calls);
         REQUIRE_METRIC(stats.write_path.memtable_add.calls > 0);
@@ -350,6 +359,9 @@ int main() {
         REQUIRE_METRIC(flat_stats.write_path.flat_chunk_allocations > 0);
         REQUIRE_METRIC(flat_stats.write_path.flat_run_merge_records > 0);
         REQUIRE_METRIC(flat_stats.write_path.memtable_key_encode.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_lock_hold.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_lock_hold.calls ==
+            flat_stats.write_path.memtable_lock_hold.eligible_calls);
     }
     fs::remove_all(flat_dir, ec);
 
