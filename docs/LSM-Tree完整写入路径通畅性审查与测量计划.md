@@ -478,3 +478,13 @@ Flush builder 1/2/4 的五轮端到端中位数：
 ### 后续目标：完成等待自旋预算实验
 
 写路径归因显示 completion_wait 明显高于 WAL append_io 和 Sync；继续把等待成本拆成自旋与 yield，新增 `wal_cas_completion_spin_iterations`，默认 4000（保持旧行为），基准覆盖 0/250/1000/2000/4000/8000；端到端用交错顺序比较 250/1000/4000。未通过两类负载的综合验收前不改默认。
+
+
+## 19. SST 顺序迭代器 I/O 计数缺口（2026-12-21）
+
+- 审计发现：原 `EngineCounters::block_reads/block_read_bytes` 只在 `TableReader::ReadBlock` 中增加；Compaction 的 `TableReader::Iterator::LoadBlock` 绕过 block cache 并直接调用 `RandomAccessFile::Read`，因此其顺序读块没有进入块读取计数。仅看旧计数会漏掉该路径。
+- 修正：顺序迭代器通过 CRC 后也累计逻辑块数与块字节；新增 `iterator_direct_read_calls/iterator_direct_read_bytes`，单独记录迭代器直接同步读取请求数与实际返回字节。逻辑块数与读取请求数严格分开，避免将一次窗口读取误当成多个底层请求。
+- 预取命中后的 trailer 读取计入迭代器直接读取请求；压缩块回退 `ReadBlock` 时逻辑块仍由 `ReadBlock` 计数，避免重复累计。预取数据块继续使用独立 `prefetch_*` 计数。
+- `Stats` 新增字段追加到结构末尾，保持旧版聚合初始化字段顺序；`EngineCounters::Reset()` 同步清零新增字段。
+- `tests/test_metrics_integration.cpp` 在真实后台 Compaction 后验证逻辑块读取和迭代器直接文件读取请求均非零。
+- 验证边界：此前提交 `d6c594e8e52110a39dd282ce1f04d49d2799a664` 的 Linux GCC Release/CTest/Soak/性能矩阵与 Linux TSan 对应 Run `50782564435` 均成功，Windows MSVC 按开发策略跳过；本节代码改动晚于该 Run，必须以新 HEAD 的 CI 结果重新确认，不沿用旧 Run 的 PASS。
