@@ -318,6 +318,9 @@ namespace lsm {
     // 前一条还在锁外编码时先放开锁 pause 自旋，避免小记录睡进 futex；
     // 自旋超过约数千次再睡，大记录编码不会空转占满核。
     void WAL::WaitAppendTurn(std::unique_lock<std::mutex>& lk, uint64_t my_ticket) {
+        const bool waited = append_ticket_.load(std::memory_order_relaxed) != my_ticket;
+        const auto wait_started = waited && collect_write_path_stats_
+            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         while (append_ticket_.load(std::memory_order_relaxed) != my_ticket) {
             lk.unlock();
             int spins = 0;
@@ -334,6 +337,8 @@ namespace lsm {
             cv_.wait(lk);
             cv_waiters_.fetch_sub(1, std::memory_order_relaxed);
         }
+        if (waited && collect_write_path_stats_)
+            ticket_wait_ns_.fetch_add(NanosSince(wait_started), std::memory_order_relaxed);
     }
 
     // 单条写入：直接委托 AppendInternal（与整批共用组提交协议）。
@@ -458,6 +463,8 @@ namespace lsm {
         }
         // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
         cas_queue_.Link(ticket.prev, node);
+        const auto completion_wait_started = collect_write_path_stats_
+            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // 通知：唤醒「空洞等待」的 leader（DrainCas 空洞时在 cas_hole_cv_ 上阻塞）。
         // 不用组提交那把 cv_ 的 mu_：Reset 会持 mu_ 等 leader 退出，leader 再去
         // 抢 mu_ 睡觉就是死锁。notify 组提交 cv_ 只是顺带唤醒 Reset / follower。
@@ -518,6 +525,9 @@ namespace lsm {
             else std::this_thread::yield();
         }
         const bool ok = node->value.ok;
+        if (collect_write_path_stats_)
+            cas_completion_wait_ns_.fetch_add(
+                NanosSince(completion_wait_started), std::memory_order_relaxed);
         if (node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
             delete node;
         if (ok) return Status::OK();
@@ -861,6 +871,8 @@ namespace lsm {
             cas_queue_.Link(bt.prev, nodes[0]);
             for (size_t i = 1; i < entries.size(); ++i)
                 cas_queue_.Link(nodes[i - 1], nodes[i]);
+            const auto completion_wait_started = collect_write_path_stats_
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // 整批也要叫醒等空洞的 leader。只靠 2ms 超时会把大批量写拖成 stutter。
             cv_.notify_all();
             cas_hole_cv_.notify_all();
@@ -896,6 +908,9 @@ namespace lsm {
                 if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     delete n;
             }
+            if (collect_write_path_stats_)
+                cas_completion_wait_ns_.fetch_add(
+                    NanosSince(completion_wait_started), std::memory_order_relaxed);
             if (!any_bad) return Status::OK();
             Status err;
             {
@@ -1991,6 +2006,8 @@ namespace lsm {
         WriteStats stats;
         stats.mutex_wait_ns = mutex_wait_ns_.load(std::memory_order_relaxed);
         stats.queue_wait_ns = queue_wait_ns_.load(std::memory_order_relaxed);
+        stats.ticket_wait_ns = ticket_wait_ns_.load(std::memory_order_relaxed);
+        stats.cas_completion_wait_ns = cas_completion_wait_ns_.load(std::memory_order_relaxed);
         stats.append_io_ns = append_io_ns_.load(std::memory_order_relaxed);
         stats.sync_ns = sync_ns_.load(std::memory_order_relaxed);
         stats.sync_calls = sync_calls_.load(std::memory_order_relaxed);
