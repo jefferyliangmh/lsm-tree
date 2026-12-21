@@ -709,7 +709,7 @@ int main(int argc, char** argv) {
             };
             const auto& p = s.write_path;
             const auto& q = prev.write_path;
-            std::string write_line = "[write_path_phase] weak_snapshot=1";
+            std::string write_line = "[write_path_phase] weak_snapshot=1 timing_semantics=overlapping_components_not_additive=1";
             append_duration(&write_line, "capacity_wait", p.capacity_wait, q.capacity_wait);
             append_duration(&write_line, "write_lock_wait", p.write_lock_wait, q.write_lock_wait);
             append_duration(&write_line, "wal_append_inclusive", p.wal_append, q.wal_append);
@@ -718,11 +718,13 @@ int main(int argc, char** argv) {
             append_duration(&write_line, "rotation", p.rotation, q.rotation);
             SoakLog(report, "%s\n", write_line.c_str());
 
-            std::string wal_line = "[wal_phase] weak_snapshot=1";
+            std::string wal_line = "[wal_phase] weak_snapshot=1 timing_semantics=overlapping_components_not_additive=1";
             append_duration(&wal_line, "encode", p.wal_encode, q.wal_encode);
             append_duration(&wal_line, "group_commit_wait", p.wal_group_commit_wait,
                 q.wal_group_commit_wait);
             append_duration(&wal_line, "metadata_commit", p.wal_metadata_commit, q.wal_metadata_commit);
+            wal_line += " mutex_wait_ms_delta=" + std::to_string(
+                static_cast<double>(delta(p.wal_mutex_wait_ns, q.wal_mutex_wait_ns)) / 1.0e6);
             wal_line += " follower_cv_wait_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_queue_wait_ns, q.wal_queue_wait_ns)) / 1.0e6);
             wal_line += " ticket_order_wait_ms_delta=" + std::to_string(
@@ -748,7 +750,7 @@ int main(int argc, char** argv) {
                     std::to_string(delta(p.wal_batch_hist[i], q.wal_batch_hist[i]));
             SoakLog(report, "%s\n", wal_line.c_str());
 
-            std::string flush_line = "[flush_phase] weak_snapshot=1";
+            std::string flush_line = "[flush_phase] weak_snapshot=1 timing_semantics=aggregate_stage_work_not_wall_clock=1 stage_sum_not_total=1";
             append_duration(&flush_line, "builder_open", p.flush_builder_open, q.flush_builder_open);
             append_duration(&flush_line, "iterate_add", p.flush_iterate_add, q.flush_iterate_add);
             append_duration(&flush_line, "finish", p.flush_finish, q.flush_finish);
@@ -760,7 +762,7 @@ int main(int argc, char** argv) {
             append_duration(&flush_line, "reclaim", p.flush_reclaim, q.flush_reclaim);
             SoakLog(report, "%s\n", flush_line.c_str());
 
-            std::string compact_line = "[compaction_phase] weak_snapshot=1";
+            std::string compact_line = "[compaction_phase] weak_snapshot=1 timing_semantics=aggregate_stage_work_not_wall_clock=1 stage_sum_not_total=1";
             append_duration(&compact_line, "plan", p.compaction_plan, q.compaction_plan);
             append_duration(&compact_line, "prepare", p.compaction_prepare, q.compaction_prepare);
             append_duration(&compact_line, "run_task_inclusive", p.compaction_run, q.compaction_run);

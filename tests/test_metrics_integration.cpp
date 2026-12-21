@@ -65,22 +65,29 @@ int main() {
         sync_options.sync = true;
         REQUIRE_METRIC(db.Put("metrics-sync-boundary", "durable", sync_options).ok());
 
-        REQUIRE_METRIC(db.Flush().ok());
-        REQUIRE_METRIC(db.Compact().ok());
-
-        // 后台队列完成状态异步变化；阶段累计量是单调观测值。
-        // 限时轮询避免测试对固定调度延迟作假设。
+        // 先只依靠写入压力触发后台维护；在取得后台阶段证据前，
+        // 严禁调用前台 Flush()/Compact()，避免前台计时污染后台覆盖证明。
+        // 同时要求输出构建/Finish 有真实调用，排除仅启动了空任务或 trivial move。
         const auto deadline = std::chrono::steady_clock::now() + 20s;
         lsm::Stats stats;
+        const auto background_stages_executed = [](const lsm::Stats& value) {
+            return value.flush_tasks_submitted > 0 &&
+                value.flush_tasks_started > 0 &&
+                value.scheduler_flush_tasks > 0 &&
+                value.flushes > 0 &&
+                value.write_path.flush_builder_open.calls > 0 &&
+                value.write_path.flush_finish.calls > 0 &&
+                value.compaction_tasks_submitted > 0 &&
+                value.compaction_tasks_started > 0 &&
+                value.scheduler_compaction_tasks > 0 &&
+                value.compactions > 0 &&
+                value.write_path.compaction_output_build.eligible_calls > 0 &&
+                value.write_path.compaction_output_build.calls > 0 &&
+                value.write_path.compaction_output_finish.calls > 0;
+        };
         do {
             stats = db.GetStats();
-            if (stats.flush_tasks_started > 0 &&
-                stats.scheduler_flush_tasks > 0 &&
-                stats.compaction_tasks_started > 0 &&
-                stats.scheduler_compaction_tasks > 0 &&
-                stats.compactions > 0) {
-                break;
-            }
+            if (background_stages_executed(stats)) break;
             std::this_thread::sleep_for(10ms);
         } while (std::chrono::steady_clock::now() < deadline);
 
@@ -179,6 +186,10 @@ int main() {
         REQUIRE_METRIC(stats.compaction_tasks_submitted > 0);
         REQUIRE_METRIC(stats.compaction_tasks_started > 0);
         REQUIRE_METRIC(stats.scheduler_compaction_tasks > 0);
+
+        // 后台阶段证据全部取得后，才执行前台收尾；收尾数据不参与上面的证明。
+        REQUIRE_METRIC(db.Flush().ok());
+        REQUIRE_METRIC(db.Compact().ok());
     }
 
     fs::remove_all(dir, ec);
