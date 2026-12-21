@@ -45,6 +45,30 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+const char* OsName() noexcept {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "unknown";
+#endif
+}
+
+const char* ArchName() noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    return "x86_64";
+#elif defined(_M_ARM64) || defined(__aarch64__)
+    return "arm64";
+#elif defined(_M_IX86) || defined(__i386__)
+    return "x86";
+#else
+    return "unknown";
+#endif
+}
+
 struct RunResult {
     double elapsed_ms = 0.0;
     double ops_per_sec = 0.0;
@@ -115,9 +139,14 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
     opt.memtable_entries = 10'000'000;
     opt.memtable_bytes = 1ull * 1024 * 1024 * 1024;
 
-    const uint64_t total_operations = ops_per_thread * static_cast<uint64_t>(threads);
     if (threads <= 0 || ops_per_thread == 0 ||
-        total_operations / static_cast<uint64_t>(threads) != ops_per_thread) {
+        ops_per_thread > (std::numeric_limits<uint64_t>::max)() /
+            static_cast<uint64_t>(threads)) {
+        std::fprintf(stderr, "invalid write benchmark workload\\n");
+        return false;
+    }
+    const uint64_t total_operations = ops_per_thread * static_cast<uint64_t>(threads);
+    if (total_operations == 0) {
         std::fprintf(stderr, "invalid write benchmark workload\n");
         return false;
     }
@@ -125,6 +154,20 @@ bool RunBench(int threads, bool sync, uint64_t ops_per_thread, int repeat,
     bool ok = true;
     {
         lsm::DB db(opt);
+        const std::string memtable_type = lsm::MemTableTypeName(opt.memtable_type);
+        std::printf(
+            "[write_config] sync_wal=%d memtable_type=%s memtable_shards_config=%d "
+            "memtable_entries=%zu memtable_bytes=%zu level0_trigger=%d "
+            "wal_cas=%d wal_direct_encode=%d wal_spin_ns=%u write_buffer_bytes=%zu "
+            "lock_free_backpressure=%d async_rotation_io=%d wal_group_commit_us=%u "
+            "wal_cas_batch_us=%u wal_sync_interval_us=%u wal_bytes_per_sync=%zu\\n",
+            opt.sync_wal ? 1 : 0, memtable_type.c_str(), opt.memtable_shards,
+            opt.memtable_entries, opt.memtable_bytes, opt.level0_trigger,
+            opt.wal_cas ? 1 : 0, opt.wal_direct_encode ? 1 : 0,
+            opt.wal_spin_ns, opt.write_buffer_bytes,
+            opt.lock_free_backpressure ? 1 : 0, opt.async_rotation_io ? 1 : 0,
+            opt.wal_group_commit_us, opt.wal_cas_batch_us,
+            opt.wal_sync_interval_us, opt.wal_bytes_per_sync);
         const std::string value = "value";
         std::vector<std::vector<std::string>> keys(static_cast<size_t>(threads));
         for (int t = 0; t < threads; ++t) {
