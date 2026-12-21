@@ -1,0 +1,127 @@
+// ============================================================================
+// 文件: test_metrics_integration.cpp
+// 模块: DB 生产测量路径集成测试
+// 职责: 强制触发真实后台 Flush/Compaction，断言各生产阶段计时器确实执行。
+// 判定原则: 仅检查退出码不足以证明 profile 覆盖后台路径；本测试核验阶段调用数。
+// ============================================================================
+#include "lsm/db.h"
+#include "lsm/options.h"
+#include "lsm/write_options.h"
+
+#include <cassert>
+#include <chrono>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <thread>
+
+int main() {
+    namespace fs = std::filesystem;
+    using namespace std::chrono_literals;
+
+    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path dir = fs::temp_directory_path() /
+        ("lsm_metrics_integration_" + std::to_string(nonce));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+
+    lsm::Options opt;
+    opt.db_path = dir.string();
+    opt.memtable_bytes = 32 * 1024;
+    opt.memtable_entries = 32;
+    opt.level0_trigger = 2;
+    opt.flush_threads = 1;
+    opt.compaction_threads = 1;
+    opt.max_parallel_compactions = 1;
+    opt.parallel_flush_builders = 1;
+    opt.sync_wal = false;
+    opt.collect_write_path_stats = true;
+    opt.write_path_stats_sample_every = 1;
+
+    {
+        lsm::DB db(opt);
+
+        // 大于 memtable 阈值的确定性负载会轮转多个 immutable，
+        // 由后台调度器实际执行 Flush；L0 trigger=2 会实际触发 Compaction。
+        for (int i = 0; i < 256; ++i) {
+            const std::string key = "metrics-key-" + std::to_string(i);
+            const std::string value(512, static_cast<char>('a' + (i % 26)));
+            const lsm::Status st = db.Put(key, value);
+            assert(st.ok());
+        }
+
+        // 单次显式 Sync 强制经过 WAL durable-boundary → MANIFEST 元数据回调。
+        lsm::WriteOptions sync_options;
+        sync_options.sync = true;
+        assert(db.Put("metrics-sync-boundary", "durable", sync_options).ok());
+
+        assert(db.Flush().ok());
+        assert(db.Compact().ok());
+
+        // 后台队列完成状态异步变化；阶段累计量是单调观测值。
+        // 限时轮询避免测试对固定调度延迟作假设。
+        const auto deadline = std::chrono::steady_clock::now() + 20s;
+        lsm::Stats stats;
+        do {
+            stats = db.GetStats();
+            if (stats.flush_tasks_started > 0 &&
+                stats.scheduler_flush_tasks > 0 &&
+                stats.compactions > 0) {
+                break;
+            }
+            std::this_thread::sleep_for(10ms);
+        } while (std::chrono::steady_clock::now() < deadline);
+
+        stats = db.GetStats();
+        assert(stats.weakly_consistent);
+        assert(stats.puts >= 257);
+        assert(stats.flushes > 0);
+        assert(stats.compactions > 0);
+
+        // 延迟直方图：全采样间隔为 1，实际样本必须覆盖所有 eligible 调用。
+        assert(stats.write_path.write_latency.eligible_count >= 257);
+        assert(stats.write_path.write_latency.count ==
+            stats.write_path.write_latency.eligible_count);
+        assert(stats.write_path.write_latency.sampling_interval == 1);
+        assert(stats.write_path.write_latency.ObservedSamplingRatio() == 1.0);
+
+        // WAL：编码/CRC 与 durable metadata 提交分开计数；Append/Sync 仍使用
+        // WAL 自身的 queue_wait / append_io / sync 累计字段。
+        assert(stats.write_path.wal_encode.calls > 0);
+        assert(stats.write_path.wal_metadata_commit.calls > 0);
+        assert(stats.write_path.wal_append_io_ns > 0);
+
+        // Flush：以下断言分别证明真实的内容构建、Finish、文件 Sync、目录 Sync、
+        // reader 打开、MANIFEST 提交、SuperVersion 发布和 WAL 回收已执行。
+        assert(stats.write_path.flush_iterate_add.calls > 0);
+        assert(stats.write_path.flush_finish.calls > 0);
+        assert(stats.write_path.flush_file_sync.calls > 0);
+        assert(stats.write_path.flush_directory_sync.calls > 0);
+        assert(stats.write_path.flush_reader_open.calls > 0);
+        assert(stats.write_path.flush_manifest_commit.calls > 0);
+        assert(stats.write_path.flush_publish.calls > 0);
+        assert(stats.write_path.flush_reclaim.calls > 0);
+
+        // Compaction：Prepare/Run/Commit 与 Commit 子阶段均需真实执行，
+        // trivial move 不能代替本测试要求的输入归并和输出生成。
+        assert(stats.write_path.compaction_plan.calls > 0);
+        assert(stats.write_path.compaction_prepare.calls > 0);
+        assert(stats.write_path.compaction_run.calls > 0);
+        assert(stats.write_path.compaction_commit.calls > 0);
+        assert(stats.write_path.compaction_directory_sync.calls > 0);
+        assert(stats.write_path.compaction_reader_open.calls > 0);
+        assert(stats.write_path.compaction_manifest_commit.calls > 0);
+        assert(stats.write_path.compaction_reclaim.calls > 0);
+
+        // 后台任务必须在调度器中真实提交并开始，不能用前台 Flush/Compact
+        // 的成功返回伪装后台 profile 已覆盖。
+        assert(stats.flush_tasks_submitted > 0);
+        assert(stats.flush_tasks_started > 0);
+        assert(stats.scheduler_flush_tasks > 0);
+        assert(stats.compaction_tasks_submitted > 0);
+        assert(stats.compaction_tasks_started > 0);
+    }
+
+    fs::remove_all(dir, ec);
+    return 0;
+}
