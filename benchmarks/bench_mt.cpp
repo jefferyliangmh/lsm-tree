@@ -92,6 +92,34 @@ static uint64_t Delta(uint64_t before, uint64_t after) {
     return after >= before ? after - before : 0;
 }
 
+// 计算两个弱一致快照间的采样估算总耗时。
+// 必须使用“增量样本均值 × 增量 eligible 次数”，不能直接用 sampled total / ops，
+// 否则 1/N 采样会把展示数值低估约 N 倍；也不使用整个生命周期比值替代窗口口径。
+static uint64_t EstimatedDurationDelta(const lsm::DurationSnapshot& before,
+    const lsm::DurationSnapshot& after) {
+    const uint64_t sampled_ns = Delta(before.total_ns, after.total_ns);
+    const uint64_t samples = Delta(before.calls, after.calls);
+    const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
+    if (samples == 0 || eligible == 0) return 0;
+    const long double estimate = static_cast<long double>(sampled_ns) *
+        static_cast<long double>(eligible) / static_cast<long double>(samples);
+    const auto maximum = std::numeric_limits<uint64_t>::max();
+    return estimate >= static_cast<long double>(maximum)
+        ? maximum : static_cast<uint64_t>(estimate);
+}
+
+// 打印一个阶段的采样覆盖，便于判断估算是否有足够样本支撑。
+static void PrintDurationCoverage(const char* name,
+    const lsm::DurationSnapshot& before, const lsm::DurationSnapshot& after) {
+    const uint64_t calls = Delta(before.calls, after.calls);
+    const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
+    const uint32_t interval = after.sampling_interval;
+    const double ratio = eligible == 0 ? 0.0 :
+        static_cast<double>(calls) / static_cast<double>(eligible);
+    std::printf(" %s=%llu/%llu/%u/%.3f", name,
+        (unsigned long long)calls, (unsigned long long)eligible, interval, ratio);
+}
+
 // 功能: 输出一个阶段内写路径各分段的耗时增量（diagnostics=1 时调用）。
 // 原理: 引擎累计 ns 计数器取阶段前后差值，除以操作数得 avg ns/op，
 //       再按分段占比定位瓶颈（背压等待/写锁/WAL/memtable 锁/插入/轮转）。
@@ -166,42 +194,95 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     }
     std::printf("\n");
     std::printf("[WRITE-COORD] gate=%.0f completion_prepare=%.0f completion_publish=%.0f "
-        "completion_lock=%.0f rotation_lock=%.0f rotation_prepare=%.0f rotation_commit=%.0f ns/op\n",
-        ns_per_op(Delta(before.checkpoint_gate_wait.total_ns, after.checkpoint_gate_wait.total_ns)),
-        ns_per_op(Delta(before.completion_prepare.total_ns, after.completion_prepare.total_ns)),
-        ns_per_op(Delta(before.completion_publish.total_ns, after.completion_publish.total_ns)),
-        ns_per_op(Delta(before.completion_lock_wait.total_ns, after.completion_lock_wait.total_ns)),
-        ns_per_op(Delta(before.rotation_lock_wait.total_ns, after.rotation_lock_wait.total_ns)),
-        ns_per_op(Delta(before.rotation_prepare.total_ns, after.rotation_prepare.total_ns)),
-        ns_per_op(Delta(before.rotation_commit.total_ns, after.rotation_commit.total_ns)));
+        "completion_lock=%.0f rotation_lock=%.0f rotation_prepare=%.0f rotation_commit=%.0f est_ns/op\n",
+        ns_per_op(EstimatedDurationDelta(before.checkpoint_gate_wait, after.checkpoint_gate_wait)),
+        ns_per_op(EstimatedDurationDelta(before.completion_prepare, after.completion_prepare)),
+        ns_per_op(EstimatedDurationDelta(before.completion_publish, after.completion_publish)),
+        ns_per_op(EstimatedDurationDelta(before.completion_lock_wait, after.completion_lock_wait)),
+        ns_per_op(EstimatedDurationDelta(before.rotation_lock_wait, after.rotation_lock_wait)),
+        ns_per_op(EstimatedDurationDelta(before.rotation_prepare, after.rotation_prepare)),
+        ns_per_op(EstimatedDurationDelta(before.rotation_commit, after.rotation_commit)));
+    std::printf("[WRITE-COORD-SAMPLES]");
+    PrintDurationCoverage("gate", before.checkpoint_gate_wait, after.checkpoint_gate_wait);
+    PrintDurationCoverage("complete_prepare", before.completion_prepare, after.completion_prepare);
+    PrintDurationCoverage("complete_publish", before.completion_publish, after.completion_publish);
+    PrintDurationCoverage("complete_lock", before.completion_lock_wait, after.completion_lock_wait);
+    PrintDurationCoverage("rotation_lock", before.rotation_lock_wait, after.rotation_lock_wait);
+    PrintDurationCoverage("rotation_prepare", before.rotation_prepare, after.rotation_prepare);
+    PrintDurationCoverage("rotation_commit", before.rotation_commit, after.rotation_commit);
+    std::printf("\n");
+    std::printf("[CAPACITY] fast_check=%.0f stop_wait=%.0f slowdown_wait=%.0f "
+        "compaction_backlog_wait=%.0f est_ns/op\n",
+        ns_per_op(EstimatedDurationDelta(before.capacity_fast_check, after.capacity_fast_check)),
+        ns_per_op(EstimatedDurationDelta(before.capacity_stop_wait, after.capacity_stop_wait)),
+        ns_per_op(EstimatedDurationDelta(before.capacity_slowdown_wait, after.capacity_slowdown_wait)),
+        ns_per_op(EstimatedDurationDelta(before.capacity_compaction_backlog_wait,
+            after.capacity_compaction_backlog_wait)));
     std::printf("[MEMTABLE-MICRO] key_encode=%.0f shard_lock=%.0f search=%.0f node_create=%.0f "
-        "node_link=%.0f ns/op; nodes=%llu node_bytes=%llu search_steps=%llu comparisons=%llu "
+        "node_link=%.0f est_ns/op; nodes=%llu node_bytes=%llu search_steps=%llu comparisons=%llu "
         "heap_key_fallbacks=%llu\n",
-        ns_per_op(Delta(before.memtable_key_encode.total_ns, after.memtable_key_encode.total_ns)),
-        ns_per_op(Delta(before.memtable_shard_lock_wait.total_ns, after.memtable_shard_lock_wait.total_ns)),
-        ns_per_op(Delta(before.memtable_skiplist_search.total_ns, after.memtable_skiplist_search.total_ns)),
-        ns_per_op(Delta(before.memtable_skiplist_node_create.total_ns, after.memtable_skiplist_node_create.total_ns)),
-        ns_per_op(Delta(before.memtable_skiplist_node_link.total_ns, after.memtable_skiplist_node_link.total_ns)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_key_encode, after.memtable_key_encode)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_shard_lock_wait, after.memtable_shard_lock_wait)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_skiplist_search, after.memtable_skiplist_search)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_skiplist_node_create, after.memtable_skiplist_node_create)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_skiplist_node_link, after.memtable_skiplist_node_link)),
         (unsigned long long)Delta(before.skiplist_node_allocations, after.skiplist_node_allocations),
         (unsigned long long)Delta(before.skiplist_node_bytes, after.skiplist_node_bytes),
         (unsigned long long)Delta(before.skiplist_search_steps, after.skiplist_search_steps),
         (unsigned long long)Delta(before.skiplist_comparisons, after.skiplist_comparisons),
         (unsigned long long)Delta(before.skiplist_key_heap_fallbacks, after.skiplist_key_heap_fallbacks));
+    std::printf("[MEMTABLE-MICRO-SAMPLES]");
+    PrintDurationCoverage("key_encode", before.memtable_key_encode, after.memtable_key_encode);
+    PrintDurationCoverage("shard_lock", before.memtable_shard_lock_wait, after.memtable_shard_lock_wait);
+    PrintDurationCoverage("search", before.memtable_skiplist_search, after.memtable_skiplist_search);
+    PrintDurationCoverage("node_create", before.memtable_skiplist_node_create, after.memtable_skiplist_node_create);
+    PrintDurationCoverage("node_link", before.memtable_skiplist_node_link, after.memtable_skiplist_node_link);
+    std::printf("\n");
     std::printf("[MEMTABLE-OTHER] meta_lock=%.0f meta_append=%.0f flat_append=%.0f "
-        "flat_merge=%.0f flat_snapshot=%.0f flat_accounting=%.0f ns/op; "
+        "flat_merge=%.0f flat_snapshot=%.0f flat_accounting=%.0f est_ns/op; "
         "meta_records=%llu flat_chunks=%llu flat_merged_records=%llu\n",
-        ns_per_op(Delta(before.memtable_meta_lock_wait.total_ns, after.memtable_meta_lock_wait.total_ns)),
-        ns_per_op(Delta(before.memtable_meta_append.total_ns, after.memtable_meta_append.total_ns)),
-        ns_per_op(Delta(before.memtable_flat_record_append.total_ns, after.memtable_flat_record_append.total_ns)),
-        ns_per_op(Delta(before.memtable_flat_run_merge.total_ns, after.memtable_flat_run_merge.total_ns)),
-        ns_per_op(Delta(before.memtable_flat_snapshot_publish.total_ns, after.memtable_flat_snapshot_publish.total_ns)),
-        ns_per_op(Delta(before.memtable_flat_index_accounting.total_ns, after.memtable_flat_index_accounting.total_ns)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_meta_lock_wait, after.memtable_meta_lock_wait)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_meta_append, after.memtable_meta_append)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_flat_record_append, after.memtable_flat_record_append)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_flat_run_merge, after.memtable_flat_run_merge)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_flat_snapshot_publish, after.memtable_flat_snapshot_publish)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_flat_index_accounting, after.memtable_flat_index_accounting)),
         (unsigned long long)Delta(before.meta_records, after.meta_records),
         (unsigned long long)Delta(before.flat_chunk_allocations, after.flat_chunk_allocations),
         (unsigned long long)Delta(before.flat_run_merge_records, after.flat_run_merge_records));
-    std::printf("[SCHEDULE-SUBMIT] flush=%.0f compaction=%.0f ns/op\n",
-        ns_per_op(Delta(before.flush_schedule_submit.total_ns, after.flush_schedule_submit.total_ns)),
-        ns_per_op(Delta(before.compaction_schedule_submit.total_ns, after.compaction_schedule_submit.total_ns)));
+    std::printf("[SCHEDULE-SUBMIT] flush=%.0f compaction=%.0f est_ns/op\n",
+        ns_per_op(EstimatedDurationDelta(before.flush_schedule_submit, after.flush_schedule_submit)),
+        ns_per_op(EstimatedDurationDelta(before.compaction_schedule_submit, after.compaction_schedule_submit)));
+    std::printf("[WAL-MICRO] node_acquire=%.0f reserve=%.0f enqueue_link=%.0f queue_drain=%.0f "
+        "batch_assemble=%.0f io_lock=%.0f buffer_build=%.0f prepare_write=%.0f durable_boundary=%.0f est_ns/op\n",
+        ns_per_op(EstimatedDurationDelta(before.wal_cas_node_acquire, after.wal_cas_node_acquire)),
+        ns_per_op(EstimatedDurationDelta(before.wal_cas_enqueue_reserve, after.wal_cas_enqueue_reserve)),
+        ns_per_op(EstimatedDurationDelta(before.wal_cas_enqueue_link, after.wal_cas_enqueue_link)),
+        ns_per_op(EstimatedDurationDelta(before.wal_cas_queue_drain, after.wal_cas_queue_drain)),
+        ns_per_op(EstimatedDurationDelta(before.wal_cas_batch_assemble, after.wal_cas_batch_assemble)),
+        ns_per_op(EstimatedDurationDelta(before.wal_io_mutex_wait, after.wal_io_mutex_wait)),
+        ns_per_op(EstimatedDurationDelta(before.wal_batch_buffer_build, after.wal_batch_buffer_build)),
+        ns_per_op(EstimatedDurationDelta(before.wal_prepare_write, after.wal_prepare_write)),
+        ns_per_op(EstimatedDurationDelta(before.wal_durable_boundary, after.wal_durable_boundary)));
+    std::printf("[WAL-MICRO-SAMPLES]");
+    PrintDurationCoverage("node_acquire", before.wal_cas_node_acquire, after.wal_cas_node_acquire);
+    PrintDurationCoverage("reserve", before.wal_cas_enqueue_reserve, after.wal_cas_enqueue_reserve);
+    PrintDurationCoverage("link", before.wal_cas_enqueue_link, after.wal_cas_enqueue_link);
+    PrintDurationCoverage("drain", before.wal_cas_queue_drain, after.wal_cas_queue_drain);
+    PrintDurationCoverage("assemble", before.wal_cas_batch_assemble, after.wal_cas_batch_assemble);
+    PrintDurationCoverage("io_lock", before.wal_io_mutex_wait, after.wal_io_mutex_wait);
+    PrintDurationCoverage("buffer", before.wal_batch_buffer_build, after.wal_batch_buffer_build);
+    PrintDurationCoverage("prepare", before.wal_prepare_write, after.wal_prepare_write);
+    PrintDurationCoverage("boundary", before.wal_durable_boundary, after.wal_durable_boundary);
+    std::printf("\n");
+    std::printf("[WAL-CAS-WORK] pool_hits=%llu pool_misses=%llu reserve_retries=%llu "
+        "leader_contention=%llu completion_spins=%llu completion_yields=%llu\n",
+        (unsigned long long)Delta(before.wal_cas_pool_hits, after.wal_cas_pool_hits),
+        (unsigned long long)Delta(before.wal_cas_pool_misses, after.wal_cas_pool_misses),
+        (unsigned long long)Delta(before.wal_cas_queue_reserve_retries, after.wal_cas_queue_reserve_retries),
+        (unsigned long long)Delta(before.wal_cas_leader_contention, after.wal_cas_leader_contention),
+        (unsigned long long)Delta(before.wal_cas_completion_spin_iterations, after.wal_cas_completion_spin_iterations),
+        (unsigned long long)Delta(before.wal_cas_completion_yields, after.wal_cas_completion_yields));
     std::printf("[BG-FLUSH] count=%llu aggregate=%.3f ms avg=%.3f ms\n",
         (unsigned long long)flushes, flush_ns / 1e6,
         flushes == 0 ? 0.0 : flush_ns / 1e6 / flushes);

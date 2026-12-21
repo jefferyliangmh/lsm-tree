@@ -68,10 +68,10 @@ namespace lsm {
     // 计时字段仅在 collect_write_path_stats=true 时非零；单位见各行。
     // WAL 细分项 = 已轮转代际的累计 + 当前活跃 WAL 的实时值。
     struct WritePathStats {
-        // 以下六项各自维护独立阶段采样分母；*_ns 是该阶段样本均值 × eligible 数的估计值。
+        // 高频阶段各自维护独立采样分母；*_ns 是该阶段样本均值 × eligible 数的估计值。
         // 每项必须与末尾对应 DurationSnapshot 的 calls/eligible_calls/sampling_interval 一起解读。
         // sample_every=1 时全采样；sample_every=0 时只累计 eligible 数，不产生时长样本。
-        uint64_t capacity_wait_ns = 0;       // 估计的背压等待（ns）：stop 阻塞 + slowdown 短睡
+        uint64_t capacity_wait_ns = 0;       // WaitForWriteCapacity 整体准入耗时：检查 + 阻塞
         uint64_t write_lock_wait_ns = 0;     // 估计的 write_mu_ 共享锁等待（ns）
         uint64_t wal_append_ns = 0;          // 估计的 WAL Append/AppendBatch 全程（ns）
         uint64_t memtable_lock_wait_ns = 0;  // 估计的 memtable_mu_ 等待（ns）
