@@ -23,6 +23,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <limits>
 
 namespace lsm {
 
@@ -191,6 +192,9 @@ struct DurationSnapshot {
     }
 
     uint64_t EstimatedTotalNs() const noexcept {
+        // 累计值已饱和时，返回上限仅表示“至少达到上限”，调用方必须同时检查
+        // total_ns_overflow，不能把它解释为精确估算值。
+        if (total_ns_overflow) return (std::numeric_limits<uint64_t>::max)();
         // 固定乘 sampling_interval 在短窗口/不完整周期中会系统性低估；
         // 用本阶段自己的 calls/eligible_calls，不能借用其它阶段的分母。
         if (sampling_interval == 0 || calls == 0 || eligible_calls == 0) return 0;
