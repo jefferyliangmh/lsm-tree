@@ -183,7 +183,7 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 该实现因此不具备生产默认资格。后续把 CPU 并发数移到 WAL 初始化阶段缓存，并新增 diagnostics=1 决策路径日志，重新测量其纯写和混合负载。此轮失败数据保留作为回归基准，不能删除或只挑选 8 writer 的单项收益。
 
 
-## 15. 估算累计耗时的二次饱和语义（2026-12-21）
+## 14. 估算累计耗时的二次饱和语义（2026-12-21）
 
 `DurationSnapshot::total_ns` 是实际计时样本耗时和；`EstimatedTotalNs()` 按本阶段 `eligible_calls / calls` 外推，二者具有不同的溢出边界。即使原始 `total_ns_overflow=false`，外推乘法仍可能达到 `uint64_t` 上限。
 
@@ -194,7 +194,7 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 
 测试覆盖原始累计未溢出但外推超限、精确触及上限以及普通估算路径。
 
-## 14. WAL-CAS completion wait 的自旋预算
+## 15. WAL-CAS completion wait 的自旋预算
 
 `wal_cas_completion_spin_iterations` 控制 CAS follower 等待 leader 完成时的自旋预算：每次未完成轮询先递增迭代计数，迭代数小于预算时执行 `CpuRelax()`，达到预算后调用 `std::this_thread::yield()`；预算为 0 时立即 yield。默认 4000，保持原实现逐次迭代行为。它只改变 CPU 等待策略，不改变 completion 的 acquire/release 条件、WAL 顺序或持久化边界。
 
