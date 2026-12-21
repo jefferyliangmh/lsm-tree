@@ -3179,18 +3179,14 @@ namespace lsm {
                             static_cast<uint64_t>(delta_ms) * 1000000ull,
                             std::memory_order_relaxed);
                 }
-                impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
-                impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
-                impl_->immutable_bytes_.fetch_sub(pending.memtable->Bytes(), std::memory_order_release);
                 {
                     ScopedDurationRecorder publish_timer(impl_->stats_.flush_publish,
                         impl_->opt_.collect_write_path_stats);
-                    {
-                        ScopedDurationRecorder publish_timer(impl_->stats_.flush_publish,
-                            impl_->opt_.collect_write_path_stats);
-                        if (!PublishSuperVersionLocked())
-                            st = Status::IOError("reopen required");
-                    }
+                    impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
+                    impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+                    impl_->immutable_bytes_.fetch_sub(pending.memtable->Bytes(), std::memory_order_release);
+                    if (!PublishSuperVersionLocked())
+                        st = Status::IOError("reopen required");
                 }
             }
         }
@@ -3419,12 +3415,12 @@ namespace lsm {
                                 static_cast<uint64_t>(delta_ms) * 1000000ull,
                                 std::memory_order_relaxed);
                     }
-                    impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
-                    impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
-                    impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
                     {
                         ScopedDurationRecorder publish_timer(impl_->stats_.flush_publish,
                             impl_->opt_.collect_write_path_stats);
+                        impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
+                        impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+                        impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
                         if (!PublishSuperVersionLocked())
                             return Status::IOError("reopen required");
                     }
@@ -3569,11 +3565,15 @@ namespace lsm {
                                 static_cast<uint64_t>(delta_ms) * 1000000ull,
                                 std::memory_order_relaxed);
                     }
-                    impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
-                    impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
-                    impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
-                    if (!PublishSuperVersionLocked())
-                        st = Status::IOError("reopen required");
+                    {
+                        ScopedDurationRecorder publish_timer(impl_->stats_.flush_publish,
+                            impl_->opt_.collect_write_path_stats);
+                        impl_->immutable_mems_.erase(impl_->immutable_mems_.begin());
+                        impl_->immutable_count_.store(impl_->immutable_mems_.size(), std::memory_order_release);
+                        impl_->immutable_bytes_.fetch_sub(j.pending.memtable->Bytes(), std::memory_order_release);
+                        if (!PublishSuperVersionLocked())
+                            st = Status::IOError("reopen required");
+                    }
                 }
             }
             if (!st.ok()) {
