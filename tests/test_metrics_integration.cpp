@@ -101,7 +101,45 @@ int main() {
         // 此处仅为该同步直方图制造真实样本，后台覆盖证明已经先行完成。
         REQUIRE_METRIC(db.Flush().ok());
         REQUIRE_METRIC(db.Compact().ok());
-        stats = db.GetStats();
+
+        // GetStats 是逐字段 relaxed 读取的弱一致快照。任务的 eligible
+        // 与 sample 分别在计时器构造/析构时递增，单次并发快照可短暂不相等。
+        // 前台操作返回后等待队列与在途任务排空，并等待全采样字段收敛，
+        // 再验证 calls == eligible_calls；不把瞬时快照撕裂误判成采样丢失。
+        const auto settled_deadline = std::chrono::steady_clock::now() + 20s;
+        const auto samples_complete = [](const lsm::Stats& value) {
+            const auto histogram_complete = [](const lsm::LatencyHistogramSnapshot& h) {
+                return h.sampling_interval == 1 && h.count == h.eligible_count;
+            };
+            const auto duration_complete = [](const lsm::DurationSnapshot& d) {
+                return d.sampling_interval == 1 && d.calls == d.eligible_calls;
+            };
+            return histogram_complete(value.write_path.write_latency) &&
+                histogram_complete(value.write_path.flush_latency) &&
+                histogram_complete(value.write_path.flush_build_latency) &&
+                histogram_complete(value.write_path.compaction_latency) &&
+                duration_complete(value.write_path.capacity_wait) &&
+                duration_complete(value.write_path.write_lock_wait) &&
+                duration_complete(value.write_path.wal_append) &&
+                duration_complete(value.write_path.memtable_add) &&
+                duration_complete(value.write_path.rotation) &&
+                duration_complete(value.write_path.wal_encode) &&
+                duration_complete(value.write_path.compaction_input_read) &&
+                duration_complete(value.write_path.compaction_output_build) &&
+                duration_complete(value.write_path.compaction_output_finish);
+        };
+        bool settled = false;
+        do {
+            stats = db.GetStats();
+            settled = stats.flush_backlog_depth == 0 &&
+                stats.compaction_backlog_depth == 0 &&
+                stats.flush_tasks_inflight == 0 &&
+                stats.compaction_tasks_inflight == 0 &&
+                samples_complete(stats);
+            if (settled) break;
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < settled_deadline);
+        REQUIRE_METRIC(settled);
 
         REQUIRE_METRIC(stats.weakly_consistent);
         REQUIRE_METRIC(stats.puts >= 257);
