@@ -172,6 +172,55 @@ int main() {
         // 一批 ≥2 条），不再强求平均每批 ≥2。
         Check(stats.batches > 0 && stats.batches < stats.records,
             "group commit merged concurrent fsyncs");
+        Check(stats.group_commit_wait.eligible_calls > 0 &&
+            stats.group_commit_wait.calls == stats.group_commit_wait.eligible_calls &&
+            stats.group_commit_wait.sampling_interval == 1,
+            "legacy group-commit wait timer executed and captured every eligible window");
+    }
+
+    {
+        // CAS leader 聚批是另一条生产写入路径；单独证明 leader 的主动等待窗口
+        // 被计时，而不是把它混入 legacy MaybeGather 或入队后 completion wait。
+        const std::string path = (root / "cas-group.wal").string();
+        lsm::WAL::Tuning tuning;
+        tuning.cas_leader = true;
+        tuning.cas_batch_us = 2000;
+        tuning.preallocate_bytes = 0;
+        tuning.stats_sample_every = 1;
+        lsm::WAL wal(path, false, 1, true, tuning);
+        constexpr int kThreads = 4;
+        constexpr int kEach = 128;
+        std::atomic<int> ready{ 0 };
+        std::atomic<bool> go{ false };
+        std::atomic<int> failures{ 0 };
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int index = 0; index < kThreads; ++index) {
+            threads.emplace_back([&wal, &ready, &go, &failures, index] {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (int i = 0; i < kEach; ++i) {
+                    const lsm::Status st = wal.Append(
+                        "cas-" + std::to_string(index) + "-" + std::to_string(i),
+                        "value", lsm::RecordType::kValue);
+                    if (!st.ok()) failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < kThreads)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (std::thread& thread : threads) thread.join();
+        const auto stats = wal.GetWriteStats();
+        Check(failures.load(std::memory_order_relaxed) == 0,
+            "CAS batch-window concurrent appends succeed");
+        Check(stats.records == static_cast<uint64_t>(kThreads * kEach),
+            "CAS batch-window records all reach WAL");
+        Check(stats.cas_batch_wait.eligible_calls > 0 &&
+            stats.cas_batch_wait.calls == stats.cas_batch_wait.eligible_calls &&
+            stats.cas_batch_wait.sampling_interval == 1,
+            "CAS leader batch-wait timer executed and captured every eligible window");
     }
 
     {

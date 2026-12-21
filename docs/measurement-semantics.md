@@ -33,7 +33,7 @@
 
 ## 4. WAL、Flush、Compaction 的阶段定义
 
-**WAL**：DB 侧 Append/AppendBatch 总耗时（inclusive）；组提交互斥锁等待、leader 主动 group-commit 聚批窗口、传统 follower 的 CV 等待、前序编码票号等待、CAS 入队至批次完成等待、编码与 CRC、leader Append I/O、Sync、durable-boundary/segment 元数据提交；同时保留组提交批次数、记录数和批大小直方图。CAS completion wait 会覆盖 leader 的 Append/Sync 时间，group-commit wait 也可能与 follower 等待重叠，均不能相加。WAL 代际轮转时转存累计值，活跃 WAL 的即时值由 GetStats 合并。Append I/O 只测文件 Append 调用；Sync 计时在部分预算/原地路径包含用户态缓冲 Flush，不能把它解释为纯设备 fsync 时间。
+**WAL**：DB 侧 Append/AppendBatch 总耗时（inclusive）；组提交互斥锁等待、leader 主动 group-commit 聚批窗口、传统 follower 的 CV 等待、前序编码票号等待、CAS 入队至批次完成等待、编码与 CRC、leader Append I/O、Sync、durable-boundary/segment 元数据提交；同时保留组提交批次数、记录数和批大小直方图。CAS completion wait 会覆盖 leader 的 Append/Sync 时间，group-commit wait 也可能与 follower 等待重叠，均不能相加。`wal_group_commit_wait` 统计 legacy `MaybeGather` 主动聚批窗口；`wal_cas_batch_wait` 统计 CAS leader 配置 `cas_batch_us>0` 时的主动收集窗口。两者互斥于各自 WAL 实例的写入路径配置；CAS batch wait 与 CAS completion wait 也有包含/重叠关系，不得相加。WAL 代际轮转时转存累计值，活跃 WAL 的即时值由 GetStats 合并。Append I/O 只测文件 Append 调用；Sync 计时在部分预算/原地路径包含用户态缓冲 Flush，不能把它解释为纯设备 fsync 时间。
 
 **Flush**：创建/打开 TableBuilder、immutable 遍历与 TableBuilder Add/meta 构建、FinishUnsynced 内容收尾、SyncAndClose 文件同步、SST 目录 SyncDir、TableReader 打开、MANIFEST LogAndApply、immutable 出队及 SuperVersion 发布、旧 WAL 回收。每个计时点对应实际生产路径；并行批量 Flush 的 worker sync 与串行提交均纳入。
 

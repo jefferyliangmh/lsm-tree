@@ -563,6 +563,10 @@ namespace lsm {
         impl_->stats_.rotation.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_encode.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.wal_group_commit_wait.SetSamplingInterval(
+            impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.wal_cas_batch_wait.SetSamplingInterval(
+            impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.compaction_input_read.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.compaction_output_build.SetSamplingInterval(
@@ -2918,6 +2922,7 @@ namespace lsm {
                 impl_->stats_.wal_cas_completion_wait_ns.fetch_add(
                     old_wal_stats.cas_completion_wait_ns, std::memory_order_relaxed);
                 impl_->stats_.wal_group_commit_wait.Merge(old_wal_stats.group_commit_wait);
+                impl_->stats_.wal_cas_batch_wait.Merge(old_wal_stats.cas_batch_wait);
                 impl_->stats_.wal_append_io_ns.fetch_add(old_wal_stats.append_io_ns,
                     std::memory_order_relaxed);
                 impl_->stats_.wal_flush_to_os_ns.fetch_add(old_wal_stats.flush_to_os_ns,
@@ -5898,7 +5903,7 @@ namespace lsm {
             append_kv("wal_cas_batch_completion_wait_inclusive_ns",
                 wp.wal_cas_completion_wait_ns);
             append_kv("wal_group_commit_wait_ns", wp.wal_group_commit_wait.total_ns);
-            // wal_group_commit_wait_calls 由下面的标准 DurationSnapshot 导出生成。
+            append_kv("wal_cas_batch_wait_ns", wp.wal_cas_batch_wait.total_ns);
             append_kv("wal_encode_ns", wp.wal_encode.total_ns);
             append_kv("wal_append_io_ns", wp.wal_append_io_ns);
             append_kv("wal_append_io_calls", wp.wal_append_io_calls);
@@ -5933,6 +5938,7 @@ namespace lsm {
             append_duration("memtable_add", wp.memtable_add);
             append_duration("rotation", wp.rotation);
             append_duration("wal_group_commit_wait", wp.wal_group_commit_wait);
+            append_duration("wal_cas_batch_wait", wp.wal_cas_batch_wait);
             append_duration("wal_encode", wp.wal_encode);
             append_duration("wal_metadata_commit", wp.wal_metadata_commit);
             append_duration("flush_builder_open", wp.flush_builder_open);
@@ -6165,6 +6171,12 @@ namespace lsm {
                 wal_stats.group_commit_wait.eligible_calls;
             s.write_path.wal_group_commit_wait.max_ns = std::max(
                 s.write_path.wal_group_commit_wait.max_ns, wal_stats.group_commit_wait.max_ns);
+            s.write_path.wal_cas_batch_wait = impl_->stats_.wal_cas_batch_wait.Snapshot();
+            s.write_path.wal_cas_batch_wait.total_ns += wal_stats.cas_batch_wait.total_ns;
+            s.write_path.wal_cas_batch_wait.calls += wal_stats.cas_batch_wait.calls;
+            s.write_path.wal_cas_batch_wait.eligible_calls += wal_stats.cas_batch_wait.eligible_calls;
+            s.write_path.wal_cas_batch_wait.max_ns = std::max(
+                s.write_path.wal_cas_batch_wait.max_ns, wal_stats.cas_batch_wait.max_ns);
             s.write_path.wal_append_io_ns = impl_->stats_.wal_append_io_ns.load(std::memory_order_relaxed) +
                 wal_stats.append_io_ns;
             s.write_path.wal_flush_to_os_ns =

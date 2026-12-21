@@ -720,8 +720,10 @@ int main(int argc, char** argv) {
 
             std::string wal_line = "[wal_phase] weak_snapshot=1 timing_semantics=overlapping_components_not_additive=1";
             append_duration(&wal_line, "encode", p.wal_encode, q.wal_encode);
-            append_duration(&wal_line, "group_commit_wait", p.wal_group_commit_wait,
+            append_duration(&wal_line, "legacy_group_commit_wait", p.wal_group_commit_wait,
                 q.wal_group_commit_wait);
+            append_duration(&wal_line, "cas_leader_batch_wait", p.wal_cas_batch_wait,
+                q.wal_cas_batch_wait);
             append_duration(&wal_line, "metadata_commit", p.wal_metadata_commit, q.wal_metadata_commit);
             wal_line += " mutex_wait_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_mutex_wait_ns, q.wal_mutex_wait_ns)) / 1.0e6);

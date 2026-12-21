@@ -144,6 +144,8 @@ namespace lsm {
         DurationSnapshot memtable_lock_wait;
         DurationSnapshot memtable_add;
         DurationSnapshot rotation;
+        // CAS leader 的主动聚批等待；与入队后批完成等待、Append/Sync 区间重叠。
+        DurationSnapshot wal_cas_batch_wait;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -801,6 +803,7 @@ namespace lsm {
             std::atomic<uint64_t> wal_ticket_wait_ns{ 0 };    // 等待前序编码票号（ns，同上）
             std::atomic<uint64_t> wal_cas_completion_wait_ns{ 0 }; // CAS 入队→本批完成（ns，同上）
             AtomicDurationCounter wal_group_commit_wait;
+            AtomicDurationCounter wal_cas_batch_wait;
             std::atomic<uint64_t> wal_append_io_ns{ 0 };      // WritableFile::Append（ns，同上）
             std::atomic<uint64_t> wal_flush_to_os_ns{ 0 };    // WritableFile::Flush（ns，同上）
             std::atomic<uint64_t> wal_sync_ns{ 0 };           // WritableFile::Sync（ns，同上）

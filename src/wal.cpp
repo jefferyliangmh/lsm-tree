@@ -175,6 +175,8 @@ namespace lsm {
         cas_queue_.SetBaseSeq(initial_sequence - 1);
         // WAL 编码是高频热路径；按 DB 选项采样，Flush/Sync 等 I/O 阶段保持全量。
         encoding_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        group_commit_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        cas_batch_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         DescribeWalPath(path_, &segment_stem_, &segment_index_, &segment_switch_);
         opened_index_ = segment_index_;
         if (read_only) {
@@ -487,6 +489,8 @@ namespace lsm {
             // 入队，批大 → 刷盘/交接次数少（云端批小 ~1.8 条时批固定开销主导）。
             // 自适应：按 ~1µs 片轮询队列序号，连续 ≈2µs 无新写者即提前带队
             // （停增即止，稀疏到达不白付全额窗口）。复查循环的 drain 不聚批。
+            ScopedDurationRecorder cas_batch_wait_timer(
+                cas_batch_wait_duration_, collect_write_path_stats_ && tuning_.cas_batch_us > 0);
             if (tuning_.cas_batch_us > 0) {
                 const auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::microseconds(tuning_.cas_batch_us);
@@ -2057,6 +2061,7 @@ namespace lsm {
         stats.encoding = encoding_duration_.Snapshot();
         stats.group_commit_wait = group_commit_wait_duration_.Snapshot();
         stats.metadata_commit = metadata_commit_duration_.Snapshot();
+        stats.cas_batch_wait = cas_batch_wait_duration_.Snapshot();
         stats.batches = batches_.load(std::memory_order_relaxed);
         stats.records = records_.load(std::memory_order_relaxed);
         stats.segment_dirs = segment_dirs_.load(std::memory_order_relaxed);
