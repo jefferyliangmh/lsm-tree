@@ -1,10 +1,11 @@
 // ============================================================================
 // 文件: bench_metrics_overhead.cpp
 // 模块: 测量观测开销基准
-// 职责: 同一确定性 Put 负载分别运行统计关闭、仅计数(不读时钟)、1/64 低采样
-//       与 1/1 全采样，单线程和四线程各测一组，用实际墙钟耗时量化观测开销。
-// 口径: 计时覆盖 Put 循环及显式 Flush/Compact；建库、线程创建、析构与目录清理不计时。
-//       每次运行使用独立空目录；输出各重复测量值与中位数，不设置预设通过阈值。
+// 职责: 同一确定性 Put 负载分别运行统计关闭、热路径仅计数、1/64 低采样
+//       与 1/1 全采样，单线程和四线程各测一组，量化热路径观测开销。
+// 口径: 计时只覆盖 Put 调用；key 预构造、线程创建、Flush/Compact、析构与清理均在计时外。
+//       使用足够大的 MemTable 避免写入窗口内轮转；真实后台 Flush/Compaction 覆盖由
+//       metrics_integration 独立验证，不把不同模式下非确定的后台任务量混入 A/B。
 // 用法: lsm_bench_metrics_overhead [operations=50000] [repeats=4]
 // ============================================================================
 #include "lsm/db.h"
@@ -62,8 +63,11 @@ namespace {
         opt.write_path_stats_sample_every = sample_every;
         // 小 memtable + 低 L0 trigger，确保每种模式都走 Flush 和真实 Compaction；
         // 维护阶段也纳入计时，避免只量到 Put 热路径而漏掉后台观测成本。
-        opt.memtable_bytes = 512ull * 1024;
-        opt.memtable_entries = 4000;
+        // 写入计时区间不应因后台轮转节奏不同而混入不同数量的 Flush/Compaction。
+        // 当前轮结束后显式 Flush/Compact，相关维护不计入 Put throughput。
+        opt.memtable_bytes = std::max<size_t>(512ull * 1024,
+            static_cast<size_t>(operations) * 512ull);
+        opt.memtable_entries = static_cast<size_t>(operations) + 1;
         opt.level0_trigger = 2;
         opt.flush_threads = 1;
         opt.compaction_threads = 1;
@@ -75,27 +79,31 @@ namespace {
         std::atomic<uint32_t> ready{0};
         std::atomic<bool> start{false};
         std::vector<std::string> errors(writer_threads);
-        std::vector<std::thread> workers;
-        workers.reserve(writer_threads);
+        // 将 key 生成与字符串分配移出测量窗口，避免把 benchmark driver 成本
+        // 误归因到 DB::Put；各线程 key 集互不重叠，仍保持确定性负载。
+        std::vector<std::vector<std::string>> keys(writer_threads);
         const uint64_t base_operations = operations / writer_threads;
         const uint64_t remainder = operations % writer_threads;
         uint64_t next_key = 0;
         for (uint32_t worker = 0; worker < writer_threads; ++worker) {
             const uint64_t count = base_operations + (worker < remainder ? 1 : 0);
-            const uint64_t first_key = next_key;
-            next_key += count;
-            workers.emplace_back([&, worker, count, first_key] {
+            auto& worker_keys = keys[worker];
+            worker_keys.reserve(static_cast<size_t>(count));
+            for (uint64_t i = 0; i < count; ++i)
+                worker_keys.push_back("metrics-overhead-" + std::to_string(next_key++));
+        }
+        std::vector<std::thread> workers;
+        workers.reserve(writer_threads);
+        for (uint32_t worker = 0; worker < writer_threads; ++worker) {
+            workers.emplace_back([&, worker] {
+                const auto& worker_keys = keys[worker];
                 ready.fetch_add(1, std::memory_order_release);
                 while (!start.load(std::memory_order_acquire))
                     std::this_thread::yield();
-                for (uint64_t i = 0; i < count; ++i) {
-                    const uint64_t key_id = first_key + i;
-                    const std::string key =
-                        "metrics-overhead-" + std::to_string(key_id);
+                for (const auto& key : worker_keys) {
                     const lsm::Status st = db.Put(key, value);
                     if (!st.ok()) {
-                        errors[worker] = "key=" + std::to_string(key_id) +
-                            " status=" + st.ToString();
+                        errors[worker] = "key=" + key + " status=" + st.ToString();
                         break;
                     }
                 }
@@ -114,6 +122,8 @@ namespace {
                 std::exit(1);
             }
         }
+        const auto end = Clock::now();
+        // 只在 Put worker 全部退出后停止计时；维护工作不混入前台写吞吐。
         const lsm::Status flush = db.Flush();
         const lsm::Status compact = db.Compact();
         if (!flush.ok() || !compact.ok()) {
@@ -121,7 +131,6 @@ namespace {
                 mode, writer_threads, repeat, flush.ToString().c_str(), compact.ToString().c_str());
             std::exit(1);
         }
-        const auto end = Clock::now();
         const double elapsed_ns =
             static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 end - begin).count());
@@ -185,13 +194,14 @@ namespace {
         out.output_finish_calls = stats.write_path.compaction_output_finish.calls;
         out.output_finish_eligible_calls = stats.write_path.compaction_output_finish.eligible_calls;
         out.output_build_sample_every = stats.write_path.compaction_output_build.sampling_interval;
-        if (stats.flushes == 0 || stats.compactions == 0 ||
-            (enabled && (out.flush_stage_eligible_calls == 0 ||
-                out.compaction_stage_eligible_calls == 0 ||
-                out.output_build_eligible == 0 || out.output_finish_eligible_calls == 0 ||
-                (sample_every > 0 && out.output_build_sampled == 0)))) {
+        if (stats.flushes == 0 || (enabled &&
+            (out.flush_stage_eligible_calls == 0 ||
+             stats.write_path.write_latency.eligible_count != operations ||
+             stats.write_path.write_latency.sampling_interval != sample_every ||
+             (sample_every == 0 && stats.write_path.write_latency.count != 0) ||
+             (sample_every > 0 && stats.write_path.write_latency.count == 0)))) {
             std::fprintf(stderr,
-                "mode=%s repeat=%d measurement did not exercise Flush/Compaction stages\\n",
+                "mode=%s repeat=%d Put sampling or explicit Flush coverage is invalid\\n",
                 mode, repeat);
             std::exit(1);
         }
@@ -211,8 +221,8 @@ int main(int argc, char** argv) {
     const uint64_t operations = argc > 1
         ? static_cast<uint64_t>(std::strtoull(argv[1], nullptr, 10)) : 50000;
     const int repeats = argc > 2 ? std::atoi(argv[2]) : 4;
-    if (operations < 4 || repeats <= 0) {
-        std::fprintf(stderr, "usage: lsm_bench_metrics_overhead [operations>=4] [repeats>0]\n");
+    if (operations < 4 || operations > 1000000 || repeats <= 0) {
+        std::fprintf(stderr, "usage: lsm_bench_metrics_overhead [operations=4..1000000] [repeats>0]\n");
         return 2;
     }
 
@@ -228,13 +238,13 @@ int main(int argc, char** argv) {
 
     const Mode modes[] = {
         { "disabled", false, 0 },
-        { "counters_only", true, 0 },
+        { "hot_path_counters_only", true, 0 },
         { "low_1_64", true, 64 },
         { "full_1_1", true, 1 }
     };
     const uint32_t writer_counts[] = { 1, 4 };
     std::printf("[metrics_overhead] operations=%llu repeats=%d value_bytes=256 "
-        "sync_wal=0 measured_region=Put_Flush_Compact writer_threads=1,4\n",
+        "sync_wal=0 measured_region=Put_only maintenance=outside_timer writer_threads=1,4\n",
         static_cast<unsigned long long>(operations), repeats);
 
     for (size_t thread_index = 0; thread_index < 2; ++thread_index) {
@@ -292,7 +302,7 @@ int main(int argc, char** argv) {
                 Median(throughput));
         }
         const double base = medians[0] > 0 ? medians[0] : 1.0;
-        std::printf("[overhead] threads=%u counters_only_vs_disabled=%.2f%% "
+        std::printf("[overhead] threads=%u hot_path_counters_only_vs_disabled=%.2f%% "
             "low_1_64_vs_disabled=%.2f%% full_1_1_vs_disabled=%.2f%%\n",
             writer_threads, (medians[1] / base - 1.0) * 100.0,
             (medians[2] / base - 1.0) * 100.0,

@@ -49,7 +49,7 @@ Flush/Compaction backlog 定义为 queued + running，各任务状态计数分�
 
 ## 6. 量化测量开销
 
-`lsm_bench_metrics_overhead [operations] [repeats]` 在相同键值负载、关闭 WAL Sync 的条件下，分别比较统计关闭、仅计数（sample_every=0，不读取时钟）、1/64 写延迟采样和 1/1 全采样。小 memtable 与低 L0 trigger 强制执行 Flush/Compaction；计时覆盖 Put 循环及显式 Flush/Compact，因此能同时反映写路径采样和后台阶段计时成本。输出每轮 elapsed_ms、ns/op、ops/s、阶段调用数，以及中位数和相对关闭模式的差值。建库、析构和目录清理不计入计时区间。结果会受 OS 调度、页缓存、CPU 频率和存储设备状态影响，应看多轮中位数，不用单轮值作结论。
+`lsm_bench_metrics_overhead [operations] [repeats]` 是前台 Put-only 的观测开销校准：固定 key/value 负载、关闭逐批 WAL Sync，比较 disabled、hot_path_counters_only（sample_every=0）、1/64 和 1/1 四种模式。key 预构造、线程创建、DB 构造、显式 Flush/Compact、析构和目录清理均在计时区间外；MemTable 阈值按操作数放大，避免不同采样模式的后台轮转节奏污染前台 A/B。计时窗口仅为全部 Put worker 从统一起点到全部完成。每轮结束仍显式 Flush/Compact，并核验 Flush 覆盖；真实后台 Flush/Compaction 子阶段覆盖由 `metrics_integration` 单独验证，不将其采样次数混入 Put-only 基准。输出每轮 elapsed_ms、ns/op、ops/s、write_latency eligible/sampled 以及中位数和相对 disabled 的差值。结果受 OS 调度、CPU 频率和存储状态影响，应看多轮中位数及离散程度，不用单轮值作结论。
 
 ## 7. 测试有效性
 
@@ -60,4 +60,4 @@ Flush/Compaction backlog 定义为 queued + running，各任务状态计数分�
 
 `lsm_write_path_profile` 在启动时输出构建元数据行：完整 Git commit SHA、CMake 检测到的编译器 ID/版本、构建类型、OS 家族、CPU 架构和硬件并发线程数。该信息用于识别归档结果的构建来源；它不替代 CPU 型号/频率、内核版本、文件系统、存储设备、挂载参数等运行环境记录，这些字段仍需由测量执行环境补充。
 
-`lsm_bench_metrics_overhead` 的观测模式包括 disabled、counters_only（`sample_every=0`，只累计 eligible，不读取时钟/不记录延迟样本）、low_1_64 和 full_1_1。比较时必须同时检查阶段 eligible 覆盖与 sampled 数，不能把 counters_only 的零样本解释为零耗时。CI 归档每轮原始数据及中位数；结果只用于量化测量扰动，不设置不具备硬件可迁移性的固定性能阈值。
+`lsm_bench_metrics_overhead` 的模式名 hot_path_counters_only 表示：被 `write_path_stats_sample_every` 控制的高频前台阶段只累计 eligible，不读取时钟、不产生延迟样本；Flush/Compaction 等低频阶段仍按设计全量计时，但它们不在 Put-only 计时窗口内。不要将其误称为全库所有指标均不读时钟。CI 的 Profile/Soak 使用 1/64 作为低扰动诊断档；1/1 全采样只用于受控测量和覆盖测试。

@@ -62,15 +62,15 @@ jobs:
           ./build-linux/lsm_tune --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
       - name: lsm_soak write-path profile smoke
         run: |
-          ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile --measure-write-path 1 --sample-every 1 --report out/ci/soak-profile.log
+          ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile --measure-write-path 1 --sample-every 64 --report out/ci/soak-profile.log
       - name: Write-path node attribution diagnostic (no A/B)
         run: |
           mkdir -p out/ci
-          ./build-linux/lsm_write_path_profile 4 5000 128 0 1 1 out/ci/write-path-profile-baseline.tsv | tee out/ci/write-path-profile.log
+          ./build-linux/lsm_write_path_profile 4 5000 128 0 1 64 out/ci/write-path-profile-baseline.tsv | tee out/ci/write-path-profile.log
       - name: Metrics overhead calibration (repeated A/B)
         run: |
           mkdir -p out/ci
-          ./build-linux/lsm_bench_metrics_overhead 5000 4 | tee out/ci/metrics-overhead.log
+          ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4

@@ -367,3 +367,13 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 ---
 
 **最终原则：先保证数据路径真实、完整、可证明，再用低扰动、可审计的测量解释性能。任何性能优化都不能以削弱持久化、原子可见性或恢复完整性为代价。**
+
+
+## 13. 2026-12-21 测量审计补充
+
+- 最新已完成验证基线：commit `58a305adfe234b70e799c6c62c57e3ff7ba503ea`，Linux GCC Release 与 Linux TSan 均通过；Windows MSVC 按开发期策略跳过。对应 CI Run `50755710182`。
+- 该提交的 CI profile 使用 1/1 全采样，输出的 4 线程 Put 负载为 20,000 ops、0.106s、约 188,103 ops/s；该值是单次、全采样诊断值，不作为生产性能基线。
+- 观测开销实验发现 full_1_1 相对 disabled 的单轮中位数差异较大（1 线程 +96.23%，4 线程 +55.34%）。由于原实验将 Put、显式 Flush、显式 Compact 混合计时，且小 MemTable 下后台任务次数随模式变化，该批数据只说明全量计时有明显扰动，不作为精确开销结论。
+- 原 `counters_only` 命名不够准确：选定高频前台阶段 sample_every=0 不读取时钟，但 Flush/Compaction 等低频阶段仍全量计时。后续统一称为 `hot_path_counters_only`，避免误解为全库无时钟采集。
+- 本轮重构后开销基准改为 Put-only：预构造 key、在计时外创建线程/DB、按操作数提高 MemTable 阈值、计时结束后显式 Flush/Compact；后台真实阶段覆盖由 `metrics_integration` 单独验证。
+- 当前阶段只建立测量可信度，不以单次 profile 的阶段 inclusive 时间直接确定库代码优化点。实际性能重构必须使用同一负载、同一 WAL Sync 契约、同一选项与环境，至少 5 轮独立测量，并同时检查吞吐、P50/P95/P99、写放大、后台积压、错误数与恢复正确性。

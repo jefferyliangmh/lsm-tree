@@ -574,7 +574,7 @@ add_executable(lsm_bench_write_contention benchmarks/bench_write_contention.cpp)
 target_link_libraries(lsm_bench_write_contention PRIVATE lsm)
 set_platform_options(lsm_bench_write_contention)
 
-# 测量观测开销校准：关闭、仅计数(不读时钟)、1/64 低采样、1/1 全采样。
+# 前台 Put-only 测量观测开销校准：关闭、热路径仅计数、1/64、1/1；维护在计时外。
 add_executable(lsm_bench_metrics_overhead benchmarks/bench_metrics_overhead.cpp)
 target_link_libraries(lsm_bench_metrics_overhead PRIVATE lsm)
 set_platform_options(lsm_bench_metrics_overhead)
