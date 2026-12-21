@@ -520,8 +520,9 @@ static void TestWalCasLeaderHandoffProgress() {
     constexpr int kThreads = 8;
     constexpr int kWritesPerThread = 500;
     for (int round = 0; round < kRounds; ++round) {
-        const std::string path = FreshPath(
-            "wal_cas_leader_handoff_" + std::to_string(round) + ".log");
+        const std::string filename =
+            "wal_cas_leader_handoff_" + std::to_string(round) + ".log";
+        const std::string path = FreshPath(filename.c_str());
         {
             lsm::WAL::Tuning tuning;
             tuning.cas_leader = true;
