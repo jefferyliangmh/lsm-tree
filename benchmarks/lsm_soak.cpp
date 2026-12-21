@@ -647,10 +647,10 @@ int main(int argc, char** argv) {
             const uint64_t write_successes_delta = delta(s.write_successes, prev.write_successes);
             const uint64_t write_failures_delta = delta(s.write_failures, prev.write_failures);
             SoakLog(report,
-                "[write_outcomes] window_s=%.3f calls_delta=%llu success_delta=%llu "
+                "[write_outcomes] metrics_enabled=%d window_s=%.3f calls_delta=%llu success_delta=%llu "
                 "failure_delta=%llu calls_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
                 "invalid_argument_errors_delta=%llu busy_errors_delta=%llu not_found_errors_delta=%llu\n",
-                window_s,
+                cfg.measure_write_path ? 1 : 0, window_s,
                 static_cast<unsigned long long>(write_calls_delta),
                 static_cast<unsigned long long>(write_successes_delta),
                 static_cast<unsigned long long>(write_failures_delta),
