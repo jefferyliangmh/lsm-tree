@@ -228,9 +228,14 @@ namespace lsm {
                 }
                 tables_[h]->Insert(Slice(ikey_buf, ikey_len), Slice(value), metrics);
             }
-            // relaxed 统计：轮转阈值判断允许瞬时误差，无需同步语义。
-            size_.fetch_add(1, std::memory_order_relaxed);
-            bytes_.fetch_add(add_bytes, std::memory_order_relaxed);
+            // MemTable 级别的总量镜像与 SkipList shard 内部统计分开测量。
+            // 两次 relaxed 原子只服务轮转阈值/容量快照，不承担数据发布语义。
+            {
+                ScopedDurationRecorder accounting_timer(
+                    metrics ? metrics->global_accounting : nullptr, metrics != nullptr);
+                size_.fetch_add(1, std::memory_order_relaxed);
+                bytes_.fetch_add(add_bytes, std::memory_order_relaxed);
+            }
         }
 
         // 点查结果：found 是否命中；value 值拷贝；type kValue=存在 / kDeletion=墓碑；

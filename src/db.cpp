@@ -562,6 +562,8 @@ namespace lsm {
 
         // 在启动后台线程/打开 WAL 前配置高频阶段计时器；之后采样间隔只读。
         impl_->stats_.capacity_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.capacity_mutex_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.capacity_recheck_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_fast_check.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_stop_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_slowdown_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
@@ -571,6 +573,12 @@ namespace lsm {
         impl_->stats_.memtable_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.memtable_add.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.rotation.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.rotation_write_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.rotation_memtable_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.rotation_file_number_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_global_accounting.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_flat_global_accounting.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.write_commit_accounting.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_encode.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_group_commit_wait.SetSamplingInterval(
@@ -588,8 +596,12 @@ namespace lsm {
         // 高频微阶段使用与外层写路径相同的采样间隔；每项独立维护 eligible 分母。
         impl_->stats_.checkpoint_gate_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.completion_prepare.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.completion_prepare_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.completion_prepare_reserve.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.completion_publish.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.completion_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.completion_range_update.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.ryw_cache_miss_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.write_batch_accounting.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.read_your_writes_publish.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.memtable_key_encode.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
@@ -1546,6 +1558,8 @@ namespace lsm {
         // 背压重试循环: 每轮先等容量再抢共享锁复核；终止于写入成功或出错。
         try {
         while (true) {
+            if (impl_->opt_.collect_write_path_stats)
+                impl_->stats_.write_loop_attempts.fetch_add(1, std::memory_order_relaxed);
             Status capacity_status;
             {
                 ScopedDurationRecorder capacity_timer(impl_->stats_.capacity_wait,
@@ -1569,6 +1583,8 @@ namespace lsm {
             // 之前排空所有更早的写者。之后到达的写者在等待前先放弃共享锁，
             // 因此不会阻塞检查点的 Flush/轮转。
             if (impl_->checkpoint_active_.load(std::memory_order_acquire)) {
+                if (impl_->opt_.collect_write_path_stats)
+                    impl_->stats_.write_checkpoint_retries.fetch_add(1, std::memory_order_relaxed);
                 write_lk.unlock();
                 std::unique_lock gate_lock(impl_->checkpoint_gate_mu_);
                 {
@@ -1599,10 +1615,17 @@ namespace lsm {
             }
             else {
                 // 慢路径（默认）: 加锁读真实队列长度，语义与快路径一致。
-                std::lock_guard lk(impl_->memtable_mu_);
+                std::unique_lock lk(impl_->memtable_mu_, std::defer_lock);
+                {
+                    ScopedDurationRecorder recheck_timer(impl_->stats_.capacity_recheck_lock_wait,
+                        impl_->opt_.collect_write_path_stats);
+                    lk.lock();
+                }
                 capacity_available = impl_->immutable_mems_.size() < impl_->opt_.immutable_stop_threshold;
             }
             if (!capacity_available) {
+                if (impl_->opt_.collect_write_path_stats)
+                    impl_->stats_.write_capacity_retries.fetch_add(1, std::memory_order_relaxed);
                 // 容量又满: 放掉共享锁回到循环开头重新走背压等待，
                 // 避免持锁睡眠挡住轮转的独占端。
                 write_lk.unlock();
@@ -1626,7 +1649,12 @@ namespace lsm {
                 ScopedDurationRecorder prepare_timer(impl_->stats_.completion_prepare,
                     impl_->opt_.collect_write_path_stats);
                 ryw_bound = PrepareThreadWriteBound();
-                std::lock_guard watermark_lk(impl_->watermark_mu_);
+                std::unique_lock watermark_lk(impl_->watermark_mu_, std::defer_lock);
+                {
+                    ScopedDurationRecorder prepare_lock_timer(impl_->stats_.completion_prepare_lock_wait,
+                        impl_->opt_.collect_write_path_stats);
+                    watermark_lk.lock();
+                }
                 const size_t max_size = impl_->completed_ranges_.max_size();
                 if (impl_->completion_slots_inflight_ >= max_size ||
                     impl_->completed_ranges_.size() >
@@ -1634,8 +1662,15 @@ namespace lsm {
                     throw std::length_error("too many in-flight sequence completions");
                 const size_t required = impl_->completed_ranges_.size() +
                     impl_->completion_slots_inflight_ + 1;
-                if (impl_->completed_ranges_.capacity() < required)
+                if (impl_->completed_ranges_.capacity() < required) {
+                    ScopedDurationRecorder reserve_timer(impl_->stats_.completion_prepare_reserve,
+                        impl_->opt_.collect_write_path_stats);
                     impl_->completed_ranges_.reserve(required);
+                    if (impl_->opt_.collect_write_path_stats) {
+                        impl_->stats_.completion_range_reserves.fetch_add(1, std::memory_order_relaxed);
+                        impl_->stats_.completion_range_reserved_pairs.fetch_add(required, std::memory_order_relaxed);
+                    }
+                }
                 ++impl_->completion_slots_inflight_;
             }
             catch (...) {
@@ -1742,6 +1777,8 @@ namespace lsm {
                 memtable_metrics.flat_run_merge = &ms.memtable_flat_run_merge;
                 memtable_metrics.flat_snapshot_publish = &ms.memtable_flat_snapshot_publish;
                 memtable_metrics.flat_index_accounting = &ms.memtable_flat_index_accounting;
+                memtable_metrics.global_accounting = &ms.memtable_global_accounting;
+                memtable_metrics.flat_global_accounting = &ms.memtable_flat_global_accounting;
                 memtable_metrics.skiplist_node_allocations = &ms.skiplist_node_allocations;
                 memtable_metrics.skiplist_node_bytes = &ms.skiplist_node_bytes;
                 memtable_metrics.skiplist_key_heap_fallbacks = &ms.skiplist_key_heap_fallbacks;
@@ -1868,8 +1905,12 @@ namespace lsm {
                 const uint64_t cur = ryw_bound->load(std::memory_order_relaxed);
                 if (last > cur) ryw_bound->store(last, std::memory_order_relaxed);
             }
-            impl_->stats_.user_write_bytes.fetch_add(user_bytes, std::memory_order_relaxed);
-            impl_->stats_.puts.fetch_add(entries.size(), std::memory_order_relaxed);
+            {
+                ScopedDurationRecorder commit_accounting_timer(impl_->stats_.write_commit_accounting,
+                    impl_->opt_.collect_write_path_stats);
+                impl_->stats_.user_write_bytes.fetch_add(user_bytes, std::memory_order_relaxed);
+                impl_->stats_.puts.fetch_add(entries.size(), std::memory_order_relaxed);
+            }
 
             if (need_flush) {
                 // 关键: 先放掉共享锁再轮转——RotateMemtable 的指针替换段要
@@ -1959,6 +2000,11 @@ namespace lsm {
                 impl_->opt_.collect_write_path_stats);
             watermark_lock.lock();
         }
+        ScopedDurationRecorder range_update_timer(impl_->stats_.completion_range_update,
+            impl_->opt_.collect_write_path_stats);
+        uint64_t range_scan_steps = 0;
+        uint64_t range_shifted_pairs = 0;
+        uint64_t ranges_absorbed = 0;
         // 每个调用方都持有一个预预约槽。在与新预约相同的 mutex 下递减，
         // 以保持容量不变量。
         if (impl_->completion_slots_inflight_ > 0)
@@ -1978,7 +2024,11 @@ namespace lsm {
             // 容量在发出对应 WAL 序列区间之前就已预约。
             // 这里的插入只移动 trivial pair，不会分配。
             auto it = impl_->completed_ranges_.begin();
-            while (it != impl_->completed_ranges_.end() && it->first < first) ++it;
+            while (it != impl_->completed_ranges_.end() && it->first < first) {
+                ++it;
+                ++range_scan_steps;
+            }
+            range_shifted_pairs += static_cast<uint64_t>(impl_->completed_ranges_.end() - it);
             impl_->completed_ranges_.insert(it, std::make_pair(first, last));
             size_t peak = impl_->stats_.completion_pending_ranges_peak.load(std::memory_order_relaxed);
             while (peak < impl_->completed_ranges_.size() &&
@@ -1990,7 +2040,14 @@ namespace lsm {
             impl_->completed_ranges_.front().first <= impl_->next_expected_) {
             if (impl_->completed_ranges_.front().second + 1 > impl_->next_expected_)
                 impl_->next_expected_ = impl_->completed_ranges_.front().second + 1;
+            range_shifted_pairs += static_cast<uint64_t>(impl_->completed_ranges_.size() - 1);
+            ++ranges_absorbed;
             impl_->completed_ranges_.erase(impl_->completed_ranges_.begin());
+        }
+        if (impl_->opt_.collect_write_path_stats) {
+            impl_->stats_.completion_range_search_steps.fetch_add(range_scan_steps, std::memory_order_relaxed);
+            impl_->stats_.completion_range_shifted_pairs.fetch_add(range_shifted_pairs, std::memory_order_relaxed);
+            impl_->stats_.completion_ranges_absorbed.fetch_add(ranges_absorbed, std::memory_order_relaxed);
         }
         impl_->completed_seq_.store(impl_->next_expected_ - 1, std::memory_order_release);
         // WR-D1：唤醒等待水位覆盖自身已确认写入的隐式读者。
@@ -2011,12 +2068,22 @@ namespace lsm {
     std::atomic<uint64_t>* DB::PrepareThreadWriteBound() {
         RywCacheSlot* cache = RywCache();
         for (int i = 0; i < 4; ++i)
-            if (cache[i].impl == impl_.get() && cache[i].epoch == impl_->ryw_epoch_ && cache[i].bound)
+            if (cache[i].impl == impl_.get() && cache[i].epoch == impl_->ryw_epoch_ && cache[i].bound) {
+                if (impl_->opt_.collect_write_path_stats)
+                    impl_->stats_.ryw_cache_hits.fetch_add(1, std::memory_order_relaxed);
                 return cache[i].bound;
+            }
+        if (impl_->opt_.collect_write_path_stats)
+            impl_->stats_.ryw_cache_misses.fetch_add(1, std::memory_order_relaxed);
         RywCacheSlot* dest = nullptr;
         for (int i = 0; i < 4; ++i)
             if (cache[i].impl == nullptr) { dest = &cache[i]; break; }
-        std::lock_guard lk(impl_->ryw_mu_);
+        std::unique_lock lk(impl_->ryw_mu_, std::defer_lock);
+        {
+            ScopedDurationRecorder wait_timer(impl_->stats_.ryw_cache_miss_lock_wait,
+                impl_->opt_.collect_write_path_stats);
+            lk.lock();
+        }
         auto& stored = impl_->ryw_seq_[std::this_thread::get_id()];
         if (!stored) stored = std::make_unique<std::atomic<uint64_t>>(0);
         if (dest) { dest->impl = impl_.get(); dest->epoch = impl_->ryw_epoch_; dest->bound = stored.get(); }
@@ -2758,7 +2825,12 @@ namespace lsm {
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
         // 慢路径: 持 impl_->memtable_mu_ 读真实队列，条件变量等待 flush 弹出通知。
-        std::unique_lock lk(impl_->memtable_mu_);
+        std::unique_lock lk(impl_->memtable_mu_, std::defer_lock);
+        {
+            ScopedDurationRecorder mutex_wait_timer(impl_->stats_.capacity_mutex_wait,
+                impl_->opt_.collect_write_path_stats);
+            lk.lock();
+        }
         const auto below_stop = [this] {
             const bool bytes_below = impl_->opt_.write_buffer_size == 0 ||
                 impl_->immutable_bytes_.load(std::memory_order_acquire) <
@@ -2917,7 +2989,12 @@ namespace lsm {
         uint64_t last_sequence = 0;
         uint64_t old_log_number = 0;
         {
-            std::lock_guard lk(impl_->memtable_mu_);
+            std::unique_lock lk(impl_->memtable_mu_, std::defer_lock);
+            {
+                ScopedDurationRecorder memtable_wait(impl_->stats_.rotation_memtable_lock_wait,
+                    impl_->opt_.collect_write_path_stats);
+                lk.lock();
+            }
             // B17b-i: 判空必须同时看 meta 区域。Size() 只计点记录；仅含
             // DeleteRange/Merge 元数据的 memtable 若被当作空表跳过轮转，
             // Flush() 会静默无事可做——tombstone 永不固化到 SST、对应 WAL
@@ -2939,7 +3016,12 @@ namespace lsm {
         uint64_t new_log_number = 0;
         Status st;
         {
-            std::lock_guard number_lock(impl_->file_number_mu_);
+            std::unique_lock number_lock(impl_->file_number_mu_, std::defer_lock);
+            {
+                ScopedDurationRecorder number_wait(impl_->stats_.rotation_file_number_lock_wait,
+                    impl_->opt_.collect_write_path_stats);
+                number_lock.lock();
+            }
             if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 return Status::IOError("reopen required");
             st = impl_->versions_.NewFileNumber(&new_log_number);
@@ -2963,15 +3045,24 @@ namespace lsm {
             ScopedDurationRecorder commit_timer(impl_->stats_.rotation_commit,
                 impl_->opt_.collect_write_path_stats);
             // 异步路径在此刻才取独占锁：I/O 已经做完，临界区只剩指针替换。
-            if (impl_->opt_.async_rotation_io) { write_lk.lock(); }
+            if (impl_->opt_.async_rotation_io) {
+                ScopedDurationRecorder exclusive_wait(impl_->stats_.rotation_write_lock_wait,
+                    impl_->opt_.collect_write_path_stats);
+                write_lk.lock();
+            }
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire)) {
                 // 保留整个未提交的空 WAL 代际，避免仅删除段 0 后留下段号空洞。
                 new_wal.reset();
                 return Status::IOError(
                     "refusing memtable rotation after partial WAL batch apply; reopen for recovery");
             }
-            std::lock_guard lk(impl_->memtable_mu_);
-            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) {
+            std::unique_lock lk(impl_->memtable_mu_, std::defer_lock);
+            {
+                ScopedDurationRecorder memtable_wait(impl_->stats_.rotation_memtable_lock_wait,
+                    impl_->opt_.collect_write_path_stats);
+                lk.lock();
+            }
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
                 // 该 WAL 尚未发布给写者；保留完整空代际，避免产生缺段目录。
                 new_wal.reset();
                 return Status::IOError("reopen required");
@@ -3094,6 +3185,9 @@ namespace lsm {
                     old_wal_stats.cas_completion_wait_ns, std::memory_order_relaxed);
                 impl_->stats_.wal_group_commit_wait.Merge(old_wal_stats.group_commit_wait);
                 impl_->stats_.wal_cas_batch_wait.Merge(old_wal_stats.cas_batch_wait);
+                impl_->stats_.wal_cas_hole_wait.Merge(old_wal_stats.cas_hole_wait);
+                impl_->stats_.wal_cas_hole_wait_timeouts.fetch_add(old_wal_stats.cas_hole_wait_timeouts, std::memory_order_relaxed);
+                impl_->stats_.wal_cas_hole_wait_wakeups.fetch_add(old_wal_stats.cas_hole_wait_wakeups, std::memory_order_relaxed);
                 impl_->stats_.wal_cas_node_acquire.Merge(old_wal_stats.cas_node_acquire);
                 impl_->stats_.wal_cas_node_recycle.Merge(old_wal_stats.cas_node_recycle);
                 impl_->stats_.wal_cas_enqueue_reserve.Merge(old_wal_stats.cas_enqueue_reserve);
@@ -6299,6 +6393,8 @@ namespace lsm {
         s.immutable_memtables_peak = impl_->stats_.immutable_memtables_peak.load(
             std::memory_order_relaxed);
         s.write_path.capacity_wait = impl_->stats_.capacity_wait.Snapshot();
+        s.write_path.capacity_mutex_wait = impl_->stats_.capacity_mutex_wait.Snapshot();
+        s.write_path.capacity_recheck_lock_wait = impl_->stats_.capacity_recheck_lock_wait.Snapshot();
         s.write_path.capacity_wait_ns = s.write_path.capacity_wait.EstimatedTotalNs();
         s.write_path.write_lock_wait = impl_->stats_.write_lock_wait.Snapshot();
         s.write_path.write_lock_wait_ns = s.write_path.write_lock_wait.EstimatedTotalNs();
@@ -6312,7 +6408,11 @@ namespace lsm {
         s.write_path.rotation_ns = s.write_path.rotation.EstimatedTotalNs();
         s.write_path.checkpoint_gate_wait = impl_->stats_.checkpoint_gate_wait.Snapshot();
         s.write_path.completion_prepare = impl_->stats_.completion_prepare.Snapshot();
+        s.write_path.completion_prepare_lock_wait = impl_->stats_.completion_prepare_lock_wait.Snapshot();
+        s.write_path.completion_prepare_reserve = impl_->stats_.completion_prepare_reserve.Snapshot();
         s.write_path.completion_publish = impl_->stats_.completion_publish.Snapshot();
+        s.write_path.completion_range_update = impl_->stats_.completion_range_update.Snapshot();
+        s.write_path.ryw_cache_miss_lock_wait = impl_->stats_.ryw_cache_miss_lock_wait.Snapshot();
         s.write_path.completion_lock_wait = impl_->stats_.completion_lock_wait.Snapshot();
         s.write_path.write_batch_accounting = impl_->stats_.write_batch_accounting.Snapshot();
         s.write_path.read_your_writes_publish = impl_->stats_.read_your_writes_publish.Snapshot();
@@ -6336,6 +6436,12 @@ namespace lsm {
         s.write_path.memtable_flat_snapshot_publish = impl_->stats_.memtable_flat_snapshot_publish.Snapshot();
         s.write_path.memtable_flat_index_accounting = impl_->stats_.memtable_flat_index_accounting.Snapshot();
         s.write_path.rotation_lock_wait = impl_->stats_.rotation_lock_wait.Snapshot();
+        s.write_path.rotation_write_lock_wait = impl_->stats_.rotation_write_lock_wait.Snapshot();
+        s.write_path.rotation_memtable_lock_wait = impl_->stats_.rotation_memtable_lock_wait.Snapshot();
+        s.write_path.rotation_file_number_lock_wait = impl_->stats_.rotation_file_number_lock_wait.Snapshot();
+        s.write_path.memtable_global_accounting = impl_->stats_.memtable_global_accounting.Snapshot();
+        s.write_path.memtable_flat_global_accounting = impl_->stats_.memtable_flat_global_accounting.Snapshot();
+        s.write_path.write_commit_accounting = impl_->stats_.write_commit_accounting.Snapshot();
         s.write_path.rotation_prepare = impl_->stats_.rotation_prepare.Snapshot();
         s.write_path.rotation_commit = impl_->stats_.rotation_commit.Snapshot();
         s.write_path.flush_schedule_submit = impl_->stats_.flush_schedule_submit.Snapshot();
@@ -6358,6 +6464,16 @@ namespace lsm {
         s.write_path.flat_run_merge_records = impl_->stats_.flat_run_merge_records.load(std::memory_order_relaxed);
         s.write_path.completion_out_of_order_ranges = impl_->stats_.completion_out_of_order_ranges.load(std::memory_order_relaxed);
         s.write_path.completion_max_pending_ranges = impl_->stats_.completion_pending_ranges_peak.load(std::memory_order_relaxed);
+        s.write_path.write_loop_attempts = impl_->stats_.write_loop_attempts.load(std::memory_order_relaxed);
+        s.write_path.write_checkpoint_retries = impl_->stats_.write_checkpoint_retries.load(std::memory_order_relaxed);
+        s.write_path.write_capacity_retries = impl_->stats_.write_capacity_retries.load(std::memory_order_relaxed);
+        s.write_path.completion_range_search_steps = impl_->stats_.completion_range_search_steps.load(std::memory_order_relaxed);
+        s.write_path.completion_range_shifted_pairs = impl_->stats_.completion_range_shifted_pairs.load(std::memory_order_relaxed);
+        s.write_path.completion_ranges_absorbed = impl_->stats_.completion_ranges_absorbed.load(std::memory_order_relaxed);
+        s.write_path.completion_range_reserves = impl_->stats_.completion_range_reserves.load(std::memory_order_relaxed);
+        s.write_path.completion_range_reserved_pairs = impl_->stats_.completion_range_reserved_pairs.load(std::memory_order_relaxed);
+        s.write_path.ryw_cache_hits = impl_->stats_.ryw_cache_hits.load(std::memory_order_relaxed);
+        s.write_path.ryw_cache_misses = impl_->stats_.ryw_cache_misses.load(std::memory_order_relaxed);
         s.write_path.background_flush_ns = impl_->stats_.background_flush_ns.load(std::memory_order_relaxed);
         s.write_path.background_flushes = impl_->stats_.background_flushes.load(std::memory_order_relaxed);
         s.write_path.flush_mutex_wait_ns = impl_->stats_.flush_mutex_wait_ns.load(std::memory_order_relaxed);
@@ -6420,6 +6536,9 @@ namespace lsm {
             s.write_path.wal_cas_batch_wait.eligible_calls += wal_stats.cas_batch_wait.eligible_calls;
             s.write_path.wal_cas_batch_wait.max_ns = std::max(
                 s.write_path.wal_cas_batch_wait.max_ns, wal_stats.cas_batch_wait.max_ns);
+            s.write_path.wal_cas_hole_wait = merge_duration(impl_->stats_.wal_cas_hole_wait.Snapshot(), wal_stats.cas_hole_wait);
+            s.write_path.wal_cas_hole_wait_timeouts = impl_->stats_.wal_cas_hole_wait_timeouts.load(std::memory_order_relaxed) + wal_stats.cas_hole_wait_timeouts;
+            s.write_path.wal_cas_hole_wait_wakeups = impl_->stats_.wal_cas_hole_wait_wakeups.load(std::memory_order_relaxed) + wal_stats.cas_hole_wait_wakeups;
             const auto merge_duration = [](DurationSnapshot total, const DurationSnapshot& active) {
                 total.total_ns += active.total_ns;
                 total.calls += active.calls;

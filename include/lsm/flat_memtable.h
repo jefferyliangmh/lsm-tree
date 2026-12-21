@@ -243,8 +243,13 @@ namespace lsm {
                 next->shards[shard] = std::make_shared<const ShardRuns>(ShardRuns{ runs });
                 published_.store(std::move(next), std::memory_order_release);
             }
-            size_.fetch_add(1, std::memory_order_relaxed);
-            bytes_.fetch_add(ikey.size() + value.size(), std::memory_order_relaxed);
+            // Flat 表逻辑条数/字节镜像与前面的 chunk/index 记账分开统计。
+            {
+                ScopedDurationRecorder accounting_timer(
+                    metrics ? metrics->flat_global_accounting : nullptr, metrics != nullptr);
+                size_.fetch_add(1, std::memory_order_relaxed);
+                bytes_.fetch_add(ikey.size() + value.size(), std::memory_order_relaxed);
+            }
         }
 
         // 功能: MVCC 点查——返回 user_key 在 snapshot_seq 下可见的最新记录。

@@ -77,6 +77,9 @@ namespace lsm {
             uint64_t append_io_calls = 0;   // WritableFile::Append 调用尝试数（包括失败）
             uint64_t flush_to_os_calls = 0;  // WritableFile::Flush 调用尝试数（包括失败）
             DurationSnapshot cas_batch_wait; // CAS leader 主动聚批窗口；与批完成等待重叠
+            DurationSnapshot cas_hole_wait;
+            uint64_t cas_hole_wait_timeouts = 0;
+            uint64_t cas_hole_wait_wakeups = 0;
             // CAS 入队拆分：节点分配/复用、tail 预留 CAS、next 链接发布、消费者 drain。
             DurationSnapshot cas_node_acquire;
             DurationSnapshot cas_node_recycle;
@@ -382,6 +385,9 @@ namespace lsm {
         AtomicDurationCounter encoding_duration_;
         AtomicDurationCounter group_commit_wait_duration_;
         AtomicDurationCounter cas_batch_wait_duration_;
+        AtomicDurationCounter cas_hole_wait_duration_;
+        std::atomic<uint64_t> cas_hole_wait_timeouts_{ 0 };
+        std::atomic<uint64_t> cas_hole_wait_wakeups_{ 0 };
         AtomicDurationCounter metadata_commit_duration_;
         AtomicDurationCounter cas_node_acquire_duration_;
         AtomicDurationCounter cas_node_recycle_duration_;

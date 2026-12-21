@@ -117,7 +117,10 @@ namespace {
         int      sample_secs = 5;       // 采样周期（秒）
         bool     sync = false;          // 每批 WAL fsync（默认关，吞吐口径）
         bool     keep = false;          // 结束后保留库目录（默认清理）
-        bool     profile = false;       // 输出后台锁/flush 诊断计时（默认关闭）
+        bool     profile = false;       // 是否输出 profile 诊断区块
+        bool     measure_write_path = false; // 是否启用写路径内部计时/工作量计数
+        bool     measure_write_path_explicit = false;
+        uint32_t stats_sample_every = 64; // 0=只统计 eligible；1=全采样；N=每 N 次采样
         std::string dir;                // 库目录（缺省临时目录下 lsm_soak_db）
         std::string report;             // 报告输出文件（缺省只打 stdout）
     };
@@ -403,7 +406,8 @@ namespace {
     void PrintUsage() {
         std::printf("usage: lsm_soak [--seconds N] [--keys N] [--threads N] [--read-pct N]\n"
                     "                [--vmin N] [--vmax N] [--sample-secs N] [--dir PATH]\n"
-                    "                [--report PATH] [--sync] [--keep]\n");
+                    "                [--report PATH] [--sync] [--keep] [--profile]\n"
+                    "                [--measure-write-path 0|1] [--sample-every N]\n");
     }
 
 } // namespace
@@ -432,7 +436,27 @@ int main(int argc, char** argv) {
         else if (a == "--report")      cfg.report = next("--report");
         else if (a == "--sync")        cfg.sync = true;
         else if (a == "--keep")        cfg.keep = true;
-        else if (a == "--profile")     cfg.profile = true;
+        else if (a == "--profile") {
+            cfg.profile = true;
+            if (!cfg.measure_write_path_explicit) cfg.measure_write_path = true;
+        }
+        else if (a == "--measure-write-path") {
+            const std::string value = next("--measure-write-path");
+            if (value != "0" && value != "1") {
+                std::fprintf(stderr, "--measure-write-path must be 0 or 1\\n"); return 2;
+            }
+            cfg.measure_write_path = value == "1";
+            cfg.measure_write_path_explicit = true;
+        }
+        else if (a == "--sample-every") {
+            const char* value = next("--sample-every");
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(value, &end, 10);
+            if (!end || end == value || *end != '\0' || parsed > 1000000ull) {
+                std::fprintf(stderr, "--sample-every must be in [0,1000000]\\n"); return 2;
+            }
+            cfg.stats_sample_every = static_cast<uint32_t>(parsed);
+        }
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); PrintUsage(); return 2; }
     }
     if (cfg.seconds <= 0 || cfg.keys == 0 || cfg.threads <= 0 ||
@@ -482,7 +506,8 @@ int main(int argc, char** argv) {
     lsm::Options opt;
     opt.db_path = cfg.dir;
     opt.sync_wal = cfg.sync;
-    opt.collect_write_path_stats = cfg.profile;
+    opt.collect_write_path_stats = cfg.measure_write_path;
+    opt.write_path_stats_sample_every = cfg.stats_sample_every;
     // 长稳档默认用引擎默认参数（生产口径）——soak 的目的是暴露默认配置
     // 在长时间运行下的资源行为。诊断开关（仅基准，不改库默认）：
     //   LSM_SOAK_COMPACT_THREADS / LSM_SOAK_FLUSH_THREADS 注入后台线程数，

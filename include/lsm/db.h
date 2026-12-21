@@ -217,6 +217,32 @@ namespace lsm {
         DurationSnapshot capacity_stop_wait;
         DurationSnapshot capacity_slowdown_wait;
         DurationSnapshot capacity_compaction_backlog_wait;
+        // 本轮补齐的隐藏开销节点。保持追加，避免改变历史聚合初始化顺序。
+        DurationSnapshot capacity_mutex_wait;
+        DurationSnapshot capacity_recheck_lock_wait;
+        DurationSnapshot completion_prepare_lock_wait;
+        DurationSnapshot completion_prepare_reserve;
+        DurationSnapshot completion_range_update;
+        DurationSnapshot ryw_cache_miss_lock_wait;
+        DurationSnapshot rotation_write_lock_wait;
+        DurationSnapshot rotation_memtable_lock_wait;
+        DurationSnapshot rotation_file_number_lock_wait;
+        DurationSnapshot memtable_global_accounting;
+        DurationSnapshot memtable_flat_global_accounting;
+        DurationSnapshot write_commit_accounting;
+        DurationSnapshot wal_cas_hole_wait;
+        uint64_t write_loop_attempts = 0;
+        uint64_t write_checkpoint_retries = 0;
+        uint64_t write_capacity_retries = 0;
+        uint64_t completion_range_search_steps = 0;
+        uint64_t completion_range_shifted_pairs = 0;
+        uint64_t completion_ranges_absorbed = 0;
+        uint64_t completion_range_reserves = 0;
+        uint64_t completion_range_reserved_pairs = 0;
+        uint64_t ryw_cache_hits = 0;
+        uint64_t ryw_cache_misses = 0;
+        uint64_t wal_cas_hole_wait_timeouts = 0;
+        uint64_t wal_cas_hole_wait_wakeups = 0;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -868,6 +894,8 @@ namespace lsm {
             std::atomic<uint64_t> write_stops{ 0 };           // stop 阻塞次数（次）
             // 高频阶段分别维护采样分母，避免与全局写入次数的采样相位混叠。
             AtomicDurationCounter capacity_wait;
+            AtomicDurationCounter capacity_mutex_wait;
+            AtomicDurationCounter capacity_recheck_lock_wait;
             AtomicDurationCounter capacity_fast_check;
             AtomicDurationCounter capacity_stop_wait;
             AtomicDurationCounter capacity_slowdown_wait;
@@ -880,8 +908,22 @@ namespace lsm {
             // 写入准入和顺序完成水位。
             AtomicDurationCounter checkpoint_gate_wait;
             AtomicDurationCounter completion_prepare;
+            AtomicDurationCounter completion_prepare_lock_wait;
+            AtomicDurationCounter completion_prepare_reserve;
             AtomicDurationCounter completion_publish;
             AtomicDurationCounter completion_lock_wait;
+            AtomicDurationCounter completion_range_update;
+            AtomicDurationCounter ryw_cache_miss_lock_wait;
+            std::atomic<uint64_t> write_loop_attempts{ 0 };
+            std::atomic<uint64_t> write_checkpoint_retries{ 0 };
+            std::atomic<uint64_t> write_capacity_retries{ 0 };
+            std::atomic<uint64_t> completion_range_search_steps{ 0 };
+            std::atomic<uint64_t> completion_range_shifted_pairs{ 0 };
+            std::atomic<uint64_t> completion_ranges_absorbed{ 0 };
+            std::atomic<uint64_t> completion_range_reserves{ 0 };
+            std::atomic<uint64_t> completion_range_reserved_pairs{ 0 };
+            std::atomic<uint64_t> ryw_cache_hits{ 0 };
+            std::atomic<uint64_t> ryw_cache_misses{ 0 };
             AtomicDurationCounter write_batch_accounting;
             AtomicDurationCounter read_your_writes_publish;
             std::atomic<uint64_t> completion_out_of_order_ranges{ 0 };
@@ -924,6 +966,12 @@ namespace lsm {
             std::atomic<uint64_t> flat_run_merge_records{ 0 };
             // 轮转与后台投递。
             AtomicDurationCounter rotation_lock_wait;
+            AtomicDurationCounter rotation_write_lock_wait;
+            AtomicDurationCounter rotation_memtable_lock_wait;
+            AtomicDurationCounter rotation_file_number_lock_wait;
+            AtomicDurationCounter memtable_global_accounting;
+            AtomicDurationCounter memtable_flat_global_accounting;
+            AtomicDurationCounter write_commit_accounting;
             AtomicDurationCounter rotation_prepare;
             AtomicDurationCounter rotation_commit;
             AtomicDurationCounter flush_schedule_submit;
@@ -946,6 +994,9 @@ namespace lsm {
             AtomicDurationCounter wal_batch_buffer_build;
             AtomicDurationCounter wal_prepare_write;
             AtomicDurationCounter wal_durable_boundary;
+            AtomicDurationCounter wal_cas_hole_wait;
+            std::atomic<uint64_t> wal_cas_hole_wait_timeouts{ 0 };
+            std::atomic<uint64_t> wal_cas_hole_wait_wakeups{ 0 };
             std::atomic<uint64_t> wal_cas_pool_hits{ 0 };
             std::atomic<uint64_t> wal_cas_pool_misses{ 0 };
             std::atomic<uint64_t> wal_cas_queue_reserve_retries{ 0 };

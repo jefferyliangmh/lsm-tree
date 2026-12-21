@@ -177,6 +177,7 @@ namespace lsm {
         encoding_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         group_commit_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_batch_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        cas_hole_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_node_acquire_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_node_recycle_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_enqueue_reserve_duration_.SetSamplingInterval(tuning_.stats_sample_every);
@@ -756,8 +757,16 @@ namespace lsm {
                 }
                 if (cas_hold_head_ == nullptr && cas_queue_.IsEmpty()) return;
                 {
+                    ScopedDurationRecorder hole_wait_timer(cas_hole_wait_duration_,
+                        collect_write_path_stats_);
                     std::unique_lock<std::mutex> lk(cas_hole_mu_);
-                    cas_hole_cv_.wait_for(lk, std::chrono::milliseconds(2));
+                    const auto wait_status = cas_hole_cv_.wait_for(lk, std::chrono::milliseconds(2));
+                    if (collect_write_path_stats_) {
+                        if (wait_status == std::cv_status::timeout)
+                            cas_hole_wait_timeouts_.fetch_add(1, std::memory_order_relaxed);
+                        else
+                            cas_hole_wait_wakeups_.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
                 continue;
             }
@@ -2200,6 +2209,9 @@ namespace lsm {
         stats.group_commit_wait = group_commit_wait_duration_.Snapshot();
         stats.metadata_commit = metadata_commit_duration_.Snapshot();
         stats.cas_batch_wait = cas_batch_wait_duration_.Snapshot();
+        stats.cas_hole_wait = cas_hole_wait_duration_.Snapshot();
+        stats.cas_hole_wait_timeouts = cas_hole_wait_timeouts_.load(std::memory_order_relaxed);
+        stats.cas_hole_wait_wakeups = cas_hole_wait_wakeups_.load(std::memory_order_relaxed);
         stats.cas_node_acquire = cas_node_acquire_duration_.Snapshot();
         stats.cas_node_recycle = cas_node_recycle_duration_.Snapshot();
         stats.cas_enqueue_reserve = cas_enqueue_reserve_duration_.Snapshot();

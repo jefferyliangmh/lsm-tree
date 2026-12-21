@@ -52,64 +52,20 @@ jobs:
           ./build-linux/lsm_tune --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
       - name: lsm_soak write-path profile smoke
         run: |
-          ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile
-      - name: Measurement overhead A/B smoke
+          ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir /tmp/lsm_soak_ci --profile --measure-write-path 1 --sample-every 1 --report out/ci/soak-profile.log
+      - name: Write-path node attribution diagnostic (no A/B)
         run: |
-          ./build-linux/lsm_bench_metrics_overhead 12000 3 | tee out/ci/metrics-overhead.log
-      - name: Write-path parent/current A/B (5 alternating rounds + isolated diagnostics)
-        run: |
-          set -euo pipefail
           mkdir -p out/ci
-          git worktree add --detach /tmp/lsm-write-parent HEAD^
-          cmake -S /tmp/lsm-write-parent -B /tmp/lsm-write-parent-build -DCMAKE_BUILD_TYPE=Release
-          cmake --build /tmp/lsm-write-parent-build --target lsm_bench_mt --parallel
-          : > out/ci/write-path-ab.log
-          # Primary throughput/latency comparison: metrics instrumentation disabled.
-          for repeat in 1 2 3 4 5; do
-            if (( repeat % 2 == 1 )); then order=(parent current); else order=(current parent); fi
-            for variant in "${order[@]}"; do
-              if [[ "$variant" == "parent" ]]; then bench=/tmp/lsm-write-parent-build/lsm_bench_mt
-              else bench=./build-linux/lsm_bench_mt; fi
-              echo "[write_path_ab] variant=$variant repeat=$repeat sync_wal=0 diagnostics=0" | tee -a out/ci/write-path-ab.log
-              "$bench" 8 100000 100000 0 "/tmp/lsm-write-${variant}-${repeat}" 0 | tee -a out/ci/write-path-ab.log
-            done
-          done
-          # One matched pair with diagnostics enabled, kept separate from the primary numbers.
-          for variant in parent current; do
-            if [[ "$variant" == "parent" ]]; then bench=/tmp/lsm-write-parent-build/lsm_bench_mt
-            else bench=./build-linux/lsm_bench_mt; fi
-            echo "[write_path_ab] variant=$variant repeat=diagnostic sync_wal=0 diagnostics=1" | tee -a out/ci/write-path-ab.log
-            "$bench" 8 100000 100000 0 "/tmp/lsm-write-diagnostic-${variant}" 1 | tee -a out/ci/write-path-ab.log
-          done
-          # Durable small-write comparison: no diagnostic timers in the throughput result.
-          for variant in parent current; do
-            if [[ "$variant" == "parent" ]]; then bench=/tmp/lsm-write-parent-build/lsm_bench_mt
-            else bench=./build-linux/lsm_bench_mt; fi
-            echo "[write_path_ab] variant=$variant repeat=1 sync_wal=1 diagnostics=0 small_durable_batch" | tee -a out/ci/write-path-ab.log
-            "$bench" 8 1000 1000 1 "/tmp/lsm-write-sync-${variant}" 0 | tee -a out/ci/write-path-ab.log
-          done
-          git worktree remove /tmp/lsm-write-parent --force
-      # io_uring 可用性由 CMake 探测（HAS_LIBURING）；基线补测见 scripts/linux_baseline.sh
-      - name: RocksDB A/B (matched + recommended, 3 rounds, >256MiB keyspace)
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq librocksdb-dev
-          cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-linux --target lsm_bench_ab --parallel
-          # 4 x 200k keys x 512B values gives a keyspace larger than the 256MiB block cache.
-          # Three alternating rounds reduce order bias; this is still a CI comparison, not a disk-latency claim.
-          set -o pipefail
-          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci matched | tee out/ci/rocksdb-ab-matched.log
-          ./build-linux/lsm_bench_ab 4 200000 512 0 3 /tmp/ab_ci recommended | tee out/ci/rocksdb-ab-recommended.log
-      - name: Archive RocksDB A/B results
+          ./build-linux/lsm_write_path_profile 4 5000 128 0 1 1 out/ci/write-path-profile-baseline.tsv | tee out/ci/write-path-profile.log
+      - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: rocksdb-ab-${{ github.sha }}
+          name: write-path-diagnostic-${{ github.sha }}
           path: |
-            out/ci/rocksdb-ab-*.log
-            out/ci/metrics-overhead.log
-            out/ci/write-path-ab.log
+            out/ci/write-path-profile.log
+            out/ci/write-path-profile-baseline.tsv
+            out/ci/soak-profile.log
           if-no-files-found: warn
           retention-days: 30
 

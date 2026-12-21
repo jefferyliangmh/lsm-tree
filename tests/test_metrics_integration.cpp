@@ -218,8 +218,19 @@ int main() {
         REQUIRE_METRIC(stats.write_path.skiplist_search_steps > 0);
         REQUIRE_METRIC(stats.write_path.skiplist_comparisons > 0);
         REQUIRE_METRIC(stats.write_path.completion_prepare.calls > 0);
+        REQUIRE_METRIC(stats.write_path.completion_prepare_lock_wait.calls > 0);
+        REQUIRE_METRIC(stats.write_path.completion_prepare_reserve.calls > 0);
         REQUIRE_METRIC(stats.write_path.completion_publish.calls > 0);
         REQUIRE_METRIC(stats.write_path.completion_lock_wait.calls > 0);
+        REQUIRE_METRIC(stats.write_path.completion_range_update.calls > 0);
+        REQUIRE_METRIC(stats.write_path.ryw_cache_miss_lock_wait.calls > 0);
+        REQUIRE_METRIC(stats.write_path.write_commit_accounting.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_global_accounting.calls > 0);
+        REQUIRE_METRIC(stats.write_path.write_loop_attempts >= stats.puts);
+        REQUIRE_METRIC(stats.write_path.ryw_cache_hits + stats.write_path.ryw_cache_misses > 0);
+        REQUIRE_METRIC(stats.write_path.rotation_write_lock_wait.sampling_interval == 1);
+        REQUIRE_METRIC(stats.write_path.rotation_memtable_lock_wait.calls > 0);
+        REQUIRE_METRIC(stats.write_path.rotation_file_number_lock_wait.calls > 0);
         // 后台分布采样是全采样；每个分布都要报告 eligible 与真实样本数。
         REQUIRE_METRIC(stats.write_path.flush_latency.eligible_count > 0);
         REQUIRE_METRIC(stats.write_path.flush_latency.count == stats.write_path.flush_latency.eligible_count);
@@ -335,6 +346,7 @@ int main() {
         REQUIRE_METRIC(flat_stats.write_path.memtable_flat_run_merge.calls > 0);
         REQUIRE_METRIC(flat_stats.write_path.memtable_flat_snapshot_publish.calls > 0);
         REQUIRE_METRIC(flat_stats.write_path.memtable_flat_index_accounting.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_flat_global_accounting.calls > 0);
         REQUIRE_METRIC(flat_stats.write_path.flat_chunk_allocations > 0);
         REQUIRE_METRIC(flat_stats.write_path.flat_run_merge_records > 0);
         REQUIRE_METRIC(flat_stats.write_path.memtable_key_encode.calls > 0);
@@ -367,6 +379,48 @@ int main() {
         REQUIRE_METRIC(arena_stats.write_path.arena_large_object_bytes > 0);
     }
     fs::remove_all(arena_dir, ec);
+
+    // 测量开关必须真正关闭热路径计时与工作量计数；采样间隔 0 则只保留 eligible。
+    const fs::path disabled_dir = dir.string() + "_measurement_disabled";
+    fs::remove_all(disabled_dir, ec);
+    {
+        lsm::Options disabled_opt;
+        disabled_opt.db_path = disabled_dir.string();
+        disabled_opt.sync_wal = false;
+        disabled_opt.collect_write_path_stats = false;
+        disabled_opt.write_path_stats_sample_every = 1;
+        lsm::DB disabled_db(disabled_opt);
+        for (int i = 0; i < 32; ++i)
+            REQUIRE_METRIC(disabled_db.Put("disabled-" + std::to_string(i), "v").ok());
+        const auto disabled_stats = disabled_db.GetStats();
+        REQUIRE_METRIC(disabled_stats.write_path.write_latency.count == 0);
+        REQUIRE_METRIC(disabled_stats.write_path.write_latency.eligible_count == 0);
+        REQUIRE_METRIC(disabled_stats.write_path.memtable_add.calls == 0);
+        REQUIRE_METRIC(disabled_stats.write_path.memtable_add.eligible_calls == 0);
+        REQUIRE_METRIC(disabled_stats.write_path.write_loop_attempts == 0);
+    }
+    fs::remove_all(disabled_dir, ec);
+
+    const fs::path count_only_dir = dir.string() + "_measurement_count_only";
+    fs::remove_all(count_only_dir, ec);
+    {
+        lsm::Options count_only_opt;
+        count_only_opt.db_path = count_only_dir.string();
+        count_only_opt.sync_wal = false;
+        count_only_opt.collect_write_path_stats = true;
+        count_only_opt.write_path_stats_sample_every = 0;
+        lsm::DB count_only_db(count_only_opt);
+        for (int i = 0; i < 32; ++i)
+            REQUIRE_METRIC(count_only_db.Put("count-only-" + std::to_string(i), "v").ok());
+        const auto count_only_stats = count_only_db.GetStats();
+        REQUIRE_METRIC(count_only_stats.write_path.capacity_wait.sampling_interval == 0);
+        REQUIRE_METRIC(count_only_stats.write_path.capacity_wait.eligible_calls >= 32);
+        REQUIRE_METRIC(count_only_stats.write_path.capacity_wait.calls == 0);
+        REQUIRE_METRIC(count_only_stats.write_path.memtable_add.sampling_interval == 0);
+        REQUIRE_METRIC(count_only_stats.write_path.memtable_add.eligible_calls >= 32);
+        REQUIRE_METRIC(count_only_stats.write_path.memtable_add.calls == 0);
+    }
+    fs::remove_all(count_only_dir, ec);
     fs::remove_all(dir, ec);
     return 0;
 }

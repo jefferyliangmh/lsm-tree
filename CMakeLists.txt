@@ -642,6 +642,14 @@ if(MSVC)
     target_compile_definitions(lsm_soak PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
+# 写路径节点归因工具：单次诊断采集 + 可持久化的相对基准，不执行吞吐 A/B。
+add_executable(lsm_write_path_profile benchmarks/bench_write_path_profile.cpp)
+target_link_libraries(lsm_write_path_profile PRIVATE lsm)
+set_platform_options(lsm_write_path_profile)
+if(MSVC)
+    target_compile_definitions(lsm_write_path_profile PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()
+
 # ============================================================================
 # A.6: 安装与导出（下游按库集成的唯一入口）
 #

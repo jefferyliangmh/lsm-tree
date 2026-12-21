@@ -288,6 +288,8 @@ struct MemTableWriteMetrics {
     AtomicDurationCounter* flat_run_merge = nullptr;
     AtomicDurationCounter* flat_snapshot_publish = nullptr;
     AtomicDurationCounter* flat_index_accounting = nullptr;
+    AtomicDurationCounter* global_accounting = nullptr;
+    AtomicDurationCounter* flat_global_accounting = nullptr;
     std::atomic<uint64_t>* skiplist_node_allocations = nullptr;
     std::atomic<uint64_t>* skiplist_node_bytes = nullptr;
     std::atomic<uint64_t>* arena_fast_allocations = nullptr;

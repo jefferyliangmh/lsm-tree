@@ -255,16 +255,14 @@ namespace lsm {
         // 也用它。越大限流越狠、写延迟越高。
         uint32_t    write_slowdown_delay_ms = 1;
         // 是否采集写路径分段耗时与 WAL 内部统计。默认 false：
-        // 关闭时跳过 steady_clock 取时和阶段计数更新，但仍保留必要的开关分支、
-        // 线程池 running 记账和 backlog 统计；启用成本由 bench_metrics_overhead
-        // 的 disabled / 1/64 / 1/1 三组独立基准量化，不预设“可忽略”。
+        // 关闭时跳过 steady_clock 取时和阶段计数更新，生产路径不承担测量插桩成本。
+        // 诊断工具/压测可显式开启；插桩的实际开销必须通过测量开销专项基准量化，
+        // 不得把 diagnostics=1 的结果作为正式发布 A/B 吞吐结论。
         bool        collect_write_path_stats = false;
-        // 高频测量采样间隔：0=关闭高频计时（仍统计 eligible），1=全采样，
+        // 高频测量采样间隔：0=只记录 eligible 次数、不读时钟；1=全采样；
         // N=每 N 个 eligible 调用采 1 个。默认 64。
-        // 影响 write_latency 分布、写请求的标量耗时、WAL 编码与 legacy/CAS 聚批等待窗口、
-        // Compaction 的 input_read/output_build 高频阶段。
-        // 低频阶段（Flush/Sync/MANIFEST/发布/回收及 Compaction 任务级阶段）仍全量计时。
-        // 非全采样时阶段总耗时按间隔扩展为估计值；快照仍然弱一致。
+        // 每个微阶段使用自己的 eligible 分母，窗口估算必须使用 calls/eligible_calls。
+        // 非全采样时阶段总耗时按样本均值扩展为估计值；快照仍然弱一致。
         uint32_t    write_path_stats_sample_every = 64;
 
         // --- compaction 策略（默认 leveled，与既有行为一致） ---
