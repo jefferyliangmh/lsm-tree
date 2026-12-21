@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <future>
 #include <limits>
+#include <thread>
 
 #define REQUIRE_METRIC(condition) do { \
     if (!(condition)) { \
@@ -100,27 +101,31 @@ int main() {
         auto release_first_future = release_first.get_future().share();
         auto second_started_future = second_started.get_future();
 
-        REQUIRE_METRIC(pool.Submit([&] {
+        const bool first_submitted = pool.Submit([&] {
             first_started.set_value();
             release_first_future.wait();
-        }));
-        REQUIRE_METRIC(first_started_future.wait_for(std::chrono::seconds(2)) ==
-            std::future_status::ready);
-        REQUIRE_METRIC(pool.Submit([&] { second_started.set_value(); }));
+        });
+        const bool first_ready =
+            first_started_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        bool second_submitted = false;
+        if (first_ready)
+            second_submitted = pool.Submit([&] { second_started.set_value(); });
 
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        REQUIRE_METRIC(pool.Queued() == 1);
-        REQUIRE_METRIC(pool.Running() == 1);
-        REQUIRE_METRIC(pool.Submitted() == 2);
-        REQUIRE_METRIC(pool.Started() == 1);
-        REQUIRE_METRIC(pool.OldestQueuedAgeNs() > 0);
-        REQUIRE_METRIC(pool.OldestInflightAgeNs() > 0);
+        const bool queue_state_ok = first_ready && second_submitted &&
+            pool.Queued() == 1 && pool.Running() == 1 &&
+            pool.Submitted() == 2 && pool.Started() == 1 &&
+            pool.OldestQueuedAgeNs() > 0 && pool.OldestInflightAgeNs() > 0;
 
+        // 即使前面的断言条件不成立也先释放任务，避免失败路径的池析构永久等待。
         release_first.set_value();
-        REQUIRE_METRIC(second_started_future.wait_for(std::chrono::seconds(2)) ==
-            std::future_status::ready);
+        const bool second_ready = second_submitted &&
+            second_started_future.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
         pool.Shutdown();
 
+        REQUIRE_METRIC(first_submitted && first_ready);
+        REQUIRE_METRIC(queue_state_ok);
+        REQUIRE_METRIC(second_ready);
         REQUIRE_METRIC(pool.Queued() == 0);
         REQUIRE_METRIC(pool.Running() == 0);
         REQUIRE_METRIC(pool.Submitted() == 2);
