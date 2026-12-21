@@ -734,7 +734,13 @@ namespace lsm {
                                 // 一次成功的 Put 必须在确认前将这些字节排空到操作系统；
                                 // 后续的 fsync（掉电持久性）由后台线程负责，
                                 // 而不是这次用户态排空。
+                                const auto flush_started = collect_write_path_stats_
+                                    ? std::chrono::steady_clock::now()
+                                    : std::chrono::steady_clock::time_point{};
                                 st = file_->Flush();
+                                if (collect_write_path_stats_)
+                                    flush_to_os_ns_.fetch_add(NanosSince(flush_started),
+                                        std::memory_order_relaxed);
                                 if (st.ok()) {
                                     unsynced_bytes_.fetch_add(write_size, std::memory_order_relaxed);
                                     sync_cv_.notify_one();
@@ -1719,7 +1725,11 @@ namespace lsm {
             if (!file_) return;
             const auto sync_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const auto flush_started = collect_write_path_stats_
+                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
+            if (collect_write_path_stats_)
+                flush_to_os_ns_.fetch_add(NanosSince(flush_started), std::memory_order_relaxed);
             if (st.ok()) {
                 if (collect_write_path_stats_)
                     sync_calls_.fetch_add(1, std::memory_order_relaxed);
@@ -1985,7 +1995,11 @@ namespace lsm {
                 }
             }
             else if (budget_mode_) {
+                const auto flush_started = collect_write_path_stats_
+                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 st = file_->Flush();
+                if (collect_write_path_stats_)
+                    flush_to_os_ns_.fetch_add(NanosSince(flush_started), std::memory_order_relaxed);
                 if (!st.ok()) return st;
                 unsynced_bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
                 kick_sync = true;
@@ -2011,6 +2025,7 @@ namespace lsm {
         stats.ticket_wait_ns = ticket_wait_ns_.load(std::memory_order_relaxed);
         stats.cas_completion_wait_ns = cas_completion_wait_ns_.load(std::memory_order_relaxed);
         stats.append_io_ns = append_io_ns_.load(std::memory_order_relaxed);
+        stats.flush_to_os_ns = flush_to_os_ns_.load(std::memory_order_relaxed);
         stats.sync_ns = sync_ns_.load(std::memory_order_relaxed);
         stats.sync_calls = sync_calls_.load(std::memory_order_relaxed);
         stats.encoding = encoding_duration_.Snapshot();
