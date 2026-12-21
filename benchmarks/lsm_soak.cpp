@@ -745,7 +745,8 @@ int main(int argc, char** argv) {
             SoakLog(report,
                 "[latency_cumulative] weak_snapshot=1 "
                 "write_eligible=%llu write_sampled=%llu write_ratio=%.6f write_every=%u "
-                "write_p50_us_approx=[%.3f,%.3f] write_p95_us_approx=[%.3f,%.3f] "
+                "write_p50_us_approx=[%.3f,%.3f] write_p50_available=%d "
+                "write_p95_us_approx=[%.3f,%.3f] write_p95_available=%d "
                 "write_p99_us_approx=[%.3f,%.3f] write_p99_available=%d write_max_sampled_us=%.3f "
                 "flush_eligible=%llu flush_sampled=%llu flush_ratio=%.6f flush_every=%u "
                 "flush_p95_ms_approx=[%.3f,%.3f] flush_p95_available=%d "
@@ -758,8 +759,10 @@ int main(int argc, char** argv) {
                 p.write_latency.sampling_interval,
                 write_p50.available ? write_p50.lower_bound_ns / 1000.0 : 0.0,
                 write_p50.available ? write_p50.upper_bound_ns / 1000.0 : 0.0,
+                write_p50.available ? 1 : 0,
                 write_p95.available ? write_p95.lower_bound_ns / 1000.0 : 0.0,
                 write_p95.available ? write_p95.upper_bound_ns / 1000.0 : 0.0,
+                write_p95.available ? 1 : 0,
                 write_p99.available ? write_p99.lower_bound_ns / 1000.0 : 0.0,
                 write_p99.available ? write_p99.upper_bound_ns / 1000.0 : 0.0,
                 write_p99.available ? 1 : 0,

@@ -103,6 +103,19 @@ int main() {
     }
     {
         AtomicLatencyHistogram histogram;
+        for (int i = 0; i < 128; ++i) {
+            ScopedLatencyTimer disabled_distribution(histogram, true, 0);
+        }
+        const auto s = histogram.Snapshot();
+        REQUIRE_METRIC(s.eligible_count == 128);
+        REQUIRE_METRIC(s.count == 0);
+        REQUIRE_METRIC(s.sampling_interval == 0);
+        REQUIRE_METRIC(s.ObservedSamplingRatio() == 0.0);
+        REQUIRE_METRIC(!s.PercentileBounds(95).available);
+        REQUIRE_METRIC(!s.PercentileBounds(std::numeric_limits<double>::quiet_NaN()).available);
+    }
+    {
+        AtomicLatencyHistogram histogram;
         {
             ScopedLatencyTimer disabled(histogram, false, 1);
         }

@@ -54,7 +54,7 @@ struct LatencyHistogramSnapshot {
     // 返回分位数命中的桶边界，而不是伪精确单点。
     // 固定桶为 [0,1]、[2,3]、[4,7]……[2^62,2^63-1]、[2^63,UINT64_MAX]。
     LatencyPercentileBounds PercentileBounds(double percentile) const noexcept {
-        if (count == 0) return {};
+        if (count == 0 || std::isnan(percentile)) return {};
         percentile = std::clamp(percentile, 0.0, 100.0);
         // 最近秩定义：rank=max(1, ceil(p*N/100))。因此 P0 与 P1
         // 都落在最小样本桶；P100 落在最大样本桶（返回保守桶上界）。
@@ -123,16 +123,18 @@ private:
 };
 
 // 高频写路径默认 1/64 采样，后台阶段可全量采样。eligible_count 记录进入计时点的
-// 调用数，count 记录实际样本数；快照各字段仍是 relaxed 弱一致读取。线程本地采样序号避免
-// 所有写线程为“是否采样”争用共享原子；关闭统计时不读取时钟。
+// 调用数，count 记录实际样本数；快照各字段仍是 relaxed 弱一致读取。
+// 各直方图使用独立的原子 eligible 序号，避免不同直方图之间串扰。
 class ScopedLatencyTimer {
 public:
     ScopedLatencyTimer(AtomicLatencyHistogram& histogram, bool enabled,
         uint32_t sample_every = 64) noexcept : histogram_(enabled ? &histogram : nullptr) {
-        if (!histogram_ || sample_every == 0) return;
-        // 按“本直方图”的 eligible 序号采样，不与其他直方图共享线程局部序号。
-        // MarkEligible 原本就要执行一次原子递增，因此不额外增加热路径原子操作。
+        if (!histogram_) return;
+        // 关闭分布采样时仍统计 eligible 次数并明确写入 interval=0；
+        // 不读取时钟、不更新延迟桶，实际样本数保持为 0。
         const uint64_t ordinal = histogram_->MarkEligible(sample_every);
+        if (sample_every == 0) return;
+        // 按“本直方图”的 eligible 序号采样，不与其他直方图共享序号。
         sampled_ = (ordinal % sample_every) == 0;
         if (sampled_) started_ = std::chrono::steady_clock::now();
     }
