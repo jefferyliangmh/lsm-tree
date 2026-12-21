@@ -497,10 +497,12 @@ int main(int argc, char** argv) {
         if (!report) { std::fprintf(stderr, "cannot open report %s\n", cfg.report.c_str()); return 2; }
     }
 
-    SoakLog(report, "[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d profile=%d dir=%s\n",
+    SoakLog(report, "[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d "
+        "profile=%d measure_write_path=%d sample_every=%u dir=%s\n",
         cfg.seconds, static_cast<unsigned long long>(cfg.keys), cfg.threads,
         cfg.read_pct, cfg.vmin, cfg.vmax, cfg.sync ? 1 : 0,
-        cfg.profile ? 1 : 0, cfg.dir.c_str());
+        cfg.profile ? 1 : 0, cfg.measure_write_path ? 1 : 0,
+        cfg.stats_sample_every, cfg.dir.c_str());
 
     // ---------------- 开库 ----------------
     lsm::Options opt;

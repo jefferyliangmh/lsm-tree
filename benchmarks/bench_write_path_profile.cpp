@@ -72,6 +72,7 @@ struct ProfileRow {
     bool valid = false;
     std::string method;
     std::string other;
+    int precision = 2;
 };
 
 uint64_t Delta(uint64_t before, uint64_t after) {
@@ -128,22 +129,50 @@ void AddCounter(std::vector<ProfileRow>* rows, const char* key,
     const double value = valid
         ? static_cast<double>(Delta(before, after)) /
             static_cast<double>(operations) : 0.0;
-    std::string details = std::string(unit) + "/write";
+    const uint64_t total = Delta(before, after);
+    std::string details = std::string(unit) + "/write; total_delta=" +
+        std::to_string(total);
     if (note && *note) details += std::string("; ") + note;
-    rows->push_back({ key, node, metric, value, valid, method, details });
+    rows->push_back({ key, node, metric, value, valid, method, details, 4 });
 }
 
 void AddRawNanos(std::vector<ProfileRow>* rows, const char* key,
     const char* node, const char* metric, uint64_t before, uint64_t after,
     uint64_t operations, const char* method, const char* note = "") {
-    AddCounter(rows, key, node, metric, before, after, operations,
-        "ns", method, note);
-    rows->back().other = "ns/op; " + rows->back().other;
+    const uint64_t total = Delta(before, after);
+    const bool valid = operations != 0;
+    const double value = valid ? static_cast<double>(total) /
+        static_cast<double>(operations) : 0.0;
+    std::string details = "ns/op; total_delta_ns=" + std::to_string(total);
+    if (note && *note) details += std::string("; ") + note;
+    rows->push_back({ key, node, metric, value, valid, method, details, 2 });
 }
 
-std::string Number(double value) {
+void AddGauge(std::vector<ProfileRow>* rows, const char* key,
+    const char* node, const char* metric, uint64_t value,
+    const char* unit, const char* method, const char* note = "") {
+    std::string details = std::string(unit) + "; per-run absolute high-water";
+    if (note && *note) details += std::string("; ") + note;
+    rows->push_back({ key, node, metric, static_cast<double>(value), true,
+        method, details, 0 });
+}
+
+void AddDerivedRatio(std::vector<ProfileRow>* rows, const char* key,
+    const char* node, const char* metric, uint64_t numerator, uint64_t denominator,
+    const char* unit, const char* method, const char* note = "") {
+    const bool valid = denominator != 0;
+    const double value = valid ? static_cast<double>(numerator) /
+        static_cast<double>(denominator) : 0.0;
+    std::string details = std::string(unit) + "; numerator=" +
+        std::to_string(numerator) + "; denominator=" + std::to_string(denominator);
+    if (note && *note) details += std::string("; ") + note;
+    if (!valid) details += "; NO_DENOMINATOR";
+    rows->push_back({ key, node, metric, value, valid, method, details, 2 });
+}
+
+std::string Number(double value, int precision) {
     std::ostringstream out;
-    out << std::fixed << std::setprecision(2) << value;
+    out << std::fixed << std::setprecision(precision) << value;
     return out.str();
 }
 
@@ -219,13 +248,13 @@ void PrintTable(const std::vector<ProfileRow>& rows, const Config& config,
 
     for (const auto& row : rows) {
         std::string base_text = path_given ? "首次采集" : "未指定";
-        std::string current_text = row.valid ? Number(row.current) : "N/A";
+        std::string current_text = row.valid ? Number(row.current, row.precision) : "N/A";
         if (exists && compatible) {
             const auto found = baseline.find(row.key);
             if (found == baseline.end() || !found->second.first || !row.valid) {
                 base_text = "N/A";
             } else {
-                base_text = Number(found->second.second);
+                base_text = Number(found->second.second, row.precision);
                 const double old_value = found->second.second;
                 if (old_value == 0.0) {
                     current_text += " (baseline=0)";
@@ -249,11 +278,13 @@ void PrintTable(const std::vector<ProfileRow>& rows, const Config& config,
     }
 }
 
-void BuildAndPrintAttribution(const lsm::WritePathStats& b,
-    const lsm::WritePathStats& a, uint64_t operations, const Config& config,
+void BuildAndPrintAttribution(const lsm::Stats& before_stats,
+    const lsm::Stats& after_stats, uint64_t operations, const Config& config,
     const std::string& signature) {
+    const auto& b = before_stats.write_path;
+    const auto& a = after_stats.write_path;
     std::vector<ProfileRow> rows;
-    rows.reserve(128);
+    rows.reserve(160);
     auto d = [&](const char* key, const char* node, const char* metric,
         const lsm::DurationSnapshot& x, const lsm::DurationSnapshot& y,
         const char* method, const char* note = "") {
@@ -390,6 +421,29 @@ void BuildAndPrintAttribution(const lsm::WritePathStats& b,
     AddRawNanos(&rows,"immutable_publish_ns","后台 Flush","immutable_enqueue_to_publish",b.immutable_publish_ns,a.immutable_publish_ns,operations,"减少封存队列与读视图发布等待","按 immutable 计");
     AddRawNanos(&rows,"compaction_lock_hold_ns","后台 Compaction","compaction_mu_lock_hold",b.compaction_lock_hold_ns,a.compaction_lock_hold_ns,operations,"缩短 Compaction 锁持有，减少写端背压耦合","持锁时间不等同锁等待");
 
+    // 任务生命周期计数和队列/运行时长来自同一组 Stats 快照。
+    // *_task_run_ns 是并行任务的累计工作时间，不代表墙钟时长。
+    c("flush_tasks_submitted","后台 Flush","flush_tasks_submitted",before_stats.flush_tasks_submitted,after_stats.flush_tasks_submitted,"task","减少重复投递/无效重试","任务提交次数");
+    c("flush_tasks_started","后台 Flush","flush_tasks_started",before_stats.flush_tasks_started,after_stats.flush_tasks_started,"task","检查调度排队和线程池供给","任务开始次数");
+    c("flush_tasks_completed","后台 Flush","flush_tasks_completed",before_stats.scheduler_flush_tasks,after_stats.scheduler_flush_tasks,"task","提高有效 Flush 吞吐而非单纯增加 worker","仅 scheduler 后台任务完成数");
+    AddRawNanos(&rows,"flush_queue_wait_ns","后台 Flush","flush_queue_wait",before_stats.flush_queue_wait_ns,after_stats.flush_queue_wait_ns,operations,"降低后台 Flush 排队等待","累计任务排队时间；并行时可超过墙钟");
+    AddRawNanos(&rows,"flush_task_run_ns","后台 Flush","flush_task_run",before_stats.flush_task_run_ns,after_stats.flush_task_run_ns,operations,"提高 Flush 消化能力，降低前台背压","累计 worker run time；并行任务可重叠");
+    c("compaction_tasks_submitted","后台 Compaction","compaction_tasks_submitted",before_stats.compaction_tasks_submitted,after_stats.compaction_tasks_submitted,"task","减少重复规划/重复投递","任务提交次数");
+    c("compaction_tasks_started","后台 Compaction","compaction_tasks_started",before_stats.compaction_tasks_started,after_stats.compaction_tasks_started,"task","识别调度排队或 worker 供给不足","任务开始次数");
+    c("compaction_tasks_completed","后台 Compaction","compaction_tasks_completed",before_stats.scheduler_compaction_tasks,after_stats.scheduler_compaction_tasks,"task","减少无效任务并提高单位任务有效合并量","仅 scheduler 后台任务完成数");
+    AddRawNanos(&rows,"compaction_queue_wait_ns","后台 Compaction","compaction_queue_wait",before_stats.compaction_queue_wait_ns,after_stats.compaction_queue_wait_ns,operations,"减少 Compaction 排队延迟","累计任务排队时间；并行时可超过墙钟");
+    AddRawNanos(&rows,"compaction_task_run_ns","后台 Compaction","compaction_task_run",before_stats.compaction_task_run_ns,after_stats.compaction_task_run_ns,operations,"降低归并单位输出字节的执行成本","累计 worker run time；并行任务可重叠");
+
+    c("completion_out_of_order_ranges","序列完成","out_of_order_completion_ranges",b.completion_out_of_order_ranges,a.completion_out_of_order_ranges,"range","降低并发写完成顺序的乱序程度","本窗口新增乱序区间数/写");
+    AddGauge(&rows,"completion_max_pending_ranges","序列完成","max_pending_completion_ranges",a.completion_max_pending_ranges,"range","减少连续水位前方的积压区间","单次新 DB 运行内的绝对峰值");
+    c("wal_cas_pool_hits","WAL-CAS","cas_node_pool_hits",b.wal_cas_pool_hits,a.wal_cas_pool_hits,"hit","提升节点池命中率、减少冷分配","每次写命中次数");
+    c("wal_cas_pool_misses","WAL-CAS","cas_node_pool_misses",b.wal_cas_pool_misses,a.wal_cas_pool_misses,"miss","降低池耗尽和节点冷分配","每次写未命中次数");
+    c("wal_batches","WAL","wal_batches",b.wal_batches,a.wal_batches,"batch","提高有益聚批，避免无谓等待","每次用户写的批次数");
+    c("wal_records","WAL","wal_records",b.wal_records,a.wal_records,"record","确认 WAL 实际接收记录量","每次用户写的记录数");
+    AddDerivedRatio(&rows,"wal_average_batch_records","WAL","records_per_batch",
+        Delta(b.wal_records,a.wal_records),Delta(b.wal_batches,a.wal_batches),
+        "record/batch","在不增加不必要聚批等待前提下提高批效率","窗口记录数/窗口批数");
+
     c("completion_range_search_steps","序列完成","pending_range_search_steps",b.completion_range_search_steps,a.completion_range_search_steps,"step","若扫描高，评估更合适的区间容器","乱序插入搜索");
     c("completion_range_shifted_pairs","序列完成","pending_range_vector_pairs_moved",b.completion_range_shifted_pairs,a.completion_range_shifted_pairs,"pair_move_estimate","若搬移高，避免 vector 中部 insert/erase","根据位置估算");
     c("completion_ranges_absorbed","序列完成","pending_ranges_absorbed",b.completion_ranges_absorbed,a.completion_ranges_absorbed,"range","与 out-of-order 峰值结合判断","算法工作量");
@@ -481,17 +535,32 @@ int main(int argc, char** argv) {
 
     try {
         lsm::DB db(opt);
-        const auto before = db.GetStats().write_path;
+        const auto before_stats = db.GetStats();
         std::atomic<uint64_t> failures{ 0 };
         const std::string value(cfg.value_bytes, 'v');
+        // 每次 Put 的 key 在计时窗口外构造，避免把基准程序自己的 to_string/字符串分配
+        // 误计入写操作墙钟；key 内存明确按 workload 大小受限。
+        constexpr uint64_t kMaxPrebuiltKeys = 1000000;
+        if (total_ops > kMaxPrebuiltKeys) {
+            std::fprintf(stderr, "total operations exceed the diagnostic key-cache limit (%llu)\n",
+                static_cast<unsigned long long>(kMaxPrebuiltKeys));
+            return 2;
+        }
+        std::vector<std::vector<std::string>> keys(static_cast<size_t>(cfg.threads));
+        for (int thread = 0; thread < cfg.threads; ++thread) {
+            auto& thread_keys = keys[static_cast<size_t>(thread)];
+            thread_keys.reserve(static_cast<size_t>(cfg.ops_per_thread));
+            for (uint64_t i = 0; i < cfg.ops_per_thread; ++i)
+                thread_keys.push_back("profile_" + std::to_string(thread) +
+                    "_" + std::to_string(i));
+        }
         const auto started = Clock::now();
         std::vector<std::thread> writers;
         writers.reserve(static_cast<size_t>(cfg.threads));
         for (int thread = 0; thread < cfg.threads; ++thread) {
             writers.emplace_back([&, thread] {
-                for (uint64_t i = 0; i < cfg.ops_per_thread; ++i) {
-                    const std::string key = "profile_" + std::to_string(thread) +
-                        "_" + std::to_string(i);
+                const auto& thread_keys = keys[static_cast<size_t>(thread)];
+                for (const auto& key : thread_keys) {
                     if (!db.Put(key, value).ok())
                         failures.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -521,8 +590,11 @@ int main(int argc, char** argv) {
         const auto& after = after_stats.write_path;
 
         std::printf("[PROFILE-LOAD] writes=%llu failures=0 write_elapsed_s=%.3f write_ops_s=%.0f "
-            "profile_window=write+Flush+Compact puts_snapshot=%llu flushes=%llu compactions=%llu "
-            "imm_peak=%zu stops=%llu slowdowns=%llu\n",
+            "profile_window=write+Flush+Compact puts=%llu flushes=%llu compactions=%llu "
+            "imm_peak=%zu stops=%llu slowdowns=%llu "
+            "flush_tasks(submitted/started/completed)=%llu/%llu/%llu "
+            "compaction_tasks(submitted/started/completed)=%llu/%llu/%llu "
+            "backlog(flush/compaction)=%zu/%zu\n",
             static_cast<unsigned long long>(total_ops), elapsed_s,
             elapsed_s > 0.0 ? static_cast<double>(total_ops) / elapsed_s : 0.0,
             static_cast<unsigned long long>(after_stats.puts),
@@ -530,10 +602,17 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(after_stats.compactions),
             after_stats.immutable_memtables_peak,
             static_cast<unsigned long long>(after_stats.write_stops),
-            static_cast<unsigned long long>(after_stats.write_slowdowns));
+            static_cast<unsigned long long>(after_stats.write_slowdowns),
+            static_cast<unsigned long long>(after_stats.flush_tasks_submitted),
+            static_cast<unsigned long long>(after_stats.flush_tasks_started),
+            static_cast<unsigned long long>(after_stats.scheduler_flush_tasks),
+            static_cast<unsigned long long>(after_stats.compaction_tasks_submitted),
+            static_cast<unsigned long long>(after_stats.compaction_tasks_started),
+            static_cast<unsigned long long>(after_stats.scheduler_compaction_tasks),
+            after_stats.flush_backlog_depth, after_stats.compaction_backlog_depth);
 
         if (cfg.measure)
-            BuildAndPrintAttribution(before, after, total_ops, cfg, signature);
+            BuildAndPrintAttribution(before_stats, after_stats, total_ops, cfg, signature);
         else
             std::printf("[WRITE-PATH-ATTRIBUTION] measurement disabled; no stage clocks/counters were collected\n");
     } catch (const std::exception& e) {
