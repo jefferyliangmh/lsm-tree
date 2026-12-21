@@ -138,8 +138,8 @@ namespace {
         out.ns_per_op = elapsed_ns / static_cast<double>(operations);
         out.ops_per_sec = static_cast<double>(operations) * 1.0e9 / elapsed_ns;
         const auto stats = db.GetStats();
-        if (stats.write_calls != operations || stats.write_successes != operations ||
-            stats.write_failures != 0) {
+        if (enabled && (stats.write_calls != operations ||
+            stats.write_successes != operations || stats.write_failures != 0)) {
             std::fprintf(stderr,
                 "mode=%s repeat=%d write request accounting mismatch calls=%llu success=%llu fail=%llu\\n",
                 mode, repeat, static_cast<unsigned long long>(stats.write_calls),
