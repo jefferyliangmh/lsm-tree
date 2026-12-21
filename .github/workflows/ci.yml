@@ -38,6 +38,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
       - name: Configure (GCC, Release)
         run: cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
       - name: Build (all targets)
@@ -54,6 +56,30 @@ jobs:
       - name: Measurement overhead A/B smoke
         run: |
           ./build-linux/lsm_bench_metrics_overhead 12000 3 | tee out/ci/metrics-overhead.log
+      - name: Write-path parent/current A/B (alternating, 3 rounds)
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci
+          git worktree add --detach /tmp/lsm-write-parent HEAD^
+          cmake -S /tmp/lsm-write-parent -B /tmp/lsm-write-parent-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/lsm-write-parent-build --target lsm_bench_mt --parallel
+          : > out/ci/write-path-ab.log
+          for repeat in 1 2 3; do
+            if (( repeat % 2 == 1 )); then order=(parent current); else order=(current parent); fi
+            for variant in "${order[@]}"; do
+              if [[ "$variant" == "parent" ]]; then bench=/tmp/lsm-write-parent-build/lsm_bench_mt
+              else bench=./build-linux/lsm_bench_mt; fi
+              echo "[write_path_ab] variant=$variant repeat=$repeat sync_wal=0" | tee -a out/ci/write-path-ab.log
+              "$bench" 8 100000 100000 0 "/tmp/lsm-write-${variant}-${repeat}" 1 | tee -a out/ci/write-path-ab.log
+            done
+          done
+          for variant in parent current; do
+            if [[ "$variant" == "parent" ]]; then bench=/tmp/lsm-write-parent-build/lsm_bench_mt
+            else bench=./build-linux/lsm_bench_mt; fi
+            echo "[write_path_ab] variant=$variant repeat=1 sync_wal=1 small_durable_batch" | tee -a out/ci/write-path-ab.log
+            "$bench" 8 1000 1000 1 "/tmp/lsm-write-sync-${variant}" 1 | tee -a out/ci/write-path-ab.log
+          done
+          git worktree remove /tmp/lsm-write-parent --force
       # io_uring 可用性由 CMake 探测（HAS_LIBURING）；基线补测见 scripts/linux_baseline.sh
       - name: RocksDB A/B (matched + recommended, 3 rounds, >256MiB keyspace)
         run: |
@@ -74,6 +100,7 @@ jobs:
           path: |
             out/ci/rocksdb-ab-*.log
             out/ci/metrics-overhead.log
+            out/ci/write-path-ab.log
           if-no-files-found: warn
           retention-days: 30
 

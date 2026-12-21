@@ -587,6 +587,10 @@ namespace lsm {
         // 参数: sync 本批显式持久化要求（wo.sync）；全局 sync_wal 由 WAL
         //       构造时的 sync_ 承载，落盘判定在 WAL 内合成（预算模式不削弱
         //       显式要求）。组提交合并批内取最高要求（B.2）。
+        // 单条写入不再构造临时 WriteBatch。
+        Status WriteOne(RecordType type, const std::string& key, const std::string& value, bool sync);
+        template <class Batch>
+        Status WriteInternalT(const Batch& entries, bool sync);
         Status WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync);
         // 功能: 冻结活跃 memtable 入 immutable 队列，换新表与新 WAL。
         // 原理: P1-6 开启时先 rotate_mu_ 串行做「领文件号 + 建 WAL + SyncDir」
@@ -721,6 +725,8 @@ namespace lsm {
         // IOError（fail-closed，绝不返回可能不含己写的旧水位）。调用方只可
         // 持读视图引用或 snapshot/write 门禁锁调用，不得持 memtable_mu_。
         Status AwaitReadYourWrites(uint64_t* watermark);
+        std::atomic<uint64_t>* PrepareThreadWriteBound();
+        std::atomic<uint64_t>* LookupThreadWriteBound() const noexcept;
 
         // Pimpl：实现细节（全部成员变量与内部状态）隐藏在 Impl 中，公共头
         // 不暴露 mutex/atomic/内部类实例，改动实现不触发用户重新编译。

@@ -254,8 +254,14 @@ namespace lsm {
         // 条目在 WAL 分配序列号之前创建（可重试失败区）；完成后的更新是无分配的
         // find+assign。线程 id 复用无害：水位单调，已退出线程留下的旧上界
         // 要么已满足，要么 DB 已冻结（等待谓词 fail-closed 退出）。
+        // epoch 防止 DB 析构后地址复用时 thread_local 命中悬挂槽。
+        static uint64_t NextRywEpoch() {
+            static std::atomic<uint64_t> next{ 1 };
+            return next.fetch_add(1, std::memory_order_relaxed);
+        }
+        uint64_t ryw_epoch_ = NextRywEpoch();
         std::mutex ryw_mu_;
-        std::unordered_map<std::thread::id, uint64_t> ryw_seq_;
+        std::unordered_map<std::thread::id, std::unique_ptr<std::atomic<uint64_t>>> ryw_seq_;
         // 每当水位推进，CompleteSequenceRange 都 notify。
         // 等待者持有 watermark_mu_ 并使用此 cv；谓词在粘滞冻结标志与
         // shutdown 时也会退出，故读不会永久挂起。
@@ -1353,9 +1359,7 @@ namespace lsm {
     // 若在此处 OR 进全局口径，预算模式将无法区分显式要求与默认口径。
     Status DB::Put(const std::string& key, const std::string& value, const WriteOptions& wo) {
         try {
-            WriteBatch batch;
-            batch.Put(key, value);
-            return WriteInternal(batch.entries, wo.sync);
+            return WriteOne(RecordType::kValue, key, value, wo.sync);
         }
         catch (...) { return Status(Code::kIOError); }
     }
@@ -1369,9 +1373,8 @@ namespace lsm {
     // B.2 按批 sync 重载（语义同 Put 重载：只传显式要求 wo.sync）。
     Status DB::Delete(const std::string& key, const WriteOptions& wo) {
         try {
-            WriteBatch batch;
-            batch.Delete(key);
-            return WriteInternal(batch.entries, wo.sync);
+            const std::string empty;
+            return WriteOne(RecordType::kDeletion, key, empty, wo.sync);
         }
         catch (...) { return Status(Code::kIOError); }
     }
@@ -1390,9 +1393,7 @@ namespace lsm {
         if (begin_key >= end_key)
             return Status::InvalidArgument("DeleteRange: begin >= end");
         try {
-            WriteBatch batch;
-            batch.entries.push_back({ RecordType::kRangeDeletion, begin_key, end_key });
-            return WriteInternal(batch.entries, wo.sync);
+            return WriteOne(RecordType::kRangeDeletion, begin_key, end_key, wo.sync);
         }
         catch (...) { return Status(Code::kIOError); }
     }
@@ -1410,9 +1411,7 @@ namespace lsm {
         if (!impl_->merge_op_)
             return Status::InvalidArgument("Merge: no merge operator set");
         try {
-            WriteBatch batch;
-            batch.entries.push_back({ RecordType::kMerge, key, value });
-            return WriteInternal(batch.entries, wo.sync);
+            return WriteOne(RecordType::kMerge, key, value, wo.sync);
         }
         catch (...) { return Status(Code::kIOError); }
     }
@@ -1455,7 +1454,32 @@ namespace lsm {
     // 线程安全: 可并发；持 impl_->write_mu_ 共享端期间 memtable 指针不会切换。
     // 注意: 外层 while(true) 是背压重试循环——拿到共享锁后发现容量又满
     //       （其它写者抢先填满），放锁回到 ① 重新等待；正常路径一次即返回。
-    Status DB::WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync) {
+    namespace {
+        struct OneWrite { RecordType type; const std::string& key; const std::string& value; };
+        struct OneBatch {
+            OneWrite entry;
+            size_t size() const noexcept { return 1; }
+            bool empty() const noexcept { return false; }
+            const OneWrite& operator[](size_t) const noexcept { return entry; }
+            const OneWrite* begin() const noexcept { return &entry; }
+            const OneWrite* end() const noexcept { return &entry + 1; }
+        };
+        Status AppendWalEntries(WAL* wal, const std::vector<WriteBatch::Entry>& entries,
+            uint64_t* sequence, bool sync) {
+            if (entries.size() == 1)
+                return wal->Append(entries[0].key, entries[0].value, entries[0].type, sequence, sync);
+            return wal->AppendBatch(entries, sequence, sync);
+        }
+        template <class Batch>
+        Status AppendWalEntries(WAL* wal, const Batch& entries, uint64_t* sequence, bool sync) {
+            return wal->Append(entries[0].key, entries[0].value, entries[0].type, sequence, sync);
+        }
+        struct RywCacheSlot { const void* impl = nullptr; uint64_t epoch = 0; std::atomic<uint64_t>* bound = nullptr; };
+        RywCacheSlot* RywCache() { static thread_local RywCacheSlot cache[4]{}; return cache; }
+    }
+
+    template <class Batch>
+    Status DB::WriteInternalT(const Batch& entries, bool sync) {
         // 纯观测计时，不参与写入、持久化或调度决策。
         ScopedLatencyTimer write_latency_timer(impl_->stats_.write_latency,
             impl_->opt_.collect_write_path_stats,
@@ -1476,10 +1500,6 @@ namespace lsm {
         if (impl_->bg_error_.load(std::memory_order_acquire))
             return Status::IOError("background maintenance failed; reopen for recovery");
         if (entries.empty()) return Status::OK();
-        // single: 单条快路径开关——走 WAL::Append 免批编码开销。
-        const bool single = entries.size() == 1;
-        const WriteBatch::Entry* first = &entries[0];
-
         // 背压重试循环: 每轮先等容量再抢共享锁复核；终止于写入成功或出错。
         try {
         while (true) {
@@ -1554,7 +1574,9 @@ namespace lsm {
             // 重叠收益。因此该接口已完全删除，写路径统一走同步组提交。
             // 在 WAL 分配序列区间之前预约一个完成区间槽。并发写者同时计入
             // 已入队区间与此后可能乱序完成的全部预约。
+            std::atomic<uint64_t>* ryw_bound = nullptr;
             try {
+                ryw_bound = PrepareThreadWriteBound();
                 std::lock_guard watermark_lk(impl_->watermark_mu_);
                 const size_t max_size = impl_->completed_ranges_.max_size();
                 if (impl_->completion_slots_inflight_ >= max_size ||
@@ -1565,13 +1587,6 @@ namespace lsm {
                     impl_->completion_slots_inflight_ + 1;
                 if (impl_->completed_ranges_.capacity() < required)
                     impl_->completed_ranges_.reserve(required);
-                // WR-D1：在任何 WAL 序列号存在之前登记本线程的读己之写槽。
-                // 这里的 map 分配失败是可重试的序列前错误，由下方 catch 处理；
-                // 完成后的更新则是无分配的 find+assign，在写入已持久化后不会失败。
-                {
-                    std::lock_guard ryw_lk(impl_->ryw_mu_);
-                    impl_->ryw_seq_.try_emplace(std::this_thread::get_id(), 0);
-                }
                 ++impl_->completion_slots_inflight_;
             }
             catch (...) {
@@ -1599,9 +1614,7 @@ namespace lsm {
                 {
                     ScopedDurationRecorder wal_append_timer(impl_->stats_.wal_append,
                         impl_->opt_.collect_write_path_stats);
-                    st = single
-                        ? impl_->wal_->Append(first->key, first->value, first->type, &s, sync)
-                        : impl_->wal_->AppendBatch(entries, &s, sync);
+                    st = AppendWalEntries(impl_->wal_.get(), entries, &s, sync);
                 }
             }
             catch (...) {
@@ -1754,18 +1767,10 @@ namespace lsm {
                     (impl_->opt_.max_wal_bytes > 0 && impl_->wal_ &&
                         impl_->wal_->BytesWritten() >= impl_->opt_.max_wal_bytes);
             }
-            // WR-D1：发布本线程已确认的序列上界。条目已在 WAL 前的预约区
-            // 创建，因此这里是无分配的 find+assign，不会抛 bad_alloc。
-            // 只有成功的写入（batch_completed）才到达这里；失败的写入
-            // 绝不抬高上界。下方 catch-all 仍可能对该写入返回 OK，
-            // 而上界已记录。
-            {
-                std::lock_guard ryw_lk(impl_->ryw_mu_);
-                auto ryw_it = impl_->ryw_seq_.find(std::this_thread::get_id());
-                if (ryw_it != impl_->ryw_seq_.end()) {
-                    const uint64_t last = s + entries.size() - 1;
-                    if (last > ryw_it->second) ryw_it->second = last;
-                }
+            if (ryw_bound) {
+                const uint64_t last = s + entries.size() - 1;
+                const uint64_t cur = ryw_bound->load(std::memory_order_relaxed);
+                if (last > cur) ryw_bound->store(last, std::memory_order_relaxed);
             }
             impl_->stats_.user_write_bytes.fetch_add(user_bytes, std::memory_order_relaxed);
             impl_->stats_.puts.fetch_add(entries.size(), std::memory_order_relaxed);
@@ -1816,6 +1821,13 @@ namespace lsm {
             // 这些操作中任何一个抛异常，都不得把已确认写入报告为失败。
             return batch_completed ? Status::OK() : Status(Code::kIOError);
         }
+    }
+
+    Status DB::WriteInternal(const std::vector<WriteBatch::Entry>& entries, bool sync) {
+        return WriteInternalT(entries, sync);
+    }
+    Status DB::WriteOne(RecordType type, const std::string& key, const std::string& value, bool sync) {
+        return WriteInternalT(OneBatch{ { type, key, value } }, sync);
     }
 
     // C0.1 功能: 登记批区间 [first, last] 完成并推进连续完成水位。
@@ -1888,12 +1900,37 @@ namespace lsm {
     //       或关闭中时立即返回 IOError，绝不静默返回可能不含己写的旧水位。
     // 线程安全: 只短暂持 ryw_mu_（查本线程上界）与 watermark_mu_（条件等待），
     //       不持写锁/视图引用调用；无锁序嵌套风险（ryw_mu_ 内不取其它锁）。
+    std::atomic<uint64_t>* DB::PrepareThreadWriteBound() {
+        RywCacheSlot* cache = RywCache();
+        for (int i = 0; i < 4; ++i)
+            if (cache[i].impl == impl_.get() && cache[i].epoch == impl_->ryw_epoch_ && cache[i].bound)
+                return cache[i].bound;
+        RywCacheSlot* dest = nullptr;
+        for (int i = 0; i < 4; ++i)
+            if (cache[i].impl == nullptr) { dest = &cache[i]; break; }
+        std::lock_guard lk(impl_->ryw_mu_);
+        auto& stored = impl_->ryw_seq_[std::this_thread::get_id()];
+        if (!stored) stored = std::make_unique<std::atomic<uint64_t>>(0);
+        if (dest) { dest->impl = impl_.get(); dest->epoch = impl_->ryw_epoch_; dest->bound = stored.get(); }
+        return stored.get();
+    }
+    std::atomic<uint64_t>* DB::LookupThreadWriteBound() const noexcept {
+        RywCacheSlot* cache = RywCache();
+        for (int i = 0; i < 4; ++i)
+            if (cache[i].impl == impl_.get() && cache[i].epoch == impl_->ryw_epoch_)
+                return cache[i].bound;
+        return nullptr;
+    }
+
     Status DB::AwaitReadYourWrites(uint64_t* watermark) {
         uint64_t needed = 0;
-        {
-            std::lock_guard ryw_lk(impl_->ryw_mu_);
+        if (std::atomic<uint64_t>* fast = LookupThreadWriteBound()) {
+            needed = fast->load(std::memory_order_relaxed);
+        } else {
+            std::lock_guard lk(impl_->ryw_mu_);
             auto it = impl_->ryw_seq_.find(std::this_thread::get_id());
-            if (it != impl_->ryw_seq_.end()) needed = it->second;
+            if (it != impl_->ryw_seq_.end() && it->second)
+                needed = it->second->load(std::memory_order_relaxed);
         }
         uint64_t completed = impl_->completed_seq_.load(std::memory_order_acquire);
         if (completed < needed) {
