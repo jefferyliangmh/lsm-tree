@@ -3062,7 +3062,7 @@ namespace lsm {
                     impl_->opt_.collect_write_path_stats);
                 lk.lock();
             }
-            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
+            if (impl_->superversion_publish_failed_.load(std::memory_order_acquire)) {
                 // 该 WAL 尚未发布给写者；保留完整空代际，避免产生缺段目录。
                 new_wal.reset();
                 return Status::IOError("reopen required");
