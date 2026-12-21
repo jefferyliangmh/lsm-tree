@@ -396,15 +396,22 @@ int main(int argc, char** argv) {
     opt.block_cache_shard_bits = 8;            // 默认 4 → 8：256 分片降低 LRU 锁争用
     opt.block_restart_interval = 8;            // 默认 16 → 8：块内重启点更密
     opt.collect_write_path_stats = diagnostics_arg != 0;
-    // P1 开关注入：读 LSM_P1/LSM_WAL_SPIN_NS/LSM_WRITE_BUF/LSM_PAR_FLUSH 等
-    // 环境变量；全部未设置时保持库默认（全关），行为与改造前一致。
-    // A/B 用法：同一二进制，LSM_P1=1 与不设环境变量各跑若干轮取中位。
+    // 基准参数覆盖：读取 LSM_P1/LSM_WAL_SPIN_NS/LSM_WRITE_BUF/LSM_PAR_FLUSH 等
+    // 变量。未设置时保留当前 Options 默认值；当前默认值中已有多项 P1 机制开启。
+    // 所有 A/B 必须打印有效配置，并保证除目标变量外其余负载/持久化契约一致。
     bench::ApplyP1Tuning(&opt);
-    std::printf("  P1 tuning: %s (spin_ns=%u direct=%d lockfree_bp=%d wbuf=%zu "
-        "async_rotate=%d par_flush=%d flush_threads=%d)\n",
+    std::printf(
+        "[BENCH-OPTIONS] preset=%s wal_spin_ns=%u wal_direct_encode=%d "
+        "lock_free_backpressure=%d write_buffer_bytes=%zu async_rotation_io=%d "
+        "wal_cas=%d wal_cas_batch_us=%u wal_group_commit_us=%u "
+        "memtable_shards_config=%d memtable_bytes=%zu memtable_entries=%zu "
+        "level0_trigger=%d parallel_flush_builders=%d flush_threads=%d\n",
         bench::P1ModeName(), opt.wal_spin_ns, opt.wal_direct_encode ? 1 : 0,
         opt.lock_free_backpressure ? 1 : 0, opt.write_buffer_bytes,
-        opt.async_rotation_io ? 1 : 0, opt.parallel_flush_builders, opt.flush_threads);
+        opt.async_rotation_io ? 1 : 0, opt.wal_cas ? 1 : 0,
+        opt.wal_cas_batch_us, opt.wal_group_commit_us, opt.memtable_shards,
+        opt.memtable_bytes, opt.memtable_entries, opt.level0_trigger,
+        opt.parallel_flush_builders, opt.flush_threads);
 
     std::printf("=== Multi-thread benchmark (%d threads; keys=%d; ops/thread=%d; "
         "sync_wal=%s; wal_sync_interval_us=%u; wal_bytes_per_sync=%zu; "

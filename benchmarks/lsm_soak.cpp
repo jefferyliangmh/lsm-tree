@@ -447,7 +447,7 @@ int main(int argc, char** argv) {
         else if (a == "--measure-write-path") {
             const std::string value = next("--measure-write-path");
             if (value != "0" && value != "1") {
-                std::fprintf(stderr, "--measure-write-path must be 0 or 1\\n"); return 2;
+                std::fprintf(stderr, "--measure-write-path must be 0 or 1\n"); return 2;
             }
             cfg.measure_write_path = value == "1";
             cfg.measure_write_path_explicit = true;
@@ -457,7 +457,7 @@ int main(int argc, char** argv) {
             char* end = nullptr;
             const unsigned long long parsed = std::strtoull(value, &end, 10);
             if (!end || end == value || *end != '\0' || parsed > 1000000ull) {
-                std::fprintf(stderr, "--sample-every must be in [0,1000000]\\n"); return 2;
+                std::fprintf(stderr, "--sample-every must be in [0,1000000]\n"); return 2;
             }
             cfg.stats_sample_every = static_cast<uint32_t>(parsed);
         }
@@ -526,6 +526,12 @@ int main(int argc, char** argv) {
         int n = std::atoi(e);
         if (n >= 1) { opt.flush_threads = n; opt.parallel_flush_builders = n; }
     }
+    SoakLog(report,
+        "[soak_config] flush_threads=%d parallel_flush_builders=%d "
+        "compaction_threads=%d max_parallel_compactions=%d memtable_bytes=%zu "
+        "memtable_entries=%zu\n",
+        opt.flush_threads, opt.parallel_flush_builders, opt.compaction_threads,
+        opt.max_parallel_compactions, opt.memtable_bytes, opt.memtable_entries);
     std::unique_ptr<lsm::DB> db;
     try {
         db = std::make_unique<lsm::DB>(opt);

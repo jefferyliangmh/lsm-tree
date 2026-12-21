@@ -388,3 +388,15 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 - 输出 1/64 采样的 write P50/P95/P99 桶区间、eligible/sample 数、WAL records/batches/avg_batch、write lock/MemTable/WAL 关键阶段估算和完整构建元数据。
 - `sync_wal=0` 与 `sync_wal=1` 是不同持久化契约，分别报告，不跨契约比较单一吞吐。
 - 当前提交已加入 Linux CI 运行入口，但本项必须等最新 HEAD 的 GCC/TSan 完成后，才能将结果登记为有效基线；尚未获得的数值一律 N/A。
+
+
+## 15. 2026-12-21 当前 HEAD 实测结果与下一轮单变量实验
+
+- 通过验证的测量提交：fee4a7b988e7f0e4da713e83ecab91fc723b5359；CI Run 50765287870。Linux GCC Release 全量构建、CTest、Soak、Profile、观测开销、真实写入矩阵和 CAS A/B 成功；Linux TSan build/smoke 成功；Windows MSVC 开发分支按策略跳过。
+- 环境：Ubuntu 26.04.1 / Linux 7.0.0-1024-azure / AMD EPYC 7763 / 4 logical CPU / GCC 15.2.0 / CMake 4.5.1 / ext4。
+- 真实 Put-only 基准 6 轮中位数：sync=0 的 1/2/4/8 线程为 1,920,078 / 1,520,013 / 1,190,621 / 167,632 ops/s；sync=1 为 407,861 / 336,879 / 332,458 / 203,103 ops/s。所有 sync 契约分开，观测关闭为主结果。
+- 当前 1/64 指标采样开销仍达约 26.7%–28.9%（4/1 线程），全量采样更高；因此不以 instrumented 吞吐作为生产主结果。
+- CAS 窗口 0/5/10µs 的 8 线程端到端 3 轮实验中，纯写中位数为 209,684 / 369,194 / 352,484 ops/s，混合吞吐为 247,201 / 245,464 / 245,940 ops/s；1.3M key clean-restart 验证全部通过。跨 CI 结果不稳定，默认窗口仍保持 0。
+- 初步 Flush builder 1 vs 4 的 3 轮对照只改变该选项，纯写中位数约 +16.4%，混合约 +1.8%，但样本量不足、后台 flush 数和聚合时间接近，不能据此调整默认值。
+- 下一批已经安排：Flush builders 1/2/4 的 5 轮交错端到端 A/B；4/8 writer × Flush builders 1/4 的持续 Soak；真实 DB 写入基准中 WAL-CAS=0 与 1、MemTable shard=4/8/默认 auto(当前 1GiB 基准预算映射到 16 shards) 的并行 A/B。
+- 本轮未改变 WAL durable boundary、MANIFEST commit、sequence watermark、write admission、MemTable sharding 算法或任何生产默认值。所有上述 A/B 都是测量实验，不代表生产优化已完成。

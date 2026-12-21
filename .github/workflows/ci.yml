@@ -112,25 +112,45 @@ jobs:
                 | tee "out/ci/mt-cas${mode}-r${round}.log"
             done
           done
-      - name: P1 high-performance bundle end-to-end A/B
+      - name: Flush parallel-builder end-to-end A/B (1/2/4 builders, 5 repeats)
         run: |
-          for round in 1 2 3; do
-            if [ "$round" -eq 2 ]; then modes="p1 default"; else modes="default p1"; fi
+          for round in 1 2 3 4 5; do
+            case "$round" in
+              1) modes="1 2 4" ;;
+              2) modes="2 4 1" ;;
+              3) modes="4 1 2" ;;
+              4) modes="1 4 2" ;;
+              5) modes="4 2 1" ;;
+            esac
             for mode in $modes; do
-              if [ "$mode" = "p1" ]; then
-                LSM_P1=1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
-                  "/tmp/lsm_mt_p1_r${round}" 0 | tee "out/ci/mt-p1-r${round}.log"
-              else
-                env -u LSM_P1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
-                  "/tmp/lsm_mt_default_r${round}" 0 | tee "out/ci/mt-default-r${round}.log"
-              fi
+              env -u LSM_P1 LSM_PAR_FLUSH="$mode" \
+                ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+                "/tmp/lsm_mt_flush${mode}_r${round}" 0 \
+                | tee "out/ci/mt-flush${mode}-r${round}.log"
             done
           done
-          # 单轮诊断仅用于阶段归因；不把插桩吞吐与 diagnostics=0 比较。
-          env -u LSM_P1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
-            /tmp/lsm_mt_default_diag 1 | tee out/ci/mt-default-diagnostic.log
-          LSM_P1=1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
-            /tmp/lsm_mt_p1_diag 1 | tee out/ci/mt-p1-diagnostic.log
+          # 诊断仅用于阶段归因；1/64 插桩吞吐不可与 diagnostics=0 比较。
+          env -u LSM_P1 LSM_PAR_FLUSH=1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+            /tmp/lsm_mt_flush1_diag 1 | tee out/ci/mt-flush1-diagnostic.log
+          env -u LSM_P1 LSM_PAR_FLUSH=4 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+            /tmp/lsm_mt_flush4_diag 1 | tee out/ci/mt-flush4-diagnostic.log
+      - name: Write-path structural A/B (WAL CAS and MemTable shards)
+        run: |
+          LSM_WAL_CAS=0 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-walcas0.log
+          LSM_MEMTABLE_SHARDS=4 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-shards4.log
+          LSM_MEMTABLE_SHARDS=8 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-shards8.log
+      - name: Sustained Flush parallel-builder Soak (4/8 writers, 1/4 builders)
+        run: |
+          for threads in 4 8; do
+            for flush_threads in 1 4; do
+              LSM_SOAK_FLUSH_THREADS="$flush_threads" \
+                ./build-linux/lsm_soak --seconds 10 --keys 100000 --threads "$threads" --read-pct 20 \
+                  --sample-secs 2 --dir "/tmp/lsm_soak_t${threads}_flush${flush_threads}" \
+                  --profile --measure-write-path 0 --sample-every 64 \
+                  --report "out/ci/soak-flush${flush_threads}-t${threads}.log" \
+                  | tee "out/ci/soak-flush${flush_threads}-t${threads}-stdout.log"
+            done
+          done
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
@@ -145,8 +165,11 @@ jobs:
             out/ci/write-contention-cas5.log
             out/ci/write-contention-cas10.log
             out/ci/mt-cas*.log
-            out/ci/mt-p1*.log
-            out/ci/mt-default*.log
+            out/ci/mt-flush*.log
+            out/ci/soak-flush*.log
+            out/ci/write-contention-walcas0.log
+            out/ci/write-contention-shards4.log
+            out/ci/write-contention-shards8.log
             out/ci/measurement-environment.log
           if-no-files-found: warn
           retention-days: 30

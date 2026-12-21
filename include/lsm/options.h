@@ -396,7 +396,9 @@ namespace lsm {
         // 越大则 MANIFEST 写入越稀疏，代价是崩溃后号段出现空洞（无害）。0 按 1 处理。
         uint64_t    file_number_reservation_size = 256;
 
-        // --- P1 写路径优化（全部默认关闭，关闭时行为与改造前一致） ---
+        // --- P1 写路径优化及其可调参数 ---
+        // 注意：其中多个优化机制已成为当前 Options 的默认开启值（见字段注释）。
+        // LSM_P1=0/未设置表示“不覆盖库默认值”，不能解释成“关闭全部 P1 机制”。
 
         // P1-2。WAL 组提交等待：> 0 时写者先自旋这么多纳秒，再 park 到
         // C++20 atomic::wait（Windows WaitOnAddress / Linux futex）。

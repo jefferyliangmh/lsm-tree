@@ -2,7 +2,7 @@
 // ============================================================================
 // 基准用的 P1 开关注入（仅 benchmark / 测试使用，库本身不读环境变量）
 //
-//   LSM_P1=1            一次性打开全部 P1 开关（推荐 A/B 用法）
+//   LSM_P1=1            把 P1 相关选项覆盖为推荐值（不是从全关闭状态切换为全开启）
 //   LSM_WAL_SPIN_NS     单独覆盖 wal_spin_ns
 //   LSM_WAL_DIRECT      单独覆盖 wal_direct_encode
 //   LSM_LOCKFREE_BP     单独覆盖 lock_free_backpressure
@@ -14,10 +14,12 @@
 //
 // 全部未设置时不改动任何选项，行为与改造前逐字节一致。
 //
-// 默认关原则: 库本体（options.h）所有 P1 项默认关闭，环境变量注入只发生在
-// 基准/测试进程；这样生产默认路径永远走改造前逻辑，任何优化都可一键回退。
-// A/B 用法: 同一二进制紧邻交错跑 `LSM_P1=1 lsm_bench_mt ...` 与不设变量的
-// 基线各若干轮取中位；单项归因时只设对应单项变量（如 LSM_WAL_SPIN_NS=12000）。
+// 默认值语义：此文件只在 benchmark/test 进程中将 Options 覆盖为实验值，库代码
+// 本身不读取这些环境变量。当前 options.h 中 WAL 自旋、就地编码、无锁背压、
+// 64KiB 写缓冲、异步轮转及 WAL-CAS 已默认开启；parallel_flush_builders 默认 1。
+// 因此 LSM_P1=1 并不代表把所有优化从 off 切到 on，而是把多个选项统一覆写到
+// 推荐值。A/B 必须打印并对比实际 Options，不能只依据 P1ModeName 标签推断差异。
+// 单项归因优先显式设置变量，例如 LSM_PAR_FLUSH=4 或 LSM_WAL_SPIN_NS=12000。
 // 注意: LSM_WIN_LOCKFREE_READ（Windows 去锁读开关）不在本文件处理，
 // 由平台层 src/env_win.cpp 直接读取；LSM_CRC_BACKEND/LSM_HASH_BACKEND
 // 同理在各自模块内读取。
@@ -45,13 +47,13 @@ namespace bench {
     }
 
     // 功能: 按环境变量把 P1 开关写入 Options。
-    // 原理: 先应用 LSM_P1=1 的"全开套餐"，再让单项变量覆盖——
-    //       单项优先级高于套餐，支持"全开但关某一项"的归因实验。
+    // 原理: 先应用 LSM_P1=1 的目标参数集，再让单项变量覆盖——
+    //       单项优先级高于预设值，便于固定其余配置做单变量归因。
     // 参数: opt=待修改选项（基准在构造 DB 前调用）。
     // 线程安全: 仅单线程调用（DB 构造前）。
     inline void ApplyP1Tuning(lsm::Options* opt) {
         const bool all = EnvFlag("LSM_P1");
-        // 分支: LSM_P1=1 → 一次性打开全部 P1 项（验收推荐口径）。
+        // 分支: LSM_P1=1 → 覆盖为 P1 推荐参数值；其中一些值可能与库默认值相同。
         if (all) {
             opt->wal_spin_ns = 12000;          // P1-2: WAL 自旋 12µs + atomic::wait
                                                //（建议区间 8000~20000ns 的中间值）
@@ -226,10 +228,10 @@ namespace bench {
             EnvNum("LSM_INDEX_INTERVAL", opt->index_interval));
     }
 
-    // 功能: 返回当前模式名（打印口径标识）：LSM_P1=1 → "P1-ALL-ON"，
-    //       否则 "baseline-default"。注意单项覆盖不改变此名。
+    // 功能: 返回参数覆盖方式标签。标签不代表任何机制是否实际开启；
+    //       具体有效值必须以 benchmark 输出的 [BENCH-OPTIONS] 为准。
     inline const char* P1ModeName() {
-        return EnvFlag("LSM_P1") ? "P1-ALL-ON" : "baseline-default";
+        return EnvFlag("LSM_P1") ? "p1-target-overrides" : "options-defaults";
     }
 
 } // namespace bench

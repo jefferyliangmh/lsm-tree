@@ -77,3 +77,47 @@ DB 写 API 级指标以一次 `Put/Delete/Merge/WriteBatch` 调用为一个 requ
 `lsm_bench_mt` 的重启阶段将正常关闭后的 DB open 时间与逐键校验时间分开输出：`clean_open_ms` 仅包含构造 DB、加载 CURRENT/MANIFEST/SST 等正常打开工作；`verify_ms` 是逐键 Get 校验时间。该场景是 clean restart，不等价于进程崩溃后的 WAL replay，不能用它替代 crash-recovery 基准。
 
 Linux CI 同时归档 `measurement-environment.log`，包含提交 SHA、内核/发行版、CPU 型号与拓扑、编译器/CMake 版本、工作目录文件系统和挂载信息。跨轮比较必须核对这些元数据；硬件或文件系统不一致时，不将吞吐差异直接归因于代码改动。
+
+
+## 10. 当前 HEAD：观测开销与真实写入 A/B（2026-12-21）
+
+CI Run 50765287870，commit fee4a7b988e7f0e4da713e83ecab91fc723b5359。环境由同一 job 归档：Ubuntu 26.04.1、Linux 7.0.0-1024-azure、AMD EPYC 7763、4 个 online logical CPU、GCC 15.2.0、CMake 4.5.1、ext4。Linux GCC/CTest 与 Linux TSan 均通过；Windows MSVC 按 correctness 分支策略跳过。
+
+### 真实 DB Put-only 吞吐
+
+lsm_bench_write_contention 10000 6 1000，每种配置 6 轮，key 在计时前构造，计时只覆盖并发 Put worker。主列使用 collect_stats=0，单位 ops/s；sync=0 与 sync=1 分开统计：
+
+| WAL 契约 | 写线程 | 中位吞吐 | 轮次 min–max |
+|---|---:|---:|---:|
+| sync_wal=0 | 1 | 1,920,078 | 1,701,304–1,936,253 |
+| sync_wal=0 | 2 | 1,520,013 | 1,396,185–1,569,071 |
+| sync_wal=0 | 4 | 1,190,621 | 1,120,473–1,216,455 |
+| sync_wal=0 | 8 | 167,632 | 154,453–182,069 |
+| sync_wal=1 | 1 | 407,861 | 252,042–429,833 |
+| sync_wal=1 | 2 | 336,879 | 272,202–390,458 |
+| sync_wal=1 | 4 | 332,458 | 271,245–390,105 |
+| sync_wal=1 | 8 | 203,103 | 180,543–205,395 |
+
+4 逻辑 CPU 上 8 写线程的异步吞吐显著低于 1/2/4 线程；这首先指向超额并发/调度与 WAL completion handoff，而不能简单归因于 write_mu_。该负载为 1GB MemTable 的前台 Put-only，不代表持续 Flush/Compaction 稳态。
+
+### 测量扰动
+
+同次 CI 的 Put-only 开销校准中，hot_path_counters_only 相对观测关闭：1 线程 +23.26%，4 线程 +19.89%；1/64 采样分别 +28.90% 和 +26.70%；1/1 全采样分别 +292.98% 和 +109.88%。所以观测关闭的真实 DB 基准是性能验收主结果。阶段计数和 1/64 归因只作为热点定性证据，不把采样模式的绝对耗时直接换算成生产 CPU 成本。
+
+### CAS 聚批窗口 A/B（8 线程端到端）
+
+同次 CI 对 wal_cas_batch_us=0/5/10 各做 3 轮，所有轮次均完成 1,300,000 条数据的 clean-restart 逐键验证。中位数如下：
+
+| CAS 窗口 | 并发纯写吞吐 | 混合读写吞吐 | Clean restart 总耗时 |
+|---:|---:|---:|---:|
+| 0µs | 209,684 ops/s | 247,201 ops/s | 891.696 ms |
+| 5µs | 369,194 ops/s | 245,464 ops/s | 907.917 ms |
+| 10µs | 352,484 ops/s | 245,940 ops/s | 927.150 ms |
+
+本次 runner 上 5/10µs 提高纯写阶段吞吐，但混合吞吐没有同步收益，恢复总耗时略有上升。此前同分支其他 CI 曾测得固定窗口明显损害混合吞吐，跨轮结果并不稳定；因此不修改生产默认 0µs，需更多轮次与 Soak 证据。
+
+### Flush 并行配置实验的解释边界
+
+本次所谓 P1 A/B 输出显示 options-default 与 P1 preset 的 WAL 自旋、就地编码、无锁背压、写缓冲、异步轮转、WAL-CAS 数值相同；唯一有效差异是 parallel_flush_builders/flush_threads 从 1/1 变成 4/4。因此旧称“P1 全开 A/B”应视为 Flush 并行度 1 vs 4 的初步 3 轮实验，而非所有 P1 开关的对比。后续实验统一显式比较 Flush builder 1/2/4，至少 5 轮交错，并用 4/8 写线程 Soak 检查后台积压与稳态，不凭这 3 轮结果改变默认值。
+
+bench_mt 的 completion/lock stage 时间是并发线程累计的弱一致 inclusive 统计，可能互相重叠；阶段纳秒/写不能相加当作墙钟耗时，也不能直接以阶段和除以整体 elapsed 推导 CPU 占比。Clean restart 将 DB open 与逐键 Get 校验分开，仍不等价于 crash WAL replay。
