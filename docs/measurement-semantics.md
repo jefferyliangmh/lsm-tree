@@ -14,9 +14,9 @@
 
 - `eligible_count`：进入计时点的调用数。
 - `count`：真正计时并写入直方图的样本数。
-- `sampling_interval`：1 表示全采样，N 表示每 N 个该直方图 eligible 调用采一个；0 表示未启用/未配置。
+- `sampling_interval`：1 表示全采样，N 表示每 N 个该直方图 eligible 调用采一个；0 表示关闭桶采样。观测开启且 interval=0 时仍计入 eligible_count，但不读取时钟、不写桶，count 保持 0。
 - `ObservedSamplingRatio()`：实际 `count / eligible_count`，报告时同时保留 configured interval 和 observed ratio。
-- P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩，标记为 unavailable。
+- P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩或输入百分位为 NaN，标记为 unavailable。
 
 写路径默认 1/64 采样；`write_path_stats_sample_every` 仅控制写延迟直方图；Flush/Compaction 延迟直方图及阶段累计计数在观测开启时全量采集，不按 1/N 抽样。开销基准的 disabled→1/64 对照衡量整体观测开启成本（包括全量阶段计数），1/64→1/1 对照主要衡量写延迟分布采样密度的增量成本。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
 
@@ -33,11 +33,11 @@
 
 ## 4. WAL、Flush、Compaction 的阶段定义
 
-**WAL**：DB 侧 Append/AppendBatch 总耗时（inclusive）；组提交锁等待、票号/队列等待、编码与 CRC、leader Append I/O、Sync、durable-boundary/segment 元数据提交；组提交批次数、记录数和批大小直方图。WAL 代际轮转时转存累计值，活跃 WAL 的即时值由 GetStats 合并。
+**WAL**：DB 侧 Append/AppendBatch 总耗时（inclusive）；组提交互斥锁等待、leader 主动 group-commit 聚批窗口、传统 follower 的 CV 等待、前序编码票号等待、CAS 入队至批次完成等待、编码与 CRC、leader Append I/O、Sync、durable-boundary/segment 元数据提交；同时保留组提交批次数、记录数和批大小直方图。CAS completion wait 会覆盖 leader 的 Append/Sync 时间，group-commit wait 也可能与 follower 等待重叠，均不能相加。WAL 代际轮转时转存累计值，活跃 WAL 的即时值由 GetStats 合并。Append I/O 只测文件 Append 调用；Sync 计时在部分预算/原地路径包含用户态缓冲 Flush，不能把它解释为纯设备 fsync 时间。
 
-**Flush**：immutable 遍历与 TableBuilder Add/meta 构建、FinishUnsynced 内容收尾、SyncAndClose 文件同步、SST 目录 SyncDir、TableReader 打开、MANIFEST LogAndApply、SuperVersion 发布、旧 WAL 回收。每个计时点对应实际生产路径；并行批量 Flush 的 worker sync 与串行提交均纳入。
+**Flush**：创建/打开 TableBuilder、immutable 遍历与 TableBuilder Add/meta 构建、FinishUnsynced 内容收尾、SyncAndClose 文件同步、SST 目录 SyncDir、TableReader 打开、MANIFEST LogAndApply、immutable 出队及 SuperVersion 发布、旧 WAL 回收。每个计时点对应实际生产路径；并行批量 Flush 的 worker sync 与串行提交均纳入。
 
-**Compaction**：策略规划、任务 Prepare、任务级 Run、执行器归并主段、输入 Iterator/Prefetch 读取、输出 Add/FinishUnsynced、输出 SST SyncAndClose、提交总段、目录同步、输出 Reader 打开、MANIFEST 提交和旧 SST 回收。输入读取/归并/输出阶段是执行器内部阶段，Run 为任务级 inclusive 计时；三者之间可能重叠。Subcompaction 的并行段按任务累计，不能直接当作墙钟耗时。
+**Compaction**：策略规划、任务 Prepare、任务级 Run、执行器归并主段、输入 Iterator/Prefetch 读取、输出 TableBuilder 创建/打开、输出 Add/FinishUnsynced、输出 SST SyncAndClose、提交总段、目录同步、输出 Reader 打开、MANIFEST 提交和旧 SST 回收。输入读取/归并/输出阶段是执行器内部阶段，Run 为任务级 inclusive 计时；三者之间可能重叠。Subcompaction 的并行段按任务累计，不能直接当作墙钟耗时。
 
 ## 5. 队列、速率和积压趋势
 

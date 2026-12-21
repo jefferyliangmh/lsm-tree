@@ -115,6 +115,7 @@ int main() {
 
         // Flush：以下断言分别证明真实的内容构建、Finish、文件 Sync、目录 Sync、
         // reader 打开、MANIFEST 提交、SuperVersion 发布和 WAL 回收已执行。
+        REQUIRE_METRIC(stats.write_path.flush_builder_open.calls > 0);
         REQUIRE_METRIC(stats.write_path.flush_iterate_add.calls > 0);
         REQUIRE_METRIC(stats.write_path.flush_finish.calls > 0);
         REQUIRE_METRIC(stats.write_path.flush_file_sync.calls > 0);
@@ -131,6 +132,7 @@ int main() {
         REQUIRE_METRIC(stats.write_path.compaction_run.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_input_read.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_merge_pipeline.calls > 0);
+        REQUIRE_METRIC(stats.write_path.compaction_output_open.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_output_build.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_output_sync.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_commit.calls > 0);
