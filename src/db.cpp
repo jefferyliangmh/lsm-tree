@@ -645,8 +645,10 @@ namespace lsm {
         impl_->stats_.rotation_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.rotation_prepare.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.rotation_commit.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
-        impl_->stats_.flush_schedule_submit.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
-        impl_->stats_.compaction_schedule_submit.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        // 调度投递是低频阶段，按每次事件全采样；沿用写入 1/64 会在
+        // 常见短 Soak（投递次数 < 64）中得到零样本，无法归因调度提交成本。
+        impl_->stats_.flush_schedule_submit.SetSamplingInterval(1);
+        impl_->stats_.compaction_schedule_submit.SetSamplingInterval(1);
         impl_->stats_.compaction_input_read.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.compaction_output_build.SetSamplingInterval(
