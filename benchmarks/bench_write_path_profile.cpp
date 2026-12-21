@@ -408,6 +408,17 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     d("read_your_writes_publish","写后可见性","ryw_bound_publish",b.read_your_writes_publish,a.read_your_writes_publish,"削减冗余原子更新，不移除可见性保证","正确性屏障");
     d("write_commit_accounting","写入记账","DB_user_bytes_puts_atomic_accounting",b.write_commit_accounting,a.write_commit_accounting,"合并热路径原子统计更新","成功写入后");
     c("write_loop_attempts","写者协调","write_loop_attempts",b.write_loop_attempts,a.write_loop_attempts,"attempt","减少容量二次复核导致的循环重进","正常约 1 attempt/写");
+    if (config.measure) {
+        c("write_calls","写入请求","write_api_calls",before_stats.write_calls,after_stats.write_calls,"request","减少调用方/批次调度开销","一次 Put/WriteBatch 调用计 1");
+        c("write_successes","写入请求","write_api_successes",before_stats.write_successes,after_stats.write_successes,"request","降低失败重试与准入阻塞","Status::OK 请求数");
+        c("write_failures","写入请求","write_api_failures",before_stats.write_failures,after_stats.write_failures,"request","定位失败路径，不可隐藏失败换吞吐","所有非 OK Status");
+        c("write_error_not_found","写入错误","write_not_found_errors",before_stats.write_error_not_found,after_stats.write_error_not_found,"error","区分不存在类错误与 I/O/损坏","Status::kNotFound");
+        c("write_error_corruption","写入错误","write_corruption_errors",before_stats.write_error_corruption,after_stats.write_error_corruption,"error","必须优先修复正确性错误","Status::kCorruption");
+        c("write_error_io","写入错误","write_io_errors",before_stats.write_error_io,after_stats.write_error_io,"error","定位 WAL/维护/只读等 I/O 类失败","Status::kIOError");
+        c("write_error_invalid_argument","写入错误","write_invalid_argument_errors",before_stats.write_error_invalid_argument,after_stats.write_error_invalid_argument,"error","区分调用方参数错误与内部故障","Status::kInvalidArgument");
+        c("write_error_busy","写入错误","write_busy_errors",before_stats.write_error_busy,after_stats.write_error_busy,"error","观察可重试冲突","Status::kBusy");
+    }
+
     c("write_calls","写入请求","write_api_calls",before_stats.write_calls,after_stats.write_calls,"request","减少调用方/批次调度开销","一次 Put/WriteBatch 调用计 1");
     c("write_successes","写入请求","write_api_successes",before_stats.write_successes,after_stats.write_successes,"request","降低失败重试与准入阻塞","Status::OK 请求数");
     c("write_failures","写入请求","write_api_failures",before_stats.write_failures,after_stats.write_failures,"request","定位失败路径，不可隐藏失败换吞吐","所有非 OK Status");
@@ -618,7 +629,8 @@ int main(int argc, char** argv) {
     opt.level0_trigger = 2;
 
     const std::string signature =
-        "threads=" + std::to_string(cfg.threads) +
+        "profile_schema=2;measure=" + std::to_string(cfg.measure ? 1 : 0) +
+        ";threads=" + std::to_string(cfg.threads) +
         ";ops_per_thread=" + std::to_string(cfg.ops_per_thread) +
         ";value_bytes=" + std::to_string(cfg.value_bytes) +
         ";sync_wal=" + std::to_string(cfg.sync_wal ? 1 : 0) +
@@ -667,18 +679,26 @@ int main(int argc, char** argv) {
                 thread_keys.push_back("profile_" + std::to_string(thread) +
                     "_" + std::to_string(i));
         }
-        const auto started = Clock::now();
+        std::atomic<int> ready{ 0 };
+        std::atomic<bool> start{ false };
         std::vector<std::thread> writers;
         writers.reserve(static_cast<size_t>(cfg.threads));
         for (int thread = 0; thread < cfg.threads; ++thread) {
             writers.emplace_back([&, thread] {
                 const auto& thread_keys = keys[static_cast<size_t>(thread)];
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 for (const auto& key : thread_keys) {
                     if (!db.Put(key, value).ok())
                         failures.fetch_add(1, std::memory_order_relaxed);
                 }
             });
         }
+        while (ready.load(std::memory_order_acquire) != cfg.threads)
+            std::this_thread::yield();
+        const auto started = Clock::now();
+        start.store(true, std::memory_order_release);
         for (auto& writer : writers) writer.join();
         const double elapsed_s = std::chrono::duration<double>(Clock::now() - started).count();
         if (failures.load(std::memory_order_relaxed) != 0) {
@@ -700,9 +720,20 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto after_stats = db.GetStats();
+        if (cfg.measure && (after_stats.write_calls != total_ops ||
+            after_stats.write_successes != total_ops || after_stats.write_failures != 0)) {
+            std::fprintf(stderr,
+                "write request accounting mismatch calls=%llu success=%llu failures=%llu expected=%llu\\n",
+                static_cast<unsigned long long>(after_stats.write_calls),
+                static_cast<unsigned long long>(after_stats.write_successes),
+                static_cast<unsigned long long>(after_stats.write_failures),
+                static_cast<unsigned long long>(total_ops));
+            return 1;
+        }
         const auto& after = after_stats.write_path;
 
         std::printf("[PROFILE-LOAD] writes=%llu failures=0 write_elapsed_s=%.3f write_ops_s=%.0f "
+            "write_calls=%llu write_successes=%llu write_failures=%llu "
             "profile_window=write+Flush+Compact puts=%llu flushes=%llu compactions=%llu "
             "imm_peak=%zu stops=%llu slowdowns=%llu "
             "flush_tasks(submitted/started/completed)=%llu/%llu/%llu "
@@ -710,6 +741,9 @@ int main(int argc, char** argv) {
             "backlog(flush/compaction)=%zu/%zu\n",
             static_cast<unsigned long long>(total_ops), elapsed_s,
             elapsed_s > 0.0 ? static_cast<double>(total_ops) / elapsed_s : 0.0,
+            static_cast<unsigned long long>(after_stats.write_calls),
+            static_cast<unsigned long long>(after_stats.write_successes),
+            static_cast<unsigned long long>(after_stats.write_failures),
             static_cast<unsigned long long>(after_stats.puts),
             static_cast<unsigned long long>(after_stats.flushes),
             static_cast<unsigned long long>(after_stats.compactions),
