@@ -254,8 +254,10 @@ namespace lsm {
         // slowdown 档的短睡时长（毫秒）。默认 1。compaction backlog 触发的减速
         // 也用它。越大限流越狠、写延迟越高。
         uint32_t    write_slowdown_delay_ms = 1;
-        // 是否采集写路径分段耗时（纳秒级计时 + WAL 内部统计）。默认 false：
-        // 关闭时跳过 steady_clock 取时，热路径零测量开销；开启用于性能剖析。
+        // 是否采集写路径分段耗时与 WAL 内部统计。默认 false：
+        // 关闭时跳过 steady_clock 取时和阶段计数更新，但仍保留必要的开关分支、
+        // 线程池 running 记账和 backlog 统计；启用成本由 bench_metrics_overhead
+        // 的 disabled / 1/64 / 1/1 三组独立基准量化，不预设“可忽略”。
         bool        collect_write_path_stats = false;
         // 高频写路径延迟直方图的采样间隔：0=关闭分布采样但保留阶段累计计时；
         // 1=全采样；N=每 N 个该直方图 eligible 调用采 1 个。默认 64。

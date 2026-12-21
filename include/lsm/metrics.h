@@ -4,12 +4,13 @@
 // 职责: 定义进程级 I/O 计数（EngineCounters）与单库过滤器遥测（FilterTelemetry）。
 //
 // 设计要点:
-//   - 全部 atomic + relaxed：纯观测量，不承载任何数据同步语义，
-//     热路径 fetch_add 在 x86 上就是一条 lock add，开销极低。
+//   - 全部 atomic + relaxed：纯观测量，不承载任何数据同步语义；
+//     relaxed 只定义内存序，不代表更新没有成本，实际开销由独立基准测量。
 //   - EngineCounters 是 static 进程级：TableReader 不持 DB 指针，只能记到全局。
 //   - FilterTelemetry 每 DB 一份，是自适应 Bloom 调参（Tune）的数据来源。
-// 性能相关: 计数本身可忽略；观测的是读放大（块读/缓存命中/预取）与
-//           过滤器有效性（假阳性率），是性能调优的主要依据。
+// 性能相关: 观测数据可用于读放大（块读/缓存命中/预取）与过滤器有效性
+//           （假阳性率）分析；采集开销取决于启用范围与调用频率，参见
+//           benchmarks/bench_metrics_overhead.cpp 的关闭/低采样/全采样对照。
 // 注意事项: 多 DB 并发时 EngineCounters 混在一起，单库结论需隔离运行；
 //           Reset/ResetWindow 只能在没有并发读数的测量边界调用。
 // ============================================================================
