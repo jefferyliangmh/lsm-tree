@@ -747,7 +747,8 @@ int main(int argc, char** argv) {
         if (post_errors != 0) return 1;
     }
 
-    // 重启校验：上面的 DB 已析构，重新打开同一目录走 MANIFEST 回放 + WAL 恢复。
+    // 重启校验：上面的 DB 已正常析构并 Flush，重新打开同一目录读取 CURRENT/MANIFEST/SST；
+    // 这是 clean restart，不代表进程崩溃后的 WAL replay。
     // 默认口径共 290 万键 = 50 万基线 + 8×20 万并发写 + 8×10 万混合写，
     // 逐条比对精确值——守护"正常关闭后所有写入必须完整恢复"的不变量。
     std::printf("--- Recovery verification ---\n");

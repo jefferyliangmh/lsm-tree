@@ -147,6 +147,7 @@ jobs:
             out/ci/mt-cas*.log
             out/ci/mt-p1*.log
             out/ci/mt-default*.log
+            out/ci/measurement-environment.log
           if-no-files-found: warn
           retention-days: 30
 
