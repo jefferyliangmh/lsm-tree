@@ -105,6 +105,7 @@ public:
     ScopedLatencyTimer(AtomicLatencyHistogram& histogram, bool enabled,
         uint32_t sample_every = 64) noexcept : histogram_(enabled ? &histogram : nullptr) {
         if (!histogram_ || sample_every == 0) return;
+        histogram_->MarkEligible(sample_every);
         static thread_local uint64_t sequence = 0;
         sampled_ = (++sequence % sample_every) == 0;
         if (sampled_) started_ = std::chrono::steady_clock::now();
