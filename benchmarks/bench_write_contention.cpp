@@ -5,7 +5,7 @@
 //       写延迟近似百分位、WAL 聚批和前台阶段采样归因。
 // 口径: key 在计时前构造；DB/线程创建与析构、最终 Flush 均在计时外；
 //       MemTable 容量足够大，避免后台轮转混入 WAL/MemTable 前台基准。
-//       观测采用 1/64 高频采样；后台阶段覆盖由 metrics_integration/Soak 验证。
+//       对照生产默认观测关闭与 1/64 归因采样；后台阶段覆盖由 metrics_integration/Soak 验证。
 // 用法: lsm_bench_write_contention [async_ops_per_thread=200000] [repeats=5]
 //                                [sync_ops_per_thread=10000]
 //       可通过 LSM_P1/LSM_* 环境变量做受控选项 A/B；本程序会显式固定 sync_wal。
@@ -143,7 +143,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
     if (threads <= 0 || ops_per_thread == 0 ||
         ops_per_thread > (std::numeric_limits<uint64_t>::max)() /
             static_cast<uint64_t>(threads)) {
-        std::fprintf(stderr, "invalid write benchmark workload\\n");
+        std::fprintf(stderr, "invalid write benchmark workload\n");
         return false;
     }
     const uint64_t total_operations = ops_per_thread * static_cast<uint64_t>(threads);
@@ -161,7 +161,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             "memtable_entries=%zu memtable_bytes=%zu level0_trigger=%d "
             "wal_cas=%d wal_direct_encode=%d wal_spin_ns=%u write_buffer_bytes=%zu "
             "lock_free_backpressure=%d async_rotation_io=%d wal_group_commit_us=%u "
-            "wal_cas_batch_us=%u wal_sync_interval_us=%u wal_bytes_per_sync=%zu\\n",
+            "wal_cas_batch_us=%u wal_sync_interval_us=%u wal_bytes_per_sync=%zu\n",
             opt.sync_wal ? 1 : 0, collect_stats ? 1 : 0, memtable_type.c_str(), opt.memtable_shards,
             opt.memtable_entries, opt.memtable_bytes, opt.level0_trigger,
             opt.wal_cas ? 1 : 0, opt.wal_direct_encode ? 1 : 0,
@@ -283,10 +283,11 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
     return ok;
 }
 
-void RunMatrix(bool sync, uint64_t ops_per_thread, int repeats) {
-    std::printf("\n[write_matrix] sync_wal=%d ops_per_thread=%llu repeats=%d "
-        "measurement=Put_only key_prebuilt=1 stats_sample_every=64\n",
-        sync ? 1 : 0, static_cast<unsigned long long>(ops_per_thread), repeats);
+void RunMatrix(bool sync, bool collect_stats, uint64_t ops_per_thread, int repeats) {
+    std::printf("\n[write_matrix] sync_wal=%d collect_stats=%d ops_per_thread=%llu repeats=%d "
+        "measurement=Put_only key_prebuilt=1 stats_sample_every=%u\n",
+        sync ? 1 : 0, collect_stats ? 1 : 0,
+        static_cast<unsigned long long>(ops_per_thread), repeats, collect_stats ? 64u : 0u);
     for (int threads : { 1, 2, 4, 8 }) {
         std::vector<double> throughput;
         throughput.reserve(static_cast<size_t>(repeats));
@@ -321,7 +322,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[write_bench_env] commit=%s compiler=%s compiler_version=%s "
-        "build_type=%s os=%s arch=%s hardware_threads=%u p1_bundle=%s\\n",
+        "build_type=%s os=%s arch=%s hardware_threads=%u p1_bundle=%s\n",
         LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,
         LSM_PROFILE_COMPILER_VERSION, LSM_PROFILE_BUILD_TYPE,
         OsName(), ArchName(), std::thread::hardware_concurrency(), bench::P1ModeName());
