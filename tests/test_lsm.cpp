@@ -378,6 +378,9 @@ static void TestWritePathDiagnostics() {
     lsm::Options opt;
     opt.db_path = path;
     opt.collect_write_path_stats = true;
+    // 本测试只写入三条记录，却要求各阶段精确非零；显式全采样，
+    // 避免默认 1/64 采样下某次运行恰好未抽中写请求。
+    opt.write_path_stats_sample_every = 1;
     opt.memtable_entries = 100;
     {
         lsm::DB db(opt);
