@@ -727,8 +727,9 @@ int main(int argc, char** argv) {
                 *line += "_sample_every=" + std::to_string(now.sampling_interval);
                 *line += " ";
                 *line += name;
-                *line += "_sampled_ms_delta=" + std::to_string(
-                    static_cast<double>(sampled_ns) / 1.0e6);
+                *line += "_sampled_ms_delta=" + (total_ns_overflow
+                    ? std::string("unavailable")
+                    : std::to_string(static_cast<double>(sampled_ns) / 1.0e6));
                 *line += " ";
                 *line += name;
                 *line += "_total_ns_overflow=" + std::to_string(total_ns_overflow ? 1 : 0);
