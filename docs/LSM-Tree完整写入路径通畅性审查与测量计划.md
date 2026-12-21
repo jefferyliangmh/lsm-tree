@@ -377,3 +377,14 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 - 原 `counters_only` 命名不够准确：选定高频前台阶段 sample_every=0 不读取时钟，但 Flush/Compaction 等低频阶段仍全量计时。后续统一称为 `hot_path_counters_only`，避免误解为全库无时钟采集。
 - 本轮重构后开销基准改为 Put-only：预构造 key、在计时外创建线程/DB、按操作数提高 MemTable 阈值、计时结束后显式 Flush/Compact；后台真实阶段覆盖由 `metrics_integration` 单独验证。
 - 当前阶段只建立测量可信度，不以单次 profile 的阶段 inclusive 时间直接确定库代码优化点。实际性能重构必须使用同一负载、同一 WAL Sync 契约、同一选项与环境，至少 5 轮独立测量，并同时检查吞吐、P50/P95/P99、写放大、后台积压、错误数与恢复正确性。
+
+
+## 14. 实际 DB 写入性能基准入口
+
+新增 `lsm_bench_write_contention` 作为生产写入路径性能基准入口，与 `lsm_write_path_profile` 的强制小 MemTable 诊断负载区分：
+
+- 矩阵覆盖 `sync_wal=0/1`、1/2/4/8 写线程，每个组合独立建库并重复执行；默认 5 轮，报告中位数、最小值和最大值。
+- key 预构造，线程创建和 DB 析构/最终 Flush 不计入 Put throughput；大 MemTable 避免本基准混入后台轮转，真实后台吞吐另由 Soak 测量。
+- 输出 1/64 采样的 write P50/P95/P99 桶区间、eligible/sample 数、WAL records/batches/avg_batch、write lock/MemTable/WAL 关键阶段估算和完整构建元数据。
+- `sync_wal=0` 与 `sync_wal=1` 是不同持久化契约，分别报告，不跨契约比较单一吞吐。
+- 当前提交已加入 Linux CI 运行入口，但本项必须等最新 HEAD 的 GCC/TSan 完成后，才能将结果登记为有效基线；尚未获得的数值一律 N/A。

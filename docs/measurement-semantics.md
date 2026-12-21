@@ -18,7 +18,7 @@
 - `ObservedSamplingRatio()`：实际 `count / eligible_count`，报告时同时保留 configured interval 和 observed ratio。
 - `total_ns` 使用原子饱和加法；累计值达到 `UINT64_MAX` 后保持上限，并通过 `total_ns_overflow` 明确标记，不允许无声回绕。
 - 当区间起点或终点的 `total_ns_overflow=1` 时，无法再从累计值恢复真实窗口差分；报告必须将该窗口耗时标为 unavailable，不能把饱和值解释为精确延迟。
-- P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩或输入百分位为 NaN，标记为 unavailable。
+- P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩或输入百分位为 NaN，标记为 unavailable。`lsm_write_path_profile` 对 write/Flush/Flush-build/前台 Compact 直方图先逐桶做窗口差分，再计算 P50/P95/P99；输出桶区间、rank、sampled、eligible 和采样间隔。`total_ns` 饱和不影响独立的桶计数百分位，但会使总耗时差分不可用。
 
 写路径默认 1/64 采样。`write_path_stats_sample_every` 控制选定高频阶段：写延迟直方图、写请求标量计时、WAL 编码、legacy/CAS 聚批等待，以及 Compaction 的 input_read/output_build；各阶段独立维护 eligible 分母和采样序号。Flush/Compaction 整体延迟直方图、Flush 子阶段、Compaction 任务级与提交阶段、WAL 元数据提交等低频阶段在观测开启时全量采集。interval=0 时选定高频阶段只累计 eligible，不读取时钟、不产生时长样本。开销基准的 disabled→1/64 对照衡量整体观测开启成本（包括全量低频阶段计数），1/64→1/1 对照衡量选定高频阶段增加采样密度的增量成本。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
 
@@ -51,6 +51,8 @@ Flush/Compaction backlog 定义为 queued + running，各任务状态计数分�
 
 `lsm_bench_metrics_overhead [operations] [repeats]` 是前台 Put-only 的观测开销校准：固定 key/value 负载、关闭逐批 WAL Sync，比较 disabled、hot_path_counters_only（sample_every=0）、1/64 和 1/1 四种模式。key 预构造、线程创建、DB 构造、显式 Flush/Compact、析构和目录清理均在计时区间外；MemTable 阈值按操作数放大，避免不同采样模式的后台轮转节奏污染前台 A/B。计时窗口仅为全部 Put worker 从统一起点到全部完成。每轮结束仍显式 Flush/Compact，并核验 Flush 覆盖；真实后台 Flush/Compaction 子阶段覆盖由 `metrics_integration` 单独验证，不将其采样次数混入 Put-only 基准。输出每轮 elapsed_ms、ns/op、ops/s、write_latency eligible/sampled 以及中位数和相对 disabled 的差值。结果受 OS 调度、CPU 频率和存储状态影响，应看多轮中位数及离散程度，不用单轮值作结论。
 
+`lsm_bench_write_contention [async_ops_per_thread] [repeats] [sync_ops_per_thread]` 是真实 DB 前台写入性能矩阵：分别测量 `sync_wal=0/1` 与 1/2/4/8 写线程，每个组合独立空库重复执行。key 预构造、DB/worker 创建和析构/最终 Flush 在计时外；MemTable 容量固定到足以避免本矩阵触发轮转，因而它测量 WAL+MemTable 前台写吞吐，不代表后台 Flush/Compaction 稳态。每轮输出完整 SHA、编译器/版本、构建类型、硬件线程数、吞吐、写延迟桶百分位、WAL batches/records/avg_batch、采样覆盖和关键阶段估算。至少 5 轮报告中位数及 min/max；sync=0 与 sync=1 是不同持久化契约，禁止把两者混成一个吞吐数字。
+
 ## 7. 测试有效性
 
 `metrics_integration` 使用小 memtable 与低 L0 trigger 触发真实后台 Flush/Compaction，并断言后台任务已提交/开始以及 WAL、Flush、Compaction 阶段调用数均大于 0。仅检查 profile 进程退出码不算阶段覆盖证明。
@@ -58,6 +60,6 @@ Flush/Compaction backlog 定义为 queued + running，各任务状态计数分�
 
 ## 8. Profile 构建元数据与观测开销校准
 
-`lsm_write_path_profile` 在启动时输出构建元数据行：完整 Git commit SHA、CMake 检测到的编译器 ID/版本、构建类型、OS 家族、CPU 架构和硬件并发线程数。该信息用于识别归档结果的构建来源；它不替代 CPU 型号/频率、内核版本、文件系统、存储设备、挂载参数等运行环境记录，这些字段仍需由测量执行环境补充。
+`lsm_write_path_profile` 在启动时输出构建元数据行：完整 Git commit SHA、CMake 检测到的编译器 ID/版本、构建类型、OS 家族、CPU 架构和硬件并发线程数。`lsm_bench_write_contention` 使用相同的 SHA/编译器/构建类型元数据，另外输出 P1 配置档名。该信息用于识别归档结果的构建来源；它不替代 CPU 型号/频率、内核版本、文件系统、存储设备、挂载参数等运行环境记录，这些字段仍需由测量执行环境补充。
 
 `lsm_bench_metrics_overhead` 的模式名 hot_path_counters_only 表示：被 `write_path_stats_sample_every` 控制的高频前台阶段只累计 eligible，不读取时钟、不产生延迟样本；Flush/Compaction 等低频阶段仍按设计全量计时，但它们不在 Put-only 计时窗口内。不要将其误称为全库所有指标均不读时钟。CI 的 Profile/Soak 使用 1/64 作为低扰动诊断档；1/1 全采样只用于受控测量和覆盖测试。
