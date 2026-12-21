@@ -122,7 +122,8 @@ int main(int argc, char** argv) {
     }
     std::printf("=== flush component proxy (NOT DB flush breakdown): rounds=%d entries=%d value=%dB ===\n",
         rounds, entries, vbytes);
-    std::printf("NOTE: standalone component timings; not additive and not the DB transaction path.\\n");\n    build.Report("proxy.iter+Add");
+    std::printf("NOTE: standalone component timings; not additive and not the DB transaction path.\\n");
+    build.Report("proxy.iter+Add");
     finish.Report("proxy.Finish(total)");
     drain.Report("proxy.raw drain(Flush)");
     devsync.Report("proxy.raw devSync");

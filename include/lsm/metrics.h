@@ -74,11 +74,18 @@ public:
             old, ns, std::memory_order_relaxed, std::memory_order_relaxed)) {}
     }
 
-    void MarkEligible(uint32_t sample_every) noexcept {\n        eligible_count_.fetch_add(1, std::memory_order_relaxed);\n        sampling_interval_.store(sample_every, std::memory_order_relaxed);\n    }\n\n    LatencyHistogramSnapshot Snapshot() const noexcept {
+    void MarkEligible(uint32_t sample_every) noexcept {
+        eligible_count_.fetch_add(1, std::memory_order_relaxed);
+        sampling_interval_.store(sample_every, std::memory_order_relaxed);
+    }
+
+    LatencyHistogramSnapshot Snapshot() const noexcept {
         LatencyHistogramSnapshot out;
         out.count = count_.load(std::memory_order_relaxed);
         out.total_ns = total_ns_.load(std::memory_order_relaxed);
-        out.max_ns = max_ns_.load(std::memory_order_relaxed);\n        out.eligible_count = eligible_count_.load(std::memory_order_relaxed);\n        out.sampling_interval = sampling_interval_.load(std::memory_order_relaxed);
+        out.max_ns = max_ns_.load(std::memory_order_relaxed);
+        out.eligible_count = eligible_count_.load(std::memory_order_relaxed);
+        out.sampling_interval = sampling_interval_.load(std::memory_order_relaxed);
         for (size_t i = 0; i < buckets_.size(); ++i)
             out.buckets[i] = buckets_[i].load(std::memory_order_relaxed);
         return out;
@@ -86,10 +93,12 @@ public:
 
 private:
     std::array<std::atomic<uint64_t>, 64> buckets_{};
-    std::atomic<uint64_t> count_{0}, total_ns_{0}, max_ns_{0}, eligible_count_{0};\n    std::atomic<uint32_t> sampling_interval_{0};
+    std::atomic<uint64_t> count_{0}, total_ns_{0}, max_ns_{0}, eligible_count_{0};
+    std::atomic<uint32_t> sampling_interval_{0};
 };
 
-// 高频写路径默认 1/64 采样，后台阶段可全量采样。eligible_count 记录进入计时点的\n// 调用数，count 记录实际样本数；快照各字段仍是 relaxed 弱一致读取。线程本地采样序号避免
+// 高频写路径默认 1/64 采样，后台阶段可全量采样。eligible_count 记录进入计时点的
+// 调用数，count 记录实际样本数；快照各字段仍是 relaxed 弱一致读取。线程本地采样序号避免
 // 所有写线程为“是否采样”争用共享原子；关闭统计时不读取时钟。
 class ScopedLatencyTimer {
 public:
