@@ -34,7 +34,7 @@ namespace {
         uint64_t flush_stage_calls = 0, compaction_stage_calls = 0;
         uint64_t flush_stage_eligible_calls = 0, compaction_stage_eligible_calls = 0;
         uint64_t output_build_eligible = 0, output_build_sampled = 0;
-        uint64_t output_finish_calls = 0;
+        uint64_t output_finish_calls = 0, output_finish_eligible_calls = 0;
         uint32_t output_build_sample_every = 1;
     };
 
@@ -154,7 +154,7 @@ namespace {
             stats.write_path.flush_manifest_commit.eligible_calls +
             stats.write_path.flush_publish.eligible_calls +
             stats.write_path.flush_reclaim.eligible_calls;
-        // 仅统计全量计时阶段；input_read/output_build 的采样数独立输出，
+        // Compaction 的 sampled 与 eligible 分开统计；input_read/output_build 的采样数独立输出，
         // 避免把不同采样率的 calls 相加后误读为同一口径。
         out.compaction_stage_calls = stats.write_path.compaction_plan.calls +
             stats.write_path.compaction_prepare.calls +
@@ -183,11 +183,12 @@ namespace {
         out.output_build_eligible = stats.write_path.compaction_output_build.eligible_calls;
         out.output_build_sampled = stats.write_path.compaction_output_build.calls;
         out.output_finish_calls = stats.write_path.compaction_output_finish.calls;
+        out.output_finish_eligible_calls = stats.write_path.compaction_output_finish.eligible_calls;
         out.output_build_sample_every = stats.write_path.compaction_output_build.sampling_interval;
         if (stats.flushes == 0 || stats.compactions == 0 ||
             (enabled && (out.flush_stage_eligible_calls == 0 ||
                 out.compaction_stage_eligible_calls == 0 ||
-                out.output_build_eligible == 0 || out.output_finish_calls == 0 ||
+                out.output_build_eligible == 0 || out.output_finish_eligible_calls == 0 ||
                 (sample_every > 0 && out.output_build_sampled == 0)))) {
             std::fprintf(stderr,
                 "mode=%s repeat=%d measurement did not exercise Flush/Compaction stages\\n",
@@ -256,7 +257,7 @@ int main(int argc, char** argv) {
                     "flushes=%llu compactions=%llu flush_stage_eligible=%llu flush_stage_sampled=%llu "
                     "compaction_stage_eligible=%llu compaction_stage_sampled=%llu "
                     "output_build_eligible=%llu output_build_sampled=%llu output_build_sample_every=%u "
-                    "output_build_ratio=%.6f output_finish_calls=%llu\n",
+                    "output_build_ratio=%.6f output_finish_eligible=%llu output_finish_sampled=%llu\n",
                     writer_threads, modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op,
                     r.ops_per_sec, static_cast<unsigned long long>(r.eligible),
                     static_cast<unsigned long long>(r.sampled), r.sampling_ratio,
@@ -271,6 +272,7 @@ int main(int argc, char** argv) {
                     r.output_build_sample_every,
                     r.output_build_eligible == 0 ? 0.0 :
                         static_cast<double>(r.output_build_sampled) / r.output_build_eligible,
+                    static_cast<unsigned long long>(r.output_finish_eligible_calls),
                     static_cast<unsigned long long>(r.output_finish_calls));
             }
         }
@@ -290,10 +292,11 @@ int main(int argc, char** argv) {
                 Median(throughput));
         }
         const double base = medians[0] > 0 ? medians[0] : 1.0;
-        std::printf("[overhead] threads=%u low_1_64_vs_disabled=%.2f%% "
-            "full_1_1_vs_disabled=%.2f%%\n",
+        std::printf("[overhead] threads=%u counters_only_vs_disabled=%.2f%% "
+            "low_1_64_vs_disabled=%.2f%% full_1_1_vs_disabled=%.2f%%\n",
             writer_threads, (medians[1] / base - 1.0) * 100.0,
-            (medians[2] / base - 1.0) * 100.0);
+            (medians[2] / base - 1.0) * 100.0,
+            (medians[3] / base - 1.0) * 100.0);
     }
 
     std::filesystem::remove_all(root, ec);
