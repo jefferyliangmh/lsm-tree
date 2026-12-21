@@ -404,6 +404,12 @@ target_link_libraries(lsm_crash_test PRIVATE lsm)
 set_platform_options(lsm_crash_test)
 add_test(NAME crash COMMAND lsm_crash_test $<TARGET_FILE:lsm_crash_worker>)
 
+# 固定桶延迟直方图与采样口径单元测试（不依赖 DB I/O）。
+add_executable(lsm_metrics_test tests/test_metrics.cpp)
+target_link_libraries(lsm_metrics_test PRIVATE lsm)
+set_platform_options(lsm_metrics_test)
+add_test(NAME metrics COMMAND lsm_metrics_test)
+
 # ---------------------------------------------------------------------------
 # 基准测试（不注册 CTest: 耗时且输出是性能数据而非通过/失败）
 # ---------------------------------------------------------------------------

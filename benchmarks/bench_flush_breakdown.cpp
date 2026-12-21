@@ -1,13 +1,13 @@
 // ============================================================================
 // 文件: benchmarks/bench_flush_breakdown.cpp
-// 模块: flush 耗时分解基准（重构方向筛选依据，先测后改）
-// 职责: 在与引擎 flush 完全相同的调用序列上逐段计时——
+// 模块: flush 组件代理基准（非 DB 真实 flush 阶段分解）
+// 职责: 在独立组件/裸文件上测量代理耗时；不代表 DB::Flush 的真实阶段——
 //   ① memtable 迭代 + TableBuilder::Add（纯 CPU + 用户态缓冲）
 //   ② TableBuilder::Finish（余量块 + Bloom + 索引 + footer + 文件 Sync）
 //   ③ SyncDir（目录项持久化）
 //   ④ TableReader::Open（重开读句柄）
 //   ⑤ MANIFEST Append+Sync（模拟 LogAndApply 的日志持久化段）
-// 每段独立报均值/最大值，定位 flush 40-660ms 的真实构成。
+// 每段独立报均值/最大值，仅用于组件微基准筛选；不得据此归因真实 DB flush 的阶段占比。
 // 用法: lsm_bench_flush_breakdown [rounds=20] [entries=100000] [value_bytes=100]
 // ============================================================================
 #include <algorithm>
@@ -120,15 +120,15 @@ int main(int argc, char** argv) {
         builder.reset();
         fs_default->DeleteFile(path);
     }
-    std::printf("=== flush breakdown: rounds=%d entries=%d value=%dB (library defaults) ===\n",
+    std::printf("=== flush component proxy (NOT DB flush breakdown): rounds=%d entries=%d value=%dB ===\n",
         rounds, entries, vbytes);
-    build.Report("1.iter+Add");
-    finish.Report("2.Finish(total)");
-    drain.Report("2a.raw drain(Flush)");
-    devsync.Report("2b.raw devSync");
-    syncdir.Report("3.SyncDir");
-    open.Report("4.Reader::Open");
-    manifest.Report("5.MANIFEST App+Sync");
+    std::printf("NOTE: standalone component timings; not additive and not the DB transaction path.\\n");\n    build.Report("proxy.iter+Add");
+    finish.Report("proxy.Finish(total)");
+    drain.Report("proxy.raw drain(Flush)");
+    devsync.Report("proxy.raw devSync");
+    syncdir.Report("proxy.SyncDir");
+    open.Report("proxy.Reader::Open");
+    manifest.Report("proxy.MANIFEST App+Sync");
     mf.reset();
     fs::remove_all(root, ec);
     return 0;

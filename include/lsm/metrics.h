@@ -32,12 +32,19 @@ struct LatencyHistogramSnapshot {
     uint64_t count = 0;
     uint64_t total_ns = 0;
     uint64_t max_ns = 0;
+    // eligible_count 是进入计时点的调用数；count 是真正完成计时并入桶的样本数。
+    // 二者不同：采样率为 1/N 时，count 不是请求总数。
+    uint64_t eligible_count = 0;
+    uint32_t sampling_interval = 0; // 0=未配置；1=全量；N=每 N 个 eligible 采一个
 
     uint64_t PercentileNs(double percentile) const noexcept {
         if (count == 0) return 0;
         percentile = std::clamp(percentile, 0.0, 100.0);
+        // 最近秩定义：rank=max(1, ceil(p*N/100))。因此 P0 与 P1
+        // 都落在最小样本桶；P100 落在最大样本桶（返回保守桶上界）。
         const uint64_t rank = std::max<uint64_t>(
-            1, static_cast<uint64_t>(std::ceil(count * percentile / 100.0)));
+            1, static_cast<uint64_t>(std::ceil(static_cast<long double>(count) *
+                static_cast<long double>(percentile) / 100.0L)));
         uint64_t cumulative = 0;
         for (size_t i = 0; i < buckets.size(); ++i) {
             cumulative += buckets[i];
@@ -67,11 +74,11 @@ public:
             old, ns, std::memory_order_relaxed, std::memory_order_relaxed)) {}
     }
 
-    LatencyHistogramSnapshot Snapshot() const noexcept {
+    void MarkEligible(uint32_t sample_every) noexcept {\n        eligible_count_.fetch_add(1, std::memory_order_relaxed);\n        sampling_interval_.store(sample_every, std::memory_order_relaxed);\n    }\n\n    LatencyHistogramSnapshot Snapshot() const noexcept {
         LatencyHistogramSnapshot out;
         out.count = count_.load(std::memory_order_relaxed);
         out.total_ns = total_ns_.load(std::memory_order_relaxed);
-        out.max_ns = max_ns_.load(std::memory_order_relaxed);
+        out.max_ns = max_ns_.load(std::memory_order_relaxed);\n        out.eligible_count = eligible_count_.load(std::memory_order_relaxed);\n        out.sampling_interval = sampling_interval_.load(std::memory_order_relaxed);
         for (size_t i = 0; i < buckets_.size(); ++i)
             out.buckets[i] = buckets_[i].load(std::memory_order_relaxed);
         return out;
@@ -79,10 +86,10 @@ public:
 
 private:
     std::array<std::atomic<uint64_t>, 64> buckets_{};
-    std::atomic<uint64_t> count_{0}, total_ns_{0}, max_ns_{0};
+    std::atomic<uint64_t> count_{0}, total_ns_{0}, max_ns_{0}, eligible_count_{0};\n    std::atomic<uint32_t> sampling_interval_{0};
 };
 
-// 高频写路径默认 1/64 采样，后台阶段可全量采样。线程本地采样序号避免
+// 高频写路径默认 1/64 采样，后台阶段可全量采样。eligible_count 记录进入计时点的\n// 调用数，count 记录实际样本数；快照各字段仍是 relaxed 弱一致读取。线程本地采样序号避免
 // 所有写线程为“是否采样”争用共享原子；关闭统计时不读取时钟。
 class ScopedLatencyTimer {
 public:
