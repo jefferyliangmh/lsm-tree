@@ -149,6 +149,42 @@ int main() {
         REQUIRE_METRIC(m.calls == 2 && m.total_ns == 40 && m.max_ns == 30);
     }
     {
+        // 阶段计时器独立验证 N 次 eligible 采 1 次：未采中不读取时钟，
+        // sampled calls 与 eligible 分母分别记录；扩展总量明确是估算值。
+        AtomicDurationCounter duration;
+        duration.SetSamplingInterval(4);
+        for (uint64_t i = 0; i < 8; ++i) {
+            if (duration.MarkEligible()) duration.Record(100 + i);
+        }
+        const auto d = duration.Snapshot();
+        REQUIRE_METRIC(d.eligible_calls == 8);
+        REQUIRE_METRIC(d.calls == 2);
+        REQUIRE_METRIC(d.sampling_interval == 4);
+        REQUIRE_METRIC(d.total_ns == 210);
+        REQUIRE_METRIC(d.max_ns == 107);
+        REQUIRE_METRIC(d.ObservedSamplingRatio() == 0.25);
+        REQUIRE_METRIC(d.EstimatedTotalNs() == 840);
+
+        AtomicDurationCounter merged;
+        merged.SetSamplingInterval(4);
+        merged.Merge(d);
+        const auto m = merged.Snapshot();
+        REQUIRE_METRIC(m.eligible_calls == 8);
+        REQUIRE_METRIC(m.calls == 2);
+        REQUIRE_METRIC(m.total_ns == 210);
+        REQUIRE_METRIC(m.EstimatedTotalNs() == 840);
+
+        AtomicDurationCounter disabled;
+        disabled.SetSamplingInterval(0);
+        for (int i = 0; i < 8; ++i)
+            REQUIRE_METRIC(!disabled.MarkEligible());
+        const auto off = disabled.Snapshot();
+        REQUIRE_METRIC(off.eligible_calls == 8);
+        REQUIRE_METRIC(off.calls == 0);
+        REQUIRE_METRIC(off.sampling_interval == 0);
+        REQUIRE_METRIC(off.EstimatedTotalNs() == 0);
+    }
+    {
         AtomicLatencyHistogram histogram;
         for (int i = 0; i < 128; ++i) {
             ScopedLatencyTimer disabled_distribution(histogram, true, 0);
