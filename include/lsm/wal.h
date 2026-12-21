@@ -77,6 +77,23 @@ namespace lsm {
             uint64_t append_io_calls = 0;   // WritableFile::Append 调用尝试数（包括失败）
             uint64_t flush_to_os_calls = 0;  // WritableFile::Flush 调用尝试数（包括失败）
             DurationSnapshot cas_batch_wait; // CAS leader 主动聚批窗口；与批完成等待重叠
+            // CAS 入队拆分：节点分配/复用、tail 预留 CAS、next 链接发布、消费者 drain。
+            DurationSnapshot cas_node_acquire;
+            DurationSnapshot cas_enqueue_reserve;
+            DurationSnapshot cas_enqueue_link;
+            DurationSnapshot cas_queue_drain;
+            DurationSnapshot cas_batch_assemble;
+            // 两条 WAL 写路径共用的 I/O 锁、复用缓冲组装、磁盘预分配与 durable boundary。
+            DurationSnapshot io_mutex_wait;
+            DurationSnapshot batch_buffer_build;
+            DurationSnapshot prepare_write;
+            DurationSnapshot durable_boundary;
+            uint64_t cas_pool_hits = 0;
+            uint64_t cas_pool_misses = 0;
+            uint64_t cas_queue_reserve_retries = 0;
+            uint64_t cas_leader_contention = 0;
+            uint64_t cas_completion_spin_iterations = 0;
+            uint64_t cas_completion_yields = 0;
         };
 
         struct MetadataCallbacks {
@@ -365,6 +382,21 @@ namespace lsm {
         AtomicDurationCounter group_commit_wait_duration_;
         AtomicDurationCounter cas_batch_wait_duration_;
         AtomicDurationCounter metadata_commit_duration_;
+        AtomicDurationCounter cas_node_acquire_duration_;
+        AtomicDurationCounter cas_enqueue_reserve_duration_;
+        AtomicDurationCounter cas_enqueue_link_duration_;
+        AtomicDurationCounter cas_queue_drain_duration_;
+        AtomicDurationCounter cas_batch_assemble_duration_;
+        AtomicDurationCounter io_mutex_wait_duration_;
+        AtomicDurationCounter batch_buffer_build_duration_;
+        AtomicDurationCounter prepare_write_duration_;
+        AtomicDurationCounter durable_boundary_duration_;
+        std::atomic<uint64_t> cas_pool_hits_{ 0 };
+        std::atomic<uint64_t> cas_pool_misses_{ 0 };
+        std::atomic<uint64_t> cas_queue_reserve_retries_{ 0 };
+        std::atomic<uint64_t> cas_leader_contention_{ 0 };
+        std::atomic<uint64_t> cas_completion_spin_iterations_{ 0 };
+        std::atomic<uint64_t> cas_completion_yields_{ 0 };
         std::atomic<uint64_t> batches_{ 0 };
         std::atomic<uint64_t> records_{ 0 };
         // 批次大小直方图：batch_size_hist_[i] = 恰好 i 条的批次数（i=1..7），

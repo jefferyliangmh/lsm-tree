@@ -177,6 +177,15 @@ namespace lsm {
         encoding_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         group_commit_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_batch_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        cas_node_acquire_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        cas_enqueue_reserve_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        cas_enqueue_link_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        cas_queue_drain_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        cas_batch_assemble_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        io_mutex_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        batch_buffer_build_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        prepare_write_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        durable_boundary_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         DescribeWalPath(path_, &segment_stem_, &segment_index_, &segment_switch_);
         opened_index_ = segment_index_;
         if (read_only) {
@@ -289,9 +298,13 @@ namespace lsm {
             if (!cas_pool_.empty()) {
                 CasQNode* node = cas_pool_.back();
                 cas_pool_.pop_back();
+                if (collect_write_path_stats_)
+                    cas_pool_hits_.fetch_add(1, std::memory_order_relaxed);
                 return node;
             }
         }
+        if (collect_write_path_stats_)
+            cas_pool_misses_.fetch_add(1, std::memory_order_relaxed);
         return new CasQNode();
     }
 
@@ -472,7 +485,11 @@ namespace lsm {
         // 冻结本代际（WAL-D1），空洞之后的写入不再被确认，交由重开恢复。
         MpscQueue<CasNode>::Node* node = nullptr;
         try {
-            node = AcquireCasNode();
+            {
+                ScopedDurationRecorder acquire_timer(cas_node_acquire_duration_,
+                    collect_write_path_stats_);
+                node = AcquireCasNode();
+            }
         }
         catch (...) {
             // 尚未预留任何序列号，因此这是可重试的准入失败。
@@ -482,7 +499,16 @@ namespace lsm {
         node->value.done.store(false, std::memory_order_relaxed);
         node->value.ok = false;
         MpscQueue<CasNode>::BatchTicket ticket;
-        if (!cas_queue_.TryPushReserveBatch(node, 1, &ticket)) {
+        bool reserve_ok = false;
+        uint64_t reserve_retries = 0;
+        {
+            ScopedDurationRecorder reserve_timer(cas_enqueue_reserve_duration_,
+                collect_write_path_stats_);
+            reserve_ok = cas_queue_.TryPushReserveBatch(node, 1, &ticket, &reserve_retries);
+        }
+        if (collect_write_path_stats_ && reserve_retries)
+            cas_queue_reserve_retries_.fetch_add(reserve_retries, std::memory_order_relaxed);
+        if (!reserve_ok) {
             RecycleCasNode(node);
             return Status::IOError("WAL sequence space exhausted");
         }
@@ -508,7 +534,11 @@ namespace lsm {
                 last_error_ = Status(Code::kIOError);
         }
         // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
-        cas_queue_.Link(ticket.prev, node);
+        {
+            ScopedDurationRecorder link_timer(cas_enqueue_link_duration_,
+                collect_write_path_stats_);
+            cas_queue_.Link(ticket.prev, node);
+        }
         const auto completion_wait_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // 通知：唤醒「空洞等待」的 leader（DrainCas 空洞时在 cas_hole_cv_ 上阻塞）。
@@ -555,7 +585,11 @@ namespace lsm {
             for (;;) {
                 bool e = false;
                 if (!cas_leader_.compare_exchange_strong(e, true,
-                    std::memory_order_acq_rel)) break;   // 别的写者已接手
+                    std::memory_order_acq_rel)) {
+                    if (collect_write_path_stats_)
+                        cas_leader_contention_.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }   // 别的写者已接手
                 if (cas_queue_.IsEmpty() && cas_hold_head_ == nullptr) {
                     cas_leader_.store(false, std::memory_order_release);
                     break;
@@ -565,12 +599,17 @@ namespace lsm {
             }
         }
 
-        // 等 done（短自旋 + 长等待 yield，避免饿死）。
-        // 写者释放引用：ref 归零后回收到有界池；池满或池操作异常才 delete。
+        // 等 done（短自旋 + 长等待 yield，避免饿死）。分别统计忙等与让出 CPU 的次数，
+        // 这两者是不同的 CPU 消耗来源；completion_wait 仍覆盖二者与 leader I/O。
         int spins = 0;
         while (!node->value.done.load(std::memory_order_acquire)) {
             if (++spins < 4000) port::CpuRelax();
             else std::this_thread::yield();
+        }
+        if (collect_write_path_stats_) {
+            cas_completion_spin_iterations_.fetch_add(static_cast<uint64_t>(spins), std::memory_order_relaxed);
+            if (spins >= 4000)
+                cas_completion_yields_.fetch_add(static_cast<uint64_t>(spins - 3999), std::memory_order_relaxed);
         }
         const bool ok = node->value.ok;
         if (collect_write_path_stats_)
@@ -623,7 +662,13 @@ namespace lsm {
         std::string& buf = cas_io_buf_;
 
         for (;;) {
-            auto [first, last] = cas_queue_.DrainAll();
+            std::pair<MpscQueue<CasNode>::Node*, MpscQueue<CasNode>::Node*> drained;
+            {
+                ScopedDurationRecorder drain_timer(cas_queue_drain_duration_,
+                    collect_write_path_stats_);
+                drained = cas_queue_.DrainAll();
+            }
+            auto [first, last] = drained;
             if (first != nullptr) {
                 if (cas_old_head_ != nullptr && cas_hold_head_ == nullptr) {
                     if (cas_old_head_->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
@@ -646,7 +691,10 @@ namespace lsm {
             buf.clear();
             const std::string* direct_record = nullptr;
             auto* node = cas_hold_head_;
-            while (node != nullptr) {
+            {
+                ScopedDurationRecorder assemble_timer(cas_batch_assemble_duration_,
+                    collect_write_path_stats_);
+                while (node != nullptr) {
                 if (node->value.seq < start) break;
                 if (node->value.seq != start + n) break;
                 if (!node->value.abandon) {
@@ -681,6 +729,7 @@ namespace lsm {
                 ++n;
                 if (node == cas_hold_tail_) break;
                 node = node->next.load(std::memory_order_acquire);
+                }
             }
 
             if (n == 0) {
@@ -739,7 +788,12 @@ namespace lsm {
                 st = Status(Code::kIOError);
             } else if (write_size != 0) {
                 try {
-                    std::lock_guard<std::mutex> io(io_mu_);
+                    std::unique_lock<std::mutex> io(io_mu_, std::defer_lock);
+                    {
+                        ScopedDurationRecorder io_wait_timer(io_mutex_wait_duration_,
+                            collect_write_path_stats_);
+                        io.lock();
+                    }
                     if (!file_) {
                         st = Status(Code::kIOError);
                     } else {
@@ -873,6 +927,8 @@ namespace lsm {
             // 节点在入队预留之前分配完。中途 new 失败不能留下已经预留的序号空洞。
             std::vector<QNode*> nodes;
             try {
+                ScopedDurationRecorder acquire_timer(cas_node_acquire_duration_,
+                    collect_write_path_stats_);
                 nodes.reserve(entries.size());
                 for (size_t i = 0; i < entries.size(); ++i)
                     nodes.push_back(AcquireCasNode());
@@ -884,7 +940,17 @@ namespace lsm {
             // 带序号 tail：整批一次入队预留（CAS 原子占用 [first, first+n)），
             // 批内 seq 连续、不被其他写者穿插，天然无空洞。
             MpscQueue<CasNode>::BatchTicket bt;
-            if (!cas_queue_.TryPushReserveBatch(nodes.back(), entries.size(), &bt)) {
+            uint64_t reserve_retries = 0;
+            bool reserve_ok = false;
+            {
+                ScopedDurationRecorder reserve_timer(cas_enqueue_reserve_duration_,
+                    collect_write_path_stats_);
+                reserve_ok = cas_queue_.TryPushReserveBatch(
+                    nodes.back(), entries.size(), &bt, &reserve_retries);
+            }
+            if (collect_write_path_stats_ && reserve_retries)
+                cas_queue_reserve_retries_.fetch_add(reserve_retries, std::memory_order_relaxed);
+            if (!reserve_ok) {
                 for (auto* n : nodes) RecycleCasNode(n);
                 return Status::IOError("WAL sequence space exhausted");
             }
@@ -926,9 +992,13 @@ namespace lsm {
             }
             // 编码完成才链接（release 发布）：消费者读到节点时 record 必已完成。
             // 批首链接到前驱，批内按序链接。
-            cas_queue_.Link(bt.prev, nodes[0]);
-            for (size_t i = 1; i < entries.size(); ++i)
-                cas_queue_.Link(nodes[i - 1], nodes[i]);
+            {
+                ScopedDurationRecorder link_timer(cas_enqueue_link_duration_,
+                    collect_write_path_stats_);
+                cas_queue_.Link(bt.prev, nodes[0]);
+                for (size_t i = 1; i < entries.size(); ++i)
+                    cas_queue_.Link(nodes[i - 1], nodes[i]);
+            }
             const auto completion_wait_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // 整批也要叫醒等空洞的 leader。只靠 2ms 超时会把大批量写拖成 stutter。
@@ -956,19 +1026,26 @@ namespace lsm {
             }
 
             bool any_bad = false;
+            uint64_t completion_spins = 0;
+            uint64_t completion_yields = 0;
             for (auto* n : nodes) {
                 int spins = 0;
                 while (!n->value.done.load(std::memory_order_acquire)) {
                     if (++spins < 4000) port::CpuRelax();
                     else std::this_thread::yield();
                 }
+                completion_spins += static_cast<uint64_t>(spins);
+                if (spins >= 4000) completion_yields += static_cast<uint64_t>(spins - 3999);
                 if (!n->value.ok) any_bad = true;
                 if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     RecycleCasNode(n);
             }
-            if (collect_write_path_stats_)
+            if (collect_write_path_stats_) {
                 cas_completion_wait_ns_.fetch_add(
                     NanosSince(completion_wait_started), std::memory_order_relaxed);
+                cas_completion_spin_iterations_.fetch_add(completion_spins, std::memory_order_relaxed);
+                cas_completion_yields_.fetch_add(completion_yields, std::memory_order_relaxed);
+            }
             if (!any_bad) return Status::OK();
             Status err;
             {
@@ -1604,6 +1681,8 @@ namespace lsm {
     Status WAL::CommitDurableBoundary(uint32_t segment, uint64_t durable_size,
         uint64_t last_sequence) {
         if (!metadata_callbacks_.durable_boundary) return Status::OK();
+        ScopedDurationRecorder boundary_timer(durable_boundary_duration_,
+            collect_write_path_stats_);
         // B18 测试暂停点：one-shot exchange 消费武装。四个调用点均已释放
         // mu_/io_mu_（见 wal.h 声明处注释），此处不持任何 WAL 内部锁，
         // 暂停期间其他写者/封口可继续推进，从而确定性制造跨段乱序提交。
@@ -1990,9 +2069,11 @@ namespace lsm {
         }
         const std::string* payload_buf = direct_buf;
         if (!direct_buf) {
+            ScopedDurationRecorder buffer_timer(batch_buffer_build_duration_,
+                collect_write_path_stats_);
             size_t total = 0;
             for (const auto& p : batch) total += p.record.size();
-            // io_buf_ 是成员，容量跨批复用，不再每批 new 一次。
+            // io_buf_ 是成员，容量跨批复用；计时包含长度求和、reserve 与逐条拼接。
             io_buf_.clear();
             if (io_buf_.capacity() < total) io_buf_.reserve(total);
             for (const auto& p : batch) io_buf_.append(p.record);
@@ -2010,9 +2091,16 @@ namespace lsm {
         uint64_t synced_sequence = 0;
         Status st;
         {
-            std::lock_guard<std::mutex> io(io_mu_);
+            std::unique_lock<std::mutex> io(io_mu_, std::defer_lock);
+            {
+                ScopedDurationRecorder io_wait_timer(io_mutex_wait_duration_,
+                    collect_write_path_stats_);
+                io.lock();
+            }
             if (!file_) return Status::IOError("WAL not open");
             if (tuning_.preallocate_bytes > 0) {
+                ScopedDurationRecorder prepare_timer(prepare_write_duration_,
+                    collect_write_path_stats_);
                 Status prep = file_->PrepareWrite(file_->Size(), written_bytes);
                 if (!prep.ok()) return prep;
             }
@@ -2098,6 +2186,21 @@ namespace lsm {
         stats.group_commit_wait = group_commit_wait_duration_.Snapshot();
         stats.metadata_commit = metadata_commit_duration_.Snapshot();
         stats.cas_batch_wait = cas_batch_wait_duration_.Snapshot();
+        stats.cas_node_acquire = cas_node_acquire_duration_.Snapshot();
+        stats.cas_enqueue_reserve = cas_enqueue_reserve_duration_.Snapshot();
+        stats.cas_enqueue_link = cas_enqueue_link_duration_.Snapshot();
+        stats.cas_queue_drain = cas_queue_drain_duration_.Snapshot();
+        stats.cas_batch_assemble = cas_batch_assemble_duration_.Snapshot();
+        stats.io_mutex_wait = io_mutex_wait_duration_.Snapshot();
+        stats.batch_buffer_build = batch_buffer_build_duration_.Snapshot();
+        stats.prepare_write = prepare_write_duration_.Snapshot();
+        stats.durable_boundary = durable_boundary_duration_.Snapshot();
+        stats.cas_pool_hits = cas_pool_hits_.load(std::memory_order_relaxed);
+        stats.cas_pool_misses = cas_pool_misses_.load(std::memory_order_relaxed);
+        stats.cas_queue_reserve_retries = cas_queue_reserve_retries_.load(std::memory_order_relaxed);
+        stats.cas_leader_contention = cas_leader_contention_.load(std::memory_order_relaxed);
+        stats.cas_completion_spin_iterations = cas_completion_spin_iterations_.load(std::memory_order_relaxed);
+        stats.cas_completion_yields = cas_completion_yields_.load(std::memory_order_relaxed);
         stats.batches = batches_.load(std::memory_order_relaxed);
         stats.records = records_.load(std::memory_order_relaxed);
         stats.segment_dirs = segment_dirs_.load(std::memory_order_relaxed);

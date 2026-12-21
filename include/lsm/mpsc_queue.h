@@ -86,7 +86,9 @@ namespace lsm {
         // 原子地占用 [first, first+n) 连续序号段，批内不被其他写者穿插。
         // last 是批尾节点（批内链由调用方在编码后链接）。返回前驱 + 批首序号。
         // CAS 失败时 pause 退避：lock cmpxchg16b 高竞争下总线争抢，退避降低争抢。
-        bool TryPushReserveBatch(Node* last, size_t n, BatchTicket* ticket) {
+        bool TryPushReserveBatch(Node* last, size_t n, BatchTicket* ticket,
+            uint64_t* retry_count = nullptr) {
+            if (retry_count) *retry_count = 0;
             if (!last || !ticket || n == 0) return false;
             last->next.store(nullptr, std::memory_order_relaxed);
             port::Uint128 old = tail_.Load(std::memory_order_relaxed);
@@ -94,11 +96,14 @@ namespace lsm {
             constexpr uint64_t kMaxSequence = kMaxAssignableSequenceNumber;
             for (;;) {
                 if (old.hi >= kMaxSequence ||
-                    static_cast<uint64_t>(n) > kMaxSequence - old.hi)
+                    static_cast<uint64_t>(n) > kMaxSequence - old.hi) {
+                    if (retry_count) *retry_count = static_cast<uint64_t>(spins);
                     return false;
+                }
                 port::Uint128 neu = PackTail(last, old.hi + static_cast<uint64_t>(n));
                 if (tail_.CompareExchangeWeak(old, neu, std::memory_order_acq_rel)) {
                     *ticket = { UnpackNode(old), old.hi + 1 };
+                    if (retry_count) *retry_count = static_cast<uint64_t>(spins);
                     return true;
                 }
                 if (++spins > 8) port::SpinRelax();
