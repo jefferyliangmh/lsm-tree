@@ -621,6 +621,7 @@ namespace lsm {
         CompactionPhaseMetrics compaction_metrics;
         compaction_metrics.input_read = &impl_->stats_.compaction_input_read;
         compaction_metrics.merge_pipeline = &impl_->stats_.compaction_merge_pipeline;
+        compaction_metrics.output_open = &impl_->stats_.compaction_output_open;
         compaction_metrics.output_build = &impl_->stats_.compaction_output_build;
         compaction_metrics.output_sync = &impl_->stats_.compaction_output_sync;
         compaction_metrics.enabled = impl_->opt_.collect_write_path_stats;
