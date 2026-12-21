@@ -98,6 +98,25 @@ jobs:
                 | tee "out/ci/mt-cas${mode}-r${round}.log"
             done
           done
+      - name: P1 high-performance bundle end-to-end A/B
+        run: |
+          for round in 1 2 3; do
+            if [ "$round" -eq 2 ]; then modes="p1 default"; else modes="default p1"; fi
+            for mode in $modes; do
+              if [ "$mode" = "p1" ]; then
+                LSM_P1=1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+                  "/tmp/lsm_mt_p1_r${round}" 0 | tee "out/ci/mt-p1-r${round}.log"
+              else
+                env -u LSM_P1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+                  "/tmp/lsm_mt_default_r${round}" 0 | tee "out/ci/mt-default-r${round}.log"
+              fi
+            done
+          done
+          # 单轮诊断仅用于阶段归因；不把插桩吞吐与 diagnostics=0 比较。
+          env -u LSM_P1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+            /tmp/lsm_mt_default_diag 1 | tee out/ci/mt-default-diagnostic.log
+          LSM_P1=1 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+            /tmp/lsm_mt_p1_diag 1 | tee out/ci/mt-p1-diagnostic.log
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
@@ -112,6 +131,8 @@ jobs:
             out/ci/write-contention-cas5.log
             out/ci/write-contention-cas10.log
             out/ci/mt-cas*.log
+            out/ci/mt-p1*.log
+            out/ci/mt-default*.log
           if-no-files-found: warn
           retention-days: 30
 
