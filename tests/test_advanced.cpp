@@ -536,6 +536,38 @@ static void TestSchedulerBackpressureProgress() {
     CleanupDir(opt.db_path);
 }
 
+// 验证 block cache lookup/hit/miss 来自同一组实际 Lookup 事件，
+// 不再用 block_reads（包含绕过 cache 的 Iterator 读取）伪造 miss 分母。
+static void TestBlockCacheLookupMetrics() {
+    auto opt = BaseOptions("block_cache_metrics");
+    opt.memtable_entries = 100000;
+    opt.bg_interval_ms = 60000;
+    opt.level0_trigger = 64;
+    opt.block_cache_capacity = 8ull << 20;
+    {
+        lsm::DB db(opt);
+        CHECK(db.Put("cache-key", "cache-value").ok());
+        CHECK(db.Flush().ok());
+        lsm::EngineCounters::Reset();
+        std::string value;
+        CHECK(db.Get("cache-key", &value).ok());
+        CHECK(value == "cache-value");
+        CHECK(db.Get("cache-key", &value).ok());
+        CHECK(value == "cache-value");
+        const auto stats = db.GetStats();
+        CHECK(stats.block_cache_lookups == 2);
+        CHECK(stats.block_cache_hits == 1);
+        CHECK(stats.block_cache_misses == 1);
+        CHECK(stats.block_cache_lookups ==
+            stats.block_cache_hits + stats.block_cache_misses);
+        std::string property;
+        CHECK(db.GetProperty("lsm.stats", &property).ok());
+        CHECK(property.find("block_cache_lookups=2") != std::string::npos);
+        CHECK(property.find("block_cache_misses=1") != std::string::npos);
+    }
+    CleanupDir(opt.db_path);
+}
+
 // 验证意图: pipelined_compaction_io=true 时归并确实走了预取路径
 //（prefetch_blocks>0），输出字节被统计，写放大 WA>=1（物理下限），
 // 且归并后数据完整。守护流水线 I/O 的收益观测与正确性。
@@ -1871,6 +1903,7 @@ int main() {
     TestC3OldestNGuard();
     TestC3TrivialMove();
     TestC4PrivatePrefetch();
+    TestBlockCacheLookupMetrics();
     TestC4CompactionBackoff();
     TestC5WalSizeCap();
     TestC5HybridShortWindow();

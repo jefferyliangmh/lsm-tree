@@ -6242,7 +6242,9 @@ namespace lsm {
             append_kv("immutable_memtables", s.immutable_memtables);
             append_kv("immutable_memtables_peak", s.immutable_memtables_peak);
             append_kv("pending_compaction_bytes", s.pending_compaction_bytes);
+            append_kv("block_cache_lookups", s.block_cache_lookups);
             append_kv("block_cache_hits", s.block_cache_hits);
+            append_kv("block_cache_misses", s.block_cache_misses);
             append_kv("block_reads", s.block_reads);
             append_kv("filter_false_positives", s.filter_false_positives);
             append_kv("active_snapshots", s.active_snapshots);
@@ -6629,25 +6631,13 @@ namespace lsm {
                 impl_->stats_.wal_cas_completion_wait_ns.load(std::memory_order_relaxed) +
                 wal_stats.cas_completion_wait_ns;
             s.write_path.wal_group_commit_wait = impl_->stats_.wal_group_commit_wait.Snapshot();
-            s.write_path.wal_group_commit_wait.total_ns += wal_stats.group_commit_wait.total_ns;
-            s.write_path.wal_group_commit_wait.calls += wal_stats.group_commit_wait.calls;
-            s.write_path.wal_group_commit_wait.eligible_calls +=
-                wal_stats.group_commit_wait.eligible_calls;
-            s.write_path.wal_group_commit_wait.max_ns = std::max(
-                s.write_path.wal_group_commit_wait.max_ns, wal_stats.group_commit_wait.max_ns);
+            MergeDurationSnapshot(&s.write_path.wal_group_commit_wait,
+                wal_stats.group_commit_wait);
             s.write_path.wal_cas_batch_wait = impl_->stats_.wal_cas_batch_wait.Snapshot();
-            s.write_path.wal_cas_batch_wait.total_ns += wal_stats.cas_batch_wait.total_ns;
-            s.write_path.wal_cas_batch_wait.calls += wal_stats.cas_batch_wait.calls;
-            s.write_path.wal_cas_batch_wait.eligible_calls += wal_stats.cas_batch_wait.eligible_calls;
-            s.write_path.wal_cas_batch_wait.max_ns = std::max(
-                s.write_path.wal_cas_batch_wait.max_ns, wal_stats.cas_batch_wait.max_ns);
+            MergeDurationSnapshot(&s.write_path.wal_cas_batch_wait,
+                wal_stats.cas_batch_wait);
             const auto merge_duration = [](DurationSnapshot total, const DurationSnapshot& active) {
-                total.total_ns += active.total_ns;
-                total.calls += active.calls;
-                total.eligible_calls += active.eligible_calls;
-                total.max_ns = std::max(total.max_ns, active.max_ns);
-                total.sampling_interval = active.sampling_interval;
-                total.weakly_consistent = true;
+                MergeDurationSnapshot(&total, active);
                 return total;
             };
             s.write_path.wal_cas_node_acquire = merge_duration(impl_->stats_.wal_cas_node_acquire.Snapshot(), wal_stats.cas_node_acquire);
@@ -6688,18 +6678,10 @@ namespace lsm {
             s.write_path.wal_sync_calls =
                 impl_->stats_.wal_sync_calls.load(std::memory_order_relaxed) + wal_stats.sync_calls;
             s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
-            s.write_path.wal_encode.total_ns += wal_stats.encoding.total_ns;
-            s.write_path.wal_encode.calls += wal_stats.encoding.calls;
-            s.write_path.wal_encode.eligible_calls += wal_stats.encoding.eligible_calls;
-            s.write_path.wal_encode.max_ns = std::max(s.write_path.wal_encode.max_ns,
-                wal_stats.encoding.max_ns);
+            MergeDurationSnapshot(&s.write_path.wal_encode, wal_stats.encoding);
             s.write_path.wal_metadata_commit = impl_->stats_.wal_metadata_commit.Snapshot();
-            s.write_path.wal_metadata_commit.total_ns += wal_stats.metadata_commit.total_ns;
-            s.write_path.wal_metadata_commit.calls += wal_stats.metadata_commit.calls;
-            s.write_path.wal_metadata_commit.eligible_calls +=
-                wal_stats.metadata_commit.eligible_calls;
-            s.write_path.wal_metadata_commit.max_ns = std::max(
-                s.write_path.wal_metadata_commit.max_ns, wal_stats.metadata_commit.max_ns);
+            MergeDurationSnapshot(&s.write_path.wal_metadata_commit,
+                wal_stats.metadata_commit);
             s.write_path.wal_batches = impl_->stats_.wal_batches.load(std::memory_order_relaxed) +
                 wal_stats.batches;
             s.write_path.wal_records = impl_->stats_.wal_records.load(std::memory_order_relaxed) +
@@ -6763,7 +6745,9 @@ namespace lsm {
         }
         s.block_reads = EngineCounters::block_reads.load(std::memory_order_relaxed);
         s.block_read_bytes = EngineCounters::block_read_bytes.load(std::memory_order_relaxed);
+        s.block_cache_lookups = EngineCounters::block_cache_lookups.load(std::memory_order_relaxed);
         s.block_cache_hits = EngineCounters::block_cache_hits.load(std::memory_order_relaxed);
+        s.block_cache_misses = EngineCounters::block_cache_misses.load(std::memory_order_relaxed);
         s.prefetch_blocks = EngineCounters::prefetch_blocks.load(std::memory_order_relaxed);
         s.prefetch_bytes = EngineCounters::prefetch_bytes.load(std::memory_order_relaxed);
         s.iterator_direct_read_calls = EngineCounters::iterator_direct_read_calls.load(std::memory_order_relaxed);

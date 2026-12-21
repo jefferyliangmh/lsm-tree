@@ -85,6 +85,51 @@ int main() {
         REQUIRE_METRIC(enabled.eligible_count == 3);
     }
     {
+        const uint64_t max = (std::numeric_limits<uint64_t>::max)();
+        DurationSnapshot base;
+        base.total_ns = max - 4;
+        base.calls = 2;
+        base.eligible_calls = 4;
+        base.max_ns = 7;
+        base.sampling_interval = 8;
+        DurationSnapshot active;
+        active.total_ns = 10;
+        active.calls = 3;
+        active.eligible_calls = 5;
+        active.max_ns = 11;
+        active.sampling_interval = 64;
+        MergeDurationSnapshot(&base, active);
+        REQUIRE_METRIC(base.total_ns == max);
+        REQUIRE_METRIC(base.total_ns_overflow);
+        REQUIRE_METRIC(base.calls == 5);
+        REQUIRE_METRIC(base.eligible_calls == 9);
+        REQUIRE_METRIC(base.max_ns == 11);
+        REQUIRE_METRIC(base.sampling_interval == 64);
+        REQUIRE_METRIC(base.weakly_consistent);
+
+        DurationSnapshot active_overflow;
+        active_overflow.total_ns = max;
+        active_overflow.total_ns_overflow = true;
+        DurationSnapshot empty_base;
+        MergeDurationSnapshot(&empty_base, active_overflow);
+        REQUIRE_METRIC(empty_base.total_ns == max);
+        REQUIRE_METRIC(empty_base.total_ns_overflow);
+
+        DurationSnapshot normal_base;
+        normal_base.total_ns = 100;
+        normal_base.calls = 2;
+        normal_base.eligible_calls = 8;
+        DurationSnapshot normal_active;
+        normal_active.total_ns = 25;
+        normal_active.calls = 1;
+        normal_active.eligible_calls = 4;
+        MergeDurationSnapshot(&normal_base, normal_active);
+        REQUIRE_METRIC(normal_base.total_ns == 125);
+        REQUIRE_METRIC(!normal_base.total_ns_overflow);
+        REQUIRE_METRIC(normal_base.calls == 3);
+        REQUIRE_METRIC(normal_base.eligible_calls == 12);
+    }
+    {
         // 关闭时间观测时，队列深度与 running 仍必须准确；否则 backlog
         // 会悄悄退化成 queued-only，破坏默认配置下的背压/运维口径。
         util::ThreadPool pool(1, "metrics-disabled-test");

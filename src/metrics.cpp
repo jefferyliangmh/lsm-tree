@@ -17,12 +17,16 @@
 
 namespace lsm {
 
-    // 磁盘块读次数（不含缓存命中）；读放大的分子。
+    // 同步 SST 逻辑块读取次数（通过 CRC；不代表物理设备 I/O）。
     std::atomic<uint64_t> EngineCounters::block_reads{ 0 };
-    // 磁盘块读累计字节数。
+    // 同步 SST 逻辑块读取字节数（包含 block trailer）。
     std::atomic<uint64_t> EngineCounters::block_read_bytes{ 0 };
-    // block cache 命中次数；与 block_reads 合并计算命中率。
+    // 实际执行的 block cache Lookup 次数。
+    std::atomic<uint64_t> EngineCounters::block_cache_lookups{ 0 };
+    // block cache Lookup 命中次数。
     std::atomic<uint64_t> EngineCounters::block_cache_hits{ 0 };
+    // block cache Lookup 未命中次数。
+    std::atomic<uint64_t> EngineCounters::block_cache_misses{ 0 };
     // 迭代器预取的数据块数（PrefetchDataBlocks，随机读转顺序读的收益度量）。
     std::atomic<uint64_t> EngineCounters::prefetch_blocks{ 0 };
     // 预取累计字节数。

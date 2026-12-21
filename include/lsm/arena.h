@@ -10,13 +10,14 @@
 // 性能相关: 写路径每条记录仅一次指针加法即可分配节点头+next 数组+key+value，
 //   显著减少 malloc/free 次数与堆碎片，是 memtable 写吞吐的基础设施。
 // 注意事项: 非线程安全——每个跳表分片独占一个 Arena，由 shard_mu_ 串行化；
-//   AllocateAligned 以多要 align 字节再向上对齐实现，浪费上界 align-1 字节；
+//   AllocateAligned 以 align-1 字节额外空间实现对齐；alignment_slack 统计实际前置填充；
 //   分配失败直接 abort（OOM 视为不可恢复）。
 // ============================================================================
 #pragma once
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 #include "lsm/metrics.h"
 
@@ -61,21 +62,28 @@ public:
     }
 
     // 功能: 分配至少 bytes 字节且首地址按 align 对齐（align 须为 2 的幂）。
-    // 原理: 多要 align 字节，再把返回地址向上取整到 align 边界；
-    //   浪费上界 align-1 字节，换取无额外簿记的对齐保证
+    // 原理: 多要 align-1 字节，再把返回地址向上取整到 align 边界；
+    //   前置填充最多 align-1 字节，换取无额外簿记的对齐保证
     //   （跳表节点头含 atomic 指针，需要对齐存储）。
     // 参数: bytes 字节数；align 对齐字节数，默认 max_align_t。
     // 返回: 对齐后的指针；0 字节请求返回 nullptr。线程安全: 同 Allocate。
     char* AllocateAligned(size_t bytes, size_t align = alignof(std::max_align_t),
         MemTableWriteMetrics* metrics = nullptr) {
-        char* ptr = Allocate(bytes + align, metrics);
+        if (bytes == 0) return nullptr;
+        if (align == 0 || (align & (align - 1)) != 0 ||
+            bytes > (std::numeric_limits<size_t>::max)() - (align - 1))
+            std::abort();
+        char* ptr = Allocate(bytes + align - 1, metrics);
         if (!ptr) return nullptr;
-        uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        uintptr_t aligned = (addr + align - 1) & ~(align - 1);
-        if (metrics && metrics->arena_alignment_slack_bytes) {
-            const size_t slack = static_cast<size_t>(aligned - addr);
-            metrics->arena_alignment_slack_bytes->fetch_add(align - slack, std::memory_order_relaxed);
-        }
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+        const uintptr_t padding_limit = static_cast<uintptr_t>(align - 1);
+        if (addr > (std::numeric_limits<uintptr_t>::max)() - padding_limit)
+            std::abort();
+        const uintptr_t aligned = (addr + padding_limit) &
+            ~static_cast<uintptr_t>(align - 1);
+        const size_t slack = static_cast<size_t>(aligned - addr);
+        if (metrics && metrics->arena_alignment_slack_bytes)
+            metrics->arena_alignment_slack_bytes->fetch_add(slack, std::memory_order_relaxed);
         return reinterpret_cast<char*>(aligned);
     }
 

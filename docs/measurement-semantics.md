@@ -203,9 +203,10 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 
 ## 16. SST 顺序迭代器 I/O 计数口径
 
-- `block_reads` / `block_read_bytes` 统计通过 SST 读取并通过 CRC 校验的逻辑数据块；既包含点查 `ReadBlock`，也包含顺序迭代器直接读取。字节数包含块 trailer，不等同于用户数据字节。
+- `block_reads` / `block_read_bytes` 统计同步 SST 读取并通过 CRC 校验的逻辑数据块；既包含点查 `ReadBlock`，也包含顺序迭代器直接读取。由 `PrefetchDataBlocks` 提前读取的块由 `prefetch_blocks` / `prefetch_bytes` 单独统计，不重复计入同步读取；字节数包含块 trailer，不等同于用户数据字节。
+- `block_cache_lookups`、`block_cache_hits`、`block_cache_misses` 是同一组实际 `ShardedLRUCache::Lookup` 事件的进程级计数；命中率按 `hits/(hits+misses)` 或 `hits/lookups` 计算，不能把绕过 cache 的 `block_reads` 当作 miss。预取前的 cache 探测也计入 Lookup；绕过 cache、无 cache 实例的读取不计入。
 - `iterator_direct_read_calls` / `iterator_direct_read_bytes` 只统计 `TableReader::Iterator` 自身发起的同步文件读取请求及实际返回字节。预取命中后的 trailer 读取也计入；通过 `ReadBlock` 回退的压缩块读取仍由逻辑块计数覆盖，不重复计入此“直接读取”口径。
-- 两组指标不可互相替代：一个逻辑块可能由一次直接读取获得，也可能由预读/预取窗口的一次请求覆盖多个逻辑块。不能将 `block_reads` 当作底层系统调用次数。
+- 这些计数描述逻辑文件接口工作量，不代表物理设备 I/O 或系统调用数：mmap/page cache、异步批量请求和预取都可能改变底层 I/O 粒度。
 - 两项新增迭代器请求计数是进程级 relaxed 原子快照，多 DB 并发时会混合；基准必须在无其他 DB 干扰的独立进程中运行，并在轮次边界调用 `EngineCounters::Reset()`。
 - DB 级 `Stats` 暴露上述请求计数，`metrics_integration` 必须在真实后台 Compaction 后断言逻辑块读取与直接文件请求均非零。
 
@@ -219,3 +220,14 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 - 调度提交（Flush/Compaction submit）属于低频事件，必须独立配置为每次全采样（interval=1），不能沿用高频写入的 1/64，否则短窗口提交次数不足 64 时会得到零样本。低频全采样只增加每个后台任务投递的一次计时，不应与每条 Put 的高频计时混为一谈。
 - 后续降低开销的方向是减少每条写入的原子 eligible/计数更新（例如经验证的线程局部分片与批量合并），而不是单纯把采样间隔从 64 调大；任何实现必须保持计数不丢失、DB 生命周期隔离、Reset/快照语义和 TSan 安全，并重新执行五轮以上 A/B。
 - 直方图采样间隔元数据只在配置值变化时通过 CAS 发布，避免稳定配置下每次 eligible 调用都写同一原子字段；切换到 interval=0 仍会清除快照中的旧配置值。该元数据更新不改变 eligible 序号和采样选择。
+
+
+## 18. 活动 WAL 阶段计时快照合并
+
+- `DB::GetStats()` 将已轮转 WAL 的 DB 累计计时与活动 WAL 快照合并时，使用饱和加法；若任一输入已溢出，或两者之和超过 `UINT64_MAX`，结果 `total_ns` 固定为上限并设置 `total_ns_overflow=true`。
+- 合并后 `calls` 与 `eligible_calls` 也采用饱和加法；`max_ns` 取两侧最大值，采样间隔使用活动 WAL 当前配置。快照仍为弱一致观测，不构成同步边界。
+
+## 19. 放大基准读阶段窗口
+
+- `bench_amplification` 的 RA 分子在所有 Get 完成后、调用 `Compact()` 之前截取，避免把随后 compaction 的输入读取混进点查 RA。WA/SA 仍使用 Compact 后的最终状态。
+- 任一 Put、Flush、Get 一致性检查或 Compact 失败均令该行失败；任一行失败时整个基准返回非零退出码，防止无效测量被当作有效结果。

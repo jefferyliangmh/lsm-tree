@@ -196,8 +196,10 @@ namespace {
         r->Bytes("pending_compaction_bytes", s.pending_compaction_bytes);
         r->Field("compaction_queue_depth", static_cast<uint64_t>(s.compaction_queue_depth));
         r->Field("flush_queue_depth", static_cast<uint64_t>(s.flush_queue_depth));
-        const uint64_t lookups = s.block_cache_hits + s.block_reads;
+        const uint64_t lookups = s.block_cache_hits + s.block_cache_misses;
+        r->Field("block_cache_lookups", lookups);
         r->Field("block_cache_hits", s.block_cache_hits);
+        r->Field("block_cache_misses", s.block_cache_misses);
         r->Field("block_reads", s.block_reads);
         char hit[32];
         std::snprintf(hit, sizeof(hit), "%.1f",

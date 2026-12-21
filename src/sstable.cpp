@@ -861,11 +861,13 @@ private:
         // 快路径: 查 cache——键 = (文件号, 块偏移)，命中即返回，免磁盘 I/O。
         ShardedLRUCache::CacheKey ck{ file_number_, h.offset };
         if (cache_ && !bypass_cache) {
+            EngineCounters::block_cache_lookups.fetch_add(1, std::memory_order_relaxed);
             *block = cache_->Lookup(ck);
             if (*block) {
                 EngineCounters::block_cache_hits.fetch_add(1, std::memory_order_relaxed);
                 return Status::OK();
             }
+            EngineCounters::block_cache_misses.fetch_add(1, std::memory_order_relaxed);
         }
 
         // 慢路径: cache 未命中 → 一次读落盘块体+trailer（kBlockTrailerSize=5，
@@ -1101,7 +1103,13 @@ private:
         for (const auto& entry : index_) {
             if (cache_) {
                 ShardedLRUCache::CacheKey ck{ file_number_, entry.handle.offset };
-                if (cache_->Lookup(ck)) continue;
+                EngineCounters::block_cache_lookups.fetch_add(1, std::memory_order_relaxed);
+                const auto cached = cache_->Lookup(ck);
+                if (cached) {
+                    EngineCounters::block_cache_hits.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                EngineCounters::block_cache_misses.fetch_add(1, std::memory_order_relaxed);
             }
             if (entry.handle.size > SIZE_MAX - kBlockTrailerSize ||
                 !InRange(entry.handle.offset,

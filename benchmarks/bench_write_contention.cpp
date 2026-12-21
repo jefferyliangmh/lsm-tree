@@ -14,10 +14,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -183,8 +186,13 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
 
         std::atomic<int> ready{ 0 };
         std::atomic<bool> start{ false };
-        std::atomic<uint64_t> completed_operations{ 0 };
+        auto completed_by_worker = std::make_unique<std::atomic<uint64_t>[]>(
+            static_cast<size_t>(threads));
+        for (int t = 0; t < threads; ++t)
+            completed_by_worker[static_cast<size_t>(t)].store(0, std::memory_order_relaxed);
         std::atomic<int> finished_workers{ 0 };
+        std::mutex progress_mutex;
+        std::condition_variable progress_cv;
         std::vector<std::string> errors(static_cast<size_t>(threads));
         std::vector<std::thread> workers;
         workers.reserve(static_cast<size_t>(threads));
@@ -194,6 +202,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
                 ready.fetch_add(1, std::memory_order_release);
                 while (!start.load(std::memory_order_acquire))
                     std::this_thread::yield();
+                uint64_t local_completed = 0;
                 for (const auto& key : thread_keys) {
                     const lsm::Status status = db.Put(key, value);
                     if (!status.ok()) {
@@ -201,9 +210,18 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
                             "key=" + key + " status=" + status.ToString();
                         break;
                     }
-                    completed_operations.fetch_add(1, std::memory_order_relaxed);
+                    ++local_completed;
+                    if ((local_completed & 255u) == 0)
+                        completed_by_worker[static_cast<size_t>(t)].store(
+                            local_completed, std::memory_order_relaxed);
                 }
-                finished_workers.fetch_add(1, std::memory_order_release);
+                completed_by_worker[static_cast<size_t>(t)].store(
+                    local_completed, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(progress_mutex);
+                    finished_workers.fetch_add(1, std::memory_order_release);
+                }
+                progress_cv.notify_one();
             });
         }
         while (ready.load(std::memory_order_acquire) != threads)
@@ -211,20 +229,25 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
 
         const auto begin = Clock::now();
         start.store(true, std::memory_order_release);
-        auto last_heartbeat = Clock::now();
-        while (finished_workers.load(std::memory_order_acquire) != threads) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            const auto now = Clock::now();
-            if (now - last_heartbeat >= std::chrono::seconds(10)) {
+        {
+            std::unique_lock<std::mutex> lk(progress_mutex);
+            while (finished_workers.load(std::memory_order_acquire) != threads) {
+                if (progress_cv.wait_for(lk, std::chrono::seconds(10), [&] {
+                    return finished_workers.load(std::memory_order_acquire) == threads;
+                })) break;
+                lk.unlock();
+                uint64_t completed = 0;
+                for (int t = 0; t < threads; ++t)
+                    completed += completed_by_worker[static_cast<size_t>(t)].load(
+                        std::memory_order_relaxed);
                 std::printf("[write_progress] sync=%d collect_stats=%d threads=%d repeat=%d "
                     "completed_operations=%llu/%llu finished_workers=%d/%d\n",
                     sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeat,
-                    static_cast<unsigned long long>(
-                        completed_operations.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(completed),
                     static_cast<unsigned long long>(total_operations),
                     finished_workers.load(std::memory_order_relaxed), threads);
                 std::fflush(stdout);
-                last_heartbeat = now;
+                lk.lock();
             }
         }
         for (auto& worker : workers) worker.join();

@@ -444,7 +444,7 @@ static std::string OurShape(const lsm::Stats& st, const char* when, uint64_t log
     const double wamp = st.user_write_bytes == 0 ? 0
         : static_cast<double>(st.flush_bytes + st.compaction_output_bytes) /
               static_cast<double>(st.user_write_bytes);
-    const uint64_t cache_total = st.block_reads + st.block_cache_hits;
+    const uint64_t cache_total = st.block_cache_hits + st.block_cache_misses;
     const double hit = cache_total == 0 ? 0 : 100.0 * static_cast<double>(st.block_cache_hits) / static_cast<double>(cache_total);
     char buf[640];
     std::snprintf(buf, sizeof(buf),

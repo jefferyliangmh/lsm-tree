@@ -156,6 +156,16 @@ static void TestArena() {
     CHECK(a.MemoryUsage() == 0);
     char* p3 = a.Allocate(50);
     CHECK(p3 != nullptr);
+
+    // 对齐分配只额外申请 align-1 字节，并统计实际的前置填充量。
+    std::atomic<uint64_t> alignment_slack{ 0 };
+    lsm::MemTableWriteMetrics metrics;
+    metrics.arena_alignment_slack_bytes = &alignment_slack;
+    char* aligned = a.AllocateAligned(128, 64, &metrics);
+    CHECK(aligned != nullptr);
+    if (aligned) CHECK(reinterpret_cast<uintptr_t>(aligned) % 64 == 0);
+    CHECK(alignment_slack.load(std::memory_order_relaxed) <= 63);
+    CHECK(a.AllocateAligned(0, 64, &metrics) == nullptr);
 }
 
 // ============================================================================

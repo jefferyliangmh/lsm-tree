@@ -275,9 +275,11 @@ namespace lsm {
         uint64_t flush_bytes = 0;                // flush 产出 SST 累计（字节）
         uint64_t compaction_input_bytes = 0;     // 归并输入读取累计（字节）；用于归并 I/O 与读放大诊断
         uint64_t compaction_output_bytes = 0;    // 归并输出累计（字节）
-        uint64_t block_reads = 0;                // 下盘块读次数（次，进程级 EngineCounters）
-        uint64_t block_read_bytes = 0;           // 下盘读字节（字节，进程级）
-        uint64_t block_cache_hits = 0;           // 缓存命中（次，进程级）
+        uint64_t block_reads = 0;                // 同步 SST 逻辑块读取数（进程级；非物理设备 I/O）
+        uint64_t block_read_bytes = 0;           // 同步 SST 逻辑块读取字节（含 trailer，进程级）
+        uint64_t block_cache_lookups = 0;        // block cache Lookup 次数（进程级）
+        uint64_t block_cache_hits = 0;           // Lookup 命中次数（进程级）
+        uint64_t block_cache_misses = 0;         // Lookup 未命中次数（进程级）
         uint64_t prefetch_blocks = 0;            // 预取块数（块，进程级）
         uint64_t prefetch_bytes = 0;             // 预取字节（字节，进程级）
         uint64_t filter_lookups = 0;             // 过滤器查询数（次，本库累计）

@@ -223,6 +223,25 @@ struct DurationSnapshot {
     }
 };
 
+// 合并两个阶段计时快照。活动 WAL 与 DB 累计统计汇总时使用饱和加法，
+// 并传播任一输入的 total_ns_overflow，避免长时间运行后静默回绕。
+inline void MergeDurationSnapshot(DurationSnapshot* total,
+    const DurationSnapshot& active) noexcept {
+    if (!total) return;
+    constexpr uint64_t kMax = (std::numeric_limits<uint64_t>::max)();
+    const bool overflow = total->total_ns_overflow || active.total_ns_overflow ||
+        active.total_ns > kMax - total->total_ns;
+    total->total_ns = overflow ? kMax : total->total_ns + active.total_ns;
+    total->total_ns_overflow = overflow;
+    total->calls = active.calls > kMax - total->calls
+        ? kMax : total->calls + active.calls;
+    total->eligible_calls = active.eligible_calls > kMax - total->eligible_calls
+        ? kMax : total->eligible_calls + active.eligible_calls;
+    total->max_ns = std::max(total->max_ns, active.max_ns);
+    total->sampling_interval = active.sampling_interval;
+    total->weakly_consistent = true;
+}
+
 class AtomicDurationCounter {
 public:
     // 只允许在工作线程启动前配置；配置后 sampling_interval_ 只读。
@@ -374,13 +393,15 @@ struct MemTableWriteMetrics {
 
 namespace lsm {
 
-    // 进程级 I/O 计数。TableReader 不持有 DB 指针，块读在这里累计。
+    // 进程级 SST I/O / block-cache 计数。TableReader 不持有 DB 指针，逻辑块读与 Lookup 在这里累计。
     // 基准程序在每次运行前 Reset。多 DB 并发时这些计数会混在一起。
     // 全部字段 relaxed 读写：只用于统计快照，允许瞬时不一致。
     struct EngineCounters {
-        static std::atomic<uint64_t> block_reads;         // 真实下盘的数据块读次数（次，不含缓存命中）
-        static std::atomic<uint64_t> block_read_bytes;    // 真实下盘读取的字节数（字节）
-        static std::atomic<uint64_t> block_cache_hits;    // block cache 命中次数（次）
+        static std::atomic<uint64_t> block_reads;         // 通过 CRC 的同步 SST 逻辑块读取次数
+        static std::atomic<uint64_t> block_read_bytes;    // 同步 SST 逻辑块读取字节（含 trailer）
+        static std::atomic<uint64_t> block_cache_lookups; // 实际调用 block cache Lookup 的次数
+        static std::atomic<uint64_t> block_cache_hits;    // Lookup 命中次数
+        static std::atomic<uint64_t> block_cache_misses;  // Lookup 未命中次数
         static std::atomic<uint64_t> prefetch_blocks;     // 预取的数据块数（块，迭代器扫描/compaction 流水线）
         static std::atomic<uint64_t> prefetch_bytes;      // 预取的字节数（字节）
         static std::atomic<uint64_t> iterator_direct_read_calls; // Iterator 直接文件读取请求数（次）
@@ -390,7 +411,9 @@ namespace lsm {
         static void Reset() noexcept {
             block_reads.store(0, std::memory_order_relaxed);
             block_read_bytes.store(0, std::memory_order_relaxed);
+            block_cache_lookups.store(0, std::memory_order_relaxed);
             block_cache_hits.store(0, std::memory_order_relaxed);
+            block_cache_misses.store(0, std::memory_order_relaxed);
             prefetch_blocks.store(0, std::memory_order_relaxed);
             prefetch_bytes.store(0, std::memory_order_relaxed);
             iterator_direct_read_calls.store(0, std::memory_order_relaxed);
