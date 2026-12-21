@@ -488,3 +488,30 @@ Flush builder 1/2/4 的五轮端到端中位数：
 - `Stats` 新增字段追加到结构末尾，保持旧版聚合初始化字段顺序；`EngineCounters::Reset()` 同步清零新增字段。
 - `tests/test_metrics_integration.cpp` 在真实后台 Compaction 后验证逻辑块读取和迭代器直接文件读取请求均非零。
 - 验证边界：此前提交 `d6c594e8e52110a39dd282ce1f04d49d2799a664` 的 Linux GCC Release/CTest/Soak/性能矩阵与 Linux TSan 对应 Run `50782564435` 均成功，Windows MSVC 按开发策略跳过；本节代码改动晚于该 Run，必须以新 HEAD 的 CI 结果重新确认，不沿用旧 Run 的 PASS。
+
+
+## 20. 测量扰动与低频阶段采样修正（2026-12-22）
+
+### CI 实测观测开销
+
+CI Run `50806981039` / commit `90853dfb591ba04e87c31454d857e0bbce0a9718` 的 `metrics-overhead.log`：20,000 次 256B Put、5 轮交错中位数，计时只覆盖 Put，Flush/Compact 在计时外。
+
+| writer | 关闭统计 | 仅热路径计数 | 1/64 | 1/1 |
+|---:|---:|---:|---:|---:|
+| 1 | 650.8 ns/op | 948.1（+45.67%） | 941.1（+44.59%） | 2522.4（+287.55%） |
+| 4 | 1210.4 ns/op | 1553.9（+28.38%） | 1588.0（+31.19%） | 2656.2（+119.45%） |
+
+结论：1/64 的实际吞吐扰动仍然很高；它与仅计数模式接近，指向每次 eligible 原子更新及其它热路径计数是主要成本，而不是 1/64 样本的时钟读取。不能把 1/64=1.56% 采样率误读为 1.56% 性能开销。
+
+### 本轮修正
+
+- `flush_schedule_submit` 与 `compaction_schedule_submit` 改为 interval=1。它们是低频后台投递事件，使用写入 1/64 间隔会在短 Soak 中因事件数小于 64 而没有任何样本。
+- 不改变生产默认配置、WAL durable boundary、MANIFEST commit、Sequence completion watermark 或恢复语义。
+- 现有主性能矩阵必须以 `collect_write_path_stats=false` 为准；有统计数据只作归因，报告必须披露采样配置与观测开销校准。
+
+### 后续必须完成
+
+1. 审计每条 Put 路径上所有 eligible 原子更新和计数器更新，按调用频率、缓存行共享、是否可线程局部聚合分类。
+2. 设计线程局部分片/批量合并的计数实现，先证明 DB 实例生命周期隔离、快照弱一致契约、Reset 语义、线程退出回收和 TSan 安全，再实施。
+3. 增加高频写入、低频 Flush/Compaction、并发多 DB 三类测量扰动 A/B；至少五轮独立交错运行，保留原始结果。
+4. 只有无统计吞吐、尾延迟、计数完整性和 TSan 均通过后，才能将新计数实现用于常规归因。此阶段不调整任何生产默认参数。
