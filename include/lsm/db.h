@@ -88,7 +88,9 @@ namespace lsm {
         uint64_t flush_mutex_wait_ns = 0;    // 获取 flush_mu_ 的等待累计（ns，C2；前台 Flush/后台工单）
         uint64_t immutable_publish_ns = 0;   // immutable 入队→发布进读视图的延迟累计（ns，C2；按表计）
         uint64_t compaction_lock_hold_ns = 0; // compaction_mu_ 持有时长累计（ns，C2；前台/后台/检查点）
-        // 固定内存近似延迟分布；写路径 1/64 采样，后台阶段全量采样。
+        // 固定内存近似延迟分布；eligible_count 是进入计时点的调用数，count 是样本数。
+        // 写路径 1/64 采样，后台阶段全量采样。各直方图独立累计，父子阶段及并行任务
+        // 的 inclusive 时长会重叠，严禁将这些分布相加推导总耗时。
         LatencyHistogramSnapshot write_latency;
         LatencyHistogramSnapshot flush_latency;
         LatencyHistogramSnapshot flush_build_latency;

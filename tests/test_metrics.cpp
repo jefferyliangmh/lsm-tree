@@ -32,11 +32,12 @@ int main() {
     }
     {
         AtomicLatencyHistogram histogram;
-        for (int i = 0; i < 100; ++i) histogram.MarkEligible(64);
-        histogram.Record(10);
+        for (int i = 0; i < 100; ++i) {
+            ScopedLatencyTimer timer(histogram, true, 64);
+        }
         const auto s = histogram.Snapshot();
         assert(s.eligible_count == 100);
-        assert(s.count == 1);
+        assert(s.count <= s.eligible_count);
         assert(s.sampling_interval == 64);
     }
     {

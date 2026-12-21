@@ -597,21 +597,36 @@ int main(int argc, char** argv) {
                 bg_flush_avg_ms,
                 static_cast<unsigned long long>(bg_flush_count_delta));
             SoakLog(report,
-                "[latency_cumulative] write_n=%llu write_p50_us=%.3f write_p95_us=%.3f write_p99_us=%.3f write_max_us=%.3f "
-                "flush_n=%llu flush_p50_ms=%.3f flush_p95_ms=%.3f flush_p99_ms=%.3f "
-                "flush_build_n=%llu flush_build_p95_ms=%.3f "
-                "compaction_n=%llu compaction_p95_ms=%.3f\n",
-                static_cast<unsigned long long>(s.write_latency.count),
+                "[latency_cumulative] write_state=%s write_eligible=%llu write_sampled=%llu write_every=%u "
+                "write_p50_us=%.3f write_p95_us=%.3f write_p99_us=%.3f write_max_us=%.3f "
+                "flush_state=%s flush_eligible=%llu flush_sampled=%llu flush_every=%u "
+                "flush_p50_ms=%.3f flush_p95_ms=%.3f flush_p99_ms=%.3f "
+                "flush_build_state=%s flush_build_eligible=%llu flush_build_sampled=%llu "
+                "flush_build_p95_ms=%.3f compaction_state=%s compaction_eligible=%llu "
+                "compaction_sampled=%llu compaction_p95_ms=%.3f\n",
+                s.write_latency.sampling_interval == 0 ? "disabled" :
+                    (s.write_latency.count == 0 ? "enabled_no_samples" : "sampled"),
+                static_cast<unsigned long long>(s.write_latency.eligible_count),
+                static_cast<unsigned long long>(s.write_latency.count), s.write_latency.sampling_interval,
                 s.write_latency.PercentileNs(50) / 1000.0,
                 s.write_latency.PercentileNs(95) / 1000.0,
                 s.write_latency.PercentileNs(99) / 1000.0,
                 s.write_latency.max_ns / 1000.0,
-                static_cast<unsigned long long>(s.flush_latency.count),
+                s.flush_latency.sampling_interval == 0 ? "disabled" :
+                    (s.flush_latency.count == 0 ? "enabled_no_samples" : "sampled"),
+                static_cast<unsigned long long>(s.flush_latency.eligible_count),
+                static_cast<unsigned long long>(s.flush_latency.count), s.flush_latency.sampling_interval,
                 s.flush_latency.PercentileNs(50) / 1.0e6,
                 s.flush_latency.PercentileNs(95) / 1.0e6,
                 s.flush_latency.PercentileNs(99) / 1.0e6,
+                s.flush_build_latency.sampling_interval == 0 ? "disabled" :
+                    (s.flush_build_latency.count == 0 ? "enabled_no_samples" : "sampled"),
+                static_cast<unsigned long long>(s.flush_build_latency.eligible_count),
                 static_cast<unsigned long long>(s.flush_build_latency.count),
                 s.flush_build_latency.PercentileNs(95) / 1.0e6,
+                s.compaction_latency.sampling_interval == 0 ? "disabled" :
+                    (s.compaction_latency.count == 0 ? "enabled_no_samples" : "sampled"),
+                static_cast<unsigned long long>(s.compaction_latency.eligible_count),
                 static_cast<unsigned long long>(s.compaction_latency.count),
                 s.compaction_latency.PercentileNs(95) / 1.0e6);
         }
