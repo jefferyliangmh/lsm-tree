@@ -1,8 +1,8 @@
 // ============================================================================
 // 文件: bench_metrics_overhead.cpp
 // 模块: 测量观测开销基准
-// 职责: 同一确定性 Put 负载分别运行统计关闭、1/64 低采样与 1/1 全采样，
-//       单线程和四线程各测一组，用实际墙钟耗时量化观测开销。
+// 职责: 同一确定性 Put 负载分别运行统计关闭、仅计数(不读时钟)、1/64 低采样
+//       与 1/1 全采样，单线程和四线程各测一组，用实际墙钟耗时量化观测开销。
 // 口径: 计时覆盖 Put 循环及显式 Flush/Compact；建库、线程创建、析构与目录清理不计时。
 //       每次运行使用独立空目录；输出各重复测量值与中位数，不设置预设通过阈值。
 // 用法: lsm_bench_metrics_overhead [operations=50000] [repeats=3]
@@ -32,6 +32,7 @@ namespace {
         double sampling_ratio = 0;
         uint64_t flushes = 0, compactions = 0;
         uint64_t flush_stage_calls = 0, compaction_stage_calls = 0;
+        uint64_t flush_stage_eligible_calls = 0, compaction_stage_eligible_calls = 0;
         uint64_t output_build_eligible = 0, output_build_sampled = 0;
         uint64_t output_finish_calls = 0;
         uint32_t output_build_sample_every = 1;
@@ -133,7 +134,8 @@ namespace {
         out.sampling_ratio = stats.write_path.write_latency.ObservedSamplingRatio();
         out.flushes = stats.flushes;
         out.compactions = stats.compactions;
-        // 仅汇总全量计时的 Flush 阶段；与 Compaction 同一统计口径。
+        // sampled calls 表示真正进入延迟样本的次数；eligible calls 表示阶段被执行次数。
+        // 仅计数模式下 sampled calls 必须为 0，eligible calls 仍可证明阶段覆盖。
         out.flush_stage_calls = stats.write_path.flush_builder_open.calls +
             stats.write_path.flush_iterate_add.calls +
             stats.write_path.flush_finish.calls +
@@ -143,6 +145,15 @@ namespace {
             stats.write_path.flush_manifest_commit.calls +
             stats.write_path.flush_publish.calls +
             stats.write_path.flush_reclaim.calls;
+        out.flush_stage_eligible_calls = stats.write_path.flush_builder_open.eligible_calls +
+            stats.write_path.flush_iterate_add.eligible_calls +
+            stats.write_path.flush_finish.eligible_calls +
+            stats.write_path.flush_file_sync.eligible_calls +
+            stats.write_path.flush_directory_sync.eligible_calls +
+            stats.write_path.flush_reader_open.eligible_calls +
+            stats.write_path.flush_manifest_commit.eligible_calls +
+            stats.write_path.flush_publish.eligible_calls +
+            stats.write_path.flush_reclaim.eligible_calls;
         // 仅统计全量计时阶段；input_read/output_build 的采样数独立输出，
         // 避免把不同采样率的 calls 相加后误读为同一口径。
         out.compaction_stage_calls = stats.write_path.compaction_plan.calls +
@@ -157,12 +168,25 @@ namespace {
             stats.write_path.compaction_reader_open.calls +
             stats.write_path.compaction_manifest_commit.calls +
             stats.write_path.compaction_reclaim.calls;
+        out.compaction_stage_eligible_calls = stats.write_path.compaction_plan.eligible_calls +
+            stats.write_path.compaction_prepare.eligible_calls +
+            stats.write_path.compaction_run.eligible_calls +
+            stats.write_path.compaction_merge_pipeline.eligible_calls +
+            stats.write_path.compaction_output_open.eligible_calls +
+            stats.write_path.compaction_output_finish.eligible_calls +
+            stats.write_path.compaction_output_sync.eligible_calls +
+            stats.write_path.compaction_commit.eligible_calls +
+            stats.write_path.compaction_directory_sync.eligible_calls +
+            stats.write_path.compaction_reader_open.eligible_calls +
+            stats.write_path.compaction_manifest_commit.eligible_calls +
+            stats.write_path.compaction_reclaim.eligible_calls;
         out.output_build_eligible = stats.write_path.compaction_output_build.eligible_calls;
         out.output_build_sampled = stats.write_path.compaction_output_build.calls;
         out.output_finish_calls = stats.write_path.compaction_output_finish.calls;
         out.output_build_sample_every = stats.write_path.compaction_output_build.sampling_interval;
         if (stats.flushes == 0 || stats.compactions == 0 ||
-            (enabled && (out.flush_stage_calls == 0 || out.compaction_stage_calls == 0 ||
+            (enabled && (out.flush_stage_eligible_calls == 0 ||
+                out.compaction_stage_eligible_calls == 0 ||
                 out.output_build_eligible == 0 || out.output_finish_calls == 0 ||
                 (sample_every > 0 && out.output_build_sampled == 0)))) {
             std::fprintf(stderr,
@@ -185,7 +209,7 @@ namespace {
 int main(int argc, char** argv) {
     const uint64_t operations = argc > 1
         ? static_cast<uint64_t>(std::strtoull(argv[1], nullptr, 10)) : 50000;
-    const int repeats = argc > 2 ? std::atoi(argv[2]) : 3;
+    const int repeats = argc > 2 ? std::atoi(argv[2]) : 4;
     if (operations < 4 || repeats <= 0) {
         std::fprintf(stderr, "usage: lsm_bench_metrics_overhead [operations>=4] [repeats>0]\n");
         return 2;
@@ -203,6 +227,7 @@ int main(int argc, char** argv) {
 
     const Mode modes[] = {
         { "disabled", false, 0 },
+        { "counters_only", true, 0 },
         { "low_1_64", true, 64 },
         { "full_1_1", true, 1 }
     };
@@ -213,22 +238,23 @@ int main(int argc, char** argv) {
 
     for (size_t thread_index = 0; thread_index < 2; ++thread_index) {
         const uint32_t writer_threads = writer_counts[thread_index];
-        std::vector<std::vector<Result>> results(3);
+        std::vector<std::vector<Result>> results(4);
         std::printf("[scenario] writer_threads=%u operations=%llu\n",
             writer_threads, static_cast<unsigned long long>(operations));
 
-        // 每轮交错运行三种观测模式，并轮换起始顺序：
-        // 每 3 轮每种模式恰好位于第 1/2/3 个位置各一次。
+        // 每轮交错运行四种观测模式，并轮换起始顺序；repeats 为 4 的倍数时，
+        // 每种模式在各执行位置上的出现次数完全平衡。
         for (int repeat = 0; repeat < repeats; ++repeat) {
-            for (size_t slot = 0; slot < 3; ++slot) {
-                const size_t m = (static_cast<size_t>(repeat) + slot + thread_index) % 3;
+            for (size_t slot = 0; slot < 4; ++slot) {
+                const size_t m = (static_cast<size_t>(repeat) + slot + thread_index) % 4;
                 const Result r = RunOne(root.string(), modes[m].name, modes[m].enabled,
                     modes[m].interval, operations, writer_threads, repeat);
                 results[m].push_back(r);
                 std::printf("[run] threads=%u mode=%s repeat=%d order_slot=%zu "
                     "elapsed_ms=%.3f ns_per_op=%.1f effective_put_ops_per_sec=%.0f "
                     "eligible=%llu sampled=%llu observed_ratio=%.6f "
-                    "flushes=%llu compactions=%llu flush_stage_calls=%llu compaction_stage_calls=%llu "
+                    "flushes=%llu compactions=%llu flush_stage_eligible=%llu flush_stage_sampled=%llu "
+                    "compaction_stage_eligible=%llu compaction_stage_sampled=%llu "
                     "output_build_eligible=%llu output_build_sampled=%llu output_build_sample_every=%u "
                     "output_build_ratio=%.6f output_finish_calls=%llu\n",
                     writer_threads, modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op,
@@ -236,7 +262,9 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(r.sampled), r.sampling_ratio,
                     static_cast<unsigned long long>(r.flushes),
                     static_cast<unsigned long long>(r.compactions),
+                    static_cast<unsigned long long>(r.flush_stage_eligible_calls),
                     static_cast<unsigned long long>(r.flush_stage_calls),
+                    static_cast<unsigned long long>(r.compaction_stage_eligible_calls),
                     static_cast<unsigned long long>(r.compaction_stage_calls),
                     static_cast<unsigned long long>(r.output_build_eligible),
                     static_cast<unsigned long long>(r.output_build_sampled),
@@ -247,8 +275,8 @@ int main(int argc, char** argv) {
             }
         }
 
-        double medians[3] = {};
-        for (size_t m = 0; m < 3; ++m) {
+        double medians[4] = {};
+        for (size_t m = 0; m < 4; ++m) {
             std::vector<double> elapsed, ns, throughput;
             for (const auto& r : results[m]) {
                 elapsed.push_back(r.elapsed_ms);
