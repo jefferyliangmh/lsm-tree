@@ -1,0 +1,369 @@
+# LSM-Tree 完整写入路径通畅性审查与测量计划
+
+> 文档性质：审查与实施计划，不是完成报告。
+> 适用分支：`correctness/integrity-gate-20261213b`
+> 原则：先证明完整写入路径通畅且语义正确，再进行性能归因和优化；测量不得改变事务、持久化、调度及回收语义。
+
+## 1. 目标与验收边界
+
+本计划用于系统审查 LSM-Tree 从用户写入入口到 WAL、MemTable、读视图发布、Flush、MANIFEST、Compaction、WAL 回收的完整链路，回答四类问题：
+
+1. **通畅性**：请求是否能够沿预期路径持续推进；是否存在锁竞争、队列阻塞、后台吞吐不足、任务饥饿或资源耗尽。
+2. **正确性**：写入成功、可见、持久化和可回收分别具有怎样的边界；任何测量都不能掩盖或改变这些边界。
+3. **性能归因**：延迟发生在哪个阶段、哪个等待点、哪个线程/队列；父子阶段和并行任务的重叠必须被正确表达。
+4. **可复现性**：基准、Soak、故障注入和 CI 必须使用可解释的工作负载、采样策略、统计窗口和结果状态。
+
+**验收不等于某个吞吐数字达标。** 必须同时具备数据正确性证据、完整路径覆盖、指标口径、可复现实验、资源生命周期验证和最新提交的 CI 证据。
+
+## 2. 事实与约束
+
+- WAL 状态、MANIFEST 权威记录、SST 文件持久化、Sequence 连续完成水位、SuperVersion 发布及旧文件回收属于正确性协议。
+- 测量代码只能观察这些流程，不得改变提交顺序、同步策略、锁顺序、线程调度、错误传播和资源生命周期。
+- 不得为了降低延迟而取消 WAL durable boundary、减少必要的 Sync、绕过 MANIFEST 提交或提前回收旧文件。
+- 所有计时必须使用单调时钟；观测指标不作为事务状态或正确性判断依据。
+- 多个 relaxed 原子字段独立读取形成的快照必须标记为弱一致观测，不得伪装成同一时刻的一致快照。
+- 历史 profile 只作为历史基线，不能替代当前 HEAD 的实测；代理组件基准不能被描述为 DB 真实阶段分解。
+- 本文中的 OPEN/待验证事项不表示已经证明存在数据损坏，也不表示相关实现已经完成。
+
+## 3. 完整写入路径与阶段边界
+
+### 3.1 前台写入路径
+
+按实际调用链核对所有公开入口及其共享实现：
+
+`Put / Delete / Merge / DeleteRange / WriteBatch
+  -> 参数与批次校验
+  -> Sequence 分配
+  -> WAL record encode
+  -> WAL append 排队/批次形成
+  -> WAL append/write
+  -> 按配置触发或等待 WAL Sync
+  -> durable-boundary / MANIFEST 记录（适用时）
+  -> MemTable 插入
+  -> 连续完成水位推进
+  -> SuperVersion/读路径可见
+  -> 返回调用方`
+
+每个节点需要记录：
+- 调用次数、成功/失败次数及错误分类；
+- inclusive 延迟分布和最大值；
+- 排队等待、锁等待、实际执行时间（适用时分开）；
+- 采样 eligible 数、sampled 数、采样间隔；
+- 计时范围、累计窗口、线程/队列归属；
+- 失败或取消路径是否也被覆盖。
+
+不得把“WAL Append 完成”“WAL Sync 完成”“MemTable 插入完成”“连续完成水位推进”“读路径可见”和“强持久化成功”混为同一个完成事件。
+
+### 3.2 WAL 与持久化路径
+
+需要独立观测并核对：
+- record 编码、校验和计算；
+- 进入 WAL 写队列的等待；
+- 组批等待、批次大小和批次形成时间；
+- leader/follower 竞争及前序票号等待；
+- Append/write、短写/重试；
+- WAL Sync 排队等待与设备同步耗时；
+- durable-boundary 回调等待；
+- MANIFEST Append、Sync 和 VersionSet 锁等待；
+- segment 轮转、预建、文件/目录同步；
+- generation obsolete 与延迟回收。
+
+WAL leader Append/Sync 与 follower 等待、CAS 批次等待可能重叠。必须分别报告各自的 inclusive 时间，不得相加后称为 WAL 总耗时。必须区分前序票号等待、CAS 批次完成等待、I/O 阶段和调用者总等待。
+
+### 3.3 MemTable、轮转与读视图发布
+
+测量：
+- MemTable 插入与批次内部工作量；
+- mutable -> immutable 轮转；
+- immutable 入队等待；
+- 连续完成水位推进；
+- SuperVersion 构建、安装和读线程可见；
+- Hazard/RefCount 保护及延迟回收（只在低开销可接受且边界清晰时）。
+
+连续完成水位是 WriteBatch 原子可见性的关键，不允许以最大已完成 Sequence 代替连续完成边界。测量不得在可见性路径增加阻塞锁。
+
+### 3.4 Flush 路径
+
+按真实生产路径划分：
+1. immutable 等待被 worker 领取；
+2. Flush worker 调度/队列等待；
+3. flush mutex 等待；
+4. MemTable 遍历与 TableBuilder::Add；
+5. TableBuilder Finish（索引、Bloom、Meta、Footer 等）；
+6. SST 文件 Flush/Sync/Close；
+7. 必要的目录同步；
+8. MANIFEST LogAndApply Append/Sync；
+9. Version/SuperVersion 发布；
+10. replay floor / WAL reclaim 状态推进；
+11. obsolete 文件延迟回收。
+
+父阶段与子阶段都可采用 inclusive 计时，但必须在元数据中声明父子关系。父阶段包含子阶段时不能将其分布相加。并行 builder 的 CPU 时间、墙钟时间和任务等待时间必须分别定义，不能混用。
+
+### 3.5 Compaction 路径
+
+按实际路径测量：
+- 调度决策、候选文件选择与 planning；
+- 输入文件打开、iterator 建立及读放大；
+- merge/过滤/删除语义处理；
+- Subcompaction 分区与任务排队；
+- 输出 TableBuilder 构建；
+- 输出文件 Finish、Flush、Sync；
+- MANIFEST 提交；
+- Version/SuperVersion 发布；
+- obsolete SST 删除及目录同步。
+
+区分 planning、排队等待、worker wall time、CPU 工作量、I/O 等待和提交阶段。多 Subcompaction 并行时，worker 时间之和可能大于整体墙钟时间。
+
+### 3.6 恢复与运维路径
+
+建立独立恢复基准，不与普通写路径混合：
+- 冷启动打开与 MANIFEST replay；
+- WAL generation/segment 扫描及完整性验证；
+- WAL replay；
+- SST 打开和必要校验；
+- 恢复完成可服务时间；
+- 恢复后的独立参考模型核对。
+
+记录数据库规模、WAL/SST 文件数量、实际扫描字节数、缓存冷热状态和恢复结果。正确性测试耗时不得被当作生产恢复性能数据。
+
+## 4. 指标统一口径
+
+### 4.1 每个指标的强制元数据
+
+每个指标都必须定义：
+
+| 字段 | 说明 |
+|---|---|
+| name | 稳定指标名 |
+| unit | ns/us/ms、bytes、operations、tasks 等 |
+| scope | process / DB / thread / queue / file / operation |
+| boundary | 计时开始与结束的精确定义 |
+| window | since-open、累计、区间 delta 或单轮 |
+| sampling | 全量或每 N 次采样 |
+| eligible | 进入计时点的调用数 |
+| sampled | 实际进入直方图的样本数 |
+| consistency | exact / weakly-consistent |
+| relation | parent、child、overlap 或 independent |
+| state | disabled / enabled_no_samples / sampled |
+| overflow/loss | 饱和、丢失或无法统计的计数 |
+
+所有计数器必须明确单位和是否可重置。累计值做区间差分前必须验证没有 reset、回绕或生命周期切换。
+
+### 4.2 延迟直方图与百分位
+
+- 固定桶直方图必须公布桶边界和返回值语义；百分位是近似桶上界，不得标为精确延迟。
+- 明确百分位算法（最近秩）及 P0/P100 行为。
+- 直方图 `count` 表示实际样本数，不代表请求数；请求数由 eligible/operation counter 提供。
+- 报告 eligible、sampled、采样间隔和采样状态；不能只输出 P50/P95/P99。
+- 直方图桶、count、total、max 分别 relaxed load 时，快照只能标记 weakly-consistent；分位数和均值仅供趋势观察。
+- total_ns 的原子累计存在溢出可能，必须定义饱和或回绕策略，并报告溢出状态。
+- 不同采样率或不同窗口的数据不得直接合并成一个分布。
+
+### 4.3 三态与零值
+
+必须区分：
+- `disabled`：统计未启用；
+- `enabled_no_samples`：统计已启用，但当前窗口没有完成样本；
+- `sampled`：至少有一个有效样本。
+
+真实零值只能在采集确实执行且测量值为零时表达。缺失字段、未覆盖阶段和真实零值不能混用。
+
+### 4.4 计时重叠与聚合
+
+- 父子阶段采用 inclusive 时长时不得求和。
+- 并行任务的累计 worker time 与端到端 wall time 分开输出。
+- 需要独立的端到端请求计时，作为用户可见延迟的主要依据。
+- 如需计算阶段占比，必须使用互斥的 exclusive 区间或明确的关键路径模型；不得用独立直方图分位数相减推导子阶段分位数。
+- 锁等待与锁持有时间分别统计，明确是否包含条件变量等待、重试或并行阶段 unlock 的时间。
+
+## 5. 队列、锁与后台通畅性
+
+### 5.1 队列指标
+
+每条关键队列至少应具备：
+- 当前深度、峰值深度；
+- enqueue/dequeue 总数；
+- 入队等待/任务排队等待分布；
+- 任务年龄（oldest age）；
+- 完成速率、生产速率；
+- 失败、取消、丢弃和重试数；
+- inflight 数、最长运行时间；
+- backlog 增量与积压持续时间。
+
+任务入队时间使用 steady_clock。为控制热路径成本，任务时间戳应随任务元数据携带，避免在高频采样路径额外分配；若采用抽样年龄估计，必须声明抽样方法及误差边界。
+
+### 5.2 锁指标
+
+对 flush、compaction、VersionSet/MANIFEST、WAL 等关键锁分别定义：
+- acquire attempts；
+- contended acquisitions；
+- wait duration；
+- hold duration；
+- 最大等待/持有时间；
+- 超时或取消数（如适用）。
+
+锁持有时间必须在所有 unlock/relock 路径正确闭合。不能将包含并行任务执行时间的外层计时器直接称为 mutex hold time。
+
+## 6. 测量开销与观测扰动
+
+必须增加独立开销校准，至少对照：
+1. metrics disabled；
+2. 低采样率（例如写路径 1/64）；
+3. 全量采样（仅限可控测试）；
+4. 只启用计数器、不启用延迟计时。
+
+比较吞吐、P50/P95/P99、CPU、分配量、锁竞争和写放大。固定硬件、编译器、构建类型、数据集、线程数、缓存状态和运行时长，重复多轮并报告离散程度。
+
+开销基准不能与产品功能正确性测试混合。不得通过自动调速、动态改写 Bloom/filter 参数或在采样期间改变后台限速来制造性能结果。
+
+## 7. 基准与 Soak 工作负载
+
+每个性能结果必须记录：
+- commit SHA、编译器/版本、构建选项、OS/内核、文件系统和存储设备；
+- DB options、压缩、Bloom、MemTable、WAL Sync 策略；
+- key/value 分布、数据规模、写入/覆盖/删除/混合比例；
+- 线程数、读写比例、运行时长、预热时长；
+- cache 状态、后台线程数、限速配置；
+- 采样策略和测量开销配置；
+- 错误数、超时、后台任务状态和结束时 pending bytes。
+
+至少覆盖：
+- 单线程与多线程写；
+- Put/Overwrite/Merge/Delete/DeleteRange/WriteBatch；
+- sync 与非 sync 写；
+- 小批次与大批次；
+- 高并发 WAL 组提交；
+- Flush 频繁与 Flush 堵塞；
+- Compaction 稳态、突发和积压；
+- 读写混合及快照持有；
+- 长时间运行与恢复启动。
+
+Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flush/Compact 的结果应标为前台触发，不得伪装成自然后台触发。只观察到队列深度或 pending bytes，不代表后台任务已经完成。
+
+## 8. 专项正确性与测量联动测试
+
+### 8.1 写入与原子可见性
+- Put/Delete/Merge/DeleteRange/WriteBatch 的所有入口；
+- Sequence 分配后异常、MemTable 中途失败、完成水位推进失败；
+- 低 Sequence 延迟、高 Sequence 提前完成；
+- 并发 Get/MultiGet/Iterator/Snapshot；
+- WAL 已同步但 MemTable 尚未完成的交错；
+- 线程池停止和 DB 析构交错。
+
+### 8.2 WAL 与 MANIFEST
+- WAL 部分写入、短写、CRC 错误；
+- segment 中间/最高文件丢失；
+- generation 元数据和 durable boundary 丢失/回退；
+- WAL Sync 成功但 MANIFEST 提交失败；
+- MANIFEST Sync 成功与回调乱序；
+- 跨 segment WriteBatch、重复/空洞 Sequence；
+- Reset 与并发写入、删除失败和二次崩溃；
+- legacy/unverified 库恢复边界。
+
+### 8.3 Flush/Compaction 与文件回收
+- SST 写入/Sync 失败；
+- MANIFEST 提交失败；
+- MANIFEST 成功但 SuperVersion 发布失败；
+- Compaction 输出失败、旧 SST 删除失败；
+- Flush replay floor 与 generation obsolete 交错；
+- 并行 builder/Subcompaction 的取消、异常和资源回收。
+
+### 8.4 测量自身测试
+- 桶边界、0/1/MAX 延迟、百分位、空样本；
+- 多线程并发 Record 与 Snapshot；
+- eligible/sample 计数与采样间隔；
+- disabled/no sample/zero 三态；
+- 计时器异常退出和 RAII 生命周期；
+- 计数器溢出/饱和行为；
+- 队列 enqueue/dequeue/inflight 计数守恒；
+- 任务取消/失败时不泄漏 inflight；
+- 观测关闭时不读取时钟（可通过可注入 clock 或测试钩子验证）；
+- 采样率变化和窗口重置边界。
+
+故障注入结果必须区分 PASS、PRODUCT_FAIL、INJECTION_MISS、FIXTURE_FAIL、ENV_FAIL、INDETERMINATE、INCOMPLETE。注入未命中绝不能记为 PASS。
+
+## 9. 执行优先级与工作包
+
+### P0：先建立可信测量与端到端闭环
+- P0-1：统一指标字典、单位、边界、窗口、采样和一致性元数据。
+- P0-2：前台写入端到端延迟与 WAL Append/Sync/MANIFEST 阶段边界。
+- P0-3：eligible/sample/disabled/no-sample/zero 口径完整贯通 API、property 和 benchmark 输出。
+- P0-4：修正锁等待/持有定义，审查计时器在 unlock/relock 路径的作用域。
+- P0-5：Flush 和 Compaction 的真实路径阶段计时，明确父子/并行重叠。
+- P0-6：Soak 证明后台 Flush/Compaction 实际运行并完成。
+- P0-7：指标单元测试、并发快照测试和测量开销基准。
+- P0-8：统一 profile 元数据头，输出 commit、配置、采样、环境与结果状态。
+
+### P1：后台通畅性与深度归因
+- P1-1：Flush/Compaction/WAL 队列等待、任务年龄、速率和 inflight。
+- P1-2：关键锁竞争分布与持有时间。
+- P1-3：Flush MANIFEST 提交、SuperVersion 发布、WAL reclaim 的精确阶段指标。
+- P1-4：Compaction planning、input read、merge、output、commit、obsolete cleanup 指标。
+- P1-5：WAL generation/segment 生命周期及 durable boundary 观测。
+- P1-6：恢复启动时间线与扫描规模基准。
+- P1-7：属性输出和运维诊断格式统一。
+
+### P2：长期运行与诊断质量
+- P2-1：长时间 Soak、积压增长率和稳态判断。
+- P2-2：多 DB 隔离与进程级指标归属。
+- P2-3：指标丢失、饱和、重置和采样偏差审计。
+- P2-4：性能结果自动归档和跨提交比较。
+- P2-5：关键路径分析及可选 tracing；默认不得在热路径进行高成本全事件记录。
+
+## 10. 实施与验证门禁
+
+每批同类问题应集中修改，再统一测试，避免逐个小问题触发多轮无意义 CI。每次代码验证必须以本次提交 SHA 为准。
+
+### 本地/CI 构建
+- 按项目规则执行全量清理后重新配置和构建；
+- Linux GCC Release/Debug；
+- Windows MSVC Release；
+- TSan 并发测试；
+- 完整 CTest；
+- 写入、WAL、MANIFEST、Flush、Compaction、Snapshot、Checkpoint、Crash/Recovery 专项；
+- Soak 与测量开销 A/B。
+
+### 验收条件
+1. 所有指标都有定义、单位、范围、采样和一致性说明。
+2. 端到端写入路径每个重要阶段均有覆盖，未覆盖项显式标记。
+3. 真实 Flush/Compaction 路径被触发且有完成证据。
+4. 队列与锁数据能解释积压和等待，不只提供瞬时深度。
+5. 统计开销经过 A/B 测量，且默认配置的扰动可接受。
+6. 所有测量失败路径和取消路径不改变业务错误语义。
+7. 所有 correctness tests、Sanitizer、平台构建和最新 HEAD CI 通过。
+8. 报告包含原始数据、配置、环境、SHA、样本数和统计方法。
+9. 未通过、未执行、未命中和环境失败必须分别报告，不得用一个 PASS 汇总掩盖。
+
+## 11. 当前状态记录
+
+本节只记录已知的历史事实，后续必须随提交和 CI 更新，不可将计划项自动勾选为完成。
+
+- 已有固定桶延迟直方图及写/Flush/Flush Build/Compaction 计时入口。
+- 已对写路径采样分母、采样数、采样间隔和 Soak 输出状态做过修正；直方图快照仍需遵守弱一致语义。
+- 已明确独立组件 Flush 基准只是 proxy，不是 DB 真实 Flush 的阶段分解。
+- 已有 WAL/MANIFEST durable-boundary 相关测量工作，包括 WAL 等待阶段拆分；仍需结合当前 HEAD 源码逐项核实覆盖边界。
+- 已有观测开销基准的实施记录；必须以当前 HEAD 的实际 CI/基准结果重新确认，不沿用旧提交的通过结论。
+- 既往历史 profile 曾出现后台 Flush 未触发的样本；后续 profile 必须输出实际触发/完成计数。
+- 任何历史性能数字仅作为历史参考，不能代替当前硬件、当前 SHA 的新基线。
+- 本文创建时分支 HEAD 为 `568ac16159869480b438ce360d152a9ecf55c7b3`；后续推送文档的提交 SHA 只表示文档入库，不表示上述工作包已经实现或通过验证。
+
+## 12. 每轮审查记录模板
+
+每次更新计划或执行状态时，按以下格式留档：
+
+| 字段 | 内容 |
+|---|---|
+| 日期 | YYYY-MM-DD |
+| commit SHA | 完整 SHA |
+| 工作包 | P0-x / P1-x / P2-x |
+| 修改文件 | 完整路径列表 |
+| 指标口径变化 | 变化前、变化后及兼容性 |
+| 测试范围 | 命令、CTest 名称、平台 |
+| 结果 | PASS / FAIL / INCOMPLETE / ENV_FAIL 等 |
+| CI | 对应最新 SHA 的 run URL |
+| 未完成项 | 明确列出，不隐去 |
+| 风险 | 对正确性、性能、兼容性的影响 |
+
+---
+
+**最终原则：先保证数据路径真实、完整、可证明，再用低扰动、可审计的测量解释性能。任何性能优化都不能以削弱持久化、原子可见性或恢复完整性为代价。**
