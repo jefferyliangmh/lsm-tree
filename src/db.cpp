@@ -6764,6 +6764,8 @@ namespace lsm {
         s.block_cache_hits = EngineCounters::block_cache_hits.load(std::memory_order_relaxed);
         s.prefetch_blocks = EngineCounters::prefetch_blocks.load(std::memory_order_relaxed);
         s.prefetch_bytes = EngineCounters::prefetch_bytes.load(std::memory_order_relaxed);
+        s.iterator_direct_read_calls = EngineCounters::iterator_direct_read_calls.load(std::memory_order_relaxed);
+        s.iterator_direct_read_bytes = EngineCounters::iterator_direct_read_bytes.load(std::memory_order_relaxed);
         s.io_overlap_events = impl_->stats_.overlap_events.load(std::memory_order_relaxed);
         // B.3: 活跃快照数（无锁原子计数）；长期不降 = 快照泄漏信号。
         s.active_snapshots = impl_->snapshots_->Count();
