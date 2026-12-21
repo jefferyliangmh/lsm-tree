@@ -30,6 +30,8 @@ namespace {
         double sampling_ratio = 0;
         uint64_t flushes = 0, compactions = 0;
         uint64_t flush_stage_calls = 0, compaction_stage_calls = 0;
+        uint64_t output_build_eligible = 0, output_build_sampled = 0;
+        uint32_t output_build_sample_every = 1;
     };
 
     double Median(std::vector<double> values) {
@@ -102,8 +104,13 @@ namespace {
             stats.write_path.compaction_merge_pipeline.calls +
             stats.write_path.compaction_output_build.calls +
             stats.write_path.compaction_output_sync.calls;
+        out.output_build_eligible = stats.write_path.compaction_output_build.eligible_calls;
+        out.output_build_sampled = stats.write_path.compaction_output_build.calls;
+        out.output_build_sample_every = stats.write_path.compaction_output_build.sampling_interval;
         if (stats.flushes == 0 || stats.compactions == 0 ||
-            (enabled && (out.flush_stage_calls == 0 || out.compaction_stage_calls == 0))) {
+            (enabled && (out.flush_stage_calls == 0 || out.compaction_stage_calls == 0 ||
+                out.output_build_eligible == 0 ||
+                (sample_every > 0 && out.output_build_sampled == 0)))) {
             std::fprintf(stderr,
                 "mode=%s repeat=%d measurement did not exercise Flush/Compaction stages\\n",
                 mode, repeat);
@@ -160,14 +167,21 @@ int main(int argc, char** argv) {
             results[m].push_back(r);
             std::printf("[run] mode=%s repeat=%d order_slot=%zu elapsed_ms=%.3f ns_per_op=%.1f "
                 "effective_put_ops_per_sec=%.0f eligible=%llu sampled=%llu observed_ratio=%.6f "
-                "flushes=%llu compactions=%llu flush_stage_calls=%llu compaction_stage_calls=%llu\n",
+                "flushes=%llu compactions=%llu flush_stage_calls=%llu compaction_stage_calls=%llu "
+                "output_build_eligible=%llu output_build_sampled=%llu output_build_sample_every=%u "
+                "output_build_ratio=%.6f\n",
                 modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op, r.ops_per_sec,
                 static_cast<unsigned long long>(r.eligible),
                 static_cast<unsigned long long>(r.sampled), r.sampling_ratio,
                 static_cast<unsigned long long>(r.flushes),
                 static_cast<unsigned long long>(r.compactions),
                 static_cast<unsigned long long>(r.flush_stage_calls),
-                static_cast<unsigned long long>(r.compaction_stage_calls));
+                static_cast<unsigned long long>(r.compaction_stage_calls),
+                static_cast<unsigned long long>(r.output_build_eligible),
+                static_cast<unsigned long long>(r.output_build_sampled),
+                r.output_build_sample_every,
+                r.output_build_eligible == 0 ? 0.0 :
+                    static_cast<double>(r.output_build_sampled) / r.output_build_eligible);
         }
     }
 

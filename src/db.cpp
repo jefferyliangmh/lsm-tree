@@ -104,6 +104,7 @@ namespace lsm {
             tuning.bytes_per_sync = budget ? opt.wal_bytes_per_sync : 0;
             tuning.group_commit_us = opt.wal_group_commit_us;
             tuning.preallocate_bytes = opt.wal_preallocate_bytes;
+            tuning.stats_sample_every = opt.write_path_stats_sample_every;
             tuning.cas_leader = opt.wal_cas;
             tuning.cas_batch_us = opt.wal_cas_batch_us;
             return tuning;
@@ -122,7 +123,16 @@ namespace lsm {
         uint64_t ElapsedNanos(std::chrono::steady_clock::time_point started) {
             return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - started).count());
+        }
 
+        // 对按固定间隔采样的事件扩展总量；此值是估计而非精确累计，溢出时饱和。
+        uint64_t SampleWeightedElapsedNanos(
+            std::chrono::steady_clock::time_point started, uint32_t sample_weight) {
+            if (sample_weight == 0) return 0;
+            const uint64_t elapsed = ElapsedNanos(started);
+            const uint64_t maximum = ~uint64_t{ 0 };
+            return elapsed > maximum / sample_weight
+                ? maximum : elapsed * sample_weight;
         }
 
         // C2 计时：steady_clock 纪元毫秒（封存表入队时刻戳用）。
@@ -553,6 +563,14 @@ namespace lsm {
     // 后台线程，恢复全程零文件改动（详见各分支注释与 OpenReadOnly 声明）。
     DB::DB(Options opt, bool read_only)
         : impl_(std::make_unique<Impl>(std::move(opt), read_only)) {
+
+        // 在启动后台线程/打开 WAL 前配置高频阶段计时器；之后采样间隔只读。
+        impl_->stats_.wal_encode.SetSamplingInterval(
+            impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.compaction_input_read.SetSamplingInterval(
+            impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.compaction_output_build.SetSamplingInterval(
+            impl_->opt_.write_path_stats_sample_every);
 
         if (impl_->read_only_) {
             // 只读: 不创建目录；目录不存在直接拒开（零文件改动契约）。
@@ -1441,6 +1459,9 @@ namespace lsm {
         ScopedLatencyTimer write_latency_timer(impl_->stats_.write_latency,
             impl_->opt_.collect_write_path_stats,
             impl_->opt_.write_path_stats_sample_every);
+        const bool sample_write_path = write_latency_timer.sampled();
+        const uint32_t write_path_sample_weight = sample_write_path
+            ? impl_->opt_.write_path_stats_sample_every : 0;
         // 只跟踪这个区间：WAL 可能已提交，而对应的 MemTable 应用/完成发布
         // 尚未结束。该窗口内的意外异常必须冻结 DB，并让连续读水位停留在
         // 该批之前。
@@ -1464,15 +1485,16 @@ namespace lsm {
         // 背压重试循环: 每轮先等容量再抢共享锁复核；终止于写入成功或出错。
         try {
         while (true) {
-            const auto capacity_started = impl_->opt_.collect_write_path_stats
+            const auto capacity_started = sample_write_path
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             Status capacity_status = WaitForWriteCapacity();
-            if (impl_->opt_.collect_write_path_stats)
-                impl_->stats_.capacity_wait_ns.fetch_add(ElapsedNanos(capacity_started),
+            if (sample_write_path)
+                impl_->stats_.capacity_wait_ns.fetch_add(
+                    SampleWeightedElapsedNanos(capacity_started, write_path_sample_weight),
                     std::memory_order_relaxed);
             if (!capacity_status.ok()) return capacity_status;
 
-            const auto write_lock_started = impl_->opt_.collect_write_path_stats
+            const auto write_lock_started = sample_write_path
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // 关键: 写者只取共享端；此锁覆盖 WAL 追加 + memtable 插入 + 轮转判断，
             // 直到函数返回（或轮转前主动 unlock）。轮转指针替换取独占端时，
@@ -1489,8 +1511,9 @@ namespace lsm {
                 });
                 continue;
             }
-            if (impl_->opt_.collect_write_path_stats)
-                impl_->stats_.write_lock_wait_ns.fetch_add(ElapsedNanos(write_lock_started),
+            if (sample_write_path)
+                impl_->stats_.write_lock_wait_ns.fetch_add(
+                    SampleWeightedElapsedNanos(write_lock_started, write_path_sample_weight),
                     std::memory_order_relaxed);
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
                 return Status::IOError("WAL/MemTable write path failed; reopen for recovery");
@@ -1523,7 +1546,7 @@ namespace lsm {
 
             // s: 本批在 WAL 组提交中分到的首个序列号（批内连续递增）。
             uint64_t s = 0;
-            const auto wal_started = impl_->opt_.collect_write_path_stats
+            const auto wal_started = sample_write_path
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // 开关分派: 单条走 Append，多条走 AppendBatch（P1-8，整批一次
             // leader/follower 组提交）。返回即代表本批已按有效口径落盘：
@@ -1603,8 +1626,9 @@ namespace lsm {
                 impl_->background_cv_.notify_all();
                 return Status(Code::kIOError);
             }
-            if (impl_->opt_.collect_write_path_stats)
-                impl_->stats_.wal_append_ns.fetch_add(ElapsedNanos(wal_started),
+            if (sample_write_path)
+                impl_->stats_.wal_append_ns.fetch_add(
+                    SampleWeightedElapsedNanos(wal_started, write_path_sample_weight),
                     std::memory_order_relaxed);
             if (!st.ok()) {
                 // 错误分支: WAL 已分配号段但写盘失败——数据不会进 memtable，
@@ -1636,7 +1660,7 @@ namespace lsm {
             for (const auto& e : entries) user_bytes += e.key.size() + e.value.size();
 
             // SkipList 分片自带锁，可并发 Add；AppendOnly 表必须整体串行。
-            const auto add_started = impl_->opt_.collect_write_path_stats
+            const auto add_started = sample_write_path
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             // Merge operand 保留到此 memtable 的生命周期结束。快照计数不足以
             // 作为回收判据：隐式 Get 与 MultiGet 读者会 pin 住 SuperVersion
@@ -1666,8 +1690,9 @@ namespace lsm {
                     impl_->memtable_cv_.notify_all();
                     return Status(Code::kIOError);
                 }
-                if (impl_->opt_.collect_write_path_stats)
-                    impl_->stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
+                if (sample_write_path)
+                    impl_->stats_.memtable_add_ns.fetch_add(
+                        SampleWeightedElapsedNanos(add_started, write_path_sample_weight),
                         std::memory_order_relaxed);
                 // C0.1: 批内插入全部完成 → 登记区间 [s, last]：推进 impl_->seq_
                 //（只前进不后退，release 与读侧 acquire 配对 5.5）并把连续
@@ -1689,11 +1714,12 @@ namespace lsm {
             else {
                 // 慢路径（AppendOnly 等非线程安全表）: 整段持 impl_->memtable_mu_
                 // 串行插入，逻辑与快路径逐句对应，仅多一把锁。
-                const auto lock_started = impl_->opt_.collect_write_path_stats
+                const auto lock_started = sample_write_path
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 std::lock_guard lk(impl_->memtable_mu_);
-                if (impl_->opt_.collect_write_path_stats)
-                    impl_->stats_.memtable_lock_wait_ns.fetch_add(ElapsedNanos(lock_started),
+                if (sample_write_path)
+                    impl_->stats_.memtable_lock_wait_ns.fetch_add(
+                        SampleWeightedElapsedNanos(lock_started, write_path_sample_weight),
                         std::memory_order_relaxed);
                 uint64_t seq = s;
                 // WAL 含有完整批次，而 MemTable 可能只含其前缀。
@@ -1716,8 +1742,9 @@ namespace lsm {
                     impl_->memtable_cv_.notify_all();
                     return Status(Code::kIOError);
                 }
-                if (impl_->opt_.collect_write_path_stats)
-                    impl_->stats_.memtable_add_ns.fetch_add(ElapsedNanos(add_started),
+                if (sample_write_path)
+                    impl_->stats_.memtable_add_ns.fetch_add(
+                        SampleWeightedElapsedNanos(add_started, write_path_sample_weight),
                         std::memory_order_relaxed);
                 // C0.1: 与快路径一致——整段插入在锁内完成后登记区间。
                 // 进入 CompleteSequenceRange 后由它消费 slot；提前转移所有权，
@@ -1753,7 +1780,7 @@ namespace lsm {
                 // 取独占端，持共享锁去等独占会自死锁。本批数据已插入旧表，
                 // 放锁不影响其可见性。
                 write_lk.unlock();
-                const auto rotation_started = impl_->opt_.collect_write_path_stats
+                const auto rotation_started = sample_write_path
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 Status rotate_status;
                 try {
@@ -1764,8 +1791,9 @@ namespace lsm {
                     // 资源耗尽不得把已确认的写入变成外泄的异常。
                     rotate_status = Status(Code::kIOError);
                 }
-                if (impl_->opt_.collect_write_path_stats)
-                    impl_->stats_.rotation_ns.fetch_add(ElapsedNanos(rotation_started),
+                if (sample_write_path)
+                    impl_->stats_.rotation_ns.fetch_add(
+                        SampleWeightedElapsedNanos(rotation_started, write_path_sample_weight),
                         std::memory_order_relaxed);
                 if (!rotate_status.ok())
                     std::fprintf(stderr,
@@ -5858,6 +5886,9 @@ namespace lsm {
             // 不输出阶段百分比：WAL Append 与其 queue/encode/append/Sync 子项、
             // Flush/Compaction 父子阶段以及并行任务可能重叠，不能构造一个可加总分母。
             out += "snapshot_consistency=weak\nattribution=overlapping_not_additive\n";
+            append_kv("write_path_timing_sample_interval", wp.write_latency.sampling_interval);
+            append_kv("write_path_timing_sampled_writes", wp.write_latency.count);
+            append_kv("write_path_timing_eligible_writes", wp.write_latency.eligible_count);
             append_kv("capacity_wait_ns", wp.capacity_wait_ns);
             append_kv("write_lock_wait_ns", wp.write_lock_wait_ns);
             append_kv("wal_append_total_inclusive_ns", wp.wal_append_ns);
@@ -5884,6 +5915,12 @@ namespace lsm {
                 append_kv(calls.c_str(), duration.calls);
                 append_kv(total.c_str(), duration.total_ns);
                 append_kv(maximum.c_str(), duration.max_ns);
+                append_kv((std::string(prefix) + "_eligible_calls").c_str(),
+                    duration.eligible_calls);
+                append_kv((std::string(prefix) + "_sampling_interval").c_str(),
+                    duration.sampling_interval);
+                append_kv((std::string(prefix) + "_estimated_total_ns").c_str(),
+                    duration.EstimatedTotalNs());
             };
             append_duration("flush_builder_open", wp.flush_builder_open);
             append_duration("flush_iterate_add", wp.flush_iterate_add);
@@ -6091,6 +6128,8 @@ namespace lsm {
             s.write_path.wal_group_commit_wait = impl_->stats_.wal_group_commit_wait.Snapshot();
             s.write_path.wal_group_commit_wait.total_ns += wal_stats.group_commit_wait.total_ns;
             s.write_path.wal_group_commit_wait.calls += wal_stats.group_commit_wait.calls;
+            s.write_path.wal_group_commit_wait.eligible_calls +=
+                wal_stats.group_commit_wait.eligible_calls;
             s.write_path.wal_group_commit_wait.max_ns = std::max(
                 s.write_path.wal_group_commit_wait.max_ns, wal_stats.group_commit_wait.max_ns);
             s.write_path.wal_append_io_ns = impl_->stats_.wal_append_io_ns.load(std::memory_order_relaxed) +
@@ -6103,11 +6142,14 @@ namespace lsm {
             s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
             s.write_path.wal_encode.total_ns += wal_stats.encoding.total_ns;
             s.write_path.wal_encode.calls += wal_stats.encoding.calls;
+            s.write_path.wal_encode.eligible_calls += wal_stats.encoding.eligible_calls;
             s.write_path.wal_encode.max_ns = std::max(s.write_path.wal_encode.max_ns,
                 wal_stats.encoding.max_ns);
             s.write_path.wal_metadata_commit = impl_->stats_.wal_metadata_commit.Snapshot();
             s.write_path.wal_metadata_commit.total_ns += wal_stats.metadata_commit.total_ns;
             s.write_path.wal_metadata_commit.calls += wal_stats.metadata_commit.calls;
+            s.write_path.wal_metadata_commit.eligible_calls +=
+                wal_stats.metadata_commit.eligible_calls;
             s.write_path.wal_metadata_commit.max_ns = std::max(
                 s.write_path.wal_metadata_commit.max_ns, wal_stats.metadata_commit.max_ns);
             s.write_path.wal_batches = impl_->stats_.wal_batches.load(std::memory_order_relaxed) +

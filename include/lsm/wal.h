@@ -121,6 +121,8 @@ namespace lsm {
             uint32_t group_commit_us = 0;
             // > 0 时按该粒度预分配 WAL 盘区（不改变逻辑长度）。
             size_t   preallocate_bytes = 0;
+            // WAL 编码耗时采样间隔；0=只统计 eligible，1=全量，N=每 N 次采 1 次。
+            uint32_t stats_sample_every = 1;
             // true 时 WAL 走「无锁 CAS leader + 写者锁外编码 + leader 批量 append」
             //（A/B 开关 LSM_WAL_CAS，默认关）。写者 fetch_add seq 后编码入队，
             // CAS 竞争 leader 批量按 seq 排序刷盘，消除 mu_ 锁与 ticket 等待。

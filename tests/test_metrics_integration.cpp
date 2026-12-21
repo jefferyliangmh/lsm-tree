@@ -112,6 +112,9 @@ int main() {
         // WAL：编码/CRC 与 durable metadata 提交分开计数；Append/Sync 仍使用
         // WAL 自身的 queue_wait / append_io / sync 累计字段。
         REQUIRE_METRIC(stats.write_path.wal_encode.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_encode.sampling_interval == 1);
+        REQUIRE_METRIC(stats.write_path.wal_encode.calls ==
+            stats.write_path.wal_encode.eligible_calls);
         REQUIRE_METRIC(stats.write_path.wal_metadata_commit.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_append_io_ns > 0);
         // 预算模式会先 Flush 排空用户态缓冲，再由后台 Sync 持久化；
@@ -137,9 +140,14 @@ int main() {
         REQUIRE_METRIC(stats.write_path.compaction_prepare.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_run.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_input_read.calls > 0);
+        REQUIRE_METRIC(stats.write_path.compaction_input_read.sampling_interval == 1);
+        REQUIRE_METRIC(stats.write_path.compaction_input_read.calls ==
+            stats.write_path.compaction_input_read.eligible_calls);
         REQUIRE_METRIC(stats.write_path.compaction_merge_pipeline.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_output_open.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_output_build.calls > 0);
+        REQUIRE_METRIC(stats.write_path.compaction_output_build.calls ==
+            stats.write_path.compaction_output_build.eligible_calls);
         REQUIRE_METRIC(stats.write_path.compaction_output_sync.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_commit.calls > 0);
         REQUIRE_METRIC(stats.write_path.compaction_directory_sync.calls > 0);

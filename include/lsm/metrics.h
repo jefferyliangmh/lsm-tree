@@ -145,6 +145,8 @@ public:
             std::chrono::steady_clock::now() - started_).count();
         histogram_->Record(ns > 0 ? static_cast<uint64_t>(ns) : 0);
     }
+    bool sampled() const noexcept { return sampled_; }
+
     ScopedLatencyTimer(const ScopedLatencyTimer&) = delete;
     ScopedLatencyTimer& operator=(const ScopedLatencyTimer&) = delete;
 private:
@@ -153,17 +155,44 @@ private:
     std::chrono::steady_clock::time_point started_{};
 };
 
-// 累计阶段计时：与延迟直方图分开，记录真实调用数、累计时间和最大单次时间。
-// 适用于阶段归因与窗口增量；它不提供分布/百分位，不能替代延迟直方图。
+// 累计阶段计时：独立于延迟直方图，提供采样数、eligible 数与近似总耗时。
+// calls/total_ns/max_ns 只覆盖真实计时样本；eligible_calls 是进入阶段计时器的总次数。
+// 非全采样时 EstimatedTotalNs() 是按固定间隔扩展的估算值，不是精确累计。
 struct DurationSnapshot {
-    uint64_t total_ns = 0;
-    uint64_t calls = 0;
-    uint64_t max_ns = 0;
+    uint64_t total_ns = 0;          // 实际样本耗时和（ns）
+    uint64_t calls = 0;             // 实际完成计时的样本数
+    uint64_t max_ns = 0;            // 采样子集最大单次耗时（ns）
+    uint64_t eligible_calls = 0;    // 进入计时器的调用总数
+    uint32_t sampling_interval = 1; // 0=关闭高频采样；1=全采样；N=每 N 次采 1 次
     bool weakly_consistent = true;
+
+    double ObservedSamplingRatio() const noexcept {
+        return eligible_calls == 0 ? 0.0 :
+            static_cast<double>(calls) / static_cast<double>(eligible_calls);
+    }
+
+    uint64_t EstimatedTotalNs() const noexcept {
+        if (sampling_interval == 0) return 0;
+        const uint64_t maximum = ~uint64_t{ 0 };
+        return total_ns > maximum / sampling_interval
+            ? maximum : total_ns * sampling_interval;
+    }
 };
 
 class AtomicDurationCounter {
 public:
+    // 只允许在工作线程启动前配置；配置后 sampling_interval_ 只读。
+    void SetSamplingInterval(uint32_t interval) noexcept {
+        sampling_interval_ = interval;
+    }
+
+    bool MarkEligible() noexcept {
+        const uint64_t ordinal =
+            eligible_calls_.fetch_add(1, std::memory_order_relaxed) + 1;
+        return sampling_interval_ != 0 &&
+            (sampling_interval_ == 1 || ordinal % sampling_interval_ == 0);
+    }
+
     void Record(uint64_t ns) noexcept {
         total_ns_.fetch_add(ns, std::memory_order_relaxed);
         calls_.fetch_add(1, std::memory_order_relaxed);
@@ -173,43 +202,49 @@ public:
     }
 
     DurationSnapshot Snapshot() const noexcept {
-        return {
-            total_ns_.load(std::memory_order_relaxed),
-            calls_.load(std::memory_order_relaxed),
-            max_ns_.load(std::memory_order_relaxed),
-            true
-        };
+        DurationSnapshot out;
+        out.total_ns = total_ns_.load(std::memory_order_relaxed);
+        out.calls = calls_.load(std::memory_order_relaxed);
+        out.max_ns = max_ns_.load(std::memory_order_relaxed);
+        out.eligible_calls = eligible_calls_.load(std::memory_order_relaxed);
+        out.sampling_interval = sampling_interval_;
+        return out;
     }
 
     // 将已轮转 WAL 的累计值并入 DB 级计数；仅观测数据，无同步语义。
     void Merge(const DurationSnapshot& other) noexcept {
         total_ns_.fetch_add(other.total_ns, std::memory_order_relaxed);
         calls_.fetch_add(other.calls, std::memory_order_relaxed);
+        eligible_calls_.fetch_add(other.eligible_calls, std::memory_order_relaxed);
         uint64_t old = max_ns_.load(std::memory_order_relaxed);
         while (old < other.max_ns && !max_ns_.compare_exchange_weak(
             old, other.max_ns, std::memory_order_relaxed, std::memory_order_relaxed)) {}
     }
 
 private:
+    uint32_t sampling_interval_ = 1; // 构造完成后只读，先配置再启动并发工作线程
     std::atomic<uint64_t> total_ns_{0};
     std::atomic<uint64_t> calls_{0};
     std::atomic<uint64_t> max_ns_{0};
+    std::atomic<uint64_t> eligible_calls_{0};
 };
 
-// RAII 阶段计时器。关闭时不读取时钟；析构时仅更新纯观测原子。
-// 阶段计时采用全量累计，不做采样；高频操作的采样分布仍由 ScopedLatencyTimer 提供。
+// RAII 阶段计时器。关闭或未抽中样本时不读取时钟；eligible 仍会单独统计。
+// 低频阶段默认 interval=1，全量计时；高频阶段由 DB/WAL 在构造时配置采样间隔。
 class ScopedDurationRecorder {
 public:
     ScopedDurationRecorder(AtomicDurationCounter* counter, bool enabled) noexcept
-        : counter_(enabled ? counter : nullptr),
-          started_(counter_ ? std::chrono::steady_clock::now()
-                            : std::chrono::steady_clock::time_point{}) {}
+        : counter_(enabled ? counter : nullptr) {
+        if (!counter_) return;
+        sampled_ = counter_->MarkEligible();
+        if (sampled_) started_ = std::chrono::steady_clock::now();
+    }
 
     ScopedDurationRecorder(AtomicDurationCounter& counter, bool enabled) noexcept
         : ScopedDurationRecorder(&counter, enabled) {}
 
     ~ScopedDurationRecorder() {
-        if (!counter_) return;
+        if (!counter_ || !sampled_) return;
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - started_).count();
         counter_->Record(ns > 0 ? static_cast<uint64_t>(ns) : 0);
@@ -220,6 +255,7 @@ public:
 
 private:
     AtomicDurationCounter* counter_ = nullptr;
+    bool sampled_ = false;
     std::chrono::steady_clock::time_point started_{};
 };
 

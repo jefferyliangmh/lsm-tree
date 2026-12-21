@@ -259,9 +259,12 @@ namespace lsm {
         // 线程池 running 记账和 backlog 统计；启用成本由 bench_metrics_overhead
         // 的 disabled / 1/64 / 1/1 三组独立基准量化，不预设“可忽略”。
         bool        collect_write_path_stats = false;
-        // 高频写路径延迟直方图的采样间隔：0=关闭分布采样但保留阶段累计计时；
-        // 1=全采样；N=每 N 个该直方图 eligible 调用采 1 个。默认 64。
-        // 本值只影响 write_latency 分布，不影响后台阶段计时（后台阶段全量累计）。
+        // 高频测量采样间隔：0=关闭高频计时（仍统计 eligible），1=全采样，
+        // N=每 N 个 eligible 调用采 1 个。默认 64。
+        // 影响 write_latency 分布、写请求的标量耗时、WAL 编码、
+        // Compaction 的 input_read/output_build 高频阶段。
+        // 低频阶段（Flush/Sync/MANIFEST/发布/回收及 Compaction 任务级阶段）仍全量计时。
+        // 非全采样时阶段总耗时按间隔扩展为估计值；快照仍然弱一致。
         uint32_t    write_path_stats_sample_every = 64;
 
         // --- compaction 策略（默认 leveled，与既有行为一致） ---

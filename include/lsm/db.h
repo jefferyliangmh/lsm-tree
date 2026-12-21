@@ -68,12 +68,15 @@ namespace lsm {
     // 计时字段仅在 collect_write_path_stats=true 时非零；单位见各行。
     // WAL 细分项 = 已轮转代际的累计 + 当前活跃 WAL 的实时值。
     struct WritePathStats {
-        uint64_t capacity_wait_ns = 0;       // 背压等待累计（ns）：stop 阻塞 + slowdown 短睡
-        uint64_t write_lock_wait_ns = 0;     // 获取 write_mu_ 共享锁的等待（ns）
-        uint64_t wal_append_ns = 0;          // WAL Append/AppendBatch 全程（ns，含排队与 I/O）
-        uint64_t memtable_lock_wait_ns = 0;  // 获取 memtable_mu_ 的等待（ns，仅非线程安全表路径）
-        uint64_t memtable_add_ns = 0;        // memtable 逐条 Add 累计（ns）
-        uint64_t rotation_ns = 0;            // 前台触发轮转的耗时（ns）
+        // 以下六项由 write_latency 的同一采样序列驱动，按采样间隔扩展为估计累计值。
+        // sample_every=1 时是精确累计；N>1 时是趋势估计，应同时查看 write_latency
+        // 的 eligible_count/count/sampling_interval。sample_every=0 时这些字段为 0。
+        uint64_t capacity_wait_ns = 0;       // 估计的背压等待（ns）：stop 阻塞 + slowdown 短睡
+        uint64_t write_lock_wait_ns = 0;     // 估计的 write_mu_ 共享锁等待（ns）
+        uint64_t wal_append_ns = 0;          // 估计的 WAL Append/AppendBatch 全程（ns）
+        uint64_t memtable_lock_wait_ns = 0;  // 估计的 memtable_mu_ 等待（ns）
+        uint64_t memtable_add_ns = 0;        // 估计的 memtable Add 累计（ns）
+        uint64_t rotation_ns = 0;            // 估计的前台轮转耗时（ns）
         uint64_t wal_mutex_wait_ns = 0;      // WAL 组提交锁等待（ns）
         uint64_t wal_queue_wait_ns = 0;      // 传统组提交 follower 的 cv 等待（ns；与 Append/Sync 可能重叠）
         uint64_t wal_ticket_wait_ns = 0;     // 编码顺序票号等待（ns；自旋+cv）
@@ -100,8 +103,10 @@ namespace lsm {
         LatencyHistogramSnapshot flush_build_latency;
         LatencyHistogramSnapshot compaction_latency;
 
-        // 以下阶段计时是累计值（全量计时，collect_write_path_stats 开启时记录）。
-        // 它们用于窗口差分和任务归因；并行任务以及 inclusive 父子阶段可能重叠，
+        // 阶段计时快照含 sampled calls、eligible_calls 与 sampling_interval。
+        // wal_encode、compaction_input_read、compaction_output_build 按选项采样；
+        // 其它阶段为全量计时。total_ns 是真实样本耗时和，EstimatedTotalNs()
+        // 是按间隔扩展的估计值。并行任务以及 inclusive 父子阶段可能重叠，
         // 不可简单相加推导端到端耗时或百分比。
         DurationSnapshot wal_encode;               // WAL 记录编码/CRC（Append、AppendBatch）
         DurationSnapshot wal_metadata_commit;      // WAL durable boundary 元数据提交（MANIFEST）

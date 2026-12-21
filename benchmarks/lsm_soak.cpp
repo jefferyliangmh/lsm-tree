@@ -669,16 +669,32 @@ int main(int argc, char** argv) {
 
             auto append_duration = [&](std::string* line, const char* name,
                 const lsm::DurationSnapshot& now, const lsm::DurationSnapshot& before) {
+                const uint64_t sampled_calls = delta(now.calls, before.calls);
+                const uint64_t eligible_calls = delta(now.eligible_calls, before.eligible_calls);
+                const uint64_t sampled_ns = delta(now.total_ns, before.total_ns);
+                const uint64_t estimated_delta_ns = delta(
+                    now.EstimatedTotalNs(), before.EstimatedTotalNs());
                 *line += " ";
                 *line += name;
-                *line += "_calls_delta=" + std::to_string(delta(now.calls, before.calls));
+                *line += "_calls_delta=" + std::to_string(sampled_calls);
+                *line += " ";
+                *line += name;
+                *line += "_eligible_delta=" + std::to_string(eligible_calls);
+                *line += " ";
+                *line += name;
+                *line += "_sample_every=" + std::to_string(now.sampling_interval);
+                *line += " ";
+                *line += name;
+                *line += "_sampled_ms_delta=" + std::to_string(
+                    static_cast<double>(sampled_ns) / 1.0e6);
                 *line += " ";
                 *line += name;
                 *line += "_ms_delta=" + std::to_string(
-                    static_cast<double>(delta(now.total_ns, before.total_ns)) / 1.0e6);
+                    static_cast<double>(estimated_delta_ns) / 1.0e6);
                 *line += " ";
                 *line += name;
-                *line += "_total_ms=" + std::to_string(static_cast<double>(now.total_ns) / 1.0e6);
+                *line += "_total_ms=" + std::to_string(
+                    static_cast<double>(now.EstimatedTotalNs()) / 1.0e6);
             };
             const auto& p = s.write_path;
             const auto& q = prev.write_path;

@@ -173,6 +173,8 @@ namespace lsm {
         // 带序号 tail：CAS 路径的 seq 由入队序号分配，基线 = initial_sequence-1，
         // 首个 PushReserve 的 seq = initial_sequence（与 next_sequence_ 口径一致）。
         cas_queue_.SetBaseSeq(initial_sequence - 1);
+        // WAL 编码是高频热路径；按 DB 选项采样，Flush/Sync 等 I/O 阶段保持全量。
+        encoding_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         DescribeWalPath(path_, &segment_stem_, &segment_index_, &segment_switch_);
         opened_index_ = segment_index_;
         if (read_only) {
