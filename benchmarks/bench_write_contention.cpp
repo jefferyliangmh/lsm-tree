@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -309,10 +310,10 @@ int main(int argc, char** argv) {
     }
 
     std::printf("[write_bench_env] commit=%s compiler=%s compiler_version=%s "
-        "build_type=%s hardware_threads=%u p1_mode=%s\n",
+        "build_type=%s os=%s arch=%s hardware_threads=%u p1_bundle=%s\\n",
         LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,
         LSM_PROFILE_COMPILER_VERSION, LSM_PROFILE_BUILD_TYPE,
-        std::thread::hardware_concurrency(), bench::P1ModeName());
+        OsName(), ArchName(), std::thread::hardware_concurrency(), bench::P1ModeName());
 
     RunMatrix(false, async_ops, repeats);
     RunMatrix(true, sync_ops, repeats);
