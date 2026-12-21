@@ -1431,7 +1431,12 @@ namespace lsm {
         Status alloc_st = allocate_file_number(&out_number);
         if (!alloc_st.ok()) return alloc_st;
         out_path = output_dir + "/" + std::to_string(out_number) + ".sst";
-        auto builder = std::make_unique<TableBuilder>(out_path, opt);
+        std::unique_ptr<TableBuilder> builder;
+        {
+            ScopedDurationRecorder output_open_timer(phase_metrics_.output_open,
+                phase_metrics_.enabled);
+            builder = std::make_unique<TableBuilder>(out_path, opt);
+        }
         builder->SetRateLimiter(rate_limiter_);
         auto cleanup_outputs = [&] {
             builder.reset();
@@ -1710,7 +1715,11 @@ namespace lsm {
                     alloc_st = allocate_file_number(&out_number);
                     if (!alloc_st.ok()) { cleanup_outputs(); return alloc_st; }
                     out_path = output_dir + "/" + std::to_string(out_number) + ".sst";
-                    builder = std::make_unique<TableBuilder>(out_path, opt);
+                    {
+                        ScopedDurationRecorder output_open_timer(phase_metrics_.output_open,
+                            phase_metrics_.enabled);
+                        builder = std::make_unique<TableBuilder>(out_path, opt);
+                    }
                     builder->SetRateLimiter(rate_limiter_);
                     out_has_entry = false;
                     out_max_seq = 0;
