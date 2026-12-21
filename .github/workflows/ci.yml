@@ -1,6 +1,6 @@
 # ============================================================================
 # 文件: .github/workflows/ci.yml
-# 用途: GitHub Actions CI 流水线（Windows MSVC + Linux GCC + Linux TSan）。
+# 用途: GitHub Actions CI 流水线（开发分支优先 Linux GCC + Linux TSan；合并主分支前补 Windows MSVC）。
 # 门禁: 编译 → 全部 CTest 回归（含磁盘格式、数据完整性）→ lsm_tune quick；
 #       Linux 另跑写入路径节点归因诊断（不做 A/B）与 MPSC/并发写/数据完整性 TSan 冒烟。
 #       任一步失败均使对应平台 job 失败；MinGW/wine64 目前未纳入必需矩阵。
@@ -10,8 +10,8 @@ name: ci
 on:
   # Feature branches with an open PR are validated by pull_request synchronize;
   # avoid running the same full matrix again for the matching push event.
-  # correctness 分支在合入 master 前也需要全量三平台门禁：无 PR 时仅靠 push
-  # 触发，因此把所有 correctness/* 分支纳入 push 触发列表。
+  # correctness 分支开发期优先执行 Linux GCC/TSan；Windows MSVC 仅在 master
+  # 本身或目标为 master 的 PR 上执行，作为合并前的跨平台整体门禁。
   push:
     branches: [master, 'correctness/**']
   pull_request:
@@ -20,6 +20,8 @@ on:
 
 jobs:
   windows-msvc:
+    # 开发分支 push 不启动 Windows 构建；PR 指向 master 时自动恢复完整验证。
+    if: github.ref == 'refs/heads/master' || github.base_ref == 'master'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -42,8 +44,9 @@ jobs:
           fetch-depth: 2
       - name: Configure (GCC, Release)
         run: cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
-      - name: Build (all targets)
-        run: cmake --build build-linux --parallel
+      - name: Build (all targets, bounded parallelism)
+        # 全量无上限并行曾在 runner 上触发 cc1plus 被系统终止；限制并发以优先保证 Linux 全量构建完成。
+        run: cmake --build build-linux --parallel 2
       - name: Regressions (含磁盘格式守护)
         run: ctest --test-dir build-linux --output-on-failure
       - name: lsm_tune quick smoke
@@ -57,6 +60,10 @@ jobs:
         run: |
           mkdir -p out/ci
           ./build-linux/lsm_write_path_profile 4 5000 128 0 1 1 out/ci/write-path-profile-baseline.tsv | tee out/ci/write-path-profile.log
+      - name: Metrics overhead calibration (repeated A/B)
+        run: |
+          mkdir -p out/ci
+          ./build-linux/lsm_bench_metrics_overhead 5000 3 | tee out/ci/metrics-overhead.log
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
@@ -66,6 +73,7 @@ jobs:
             out/ci/write-path-profile.log
             out/ci/write-path-profile-baseline.tsv
             out/ci/soak-profile.log
+            out/ci/metrics-overhead.log
           if-no-files-found: warn
           retention-days: 30
 
