@@ -150,15 +150,18 @@ int main(int argc, char** argv) {
         "sync_wal=0 measured_region=Put_Flush_Compact\n",
         static_cast<unsigned long long>(operations), repeats);
 
-    for (size_t m = 0; m < 3; ++m) {
-        for (int repeat = 0; repeat < repeats; ++repeat) {
+    // 每轮交错运行三种观测模式，并轮换起始顺序：
+    // 3 轮时每种模式恰好出现在第 1/2/3 个位置各一次，降低温度/缓存/设备漂移偏差。
+    for (int repeat = 0; repeat < repeats; ++repeat) {
+        for (size_t slot = 0; slot < 3; ++slot) {
+            const size_t m = (static_cast<size_t>(repeat) + slot) % 3;
             const Result r = RunOne(root.string(), modes[m].name, modes[m].enabled,
                 modes[m].interval, operations, repeat);
             results[m].push_back(r);
-            std::printf("[run] mode=%s repeat=%d elapsed_ms=%.3f ns_per_op=%.1f "
-                "ops_per_sec=%.0f eligible=%llu sampled=%llu observed_ratio=%.6f "
+            std::printf("[run] mode=%s repeat=%d order_slot=%zu elapsed_ms=%.3f ns_per_op=%.1f "
+                "effective_put_ops_per_sec=%.0f eligible=%llu sampled=%llu observed_ratio=%.6f "
                 "flushes=%llu compactions=%llu flush_stage_calls=%llu compaction_stage_calls=%llu\n",
-                modes[m].name, repeat, r.elapsed_ms, r.ns_per_op, r.ops_per_sec,
+                modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op, r.ops_per_sec,
                 static_cast<unsigned long long>(r.eligible),
                 static_cast<unsigned long long>(r.sampled), r.sampling_ratio,
                 static_cast<unsigned long long>(r.flushes),
@@ -177,7 +180,7 @@ int main(int argc, char** argv) {
             throughput.push_back(r.ops_per_sec);
         }
         medians[m] = Median(ns);
-        std::printf("[median] mode=%s elapsed_ms=%.3f ns_per_op=%.1f ops_per_sec=%.0f\n",
+        std::printf("[median] mode=%s elapsed_ms=%.3f ns_per_op=%.1f effective_put_ops_per_sec=%.0f\n",
             modes[m].name, Median(elapsed), medians[m], Median(throughput));
     }
     const double base = medians[0] > 0 ? medians[0] : 1.0;
