@@ -2903,6 +2903,8 @@ namespace lsm {
                 impl_->stats_.wal_group_commit_wait.Merge(old_wal_stats.group_commit_wait);
                 impl_->stats_.wal_append_io_ns.fetch_add(old_wal_stats.append_io_ns,
                     std::memory_order_relaxed);
+                impl_->stats_.wal_flush_to_os_ns.fetch_add(old_wal_stats.flush_to_os_ns,
+                    std::memory_order_relaxed);
                 impl_->stats_.wal_sync_ns.fetch_add(old_wal_stats.sync_ns,
                     std::memory_order_relaxed);
                 impl_->stats_.wal_encode.Merge(old_wal_stats.encoding);
@@ -5868,6 +5870,7 @@ namespace lsm {
             append_kv("wal_group_commit_wait_calls", wp.wal_group_commit_wait.calls);
             append_kv("wal_encode_ns", wp.wal_encode.total_ns);
             append_kv("wal_append_io_ns", wp.wal_append_io_ns);
+            append_kv("wal_flush_to_os_ns", wp.wal_flush_to_os_ns);
             append_kv("wal_sync_ns", wp.wal_sync_ns);
             append_kv("wal_metadata_commit_ns", wp.wal_metadata_commit.total_ns);
             append_kv("memtable_lock_wait_ns", wp.memtable_lock_wait_ns);
@@ -6092,6 +6095,9 @@ namespace lsm {
                 s.write_path.wal_group_commit_wait.max_ns, wal_stats.group_commit_wait.max_ns);
             s.write_path.wal_append_io_ns = impl_->stats_.wal_append_io_ns.load(std::memory_order_relaxed) +
                 wal_stats.append_io_ns;
+            s.write_path.wal_flush_to_os_ns =
+                impl_->stats_.wal_flush_to_os_ns.load(std::memory_order_relaxed) +
+                wal_stats.flush_to_os_ns;
             s.write_path.wal_sync_ns = impl_->stats_.wal_sync_ns.load(std::memory_order_relaxed) +
                 wal_stats.sync_ns;
             s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
