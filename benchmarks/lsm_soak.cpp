@@ -613,7 +613,7 @@ int main(int argc, char** argv) {
             SoakLog(report,
                 "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f immutable_publish_delta_ms=%.3f "
                 "compaction_lock_hold_delta_ms=%.3f background_flush_avg_ms=%.3f "
-                "background_flushes_delta=%llu\\n",
+                "background_flushes_delta=%llu\n",
                 static_cast<double>(flush_wait_delta) / 1.0e6,
                 static_cast<double>(publish_delta) / 1.0e6,
                 static_cast<double>(compact_hold_delta) / 1.0e6,
@@ -639,7 +639,7 @@ int main(int argc, char** argv) {
                 "[queue] window_s=%.3f flush_backlog=%zu backlog_delta=%lld inflight=%zu "
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu completed_delta=%llu "
                 "mean_wait_ms=%.3f oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
-                "run_ms_delta=%.3f\\n",
+                "run_ms_delta=%.3f\n",
                 window_s, s.flush_q, backlog_delta(s.flush_q, prev.flush_q), s.flush_inflight,
                 static_cast<unsigned long long>(flush_submitted_delta),
                 flush_submitted_delta / window_s,
@@ -651,7 +651,7 @@ int main(int argc, char** argv) {
                 "[compaction_queue] backlog=%zu backlog_delta=%lld inflight=%zu "
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu completed_delta=%llu "
                 "mean_wait_ms=%.3f oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
-                "run_ms_delta=%.3f\\n",
+                "run_ms_delta=%.3f\n",
                 s.compact_q, backlog_delta(s.compact_q, prev.compact_q), s.compaction_inflight,
                 static_cast<unsigned long long>(compact_submitted_delta),
                 compact_submitted_delta / window_s,
@@ -685,7 +685,7 @@ int main(int argc, char** argv) {
                 static_cast<double>(delta(p.wal_append_io_ns, q.wal_append_io_ns)) / 1.0e6);
             wal_line += " sync_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_sync_ns, q.wal_sync_ns)) / 1.0e6);
-            SoakLog(report, "%s\\n", wal_line.c_str());
+            SoakLog(report, "%s\n", wal_line.c_str());
 
             std::string flush_line = "[flush_phase] weak_snapshot=1";
             append_duration(&flush_line, "iterate_add", p.flush_iterate_add, q.flush_iterate_add);
@@ -696,7 +696,7 @@ int main(int argc, char** argv) {
             append_duration(&flush_line, "manifest", p.flush_manifest_commit, q.flush_manifest_commit);
             append_duration(&flush_line, "publish", p.flush_publish, q.flush_publish);
             append_duration(&flush_line, "reclaim", p.flush_reclaim, q.flush_reclaim);
-            SoakLog(report, "%s\\n", flush_line.c_str());
+            SoakLog(report, "%s\n", flush_line.c_str());
 
             std::string compact_line = "[compaction_phase] weak_snapshot=1";
             append_duration(&compact_line, "plan", p.compaction_plan, q.compaction_plan);
@@ -707,7 +707,7 @@ int main(int argc, char** argv) {
             append_duration(&compact_line, "reader_open", p.compaction_reader_open, q.compaction_reader_open);
             append_duration(&compact_line, "manifest", p.compaction_manifest_commit, q.compaction_manifest_commit);
             append_duration(&compact_line, "reclaim", p.compaction_reclaim, q.compaction_reclaim);
-            SoakLog(report, "%s\\n", compact_line.c_str());
+            SoakLog(report, "%s\n", compact_line.c_str());
 
             const auto write_p50 = p.write_latency.PercentileBounds(50);
             const auto write_p95 = p.write_latency.PercentileBounds(95);
@@ -724,7 +724,7 @@ int main(int argc, char** argv) {
                 "flush_p95_ms_approx=[%.3f,%.3f] "
                 "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_p95_ms_approx=[%.3f,%.3f] "
                 "compaction_eligible=%llu compaction_sampled=%llu compaction_ratio=%.6f "
-                "compaction_p95_ms_approx=[%.3f,%.3f]\\n",
+                "compaction_p95_ms_approx=[%.3f,%.3f]\n",
                 static_cast<unsigned long long>(p.write_latency.eligible_count),
                 static_cast<unsigned long long>(p.write_latency.count), p.write_latency.ObservedSamplingRatio(),
                 p.write_latency.sampling_interval,
