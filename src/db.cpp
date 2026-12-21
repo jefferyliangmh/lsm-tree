@@ -2984,7 +2984,12 @@ namespace lsm {
         ScopedLatencyTimer flush_build_latency_timer(impl_->stats_.flush_build_latency,
             impl_->opt_.collect_write_path_stats, 1);
         const Options build_opt = TableBuildOptions(0);
-        auto builder = std::make_unique<TableBuilder>(path, build_opt);
+        std::unique_ptr<TableBuilder> builder;
+        {
+            ScopedDurationRecorder builder_open_timer(impl_->stats_.flush_builder_open,
+                impl_->opt_.collect_write_path_stats);
+            builder = std::make_unique<TableBuilder>(path, build_opt);
+        }
         builder->SetRateLimiter(&impl_->rate_limiter_);   // C.2 后台写限速（0=不限）
         auto cleanup_output = [&] {
             builder.reset();
@@ -3554,7 +3559,11 @@ namespace lsm {
                     st = Status::IOError("reopen required");
                 else {
                     st = impl_->AddWalObsoleteGenerations(&edit, j.next_log_number);
-                    if (st.ok()) st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                    if (st.ok()) {
+                        ScopedDurationRecorder manifest_timer(impl_->stats_.flush_manifest_commit,
+                            impl_->opt_.collect_write_path_stats);
+                        st = impl_->versions_.LogAndApply(&edit, { j.reader });
+                    }
                 }
                 if (st.ok()) version_committed = true;
                 if (!st.ok()) {
