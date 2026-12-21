@@ -300,6 +300,25 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
         (unsigned long long)Delta(before.wal_cas_leader_contention, after.wal_cas_leader_contention),
         (unsigned long long)Delta(before.wal_cas_completion_spin_iterations, after.wal_cas_completion_spin_iterations),
         (unsigned long long)Delta(before.wal_cas_completion_yields, after.wal_cas_completion_yields));
+    const auto duration_delta = [](const lsm::DurationSnapshot& b,
+        const lsm::DurationSnapshot& a) {
+        if (b.total_ns_overflow || a.total_ns_overflow) return uint64_t{0};
+        return EstimatedDurationDelta(b, a);
+    };
+    std::printf("[LOCK-WAIT-HOLD] write_wait=%.0f write_hold=%.0f "
+        "memtable_wait=%.0f memtable_hold=%.0f completion_wait=%.0f completion_hold=%.0f "
+        "flush_wait=%.0f flush_hold=%.0f compaction_wait=%.0f compaction_hold=%.0f "
+        "est_ns/op weak_snapshot=1\n",
+        ns_per_op(Delta(before.write_lock_wait_ns, after.write_lock_wait_ns)),
+        ns_per_op(duration_delta(before.write_lock_hold, after.write_lock_hold)),
+        ns_per_op(Delta(before.memtable_lock_wait_ns, after.memtable_lock_wait_ns)),
+        ns_per_op(duration_delta(before.memtable_lock_hold, after.memtable_lock_hold)),
+        ns_per_op(Delta(before.completion_lock_wait_ns, after.completion_lock_wait_ns)),
+        ns_per_op(duration_delta(before.completion_lock_hold, after.completion_lock_hold)),
+        ns_per_op(Delta(before.flush_mutex_wait_ns, after.flush_mutex_wait_ns)),
+        ns_per_op(Delta(before.flush_mutex_hold_ns, after.flush_mutex_hold_ns)),
+        ns_per_op(Delta(before.compaction_mutex_wait_ns, after.compaction_mutex_wait_ns)),
+        ns_per_op(Delta(before.compaction_lock_hold_ns, after.compaction_lock_hold_ns)));
     std::printf("[BG-FLUSH] count=%llu aggregate=%.3f ms avg=%.3f ms\n",
         (unsigned long long)flushes, flush_ns / 1e6,
         flushes == 0 ? 0.0 : flush_ns / 1e6 / flushes);
@@ -732,9 +751,16 @@ int main(int argc, char** argv) {
     // 默认口径共 290 万键 = 50 万基线 + 8×20 万并发写 + 8×10 万混合写，
     // 逐条比对精确值——守护"正常关闭后所有写入必须完整恢复"的不变量。
     std::printf("--- Recovery verification ---\n");
-    auto recovery_start = Clock::now();
+    double recovery_open_ms = 0.0;
+    double recovery_verify_ms = 0.0;
+    const uint64_t verified_keys = static_cast<uint64_t>(kKeys) +
+        static_cast<uint64_t>(num_threads) * kOpsPerThread + mixed_puts_expected;
     {
+        const auto recovery_open_start = Clock::now();
         lsm::DB db(opt);
+        recovery_open_ms = std::chrono::duration<double, std::milli>(
+            Clock::now() - recovery_open_start).count();
+        const auto recovery_verify_start = Clock::now();
         std::string value;
         // 循环: 校验 50 万基线键。
         for (int i = 0; i < kKeys; ++i) {
@@ -772,11 +798,14 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
+        recovery_verify_ms = std::chrono::duration<double, std::milli>(
+            Clock::now() - recovery_verify_start).count();
     }
-    // 默认口径总数 = 500000 + 8×200000 + 800000 = 2900000（290 万键）。
-    std::printf("  Verified %llu keys after restart in %.3fs\n",
-        (unsigned long long)(static_cast<uint64_t>(kKeys) +
-            static_cast<uint64_t>(num_threads) * kOpsPerThread + mixed_puts_expected),
-        SecsSince(recovery_start));
+    // clean_open 只包含正常关闭后的 DB open/MANIFEST/SST 加载，不代表 crash-WAL replay。
+    std::printf("[MT-RECOVERY] clean_open_ms=%.3f verify_ms=%.3f total_ms=%.3f "
+        "verified_keys=%llu recovery_kind=clean_restart\n",
+        recovery_open_ms, recovery_verify_ms, recovery_open_ms + recovery_verify_ms,
+        (unsigned long long)verified_keys);
     return 0;
 }

@@ -70,3 +70,10 @@ Flush/Compaction backlog 定义为 queued + running，各任务状态计数分�
 DB 写 API 级指标以一次 `Put/Delete/Merge/WriteBatch` 调用为一个 request：`write_calls`、`write_successes`、`write_failures`，并按 Status 分类统计 NotFound、Corruption、IOError、InvalidArgument、Busy。它与 `puts`（成功批内写入条数）不是同一单位。仅在 `collect_write_path_stats=true` 时采集；关闭观测时这些计数保持 0。Soak 每个窗口报告 request/s、成功/失败增量和错误分类，避免将错误写入从吞吐数字中隐藏。
 
 锁等待与锁持有分开报告。特别是 Compaction 并行执行时会主动释放 `compaction_mu_`；`compaction_lock_hold_ns` 只累计真正持锁区间，`compaction_mutex_wait_ns` 累计初次获取和重锁等待，不再把 worker 并行执行期间的 unlocked 区间算作锁持有时间。Flush 同样分别记录 `flush_mutex_wait_ns` 与 `flush_mutex_hold_ns`。
+
+
+## 9. 端到端重启验证与环境记录
+
+`lsm_bench_mt` 的重启阶段将正常关闭后的 DB open 时间与逐键校验时间分开输出：`clean_open_ms` 仅包含构造 DB、加载 CURRENT/MANIFEST/SST 等正常打开工作；`verify_ms` 是逐键 Get 校验时间。该场景是 clean restart，不等价于进程崩溃后的 WAL replay，不能用它替代 crash-recovery 基准。
+
+Linux CI 同时归档 `measurement-environment.log`，包含提交 SHA、内核/发行版、CPU 型号与拓扑、编译器/CMake 版本、工作目录文件系统和挂载信息。跨轮比较必须核对这些元数据；硬件或文件系统不一致时，不将吞吐差异直接归因于代码改动。
