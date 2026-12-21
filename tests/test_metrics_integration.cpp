@@ -119,11 +119,24 @@ int main() {
                 histogram_complete(value.write_path.flush_build_latency) &&
                 histogram_complete(value.write_path.compaction_latency) &&
                 duration_complete(value.write_path.capacity_wait) &&
+                duration_complete(value.write_path.capacity_fast_check) &&
+                duration_complete(value.write_path.capacity_stop_wait) &&
+                duration_complete(value.write_path.capacity_slowdown_wait) &&
+                duration_complete(value.write_path.capacity_compaction_backlog_wait) &&
                 duration_complete(value.write_path.write_lock_wait) &&
                 duration_complete(value.write_path.wal_append) &&
                 duration_complete(value.write_path.memtable_add) &&
                 duration_complete(value.write_path.rotation) &&
                 duration_complete(value.write_path.wal_encode) &&
+                duration_complete(value.write_path.wal_cas_node_acquire) &&
+                duration_complete(value.write_path.wal_cas_enqueue_reserve) &&
+                duration_complete(value.write_path.wal_cas_enqueue_link) &&
+                duration_complete(value.write_path.wal_cas_queue_drain) &&
+                duration_complete(value.write_path.wal_cas_batch_assemble) &&
+                duration_complete(value.write_path.wal_io_mutex_wait) &&
+                duration_complete(value.write_path.wal_batch_buffer_build) &&
+                duration_complete(value.write_path.wal_prepare_write) &&
+                duration_complete(value.write_path.wal_durable_boundary) &&
                 duration_complete(value.write_path.checkpoint_gate_wait) &&
                 duration_complete(value.write_path.completion_prepare) &&
                 duration_complete(value.write_path.completion_publish) &&
@@ -178,6 +191,7 @@ int main() {
         REQUIRE_METRIC(stats.write_path.memtable_add.calls == stats.write_path.memtable_add.eligible_calls);
         REQUIRE_METRIC(stats.write_path.rotation.calls > 0);
         REQUIRE_METRIC(stats.write_path.rotation.calls == stats.write_path.rotation.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.capacity_fast_check.calls > 0);
         REQUIRE_METRIC(stats.write_path.memtable_key_encode.calls > 0);
         REQUIRE_METRIC(stats.write_path.memtable_shard_lock_wait.calls > 0);
         REQUIRE_METRIC(stats.write_path.memtable_skiplist_search.calls > 0);
@@ -210,6 +224,17 @@ int main() {
         REQUIRE_METRIC(stats.write_path.wal_encode.calls ==
             stats.write_path.wal_encode.eligible_calls);
         REQUIRE_METRIC(stats.write_path.wal_metadata_commit.calls > 0);
+        // 默认 WAL CAS 路径：验证从节点准备、队列预留/链接到 drain 和 I/O 锁均真实经过。
+        REQUIRE_METRIC(stats.write_path.wal_cas_node_acquire.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_cas_enqueue_reserve.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_cas_enqueue_link.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_cas_queue_drain.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_cas_batch_assemble.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_io_mutex_wait.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_durable_boundary.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_cas_pool_hits +
+            stats.write_path.wal_cas_pool_misses >= stats.puts);
+        REQUIRE_METRIC(stats.write_path.wal_cas_completion_spin_iterations > 0);
         REQUIRE_METRIC(stats.write_path.wal_append_io_ns > 0);
         REQUIRE_METRIC(stats.write_path.wal_append_io_calls > 0);
         // 预算模式会先 Flush 排空用户态缓冲，再由后台 Sync 持久化；
@@ -266,6 +291,35 @@ int main() {
 
     }
 
+    // 第二套库只验证 append-only Flat MemTable 的写入子阶段；不触发 Flush，
+    // 避免后台回收/归并改变本次写入快照。Flat Add 由 DB 的 memtable_mu_ 串行保护。
+    const fs::path flat_dir = dir.string() + "_flat";
+    fs::remove_all(flat_dir, ec);
+    {
+        lsm::Options flat_opt;
+        flat_opt.db_path = flat_dir.string();
+        flat_opt.memtable_type = lsm::MemTableType::kAppendOnlySimd;
+        flat_opt.memtable_bytes = 64ull * 1024 * 1024;
+        flat_opt.memtable_entries = 100000;
+        flat_opt.sync_wal = false;
+        flat_opt.collect_write_path_stats = true;
+        flat_opt.write_path_stats_sample_every = 1;
+        lsm::DB flat_db(flat_opt);
+        for (int i = 0; i < 512; ++i) {
+            const std::string key = "flat-metrics-key-" + std::to_string(i);
+            REQUIRE_METRIC(flat_db.Put(key, std::string(96, 'f')).ok());
+        }
+        const auto flat_stats = flat_db.GetStats();
+        REQUIRE_METRIC(flat_stats.puts == 512);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_flat_record_append.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_flat_run_merge.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_flat_snapshot_publish.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_flat_index_accounting.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.flat_chunk_allocations > 0);
+        REQUIRE_METRIC(flat_stats.write_path.flat_run_merge_records > 0);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_key_encode.calls > 0);
+    }
+    fs::remove_all(flat_dir, ec);
     fs::remove_all(dir, ec);
     return 0;
 }
