@@ -1607,7 +1607,6 @@ namespace lsm {
                 if (impl_->opt_.collect_write_path_stats)
                     impl_->stats_.write_checkpoint_retries.fetch_add(1, std::memory_order_relaxed);
                 write_lock_hold_timer.Stop();
-                write_lock_hold_timer.Stop();
                 write_lk.unlock();
                 std::unique_lock gate_lock(impl_->checkpoint_gate_mu_);
                 {
@@ -1651,7 +1650,6 @@ namespace lsm {
                     impl_->stats_.write_capacity_retries.fetch_add(1, std::memory_order_relaxed);
                 // 容量又满: 放掉共享锁回到循环开头重新走背压等待，
                 // 避免持锁睡眠挡住轮转的独占端。
-                write_lock_hold_timer.Stop();
                 write_lock_hold_timer.Stop();
                 write_lk.unlock();
                 continue;
@@ -1943,7 +1941,6 @@ namespace lsm {
                 // 关键: 先放掉共享锁再轮转——RotateMemtable 的指针替换段要
                 // 取独占端，持共享锁去等独占会自死锁。本批数据已插入旧表，
                 // 放锁不影响其可见性。
-                write_lock_hold_timer.Stop();
                 write_lock_hold_timer.Stop();
                 write_lk.unlock();
                 Status rotate_status;
