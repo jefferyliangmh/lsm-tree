@@ -1418,6 +1418,8 @@ namespace lsm {
             kWriterAdmissionCountMask) < 2) return;
         if (next_ticket_ > my_ticket + 1) return;
         gathering_ = true;
+        ScopedDurationRecorder group_commit_wait_timer(
+            group_commit_wait_duration_, collect_write_path_stats_);
         const auto deadline = std::chrono::steady_clock::now() +
             std::chrono::microseconds(tuning_.group_commit_us);
         uint64_t last_seen = next_ticket_;
@@ -2012,6 +2014,7 @@ namespace lsm {
         stats.sync_ns = sync_ns_.load(std::memory_order_relaxed);
         stats.sync_calls = sync_calls_.load(std::memory_order_relaxed);
         stats.encoding = encoding_duration_.Snapshot();
+        stats.group_commit_wait = group_commit_wait_duration_.Snapshot();
         stats.metadata_commit = metadata_commit_duration_.Snapshot();
         stats.batches = batches_.load(std::memory_order_relaxed);
         stats.records = records_.load(std::memory_order_relaxed);

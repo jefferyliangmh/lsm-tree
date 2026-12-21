@@ -684,6 +684,8 @@ int main(int argc, char** argv) {
             const auto& q = prev.write_path;
             std::string wal_line = "[wal_phase] weak_snapshot=1";
             append_duration(&wal_line, "encode", p.wal_encode, q.wal_encode);
+            append_duration(&wal_line, "group_commit_wait", p.wal_group_commit_wait,
+                q.wal_group_commit_wait);
             append_duration(&wal_line, "metadata_commit", p.wal_metadata_commit, q.wal_metadata_commit);
             wal_line += " follower_cv_wait_ms_delta=" + std::to_string(
                 static_cast<double>(delta(p.wal_queue_wait_ns, q.wal_queue_wait_ns)) / 1.0e6);
@@ -744,13 +746,13 @@ int main(int argc, char** argv) {
                 "[latency_cumulative] weak_snapshot=1 "
                 "write_eligible=%llu write_sampled=%llu write_ratio=%.6f write_every=%u "
                 "write_p50_us_approx=[%.3f,%.3f] write_p95_us_approx=[%.3f,%.3f] "
-                "write_p99_us_approx=[%.3f,%.3f] write_max_us=%.3f "
+                "write_p99_us_approx=[%.3f,%.3f] write_p99_available=%d write_max_sampled_us=%.3f "
                 "flush_eligible=%llu flush_sampled=%llu flush_ratio=%.6f flush_every=%u "
-                "flush_p95_ms_approx=[%.3f,%.3f] "
+                "flush_p95_ms_approx=[%.3f,%.3f] flush_p95_available=%d "
                 "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_every=%u "
-                "build_p95_ms_approx=[%.3f,%.3f] "
+                "build_p95_ms_approx=[%.3f,%.3f] build_p95_available=%d "
                 "compaction_eligible=%llu compaction_sampled=%llu compaction_ratio=%.6f "
-                "compaction_every=%u compaction_p95_ms_approx=[%.3f,%.3f]\n",
+                "compaction_every=%u compaction_p95_ms_approx=[%.3f,%.3f] compaction_p95_available=%d\n",
                 static_cast<unsigned long long>(p.write_latency.eligible_count),
                 static_cast<unsigned long long>(p.write_latency.count), p.write_latency.ObservedSamplingRatio(),
                 p.write_latency.sampling_interval,
@@ -760,22 +762,26 @@ int main(int argc, char** argv) {
                 write_p95.available ? write_p95.upper_bound_ns / 1000.0 : 0.0,
                 write_p99.available ? write_p99.lower_bound_ns / 1000.0 : 0.0,
                 write_p99.available ? write_p99.upper_bound_ns / 1000.0 : 0.0,
+                write_p99.available ? 1 : 0,
                 p.write_latency.max_ns / 1000.0,
                 static_cast<unsigned long long>(p.flush_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_latency.count),
                 p.flush_latency.ObservedSamplingRatio(), p.flush_latency.sampling_interval,
                 flush_p95.available ? flush_p95.lower_bound_ns / 1.0e6 : 0.0,
                 flush_p95.available ? flush_p95.upper_bound_ns / 1.0e6 : 0.0,
+                flush_p95.available ? 1 : 0,
                 static_cast<unsigned long long>(p.flush_build_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_build_latency.count),
                 p.flush_build_latency.ObservedSamplingRatio(), p.flush_build_latency.sampling_interval,
                 build_p95.available ? build_p95.lower_bound_ns / 1.0e6 : 0.0,
                 build_p95.available ? build_p95.upper_bound_ns / 1.0e6 : 0.0,
+                build_p95.available ? 1 : 0,
                 static_cast<unsigned long long>(p.compaction_latency.eligible_count),
                 static_cast<unsigned long long>(p.compaction_latency.count),
                 p.compaction_latency.ObservedSamplingRatio(), p.compaction_latency.sampling_interval,
                 compact_p95.available ? compact_p95.lower_bound_ns / 1.0e6 : 0.0,
-                compact_p95.available ? compact_p95.upper_bound_ns / 1.0e6 : 0.0);
+                compact_p95.available ? compact_p95.upper_bound_ns / 1.0e6 : 0.0,
+                compact_p95.available ? 1 : 0);
         }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。

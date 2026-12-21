@@ -77,7 +77,8 @@ namespace lsm {
         uint64_t wal_mutex_wait_ns = 0;      // WAL 组提交锁等待（ns）
         uint64_t wal_queue_wait_ns = 0;      // 传统组提交 follower 的 cv 等待（ns；与 Append/Sync 可能重叠）
         uint64_t wal_ticket_wait_ns = 0;     // 编码顺序票号等待（ns；自旋+cv）
-        uint64_t wal_cas_completion_wait_ns = 0; // CAS 入队后等待批次完成（ns；与 leader Append/Sync 重叠）
+        uint64_t wal_cas_completion_wait_ns = 0;
+        DurationSnapshot wal_group_commit_wait; // legacy leader 主动聚批窗口，可能与 follower 等待重叠 // CAS 入队后等待批次完成（ns；与 leader Append/Sync 重叠）
         uint64_t wal_append_io_ns = 0;       // leader 实际写盘 I/O（ns）
         uint64_t wal_sync_ns = 0;            // WAL fsync 耗时（ns，全局 sync_wal 或按批 sync 触发才有值）
         uint64_t wal_batches = 0;            // WAL 批次数（批）；records/batches = 平均批聚合度
@@ -773,6 +774,7 @@ namespace lsm {
             std::atomic<uint64_t> wal_queue_wait_ns{ 0 };     // 跟随者 cv 等待（ns，同上）
             std::atomic<uint64_t> wal_ticket_wait_ns{ 0 };    // 等待前序编码票号（ns，同上）
             std::atomic<uint64_t> wal_cas_completion_wait_ns{ 0 }; // CAS 入队→本批完成（ns，同上）
+            AtomicDurationCounter wal_group_commit_wait;
             std::atomic<uint64_t> wal_append_io_ns{ 0 };      // leader 写盘 I/O（ns，同上）
             std::atomic<uint64_t> wal_sync_ns{ 0 };           // WAL fsync（ns，同上）
             std::atomic<uint64_t> wal_batches{ 0 };           // WAL 批次数（批，同上）

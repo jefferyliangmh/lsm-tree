@@ -2900,6 +2900,7 @@ namespace lsm {
                     std::memory_order_relaxed);
                 impl_->stats_.wal_cas_completion_wait_ns.fetch_add(
                     old_wal_stats.cas_completion_wait_ns, std::memory_order_relaxed);
+                impl_->stats_.wal_group_commit_wait.Merge(old_wal_stats.group_commit_wait);
                 impl_->stats_.wal_append_io_ns.fetch_add(old_wal_stats.append_io_ns,
                     std::memory_order_relaxed);
                 impl_->stats_.wal_sync_ns.fetch_add(old_wal_stats.sync_ns,
@@ -5863,6 +5864,8 @@ namespace lsm {
             append_kv("wal_ticket_order_wait_ns", wp.wal_ticket_wait_ns);
             append_kv("wal_cas_batch_completion_wait_inclusive_ns",
                 wp.wal_cas_completion_wait_ns);
+            append_kv("wal_group_commit_wait_ns", wp.wal_group_commit_wait.total_ns);
+            append_kv("wal_group_commit_wait_calls", wp.wal_group_commit_wait.calls);
             append_kv("wal_encode_ns", wp.wal_encode.total_ns);
             append_kv("wal_append_io_ns", wp.wal_append_io_ns);
             append_kv("wal_sync_ns", wp.wal_sync_ns);
@@ -6082,6 +6085,11 @@ namespace lsm {
             s.write_path.wal_cas_completion_wait_ns =
                 impl_->stats_.wal_cas_completion_wait_ns.load(std::memory_order_relaxed) +
                 wal_stats.cas_completion_wait_ns;
+            s.write_path.wal_group_commit_wait = impl_->stats_.wal_group_commit_wait.Snapshot();
+            s.write_path.wal_group_commit_wait.total_ns += wal_stats.group_commit_wait.total_ns;
+            s.write_path.wal_group_commit_wait.calls += wal_stats.group_commit_wait.calls;
+            s.write_path.wal_group_commit_wait.max_ns = std::max(
+                s.write_path.wal_group_commit_wait.max_ns, wal_stats.group_commit_wait.max_ns);
             s.write_path.wal_append_io_ns = impl_->stats_.wal_append_io_ns.load(std::memory_order_relaxed) +
                 wal_stats.append_io_ns;
             s.write_path.wal_sync_ns = impl_->stats_.wal_sync_ns.load(std::memory_order_relaxed) +

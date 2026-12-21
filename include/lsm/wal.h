@@ -71,6 +71,7 @@ namespace lsm {
             // 追加在末尾以保持既有聚合初始化的字段顺序。
             uint64_t sync_calls = 0;       // 实际 Sync 调用次数（用于确定性验证预算刷盘）
             DurationSnapshot encoding;     // 编码与 CRC 阶段，含锁内/锁外编码
+            DurationSnapshot group_commit_wait; // legacy leader 主动聚批窗口；与 follower 等待重叠
             DurationSnapshot metadata_commit; // durable boundary/segment 发布到 MANIFEST 的阶段
         };
 
@@ -347,6 +348,7 @@ namespace lsm {
         std::atomic<uint64_t> sync_ns_{ 0 };
         std::atomic<uint64_t> sync_calls_{ 0 };
         AtomicDurationCounter encoding_duration_;
+        AtomicDurationCounter group_commit_wait_duration_;
         AtomicDurationCounter metadata_commit_duration_;
         std::atomic<uint64_t> batches_{ 0 };
         std::atomic<uint64_t> records_{ 0 };
