@@ -42,7 +42,9 @@ int main() {
     opt.compaction_threads = 1;
     opt.max_parallel_compactions = 1;
     opt.parallel_flush_builders = 1;
-    opt.sync_wal = false;
+    opt.sync_wal = true;
+    opt.wal_sync_interval_us = 10000;
+    opt.wal_bytes_per_sync = 1;
     opt.collect_write_path_stats = true;
     opt.write_path_stats_sample_every = 1;
 
@@ -112,6 +114,10 @@ int main() {
         REQUIRE_METRIC(stats.write_path.wal_encode.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_metadata_commit.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_append_io_ns > 0);
+        // 预算模式会先 Flush 排空用户态缓冲，再由后台 Sync 持久化；
+        // 两个计时器独立，不能把 Flush 时间并入 fsync。
+        REQUIRE_METRIC(stats.write_path.wal_flush_to_os_ns > 0);
+        REQUIRE_METRIC(stats.write_path.wal_sync_ns > 0);
 
         // Flush：以下断言分别证明真实的内容构建、Finish、文件 Sync、目录 Sync、
         // reader 打开、MANIFEST 提交、SuperVersion 发布和 WAL 回收已执行。
