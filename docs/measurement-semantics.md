@@ -63,3 +63,10 @@ Flush/Compaction backlog 定义为 queued + running，各任务状态计数分�
 `lsm_write_path_profile` 在启动时输出构建元数据行：完整 Git commit SHA、CMake 检测到的编译器 ID/版本、构建类型、OS 家族、CPU 架构和硬件并发线程数。`lsm_bench_write_contention` 使用相同的 SHA/编译器/构建类型元数据，另外输出 P1 配置档名。该信息用于识别归档结果的构建来源；它不替代 CPU 型号/频率、内核版本、文件系统、存储设备、挂载参数等运行环境记录，这些字段仍需由测量执行环境补充。
 
 `lsm_bench_metrics_overhead` 的模式名 hot_path_counters_only 表示：被 `write_path_stats_sample_every` 控制的高频前台阶段只累计 eligible，不读取时钟、不产生延迟样本；Flush/Compaction 等低频阶段仍按设计全量计时，但它们不在 Put-only 计时窗口内。不要将其误称为全库所有指标均不读时钟。CI 的 Profile/Soak 使用 1/64 作为低扰动诊断档；1/1 全采样只用于受控测量和覆盖测试。
+
+
+## 9. 请求结果与锁区间
+
+DB 写 API 级指标以一次 `Put/Delete/Merge/WriteBatch` 调用为一个 request：`write_calls`、`write_successes`、`write_failures`，并按 Status 分类统计 NotFound、Corruption、IOError、InvalidArgument、Busy。它与 `puts`（成功批内写入条数）不是同一单位。仅在 `collect_write_path_stats=true` 时采集；关闭观测时这些计数保持 0。Soak 每个窗口报告 request/s、成功/失败增量和错误分类，避免将错误写入从吞吐数字中隐藏。
+
+锁等待与锁持有分开报告。特别是 Compaction 并行执行时会主动释放 `compaction_mu_`；`compaction_lock_hold_ns` 只累计真正持锁区间，`compaction_mutex_wait_ns` 累计初次获取和重锁等待，不再把 worker 并行执行期间的 unlocked 区间算作锁持有时间。Flush 同样分别记录 `flush_mutex_wait_ns` 与 `flush_mutex_hold_ns`。

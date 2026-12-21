@@ -129,6 +129,9 @@ namespace {
     struct Sample {
         double   elapsed_s = 0;         // 距负载开始（秒）
         uint64_t puts = 0, gets = 0;    // 引擎累计写入/读次数
+        uint64_t write_calls = 0, write_successes = 0, write_failures = 0;
+        uint64_t write_error_not_found = 0, write_error_corruption = 0;
+        uint64_t write_error_io = 0, write_error_invalid_argument = 0, write_error_busy = 0;
         uint64_t flushes = 0, compactions = 0;
         size_t   imm = 0, imm_peak = 0; // immutable 队列长度/历史峰值
         size_t   flush_q = 0, compact_q = 0;   // waiting queue only
@@ -140,8 +143,9 @@ namespace {
         size_t   rss_bytes = 0;         // 进程 RSS（字节）
         uint64_t handles = 0;           // 进程句柄/fd 数
         uint64_t background_flush_ns = 0, background_flushes = 0;
-        uint64_t flush_mutex_wait_ns = 0, immutable_publish_ns = 0;
-        uint64_t compaction_lock_hold_ns = 0;
+        uint64_t flush_mutex_wait_ns = 0, flush_mutex_hold_ns = 0;
+        uint64_t compaction_mutex_wait_ns = 0, compaction_lock_hold_ns = 0;
+        uint64_t immutable_publish_ns = 0;
         uint64_t flush_submitted = 0, flush_started = 0, flush_completed = 0;
         uint64_t compaction_submitted = 0, compaction_started = 0, compaction_completed = 0;
         uint64_t flush_queue_wait_ns = 0, compaction_queue_wait_ns = 0;
@@ -573,6 +577,13 @@ int main(int argc, char** argv) {
         Sample s;
         s.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         s.puts = st.puts; s.gets = st.gets;
+        s.write_calls = st.write_calls; s.write_successes = st.write_successes;
+        s.write_failures = st.write_failures;
+        s.write_error_not_found = st.write_error_not_found;
+        s.write_error_corruption = st.write_error_corruption;
+        s.write_error_io = st.write_error_io;
+        s.write_error_invalid_argument = st.write_error_invalid_argument;
+        s.write_error_busy = st.write_error_busy;
         s.flushes = st.flushes; s.compactions = st.compactions;
         s.imm = st.immutable_memtables; s.imm_peak = st.immutable_memtables_peak;
         s.flush_q = st.flush_queued_tasks; s.compact_q = st.compaction_queued_tasks;
@@ -587,6 +598,8 @@ int main(int argc, char** argv) {
         s.background_flush_ns = st.write_path.background_flush_ns;
         s.background_flushes = st.write_path.background_flushes;
         s.flush_mutex_wait_ns = st.write_path.flush_mutex_wait_ns;
+        s.flush_mutex_hold_ns = st.write_path.flush_mutex_hold_ns;
+        s.compaction_mutex_wait_ns = st.write_path.compaction_mutex_wait_ns;
         s.immutable_publish_ns = st.write_path.immutable_publish_ns;
         s.compaction_lock_hold_ns = st.write_path.compaction_lock_hold_ns;
         s.write_path = st.write_path;
@@ -630,8 +643,29 @@ int main(int argc, char** argv) {
             auto delta = [](uint64_t now, uint64_t before) -> uint64_t {
                 return now >= before ? now - before : 0;
             };
+            const uint64_t write_calls_delta = delta(s.write_calls, prev.write_calls);
+            const uint64_t write_successes_delta = delta(s.write_successes, prev.write_successes);
+            const uint64_t write_failures_delta = delta(s.write_failures, prev.write_failures);
+            SoakLog(report,
+                "[write_outcomes] window_s=%.3f calls_delta=%llu success_delta=%llu "
+                "failure_delta=%llu calls_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
+                "invalid_argument_errors_delta=%llu busy_errors_delta=%llu not_found_errors_delta=%llu\\n",
+                window_s,
+                static_cast<unsigned long long>(write_calls_delta),
+                static_cast<unsigned long long>(write_successes_delta),
+                static_cast<unsigned long long>(write_failures_delta),
+                write_calls_delta / window_s,
+                static_cast<unsigned long long>(delta(s.write_error_io, prev.write_error_io)),
+                static_cast<unsigned long long>(delta(s.write_error_corruption, prev.write_error_corruption)),
+                static_cast<unsigned long long>(delta(s.write_error_invalid_argument, prev.write_error_invalid_argument)),
+                static_cast<unsigned long long>(delta(s.write_error_busy, prev.write_error_busy)),
+                static_cast<unsigned long long>(delta(s.write_error_not_found, prev.write_error_not_found)));
+
             const uint64_t flush_wait_delta = delta(s.flush_mutex_wait_ns, prev.flush_mutex_wait_ns);
             const uint64_t publish_delta = delta(s.immutable_publish_ns, prev.immutable_publish_ns);
+            const uint64_t flush_hold_delta = delta(s.flush_mutex_hold_ns, prev.flush_mutex_hold_ns);
+            const uint64_t compact_wait_delta =
+                delta(s.compaction_mutex_wait_ns, prev.compaction_mutex_wait_ns);
             const uint64_t compact_hold_delta =
                 delta(s.compaction_lock_hold_ns, prev.compaction_lock_hold_ns);
             const uint64_t bg_flush_ns_delta = delta(s.background_flush_ns, prev.background_flush_ns);
@@ -641,12 +675,15 @@ int main(int argc, char** argv) {
                     static_cast<double>(bg_flush_count_delta) / 1.0e6
                 : 0.0;
             SoakLog(report,
-                "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f immutable_publish_delta_ms=%.3f "
-                "compaction_lock_hold_delta_ms=%.3f background_flush_avg_ms=%.3f "
-                "background_flushes_delta=%llu\n",
+                "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f flush_mu_hold_delta_ms=%.3f "
+                "compaction_mu_wait_delta_ms=%.3f compaction_lock_owned_hold_delta_ms=%.3f "
+                "immutable_publish_delta_ms=%.3f background_flush_avg_ms=%.3f "
+                "background_flushes_delta=%llu\\n",
                 static_cast<double>(flush_wait_delta) / 1.0e6,
-                static_cast<double>(publish_delta) / 1.0e6,
+                static_cast<double>(flush_hold_delta) / 1.0e6,
+                static_cast<double>(compact_wait_delta) / 1.0e6,
                 static_cast<double>(compact_hold_delta) / 1.0e6,
+                static_cast<double>(publish_delta) / 1.0e6,
                 bg_flush_avg_ms,
                 static_cast<unsigned long long>(bg_flush_count_delta));
 
