@@ -778,7 +778,7 @@ namespace lsm {
             AtomicDurationCounter wal_group_commit_wait;
             std::atomic<uint64_t> wal_append_io_ns{ 0 };      // WritableFile::Append（ns，同上）
             std::atomic<uint64_t> wal_flush_to_os_ns{ 0 };    // WritableFile::Flush（ns，同上）
-            std::atomic<uint64_t> wal_sync_ns{ 0 };           // WritableFile::Sync（ns，同上）           // WAL fsync（ns，同上）
+            std::atomic<uint64_t> wal_sync_ns{ 0 };           // WritableFile::Sync（ns，同上）
             std::atomic<uint64_t> wal_batches{ 0 };           // WAL 批次数（批，同上）
             std::atomic<uint64_t> wal_records{ 0 };           // WAL 记录数（条，同上）
             // WAL 批次大小直方图（已轮转代际累计）：[i]=恰好 i 条的批次数（i=1..7），[8]=>=8。
