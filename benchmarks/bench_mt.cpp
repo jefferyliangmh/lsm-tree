@@ -165,6 +165,43 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
             (unsigned long long)Delta(before.wal_batch_hist[i], after.wal_batch_hist[i]));
     }
     std::printf("\n");
+    std::printf("[WRITE-COORD] gate=%.0f completion_prepare=%.0f completion_publish=%.0f "
+        "completion_lock=%.0f rotation_lock=%.0f rotation_prepare=%.0f rotation_commit=%.0f ns/op\n",
+        ns_per_op(Delta(before.checkpoint_gate_wait.total_ns, after.checkpoint_gate_wait.total_ns)),
+        ns_per_op(Delta(before.completion_prepare.total_ns, after.completion_prepare.total_ns)),
+        ns_per_op(Delta(before.completion_publish.total_ns, after.completion_publish.total_ns)),
+        ns_per_op(Delta(before.completion_lock_wait.total_ns, after.completion_lock_wait.total_ns)),
+        ns_per_op(Delta(before.rotation_lock_wait.total_ns, after.rotation_lock_wait.total_ns)),
+        ns_per_op(Delta(before.rotation_prepare.total_ns, after.rotation_prepare.total_ns)),
+        ns_per_op(Delta(before.rotation_commit.total_ns, after.rotation_commit.total_ns)));
+    std::printf("[MEMTABLE-MICRO] key_encode=%.0f shard_lock=%.0f search=%.0f node_create=%.0f "
+        "node_link=%.0f ns/op; nodes=%llu node_bytes=%llu search_steps=%llu comparisons=%llu "
+        "heap_key_fallbacks=%llu\n",
+        ns_per_op(Delta(before.memtable_key_encode.total_ns, after.memtable_key_encode.total_ns)),
+        ns_per_op(Delta(before.memtable_shard_lock_wait.total_ns, after.memtable_shard_lock_wait.total_ns)),
+        ns_per_op(Delta(before.memtable_skiplist_search.total_ns, after.memtable_skiplist_search.total_ns)),
+        ns_per_op(Delta(before.memtable_skiplist_node_create.total_ns, after.memtable_skiplist_node_create.total_ns)),
+        ns_per_op(Delta(before.memtable_skiplist_node_link.total_ns, after.memtable_skiplist_node_link.total_ns)),
+        (unsigned long long)Delta(before.skiplist_node_allocations, after.skiplist_node_allocations),
+        (unsigned long long)Delta(before.skiplist_node_bytes, after.skiplist_node_bytes),
+        (unsigned long long)Delta(before.skiplist_search_steps, after.skiplist_search_steps),
+        (unsigned long long)Delta(before.skiplist_comparisons, after.skiplist_comparisons),
+        (unsigned long long)Delta(before.skiplist_key_heap_fallbacks, after.skiplist_key_heap_fallbacks));
+    std::printf("[MEMTABLE-OTHER] meta_lock=%.0f meta_append=%.0f flat_append=%.0f "
+        "flat_merge=%.0f flat_snapshot=%.0f flat_accounting=%.0f ns/op; "
+        "meta_records=%llu flat_chunks=%llu flat_merged_records=%llu\n",
+        ns_per_op(Delta(before.memtable_meta_lock_wait.total_ns, after.memtable_meta_lock_wait.total_ns)),
+        ns_per_op(Delta(before.memtable_meta_append.total_ns, after.memtable_meta_append.total_ns)),
+        ns_per_op(Delta(before.memtable_flat_record_append.total_ns, after.memtable_flat_record_append.total_ns)),
+        ns_per_op(Delta(before.memtable_flat_run_merge.total_ns, after.memtable_flat_run_merge.total_ns)),
+        ns_per_op(Delta(before.memtable_flat_snapshot_publish.total_ns, after.memtable_flat_snapshot_publish.total_ns)),
+        ns_per_op(Delta(before.memtable_flat_index_accounting.total_ns, after.memtable_flat_index_accounting.total_ns)),
+        (unsigned long long)Delta(before.meta_records, after.meta_records),
+        (unsigned long long)Delta(before.flat_chunk_allocations, after.flat_chunk_allocations),
+        (unsigned long long)Delta(before.flat_run_merge_records, after.flat_run_merge_records));
+    std::printf("[SCHEDULE-SUBMIT] flush=%.0f compaction=%.0f ns/op\n",
+        ns_per_op(Delta(before.flush_schedule_submit.total_ns, after.flush_schedule_submit.total_ns)),
+        ns_per_op(Delta(before.compaction_schedule_submit.total_ns, after.compaction_schedule_submit.total_ns)));
     std::printf("[BG-FLUSH] count=%llu aggregate=%.3f ms avg=%.3f ms\n",
         (unsigned long long)flushes, flush_ns / 1e6,
         flushes == 0 ? 0.0 : flush_ns / 1e6 / flushes);

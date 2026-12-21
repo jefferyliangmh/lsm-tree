@@ -124,6 +124,22 @@ int main() {
                 duration_complete(value.write_path.memtable_add) &&
                 duration_complete(value.write_path.rotation) &&
                 duration_complete(value.write_path.wal_encode) &&
+                duration_complete(value.write_path.checkpoint_gate_wait) &&
+                duration_complete(value.write_path.completion_prepare) &&
+                duration_complete(value.write_path.completion_publish) &&
+                duration_complete(value.write_path.completion_lock_wait) &&
+                duration_complete(value.write_path.memtable_key_encode) &&
+                duration_complete(value.write_path.memtable_shard_lock_wait) &&
+                duration_complete(value.write_path.memtable_skiplist_search) &&
+                duration_complete(value.write_path.memtable_skiplist_node_create) &&
+                duration_complete(value.write_path.memtable_skiplist_node_link) &&
+                duration_complete(value.write_path.memtable_meta_lock_wait) &&
+                duration_complete(value.write_path.memtable_meta_append) &&
+                duration_complete(value.write_path.rotation_lock_wait) &&
+                duration_complete(value.write_path.rotation_prepare) &&
+                duration_complete(value.write_path.rotation_commit) &&
+                duration_complete(value.write_path.flush_schedule_submit) &&
+                duration_complete(value.write_path.compaction_schedule_submit) &&
                 duration_complete(value.write_path.compaction_input_read) &&
                 duration_complete(value.write_path.compaction_output_build) &&
                 duration_complete(value.write_path.compaction_output_finish);
@@ -162,6 +178,18 @@ int main() {
         REQUIRE_METRIC(stats.write_path.memtable_add.calls == stats.write_path.memtable_add.eligible_calls);
         REQUIRE_METRIC(stats.write_path.rotation.calls > 0);
         REQUIRE_METRIC(stats.write_path.rotation.calls == stats.write_path.rotation.eligible_calls);
+        REQUIRE_METRIC(stats.write_path.memtable_key_encode.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_shard_lock_wait.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_skiplist_search.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_skiplist_node_create.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_skiplist_node_link.calls > 0);
+        REQUIRE_METRIC(stats.write_path.skiplist_node_allocations >= stats.puts);
+        REQUIRE_METRIC(stats.write_path.skiplist_node_bytes > 0);
+        REQUIRE_METRIC(stats.write_path.skiplist_search_steps > 0);
+        REQUIRE_METRIC(stats.write_path.skiplist_comparisons > 0);
+        REQUIRE_METRIC(stats.write_path.completion_prepare.calls > 0);
+        REQUIRE_METRIC(stats.write_path.completion_publish.calls > 0);
+        REQUIRE_METRIC(stats.write_path.completion_lock_wait.calls > 0);
         // 后台分布采样是全采样；每个分布都要报告 eligible 与真实样本数。
         REQUIRE_METRIC(stats.write_path.flush_latency.eligible_count > 0);
         REQUIRE_METRIC(stats.write_path.flush_latency.count == stats.write_path.flush_latency.eligible_count);

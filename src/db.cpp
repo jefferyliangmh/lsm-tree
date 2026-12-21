@@ -573,6 +573,27 @@ namespace lsm {
             impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_cas_batch_wait.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
+        // 高频微阶段使用与外层写路径相同的采样间隔；每项独立维护 eligible 分母。
+        impl_->stats_.checkpoint_gate_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.completion_prepare.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.completion_publish.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.completion_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_key_encode.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_shard_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_skiplist_search.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_skiplist_node_create.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_skiplist_node_link.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_meta_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_meta_append.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_flat_record_append.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_flat_run_merge.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_flat_snapshot_publish.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.memtable_flat_index_accounting.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.rotation_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.rotation_prepare.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.rotation_commit.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.flush_schedule_submit.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.compaction_schedule_submit.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.compaction_input_read.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.compaction_output_build.SetSamplingInterval(
@@ -1528,9 +1549,13 @@ namespace lsm {
             if (impl_->checkpoint_active_.load(std::memory_order_acquire)) {
                 write_lk.unlock();
                 std::unique_lock gate_lock(impl_->checkpoint_gate_mu_);
-                impl_->checkpoint_gate_cv_.wait(gate_lock, [&] {
-                    return !impl_->checkpoint_active_.load(std::memory_order_acquire);
-                });
+                {
+                    ScopedDurationRecorder gate_timer(impl_->stats_.checkpoint_gate_wait,
+                        impl_->opt_.collect_write_path_stats);
+                    impl_->checkpoint_gate_cv_.wait(gate_lock, [&] {
+                        return !impl_->checkpoint_active_.load(std::memory_order_acquire);
+                    });
+                }
                 continue;
             }
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
@@ -1576,6 +1601,8 @@ namespace lsm {
             // 已入队区间与此后可能乱序完成的全部预约。
             std::atomic<uint64_t>* ryw_bound = nullptr;
             try {
+                ScopedDurationRecorder prepare_timer(impl_->stats_.completion_prepare,
+                    impl_->opt_.collect_write_path_stats);
                 ryw_bound = PrepareThreadWriteBound();
                 std::lock_guard watermark_lk(impl_->watermark_mu_);
                 const size_t max_size = impl_->completed_ranges_.max_size();
@@ -1663,6 +1690,29 @@ namespace lsm {
             // 都结束之前，发生异常都必须让此代际只能恢复。
             wal_range_pending_apply = s;
 
+            MemTableWriteMetrics memtable_metrics;
+            if (impl_->opt_.collect_write_path_stats) {
+                auto& ms = impl_->stats_;
+                memtable_metrics.key_encode = &ms.memtable_key_encode;
+                memtable_metrics.shard_lock_wait = &ms.memtable_shard_lock_wait;
+                memtable_metrics.skiplist_search = &ms.memtable_skiplist_search;
+                memtable_metrics.skiplist_node_create = &ms.memtable_skiplist_node_create;
+                memtable_metrics.skiplist_node_link = &ms.memtable_skiplist_node_link;
+                memtable_metrics.meta_lock_wait = &ms.memtable_meta_lock_wait;
+                memtable_metrics.meta_append = &ms.memtable_meta_append;
+                memtable_metrics.flat_record_append = &ms.memtable_flat_record_append;
+                memtable_metrics.flat_run_merge = &ms.memtable_flat_run_merge;
+                memtable_metrics.flat_snapshot_publish = &ms.memtable_flat_snapshot_publish;
+                memtable_metrics.flat_index_accounting = &ms.memtable_flat_index_accounting;
+                memtable_metrics.skiplist_node_allocations = &ms.skiplist_node_allocations;
+                memtable_metrics.skiplist_node_bytes = &ms.skiplist_node_bytes;
+                memtable_metrics.skiplist_key_heap_fallbacks = &ms.skiplist_key_heap_fallbacks;
+                memtable_metrics.skiplist_search_steps = &ms.skiplist_search_steps;
+                memtable_metrics.skiplist_comparisons = &ms.skiplist_comparisons;
+                memtable_metrics.meta_records = &ms.meta_records;
+                memtable_metrics.flat_chunk_allocations = &ms.flat_chunk_allocations;
+                memtable_metrics.flat_run_merge_records = &ms.flat_run_merge_records;
+            }
             bool need_flush = false;
             size_t user_bytes = 0;
             // 循环意图: 累计本批用户字节数（key+value，不含内部编码开销），供统计。
@@ -1686,7 +1736,8 @@ namespace lsm {
                 try {
                     for (const auto& e : entries) {
                         detail::ApplyWrite(impl_->mutable_mem_.get(), e.type,
-                            e.key, e.value, seq);
+                            e.key, e.value, seq, impl_->opt_.collect_write_path_stats
+                                ? &memtable_metrics : nullptr);
                         ++seq;
                     }
                 }
@@ -1855,7 +1906,14 @@ namespace lsm {
                 return g_completion_pause_release.load(std::memory_order_acquire);
             });
         }
-        std::lock_guard lk(impl_->watermark_mu_);
+        ScopedDurationRecorder publish_timer(impl_->stats_.completion_publish,
+            impl_->opt_.collect_write_path_stats);
+        std::unique_lock watermark_lock(impl_->watermark_mu_, std::defer_lock);
+        {
+            ScopedDurationRecorder lock_timer(impl_->stats_.completion_lock_wait,
+                impl_->opt_.collect_write_path_stats);
+            watermark_lock.lock();
+        }
         // 每个调用方都持有一个预预约槽。在与新预约相同的 mutex 下递减，
         // 以保持容量不变量。
         if (impl_->completion_slots_inflight_ > 0)
@@ -1871,11 +1929,16 @@ namespace lsm {
             if (last + 1 > impl_->next_expected_) impl_->next_expected_ = last + 1;
         }
         else {
+            impl_->stats_.completion_out_of_order_ranges.fetch_add(1, std::memory_order_relaxed);
             // 容量在发出对应 WAL 序列区间之前就已预约。
             // 这里的插入只移动 trivial pair，不会分配。
             auto it = impl_->completed_ranges_.begin();
             while (it != impl_->completed_ranges_.end() && it->first < first) ++it;
             impl_->completed_ranges_.insert(it, std::make_pair(first, last));
+            size_t peak = impl_->stats_.completion_pending_ranges_peak.load(std::memory_order_relaxed);
+            while (peak < impl_->completed_ranges_.size() &&
+                !impl_->stats_.completion_pending_ranges_peak.compare_exchange_weak(
+                    peak, impl_->completed_ranges_.size(), std::memory_order_relaxed)) {}
         }
         // 循环意图: 从水位边界起吸收所有已就绪的连续区间；遇到空洞即停。
         while (!impl_->completed_ranges_.empty() &&
@@ -2775,9 +2838,13 @@ namespace lsm {
         // 整个轮转期间写入暂停。
         // defer_lock 让两把锁按模式各取所需，避免无谓加锁。
         std::unique_lock rotate_serial_lk(impl_->rotate_mu_, std::defer_lock);
-        if (impl_->opt_.async_rotation_io) { rotate_serial_lk.lock(); }
         std::unique_lock write_lk(impl_->write_mu_, std::defer_lock);
-        if (!impl_->opt_.async_rotation_io) { write_lk.lock(); }
+        {
+            ScopedDurationRecorder lock_timer(impl_->stats_.rotation_lock_wait,
+                impl_->opt_.collect_write_path_stats);
+            if (impl_->opt_.async_rotation_io) rotate_serial_lk.lock();
+            else write_lk.lock();
+        }
         if (impl_->versions_.CommitStateUncertain())
             return Status::IOError("database commit state is uncertain; reopen database");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
@@ -2823,11 +2890,19 @@ namespace lsm {
         // 先持久化空 segment 0 与目录项，再提交 generation 创建事件；
         // 只有 MANIFEST 提交后才启动 WAL 的预建/Sync 回调，保证回调能验证代际。
         std::unique_ptr<WAL> new_wal;
-        st = impl_->CreateTrackedWalGeneration(new_log_number, last_sequence + 1,
-            impl_->versions_.WalLegacyMaxGeneration(), false, &new_wal);
+        {
+            ScopedDurationRecorder prepare_timer(impl_->stats_.rotation_prepare,
+                impl_->opt_.collect_write_path_stats);
+            st = impl_->CreateTrackedWalGeneration(new_log_number, last_sequence + 1,
+                impl_->versions_.WalLegacyMaxGeneration(), false, &new_wal);
+        }
         if (!st.ok()) return st;
 
         {
+            // 本阶段包含发布前独占锁等待、旧 WAL 退役、新 MemTable 准备与
+            // 活动 WAL/读视图切换；与 rotation_prepare 为前后串行阶段。
+            ScopedDurationRecorder commit_timer(impl_->stats_.rotation_commit,
+                impl_->opt_.collect_write_path_stats);
             // 异步路径在此刻才取独占锁：I/O 已经做完，临界区只剩指针替换。
             if (impl_->opt_.async_rotation_io) { write_lk.lock(); }
             if (impl_->memtable_apply_failed_.load(std::memory_order_acquire)) {
@@ -3711,7 +3786,10 @@ namespace lsm {
             return;
         bool queued = false;
         try {
-            queued = impl_->scheduler_->ScheduleFlush([this] {
+            {
+                ScopedDurationRecorder submit_timer(impl_->stats_.flush_schedule_submit,
+                    impl_->opt_.collect_write_path_stats);
+                queued = impl_->scheduler_->ScheduleFlush([this] {
             struct InflightReset {
                 std::atomic<bool>& flag;
                 bool active = true;
@@ -3753,7 +3831,8 @@ namespace lsm {
                         impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes));
             }
             if (more) ScheduleFlushWork();
-            });
+                });
+            }
         }
         catch (...) {
             impl_->flush_inflight_.store(false, std::memory_order_release);
@@ -3902,7 +3981,10 @@ namespace lsm {
         }
         bool queued = false;
         try {
-            queued = impl_->scheduler_->ScheduleCompaction([this] {
+            {
+                ScopedDurationRecorder submit_timer(impl_->stats_.compaction_schedule_submit,
+                    impl_->opt_.collect_write_path_stats);
+                queued = impl_->scheduler_->ScheduleCompaction([this] {
             struct InflightReset {
                 std::atomic<bool>& flag;
                 bool active = true;
@@ -3934,7 +4016,8 @@ namespace lsm {
             if (!impl_->shutdown_.load(std::memory_order_acquire) &&
                 impl_->compaction_pending_.load(std::memory_order_acquire))
                 ScheduleCompactionWork();
-            });
+                });
+            }
         }
         catch (...) {
             impl_->compaction_inflight_.store(false, std::memory_order_release);
@@ -6152,6 +6235,36 @@ namespace lsm {
         s.write_path.memtable_add_ns = s.write_path.memtable_add.EstimatedTotalNs();
         s.write_path.rotation = impl_->stats_.rotation.Snapshot();
         s.write_path.rotation_ns = s.write_path.rotation.EstimatedTotalNs();
+        s.write_path.checkpoint_gate_wait = impl_->stats_.checkpoint_gate_wait.Snapshot();
+        s.write_path.completion_prepare = impl_->stats_.completion_prepare.Snapshot();
+        s.write_path.completion_publish = impl_->stats_.completion_publish.Snapshot();
+        s.write_path.completion_lock_wait = impl_->stats_.completion_lock_wait.Snapshot();
+        s.write_path.memtable_key_encode = impl_->stats_.memtable_key_encode.Snapshot();
+        s.write_path.memtable_shard_lock_wait = impl_->stats_.memtable_shard_lock_wait.Snapshot();
+        s.write_path.memtable_skiplist_search = impl_->stats_.memtable_skiplist_search.Snapshot();
+        s.write_path.memtable_skiplist_node_create = impl_->stats_.memtable_skiplist_node_create.Snapshot();
+        s.write_path.memtable_skiplist_node_link = impl_->stats_.memtable_skiplist_node_link.Snapshot();
+        s.write_path.memtable_meta_lock_wait = impl_->stats_.memtable_meta_lock_wait.Snapshot();
+        s.write_path.memtable_meta_append = impl_->stats_.memtable_meta_append.Snapshot();
+        s.write_path.memtable_flat_record_append = impl_->stats_.memtable_flat_record_append.Snapshot();
+        s.write_path.memtable_flat_run_merge = impl_->stats_.memtable_flat_run_merge.Snapshot();
+        s.write_path.memtable_flat_snapshot_publish = impl_->stats_.memtable_flat_snapshot_publish.Snapshot();
+        s.write_path.memtable_flat_index_accounting = impl_->stats_.memtable_flat_index_accounting.Snapshot();
+        s.write_path.rotation_lock_wait = impl_->stats_.rotation_lock_wait.Snapshot();
+        s.write_path.rotation_prepare = impl_->stats_.rotation_prepare.Snapshot();
+        s.write_path.rotation_commit = impl_->stats_.rotation_commit.Snapshot();
+        s.write_path.flush_schedule_submit = impl_->stats_.flush_schedule_submit.Snapshot();
+        s.write_path.compaction_schedule_submit = impl_->stats_.compaction_schedule_submit.Snapshot();
+        s.write_path.skiplist_node_allocations = impl_->stats_.skiplist_node_allocations.load(std::memory_order_relaxed);
+        s.write_path.skiplist_node_bytes = impl_->stats_.skiplist_node_bytes.load(std::memory_order_relaxed);
+        s.write_path.skiplist_key_heap_fallbacks = impl_->stats_.skiplist_key_heap_fallbacks.load(std::memory_order_relaxed);
+        s.write_path.skiplist_search_steps = impl_->stats_.skiplist_search_steps.load(std::memory_order_relaxed);
+        s.write_path.skiplist_comparisons = impl_->stats_.skiplist_comparisons.load(std::memory_order_relaxed);
+        s.write_path.meta_records = impl_->stats_.meta_records.load(std::memory_order_relaxed);
+        s.write_path.flat_chunk_allocations = impl_->stats_.flat_chunk_allocations.load(std::memory_order_relaxed);
+        s.write_path.flat_run_merge_records = impl_->stats_.flat_run_merge_records.load(std::memory_order_relaxed);
+        s.write_path.completion_out_of_order_ranges = impl_->stats_.completion_out_of_order_ranges.load(std::memory_order_relaxed);
+        s.write_path.completion_max_pending_ranges = impl_->stats_.completion_pending_ranges_peak.load(std::memory_order_relaxed);
         s.write_path.background_flush_ns = impl_->stats_.background_flush_ns.load(std::memory_order_relaxed);
         s.write_path.background_flushes = impl_->stats_.background_flushes.load(std::memory_order_relaxed);
         s.write_path.flush_mutex_wait_ns = impl_->stats_.flush_mutex_wait_ns.load(std::memory_order_relaxed);

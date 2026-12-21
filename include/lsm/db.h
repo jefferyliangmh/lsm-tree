@@ -146,6 +146,37 @@ namespace lsm {
         DurationSnapshot rotation;
         // CAS leader 的主动聚批等待；与入队后批完成等待、Append/Sync 区间重叠。
         DurationSnapshot wal_cas_batch_wait;
+        // 写入协调微阶段。父子阶段存在包含关系，不可将它们与 write_latency 相加。
+        DurationSnapshot checkpoint_gate_wait;
+        DurationSnapshot completion_prepare;
+        DurationSnapshot completion_publish;
+        DurationSnapshot completion_lock_wait;
+        DurationSnapshot memtable_key_encode;
+        DurationSnapshot memtable_shard_lock_wait;
+        DurationSnapshot memtable_skiplist_search;
+        DurationSnapshot memtable_skiplist_node_create;
+        DurationSnapshot memtable_skiplist_node_link;
+        DurationSnapshot memtable_meta_lock_wait;
+        DurationSnapshot memtable_meta_append;
+        DurationSnapshot memtable_flat_record_append;
+        DurationSnapshot memtable_flat_run_merge;
+        DurationSnapshot memtable_flat_snapshot_publish;
+        DurationSnapshot memtable_flat_index_accounting;
+        DurationSnapshot rotation_lock_wait;
+        DurationSnapshot rotation_prepare;
+        DurationSnapshot rotation_commit;
+        DurationSnapshot flush_schedule_submit;
+        DurationSnapshot compaction_schedule_submit;
+        uint64_t skiplist_node_allocations = 0;
+        uint64_t skiplist_node_bytes = 0;
+        uint64_t skiplist_key_heap_fallbacks = 0;
+        uint64_t skiplist_search_steps = 0;
+        uint64_t skiplist_comparisons = 0;
+        uint64_t meta_records = 0;
+        uint64_t flat_chunk_allocations = 0;
+        uint64_t flat_run_merge_records = 0;
+        uint64_t completion_out_of_order_ranges = 0;
+        uint64_t completion_max_pending_ranges = 0;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -802,6 +833,39 @@ namespace lsm {
             AtomicDurationCounter memtable_lock_wait;
             AtomicDurationCounter memtable_add;
             AtomicDurationCounter rotation;
+            // 写入准入和顺序完成水位。
+            AtomicDurationCounter checkpoint_gate_wait;
+            AtomicDurationCounter completion_prepare;
+            AtomicDurationCounter completion_publish;
+            AtomicDurationCounter completion_lock_wait;
+            std::atomic<uint64_t> completion_out_of_order_ranges{ 0 };
+            std::atomic<uint64_t> completion_pending_ranges_peak{ 0 };
+            // MemTable 内部算法阶段。
+            AtomicDurationCounter memtable_key_encode;
+            AtomicDurationCounter memtable_shard_lock_wait;
+            AtomicDurationCounter memtable_skiplist_search;
+            AtomicDurationCounter memtable_skiplist_node_create;
+            AtomicDurationCounter memtable_skiplist_node_link;
+            AtomicDurationCounter memtable_meta_lock_wait;
+            AtomicDurationCounter memtable_meta_append;
+            AtomicDurationCounter memtable_flat_record_append;
+            AtomicDurationCounter memtable_flat_run_merge;
+            AtomicDurationCounter memtable_flat_snapshot_publish;
+            AtomicDurationCounter memtable_flat_index_accounting;
+            std::atomic<uint64_t> skiplist_node_allocations{ 0 };
+            std::atomic<uint64_t> skiplist_node_bytes{ 0 };
+            std::atomic<uint64_t> skiplist_key_heap_fallbacks{ 0 };
+            std::atomic<uint64_t> skiplist_search_steps{ 0 };
+            std::atomic<uint64_t> skiplist_comparisons{ 0 };
+            std::atomic<uint64_t> meta_records{ 0 };
+            std::atomic<uint64_t> flat_chunk_allocations{ 0 };
+            std::atomic<uint64_t> flat_run_merge_records{ 0 };
+            // 轮转与后台投递。
+            AtomicDurationCounter rotation_lock_wait;
+            AtomicDurationCounter rotation_prepare;
+            AtomicDurationCounter rotation_commit;
+            AtomicDurationCounter flush_schedule_submit;
+            AtomicDurationCounter compaction_schedule_submit;
             // 以下 WAL 细分项在轮转时从旧 WAL 收割累计；活跃 WAL 的实时值
             // 由 GetStats 现场相加，避免每次 Append 跨对象累加。
             std::atomic<uint64_t> wal_mutex_wait_ns{ 0 };     // WAL 组提交锁等待（ns，已轮转代际累计）
