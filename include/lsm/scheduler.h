@@ -41,7 +41,8 @@ namespace lsm {
     class BackgroundScheduler {
     public:
         // 功能: 建两个池。flush_threads / compaction_threads 各池线程数（<1 按 1）。
-        BackgroundScheduler(int flush_threads, int compaction_threads);
+        BackgroundScheduler(int flush_threads, int compaction_threads,
+            bool collect_metrics = false);
         // 功能: 依次 Shutdown 两个池（先 flush 后 compaction），drain 已入队任务。
         ~BackgroundScheduler();
 
@@ -61,6 +62,20 @@ namespace lsm {
         size_t CompactionQueuedFast() const noexcept { return compaction_.QueuedFast(); } // compaction 队列长度无锁读（背压用）
         uint64_t FlushCompleted() const noexcept { return flush_.Completed(); }           // flush 已完成任务数
         uint64_t CompactionCompleted() const noexcept { return compaction_.Completed(); } // compaction 已完成任务数
+        uint64_t FlushSubmitted() const noexcept { return flush_.Submitted(); }
+        uint64_t CompactionSubmitted() const noexcept { return compaction_.Submitted(); }
+        uint64_t FlushStarted() const noexcept { return flush_.Started(); }
+        uint64_t CompactionStarted() const noexcept { return compaction_.Started(); }
+        uint64_t FlushRunning() const noexcept { return flush_.Running(); }
+        uint64_t CompactionRunning() const noexcept { return compaction_.Running(); }
+        uint64_t FlushQueueWaitNs() const noexcept { return flush_.QueueWaitNs(); }
+        uint64_t CompactionQueueWaitNs() const noexcept { return compaction_.QueueWaitNs(); }
+        uint64_t FlushRunNs() const noexcept { return flush_.RunNs(); }
+        uint64_t CompactionRunNs() const noexcept { return compaction_.RunNs(); }
+        uint64_t FlushOldestQueueAgeNs() const { return flush_.OldestQueuedAgeNs(); }
+        uint64_t CompactionOldestQueueAgeNs() const { return compaction_.OldestQueuedAgeNs(); }
+        uint64_t FlushOldestInflightAgeNs() const { return flush_.OldestInflightAgeNs(); }
+        uint64_t CompactionOldestInflightAgeNs() const { return compaction_.OldestInflightAgeNs(); }
 
     private:
         util::ThreadPool flush_;       // flush 池（默认 1 线程）：消化 immutable memtable
