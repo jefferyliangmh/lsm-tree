@@ -2885,6 +2885,8 @@ namespace lsm {
                     std::memory_order_relaxed);
                 impl_->stats_.wal_sync_ns.fetch_add(old_wal_stats.sync_ns,
                     std::memory_order_relaxed);
+                impl_->stats_.wal_encode.Merge(old_wal_stats.encoding);
+                impl_->stats_.wal_metadata_commit.Merge(old_wal_stats.metadata_commit);
                 impl_->stats_.wal_batches.fetch_add(old_wal_stats.batches,
                     std::memory_order_relaxed);
                 impl_->stats_.wal_records.fetch_add(old_wal_stats.records,
@@ -5946,6 +5948,16 @@ namespace lsm {
                 wal_stats.append_io_ns;
             s.write_path.wal_sync_ns = impl_->stats_.wal_sync_ns.load(std::memory_order_relaxed) +
                 wal_stats.sync_ns;
+            s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
+            s.write_path.wal_encode.total_ns += wal_stats.encoding.total_ns;
+            s.write_path.wal_encode.calls += wal_stats.encoding.calls;
+            s.write_path.wal_encode.max_ns = std::max(s.write_path.wal_encode.max_ns,
+                wal_stats.encoding.max_ns);
+            s.write_path.wal_metadata_commit = impl_->stats_.wal_metadata_commit.Snapshot();
+            s.write_path.wal_metadata_commit.total_ns += wal_stats.metadata_commit.total_ns;
+            s.write_path.wal_metadata_commit.calls += wal_stats.metadata_commit.calls;
+            s.write_path.wal_metadata_commit.max_ns = std::max(
+                s.write_path.wal_metadata_commit.max_ns, wal_stats.metadata_commit.max_ns);
             s.write_path.wal_batches = impl_->stats_.wal_batches.load(std::memory_order_relaxed) +
                 wal_stats.batches;
             s.write_path.wal_records = impl_->stats_.wal_records.load(std::memory_order_relaxed) +
