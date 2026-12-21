@@ -168,7 +168,11 @@ namespace lsm {
                     metrics->skiplist_comparisons->fetch_add(comparisons, std::memory_order_relaxed);
             }
 
-            int height = RandomHeight();
+            int height = 1;
+            {
+                ScopedDurationRecorder timer(metrics ? metrics->skiplist_random_height : nullptr, metrics != nullptr);
+                height = RandomHeight();
+            }
             // 分支：新节点比当前表更高时，超出层的前驱就是头节点。
             // 表高要在节点链接完成之后再用 release 发布。若先抬高表高，
             // 读者 acquire 到新高度时更高层的 next 可能还没 release，
@@ -196,8 +200,11 @@ namespace lsm {
                     max_height_.store(height, std::memory_order_release);
             }
             // 统计计数 relaxed：仅用于容量/轮转判断，允许瞬时近似值。
-            size_.fetch_add(1, std::memory_order_relaxed);
-            bytes_.fetch_add(key.size() + value.size(), std::memory_order_relaxed);
+            {
+                ScopedDurationRecorder timer(metrics ? metrics->skiplist_accounting : nullptr, metrics != nullptr);
+                size_.fetch_add(1, std::memory_order_relaxed);
+                bytes_.fetch_add(key.size() + value.size(), std::memory_order_relaxed);
+            }
         }
 
         // 功能: 找到第一个 key >= target 的节点（Greater-or-Equal 查找）。
@@ -275,7 +282,7 @@ namespace lsm {
             //   8 字节 atomic 指针读写不跨缓存行，release/acquire 不会撕裂。
             //   历史教训：4 字节对齐时 next 槽可落在缓存行边界（addr%64==60），
             //   无锁读者拼出半新半旧指针导致段错误（lsm_soak 60s 档实测捕获）。
-            char* buf = arena_->AllocateAligned(total, 16);
+            char* buf = arena_->AllocateAligned(total, 16, metrics);
             if (metrics) {
                 if (metrics->skiplist_node_allocations)
                     metrics->skiplist_node_allocations->fetch_add(1, std::memory_order_relaxed);
@@ -285,24 +292,21 @@ namespace lsm {
 
             // padding_ 显式置 0：聚合初始化本就会值初始化补齐字段，但 GCC
             // -Wmissing-field-initializers 会告警；显式写出消除告警且语义不变。
-            Node* node = new (buf) Node{ height,
-                                        static_cast<uint32_t>(key.size()),
-                                        static_cast<uint32_t>(value.size()),
-                                        0u };
-
-            // atomic 不能靠 reinterpret_cast 凭空存在：逐个 placement new
-            // 初始化为 nullptr，保证对象生命周期合法。
-            auto* next = reinterpret_cast<std::atomic<Node*>*>(buf + sizeof(Node));
-            for (int i = 0; i < height; ++i)
-                new (&next[i]) std::atomic<Node*>(nullptr);
-
-            // 拷贝 key/value 到节点尾部内联存储（空串跳过 memcpy）。
-            char* key_dst = buf + sizeof(Node) + next_arr_size;
-            if (key.size() > 0)
-                std::memcpy(key_dst, key.data(), key.size());
-            char* value_dst = key_dst + key.size();
-            if (value.size() > 0)
-                std::memcpy(value_dst, value.data(), value.size());
+            Node* node = nullptr;
+            {
+                ScopedDurationRecorder timer(metrics ? metrics->skiplist_node_initialize : nullptr, metrics != nullptr);
+                node = new (buf) Node{ height, static_cast<uint32_t>(key.size()),
+                    static_cast<uint32_t>(value.size()), 0u };
+                auto* next = reinterpret_cast<std::atomic<Node*>*>(buf + sizeof(Node));
+                for (int i = 0; i < height; ++i) new (&next[i]) std::atomic<Node*>(nullptr);
+            }
+            {
+                ScopedDurationRecorder timer(metrics ? metrics->skiplist_node_copy : nullptr, metrics != nullptr);
+                char* key_dst = buf + sizeof(Node) + next_arr_size;
+                if (key.size() > 0) std::memcpy(key_dst, key.data(), key.size());
+                char* value_dst = key_dst + key.size();
+                if (value.size() > 0) std::memcpy(value_dst, value.data(), value.size());
+            }
 
             return node;
         }

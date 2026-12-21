@@ -149,6 +149,14 @@ int main() {
                 duration_complete(value.write_path.memtable_skiplist_search) &&
                 duration_complete(value.write_path.memtable_skiplist_node_create) &&
                 duration_complete(value.write_path.memtable_skiplist_node_link) &&
+                duration_complete(value.write_path.memtable_skiplist_random_height) &&
+                duration_complete(value.write_path.memtable_skiplist_node_initialize) &&
+                duration_complete(value.write_path.memtable_skiplist_node_copy) &&
+                duration_complete(value.write_path.memtable_skiplist_accounting) &&
+                duration_complete(value.write_path.memtable_arena_fast_allocate) &&
+                duration_complete(value.write_path.memtable_arena_standard_block_allocate) &&
+                duration_complete(value.write_path.memtable_arena_large_object_allocate) &&
+                duration_complete(value.write_path.memtable_flat_chunk_allocate) &&
                 duration_complete(value.write_path.memtable_meta_lock_wait) &&
                 duration_complete(value.write_path.memtable_meta_append) &&
                 duration_complete(value.write_path.rotation_lock_wait) &&
@@ -200,6 +208,11 @@ int main() {
         REQUIRE_METRIC(stats.write_path.memtable_skiplist_search.calls > 0);
         REQUIRE_METRIC(stats.write_path.memtable_skiplist_node_create.calls > 0);
         REQUIRE_METRIC(stats.write_path.memtable_skiplist_node_link.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_skiplist_random_height.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_skiplist_node_initialize.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_skiplist_node_copy.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_skiplist_accounting.calls > 0);
+        REQUIRE_METRIC(stats.write_path.memtable_arena_fast_allocate.calls > 0);
         REQUIRE_METRIC(stats.write_path.skiplist_node_allocations >= stats.puts);
         REQUIRE_METRIC(stats.write_path.skiplist_node_bytes > 0);
         REQUIRE_METRIC(stats.write_path.skiplist_search_steps > 0);
@@ -317,6 +330,8 @@ int main() {
         const auto flat_stats = flat_db.GetStats();
         REQUIRE_METRIC(flat_stats.puts == 512);
         REQUIRE_METRIC(flat_stats.write_path.memtable_flat_record_append.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.memtable_flat_chunk_allocate.calls > 0);
+        REQUIRE_METRIC(flat_stats.write_path.flat_chunk_bytes > 0);
         REQUIRE_METRIC(flat_stats.write_path.memtable_flat_run_merge.calls > 0);
         REQUIRE_METRIC(flat_stats.write_path.memtable_flat_snapshot_publish.calls > 0);
         REQUIRE_METRIC(flat_stats.write_path.memtable_flat_index_accounting.calls > 0);
@@ -325,6 +340,33 @@ int main() {
         REQUIRE_METRIC(flat_stats.write_path.memtable_key_encode.calls > 0);
     }
     fs::remove_all(flat_dir, ec);
+
+    // 放大每个 SkipList shard 的数据量，稳定触发 Arena 新标准块和大对象分配慢路径。
+    const fs::path arena_dir = dir.string() + "_arena";
+    fs::remove_all(arena_dir, ec);
+    {
+        lsm::Options arena_opt;
+        arena_opt.db_path = arena_dir.string();
+        arena_opt.memtable_bytes = 256ull * 1024 * 1024;
+        arena_opt.memtable_entries = 1000000;
+        arena_opt.sync_wal = false;
+        arena_opt.collect_write_path_stats = true;
+        arena_opt.write_path_stats_sample_every = 1;
+        lsm::DB arena_db(arena_opt);
+        for (int i = 0; i < 4096; ++i)
+            REQUIRE_METRIC(arena_db.Put("arena-small-" + std::to_string(i), std::string(32, 's')).ok());
+        for (int i = 0; i < 32; ++i)
+            REQUIRE_METRIC(arena_db.Put("arena-large-" + std::to_string(i), std::string(2048, 'L')).ok());
+        const auto arena_stats = arena_db.GetStats();
+        REQUIRE_METRIC(arena_stats.puts == 4128);
+        REQUIRE_METRIC(arena_stats.write_path.memtable_arena_standard_block_allocate.calls > 0);
+        REQUIRE_METRIC(arena_stats.write_path.memtable_arena_large_object_allocate.calls > 0);
+        REQUIRE_METRIC(arena_stats.write_path.arena_standard_blocks > 0);
+        REQUIRE_METRIC(arena_stats.write_path.arena_large_objects > 0);
+        REQUIRE_METRIC(arena_stats.write_path.arena_standard_block_bytes > 0);
+        REQUIRE_METRIC(arena_stats.write_path.arena_large_object_bytes > 0);
+    }
+    fs::remove_all(arena_dir, ec);
     fs::remove_all(dir, ec);
     return 0;
 }

@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
+#include "lsm/metrics.h"
 
 namespace lsm {
 
@@ -43,16 +44,20 @@ public:
     //   无 malloc、无锁，是写热点路径；不够则走慢路径换块/独立分配。
     // 参数: bytes 字节数。返回: 可写内存指针；bytes==0 返回 nullptr。
     // 线程安全: 非线程安全，调用方串行化。
-    char* Allocate(size_t bytes) {
+    char* Allocate(size_t bytes, MemTableWriteMetrics* metrics = nullptr) {
         if (bytes == 0) return nullptr;
-        // 快路径：当前块剩余空间足够，直接切走一段。
         if (bytes <= alloc_bytes_remaining_) {
+            ScopedDurationRecorder timer(metrics ? metrics->arena_fast_allocate : nullptr, metrics != nullptr);
+            if (metrics && metrics->arena_fast_allocations)
+                metrics->arena_fast_allocations->fetch_add(1, std::memory_order_relaxed);
             char* result = alloc_ptr_;
             alloc_ptr_ += bytes;
             alloc_bytes_remaining_ -= bytes;
             return result;
         }
-        return AllocateFallback(bytes);
+        if (metrics && metrics->arena_fallback_allocations)
+            metrics->arena_fallback_allocations->fetch_add(1, std::memory_order_relaxed);
+        return AllocateFallback(bytes, metrics);
     }
 
     // 功能: 分配至少 bytes 字节且首地址按 align 对齐（align 须为 2 的幂）。
@@ -61,12 +66,16 @@ public:
     //   （跳表节点头含 atomic 指针，需要对齐存储）。
     // 参数: bytes 字节数；align 对齐字节数，默认 max_align_t。
     // 返回: 对齐后的指针；0 字节请求返回 nullptr。线程安全: 同 Allocate。
-    char* AllocateAligned(size_t bytes, size_t align = alignof(std::max_align_t)) {
-        char* ptr = Allocate(bytes + align);
+    char* AllocateAligned(size_t bytes, size_t align = alignof(std::max_align_t),
+        MemTableWriteMetrics* metrics = nullptr) {
+        char* ptr = Allocate(bytes + align, metrics);
         if (!ptr) return nullptr;
         uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
-        // 位运算向上对齐：(addr + align-1) & ~(align-1)。
         uintptr_t aligned = (addr + align - 1) & ~(align - 1);
+        if (metrics && metrics->arena_alignment_slack_bytes) {
+            const size_t slack = static_cast<size_t>(aligned - addr);
+            metrics->arena_alignment_slack_bytes->fetch_add(align - slack, std::memory_order_relaxed);
+        }
         return reinterpret_cast<char*>(aligned);
     }
 
@@ -97,19 +106,29 @@ private:
     //   超过 3/4 的闲置空间；小对象新开一个 4KiB 标准块并立即切走 bytes，
     //   旧块剩余空间就此放弃（量级 < 1KiB，换取分配路径极简）。
     // 注意: malloc 失败直接 abort（OOM 不可恢复策略）。
-    char* AllocateFallback(size_t bytes) {
+    char* AllocateFallback(size_t bytes, MemTableWriteMetrics* metrics) {
         if (bytes > kBlockSize / 4) {
+            ScopedDurationRecorder timer(metrics ? metrics->arena_large_object_allocate : nullptr, metrics != nullptr);
             char* result = static_cast<char*>(std::malloc(bytes));
             if (!result) std::abort();
             large_allocations_.push_back(result);
             large_bytes_ += bytes;
+            if (metrics) {
+                if (metrics->arena_large_objects) metrics->arena_large_objects->fetch_add(1, std::memory_order_relaxed);
+                if (metrics->arena_large_object_bytes) metrics->arena_large_object_bytes->fetch_add(bytes, std::memory_order_relaxed);
+            }
             return result;
         }
+        ScopedDurationRecorder timer(metrics ? metrics->arena_standard_block_allocate : nullptr, metrics != nullptr);
         char* block = static_cast<char*>(std::malloc(kBlockSize));
         if (!block) std::abort();
         blocks_.push_back(block);
         alloc_ptr_ = block + bytes;
         alloc_bytes_remaining_ = kBlockSize - bytes;
+        if (metrics) {
+            if (metrics->arena_standard_blocks) metrics->arena_standard_blocks->fetch_add(1, std::memory_order_relaxed);
+            if (metrics->arena_standard_block_bytes) metrics->arena_standard_block_bytes->fetch_add(kBlockSize, std::memory_order_relaxed);
+        }
         return block;
     }
 

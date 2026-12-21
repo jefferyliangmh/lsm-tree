@@ -243,6 +243,16 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     PrintDurationCoverage("node_create", before.memtable_skiplist_node_create, after.memtable_skiplist_node_create);
     PrintDurationCoverage("node_link", before.memtable_skiplist_node_link, after.memtable_skiplist_node_link);
     std::printf("\n");
+    std::printf("[MEMTABLE-ALLOC] arena_fast=%.0f arena_std_block=%.0f arena_large=%.0f "
+        "height_pick=%.0f node_init=%.0f key_value_copy=%.0f node_accounting=%.0f flat_chunk=%.0f est_ns/op\n",
+        ns_per_op(EstimatedDurationDelta(before.memtable_arena_fast_allocate, after.memtable_arena_fast_allocate)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_arena_standard_block_allocate, after.memtable_arena_standard_block_allocate)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_arena_large_object_allocate, after.memtable_arena_large_object_allocate)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_skiplist_random_height, after.memtable_skiplist_random_height)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_skiplist_node_initialize, after.memtable_skiplist_node_initialize)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_skiplist_node_copy, after.memtable_skiplist_node_copy)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_skiplist_accounting, after.memtable_skiplist_accounting)),
+        ns_per_op(EstimatedDurationDelta(before.memtable_flat_chunk_allocate, after.memtable_flat_chunk_allocate)));
     std::printf("[MEMTABLE-OTHER] meta_lock=%.0f meta_append=%.0f flat_append=%.0f "
         "flat_merge=%.0f flat_snapshot=%.0f flat_accounting=%.0f est_ns/op; "
         "meta_records=%llu flat_chunks=%llu flat_merged_records=%llu\n",

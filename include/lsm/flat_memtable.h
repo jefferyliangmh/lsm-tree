@@ -119,10 +119,15 @@ namespace lsm {
             }
             // 慢路径：新开块；超大记录按需扩容，普通块 4KiB。
             const size_t cap = std::max(need, static_cast<size_t>(4096));
-            chunks_.push_back(std::make_unique<Chunk>(cap));
-            if (metrics && metrics->flat_chunk_allocations)
-                metrics->flat_chunk_allocations->fetch_add(1, std::memory_order_relaxed);
-            memory_bytes_.fetch_add(cap, std::memory_order_relaxed);
+            {
+                ScopedDurationRecorder timer(metrics ? metrics->flat_chunk_allocate : nullptr, metrics != nullptr);
+                chunks_.push_back(std::make_unique<Chunk>(cap));
+                if (metrics) {
+                    if (metrics->flat_chunk_allocations) metrics->flat_chunk_allocations->fetch_add(1, std::memory_order_relaxed);
+                    if (metrics->flat_chunk_bytes) metrics->flat_chunk_bytes->fetch_add(cap, std::memory_order_relaxed);
+                }
+                memory_bytes_.fetch_add(cap, std::memory_order_relaxed);
+            }
             Chunk& created = *chunks_.back();
             char* dest = created.data.get();
             WriteRecord(dest, key, value);
