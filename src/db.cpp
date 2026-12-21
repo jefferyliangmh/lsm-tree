@@ -213,7 +213,7 @@ namespace lsm {
                     *handle = nullptr;
                     try { FileSystem::Default()->UnlockFile(owned); }
                     catch (...) {
-                        std::fprintf(stderr, "[DB ctor] UnlockFile raised during rollback\\n");
+                        std::fprintf(stderr, "[DB ctor] UnlockFile raised during rollback\n");
                     }
                 }
                 if (registered && *registered && key) {
@@ -224,7 +224,7 @@ namespace lsm {
                         *registered = false;
                     }
                     catch (...) {
-                        std::fprintf(stderr, "[DB ctor] open-directory rollback failed\\n");
+                        std::fprintf(stderr, "[DB ctor] open-directory rollback failed\n");
                     }
                 }
             }
@@ -5826,7 +5826,7 @@ namespace lsm {
             const auto& wp = s.write_path;
             // 不输出阶段百分比：WAL Append 与其 queue/encode/append/Sync 子项、
             // Flush/Compaction 父子阶段以及并行任务可能重叠，不能构造一个可加总分母。
-            out += "snapshot_consistency=weak\\nattribution=overlapping_not_additive\\n";
+            out += "snapshot_consistency=weak\nattribution=overlapping_not_additive\n";
             append_kv("capacity_wait_ns", wp.capacity_wait_ns);
             append_kv("write_lock_wait_ns", wp.write_lock_wait_ns);
             append_kv("wal_append_total_inclusive_ns", wp.wal_append_ns);
@@ -5889,7 +5889,7 @@ namespace lsm {
                 out += buf;
             }
         } else if (name == "lsm.pending") {
-            out += "snapshot_consistency=weak\\n";
+            out += "snapshot_consistency=weak\n";
             append_kv("pending_compaction_bytes", s.pending_compaction_bytes);
             append_kv("write_stops", s.write_stops);
             append_kv("flush_backlog_queued_plus_running", s.flush_queue_depth);
