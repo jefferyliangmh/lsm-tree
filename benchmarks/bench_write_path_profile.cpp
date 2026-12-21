@@ -567,7 +567,7 @@ int main(int argc, char** argv) {
         ";async_rotation=" + std::to_string(opt.async_rotation_io ? 1 : 0);
 
     std::printf("[PROFILE-ENV] commit=%s compiler=%s compiler_version=%s build_type=%s "
-        "os=%s arch=%s hardware_threads=%u\\n",
+        "os=%s arch=%s hardware_threads=%u\n",
         LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,
         LSM_PROFILE_COMPILER_VERSION, LSM_PROFILE_BUILD_TYPE,
         ProfileOsName(), ProfileArchName(), std::thread::hardware_concurrency());
