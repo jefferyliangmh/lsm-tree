@@ -689,6 +689,10 @@ namespace lsm {
                             ? std::chrono::steady_clock::now()
                             : std::chrono::steady_clock::time_point{};
                         st = file_->Append(write_slice);
+                        // Append I/O 只包含 Append 调用；Sync 在下方独立计入 sync_ns，
+                        // 不把同一段设备同步延迟重复记入两个阶段。
+                        if (collect_write_path_stats_)
+                            append_io_ns_.fetch_add(NanosSince(a0), std::memory_order_relaxed);
                         if (st.ok()) {
                             if (last_record_sequence == 0) {
                                 st = Status::Corruption("WAL CAS batch has bytes but no record sequence");
@@ -727,8 +731,6 @@ namespace lsm {
                                 }
                             }
                         }
-                        if (collect_write_path_stats_)
-                            append_io_ns_.fetch_add(NanosSince(a0), std::memory_order_relaxed);
                         if (st.ok()) bytes_.fetch_add(write_size, std::memory_order_relaxed);
                     }
                 } catch (...) {
