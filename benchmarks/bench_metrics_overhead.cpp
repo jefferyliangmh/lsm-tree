@@ -5,7 +5,7 @@
 //       与 1/1 全采样，单线程和四线程各测一组，用实际墙钟耗时量化观测开销。
 // 口径: 计时覆盖 Put 循环及显式 Flush/Compact；建库、线程创建、析构与目录清理不计时。
 //       每次运行使用独立空目录；输出各重复测量值与中位数，不设置预设通过阈值。
-// 用法: lsm_bench_metrics_overhead [operations=50000] [repeats=3]
+// 用法: lsm_bench_metrics_overhead [operations=50000] [repeats=4]
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/options.h"
