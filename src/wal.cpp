@@ -1723,20 +1723,20 @@ namespace lsm {
         {
             std::lock_guard<std::mutex> io(io_mu_);
             if (!file_) return;
-            const auto sync_started = collect_write_path_stats_
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const auto flush_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             st = file_->Flush();
             if (collect_write_path_stats_)
                 flush_to_os_ns_.fetch_add(NanosSince(flush_started), std::memory_order_relaxed);
             if (st.ok()) {
+                const auto sync_started = collect_write_path_stats_
+                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (collect_write_path_stats_)
                     sync_calls_.fetch_add(1, std::memory_order_relaxed);
                 st = file_->Sync();
+                if (collect_write_path_stats_)
+                    sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
             }
-            if (collect_write_path_stats_)
-                sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
             if (st.ok()) {
                 synced_segment = segment_index_;
                 synced_size = file_->Size();
