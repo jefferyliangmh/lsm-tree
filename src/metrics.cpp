@@ -27,5 +27,8 @@ namespace lsm {
     std::atomic<uint64_t> EngineCounters::prefetch_blocks{ 0 };
     // 预取累计字节数。
     std::atomic<uint64_t> EngineCounters::prefetch_bytes{ 0 };
+    // Iterator 直接同步读取请求与返回字节；预读窗口按一次请求计，避免伪装成逐块 I/O。
+    std::atomic<uint64_t> EngineCounters::iterator_direct_read_calls{ 0 };
+    std::atomic<uint64_t> EngineCounters::iterator_direct_read_bytes{ 0 };
 
 } // namespace lsm
