@@ -635,12 +635,14 @@ int main(int argc, char** argv) {
             const auto backlog_delta = [](size_t now, size_t before) -> long long {
                 return static_cast<long long>(now) - static_cast<long long>(before);
             };
+            // run_ns 是多个任务运行时间的累计和，任务并发区间会重叠；
+            // 使用 aggregate_task_run_ms_delta，避免被误读成窗口墙钟耗时。
             SoakLog(report,
                 "[queue] window_s=%.3f flush_backlog=%zu backlog_delta=%lld inflight=%zu "
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
                 "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
                 "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
-                "run_ms_delta=%.3f\n",
+                "aggregate_task_run_ms_delta=%.3f\n",
                 window_s, s.flush_q, backlog_delta(s.flush_q, prev.flush_q), s.flush_inflight,
                 static_cast<unsigned long long>(flush_submitted_delta),
                 flush_submitted_delta / window_s,
@@ -655,7 +657,7 @@ int main(int argc, char** argv) {
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
                 "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
                 "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
-                "run_ms_delta=%.3f\n",
+                "aggregate_task_run_ms_delta=%.3f\n",
                 s.compact_q, backlog_delta(s.compact_q, prev.compact_q), s.compaction_inflight,
                 static_cast<unsigned long long>(compact_submitted_delta),
                 compact_submitted_delta / window_s,

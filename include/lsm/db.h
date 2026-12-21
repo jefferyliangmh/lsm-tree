@@ -172,7 +172,10 @@ namespace lsm {
         uint64_t flush_tasks_submitted = 0, flush_tasks_started = 0;
         uint64_t compaction_tasks_submitted = 0, compaction_tasks_started = 0;
         size_t flush_tasks_inflight = 0, compaction_tasks_inflight = 0;
+        // queue_wait_ns 是各个已开始任务的排队等待时长累计和（ns），不是窗口墙钟；
         uint64_t flush_queue_wait_ns = 0, compaction_queue_wait_ns = 0;
+        // task_run_ns 是各个已完成任务运行时长累计和（ns）；任务并行时区间会重叠。
+        // 因此累计值/窗口增量可以超过真实墙钟时长，不能直接当作单任务耗时。
         uint64_t flush_task_run_ns = 0, compaction_task_run_ns = 0;
         uint64_t flush_queue_oldest_age_ns = 0, compaction_queue_oldest_age_ns = 0;
         uint64_t flush_inflight_oldest_age_ns = 0, compaction_inflight_oldest_age_ns = 0;
