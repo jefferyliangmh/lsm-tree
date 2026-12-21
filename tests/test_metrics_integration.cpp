@@ -102,6 +102,24 @@ int main() {
         REQUIRE_METRIC(db.Flush().ok());
         REQUIRE_METRIC(db.Compact().ok());
 
+        // 单独走一次无预取的 SST 顺序迭代器，覆盖同步直接读取分支；
+        // Compaction 默认可走异步预取，不能只靠其 trailer 读取证明该分支。
+        std::string iterator_sst;
+        for (const auto& entry : fs::directory_iterator(dir)) {
+            if (entry.path().extension() == ".sst") {
+                iterator_sst = entry.path().string();
+                break;
+            }
+        }
+        REQUIRE_METRIC(!iterator_sst.empty());
+        auto iterator_reader = lsm::TableReader::Open(iterator_sst, nullptr, false, false);
+        REQUIRE_METRIC(iterator_reader != nullptr);
+        if (iterator_reader) {
+            lsm::TableReader::Iterator iterator(iterator_reader.get());
+            while (iterator.Valid()) iterator.Next();
+            REQUIRE_METRIC(iterator.status().ok());
+        }
+
         // GetStats 是逐字段 relaxed 读取的弱一致快照。任务的 eligible
         // 与 sample 分别在计时器构造/析构时递增，单次并发快照可短暂不相等。
         // 前台操作返回后等待队列与在途任务排空，并等待全采样字段收敛，
@@ -194,8 +212,8 @@ int main() {
         REQUIRE_METRIC(stats.compactions > 0);
         // Compaction 的 SST 顺序迭代器绕过 ReadBlock/cache；必须单独证明
         // 逻辑块读取与迭代器实际文件读取请求均进入 I/O 计数。
-        REQUIRE_METRIC(stats.block_reads + stats.prefetch_blocks > 0);
-        REQUIRE_METRIC(stats.block_read_bytes + stats.prefetch_bytes > 0);
+        REQUIRE_METRIC(stats.block_reads > 0);
+        REQUIRE_METRIC(stats.block_read_bytes > 0);
         REQUIRE_METRIC(stats.iterator_direct_read_calls > 0);
         REQUIRE_METRIC(stats.iterator_direct_read_bytes > 0);
 
