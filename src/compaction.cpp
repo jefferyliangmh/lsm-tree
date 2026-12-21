@@ -716,7 +716,12 @@ namespace lsm {
         Status alloc_st = allocate_file_number(&out_number);
         if (!alloc_st.ok()) return alloc_st;
         out_path = output_dir + "/" + std::to_string(out_number) + ".sst";
-        auto builder = std::make_unique<TableBuilder>(out_path, opt);
+        std::unique_ptr<TableBuilder> builder;
+        {
+            ScopedDurationRecorder output_open_timer(phase_metrics_.output_open,
+                phase_metrics_.enabled);
+            builder = std::make_unique<TableBuilder>(out_path, opt);
+        }
         builder->SetRateLimiter(rate_limiter_);   // C.2 后台写限速（可空）
         // cleanup_outputs: 失败兜底——关掉当前 builder 并删除当前半成品与
         // 全部已定型的输出 SST，清空元数据；保证失败不留孤儿文件、
@@ -1090,7 +1095,11 @@ namespace lsm {
                         return alloc_st;
                     }
                     out_path = output_dir + "/" + std::to_string(out_number) + ".sst";
-                    builder = std::make_unique<TableBuilder>(out_path, opt);
+                    {
+                        ScopedDurationRecorder output_open_timer(phase_metrics_.output_open,
+                            phase_metrics_.enabled);
+                        builder = std::make_unique<TableBuilder>(out_path, opt);
+                    }
                     builder->SetRateLimiter(rate_limiter_);   // C.2 后台写限速
                     out_has_entry = false;
                     out_max_seq = 0;  // C3：新输出重新累计
