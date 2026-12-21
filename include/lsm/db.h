@@ -75,7 +75,9 @@ namespace lsm {
         uint64_t memtable_add_ns = 0;        // memtable 逐条 Add 累计（ns）
         uint64_t rotation_ns = 0;            // 前台触发轮转的耗时（ns）
         uint64_t wal_mutex_wait_ns = 0;      // WAL 组提交锁等待（ns）
-        uint64_t wal_queue_wait_ns = 0;      // 跟随者等票号发布的等待（ns）
+        uint64_t wal_queue_wait_ns = 0;      // 传统组提交 follower 的 cv 等待（ns；与 Append/Sync 可能重叠）
+        uint64_t wal_ticket_wait_ns = 0;     // 编码顺序票号等待（ns；自旋+cv）
+        uint64_t wal_cas_completion_wait_ns = 0; // CAS 入队后等待批次完成（ns；与 leader Append/Sync 重叠）
         uint64_t wal_append_io_ns = 0;       // leader 实际写盘 I/O（ns）
         uint64_t wal_sync_ns = 0;            // WAL fsync 耗时（ns，全局 sync_wal 或按批 sync 触发才有值）
         uint64_t wal_batches = 0;            // WAL 批次数（批）；records/batches = 平均批聚合度
@@ -101,7 +103,8 @@ namespace lsm {
         // 不可简单相加推导端到端耗时或百分比。
         DurationSnapshot wal_encode;               // WAL 记录编码/CRC（Append、AppendBatch）
         DurationSnapshot wal_metadata_commit;      // WAL durable boundary 元数据提交（MANIFEST）
-        DurationSnapshot flush_iterate_add;         // immutable 遍历、Add 与 meta block 构建
+        DurationSnapshot flush_builder_open;         // 创建/打开 flush TableBuilder 输出文件
+        DurationSnapshot flush_iterate_add;           // immutable 遍历、Add 与 meta block 构建
         DurationSnapshot flush_finish;              // TableBuilder Finish/FinishUnsynced 内容收尾
         DurationSnapshot flush_file_sync;            // FinishUnsynced 后的 SyncAndClose；仅延迟同步路径
         DurationSnapshot flush_directory_sync;       // SST 目录项 SyncDir
@@ -114,6 +117,7 @@ namespace lsm {
         DurationSnapshot compaction_run;              // RunCompactionJob 任务级（inclusive）
         DurationSnapshot compaction_input_read;       // Iterator/Prefetch 输入读取（阶段级）
         DurationSnapshot compaction_merge_pipeline;   // 执行器归并主段（inclusive）
+        DurationSnapshot compaction_output_open;      // 创建/打开 compaction 输出 TableBuilder
         DurationSnapshot compaction_output_build;     // 输出 Add/FinishUnsynced
         DurationSnapshot compaction_output_sync;      // 输出 SST Sync/Close
         DurationSnapshot compaction_commit;           // 提交总段（inclusive）
@@ -766,7 +770,9 @@ namespace lsm {
             // 以下 WAL 细分项在轮转时从旧 WAL 收割累计；活跃 WAL 的实时值
             // 由 GetStats 现场相加，避免每次 Append 跨对象累加。
             std::atomic<uint64_t> wal_mutex_wait_ns{ 0 };     // WAL 组提交锁等待（ns，已轮转代际累计）
-            std::atomic<uint64_t> wal_queue_wait_ns{ 0 };     // 跟随者等票号（ns，同上）
+            std::atomic<uint64_t> wal_queue_wait_ns{ 0 };     // 跟随者 cv 等待（ns，同上）
+            std::atomic<uint64_t> wal_ticket_wait_ns{ 0 };    // 等待前序编码票号（ns，同上）
+            std::atomic<uint64_t> wal_cas_completion_wait_ns{ 0 }; // CAS 入队→本批完成（ns，同上）
             std::atomic<uint64_t> wal_append_io_ns{ 0 };      // leader 写盘 I/O（ns，同上）
             std::atomic<uint64_t> wal_sync_ns{ 0 };           // WAL fsync（ns，同上）
             std::atomic<uint64_t> wal_batches{ 0 };           // WAL 批次数（批，同上）
@@ -784,6 +790,7 @@ namespace lsm {
             AtomicLatencyHistogram compaction_latency;
             AtomicDurationCounter wal_encode;
             AtomicDurationCounter wal_metadata_commit;
+            AtomicDurationCounter flush_builder_open;
             AtomicDurationCounter flush_iterate_add;
             AtomicDurationCounter flush_finish;
             AtomicDurationCounter flush_file_sync;
@@ -797,6 +804,7 @@ namespace lsm {
             AtomicDurationCounter compaction_run;
             AtomicDurationCounter compaction_input_read;
             AtomicDurationCounter compaction_merge_pipeline;
+            AtomicDurationCounter compaction_output_open;
             AtomicDurationCounter compaction_output_build;
             AtomicDurationCounter compaction_output_sync;
             AtomicDurationCounter compaction_commit;
