@@ -434,6 +434,7 @@ Soak 必须证明真实 Flush 和 Compaction 路径被触发。显式调用 Flus
 - 缺口：`EstimatedTotalNs()` 在原始 `total_ns` 未溢出时，仍可能因 `total_ns * eligible_calls / calls` 外推达到 `uint64_t` 上限；旧接口只返回饱和值，Soak 会将其格式化为普通数值。
 - 修正：新增 `EstimatedTotalNsOverflowed()`；Soak 窗口估算与累计估算分别报告饱和状态，任何不可精确估算的耗时均输出 `unavailable`，不再输出貌似精确的毫秒值。原始样本耗时差分仍可在原始累计未溢出时单独保留。
 - 新增测试：原始累计未溢出但外推超限、恰好触及 `UINT64_MAX`、正常估算不溢出。
+- 后续修正：Soak 的 `*_estimate_overflow` 与 `*_total_estimate_overflow` 只报告外推本身的饱和；原始累计饱和由 `*_total_ns_overflow` 单独报告，避免两个原因被重复归类。对应提交 `94dc7ae457a4cd0802ad10ab7bf7a481785fb53d`。
 - 验证状态：本记录写入时尚未取得本轮最终 HEAD 的 CI 结果；不得将本轮修改标记为验证通过。下一步要求 Linux GCC Release 全量构建/CTest/Soak，以及 Linux TSan metrics 测试通过。开发阶段 Windows 继续按既定策略跳过，主分支合并前恢复三平台验证。
 
 
