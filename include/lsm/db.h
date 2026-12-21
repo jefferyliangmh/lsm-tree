@@ -57,6 +57,7 @@
 #include "lsm/sstable.h"
 #include "lsm/status.h"
 #include "lsm/version.h"
+#include "lsm/metrics.h"
 #include "lsm/version_set.h"
 #include "lsm/wal.h"
 #include "lsm/write_batch.h"
@@ -95,11 +96,36 @@ namespace lsm {
         LatencyHistogramSnapshot flush_latency;
         LatencyHistogramSnapshot flush_build_latency;
         LatencyHistogramSnapshot compaction_latency;
+
+        // 以下阶段计时是累计值（全量计时，collect_write_path_stats 开启时记录）。
+        // 它们用于窗口差分和任务归因；并行任务以及 inclusive 父子阶段可能重叠，
+        // 不可简单相加推导端到端耗时或百分比。
+        DurationSnapshot wal_encode;               // WAL 记录编码/CRC（Append、AppendBatch）
+        DurationSnapshot wal_metadata_commit;      // WAL durable boundary 元数据提交（MANIFEST）
+        DurationSnapshot flush_iterate_add;         // immutable 遍历、Add 与 meta block 构建
+        DurationSnapshot flush_finish;              // TableBuilder Finish/FinishUnsynced 内容收尾
+        DurationSnapshot flush_file_sync;            // FinishUnsynced 后的 SyncAndClose；仅延迟同步路径
+        DurationSnapshot flush_directory_sync;       // SST 目录项 SyncDir
+        DurationSnapshot flush_reader_open;          // 新 SST TableReader::Open
+        DurationSnapshot flush_manifest_commit;      // VersionSet::LogAndApply
+        DurationSnapshot flush_publish;              // immutable 出队与 SuperVersion 发布
+        DurationSnapshot flush_reclaim;               // 旧 WAL 回收
+        DurationSnapshot compaction_plan;             // PickCompaction 规划（每轮）
+        DurationSnapshot compaction_prepare;          // 输入 reader/快照/建表参数准备
+        DurationSnapshot compaction_run;              // RunCompactionJob 归并（inclusive）
+        DurationSnapshot compaction_commit;           // 提交总段（inclusive）
+        DurationSnapshot compaction_directory_sync;  // 输出/回收目录项同步
+        DurationSnapshot compaction_reader_open;      // 输出 SST reader 打开
+        DurationSnapshot compaction_manifest_commit; // VersionSet::LogAndApply
+        DurationSnapshot compaction_reclaim;          // 旧 SST cache eviction + 删除 + 目录同步
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
     // 各计数为读取瞬间的 relaxed 快照，字段间不保证同一时刻一致。
     struct Stats {
+        // GetStats 是观测快照：多个 relaxed 原子和互斥区读取并非同一时刻，
+        // 不得用于事务正确性、持久性或一致性判定。
+        bool weakly_consistent = true;
         uint64_t puts = 0, gets = 0, flushes = 0, compactions = 0;  // 写入条数/读次数/flush 次数/归并次数（次）
         WritePathStats write_path;               // 写路径分段耗时（见上）
         size_t memtable_entries = 0;             // 当前活跃 memtable 条数（条）
@@ -126,6 +152,14 @@ namespace lsm {
         uint64_t scheduler_compaction_tasks = 0; // compaction 池已完成任务（次）
         size_t flush_queue_depth = 0;            // flush 池排队深度（个）
         size_t compaction_queue_depth = 0;       // compaction 排队 + 在途（个，backlog 口径）
+        // 调度器累计计数可由相邻采样点差分得到窗口速率；队列/在途年龄是当前观测。
+        uint64_t flush_tasks_submitted = 0, flush_tasks_started = 0;
+        uint64_t compaction_tasks_submitted = 0, compaction_tasks_started = 0;
+        size_t flush_tasks_inflight = 0, compaction_tasks_inflight = 0;
+        uint64_t flush_queue_wait_ns = 0, compaction_queue_wait_ns = 0;
+        uint64_t flush_task_run_ns = 0, compaction_task_run_ns = 0;
+        uint64_t flush_queue_oldest_age_ns = 0, compaction_queue_oldest_age_ns = 0;
+        uint64_t flush_inflight_oldest_age_ns = 0, compaction_inflight_oldest_age_ns = 0;
         size_t active_snapshots = 0;             // B.3: 活跃读快照数（个）；长期不降=快照泄漏信号
         uint64_t io_overlap_events = 0;          // flush 与 compaction 同时在跑的事件数（次）
         std::string memtable_type;               // memtable 实现名（展示）
@@ -745,6 +779,24 @@ namespace lsm {
             AtomicLatencyHistogram flush_latency;
             AtomicLatencyHistogram flush_build_latency;
             AtomicLatencyHistogram compaction_latency;
+            AtomicDurationCounter wal_encode;
+            AtomicDurationCounter wal_metadata_commit;
+            AtomicDurationCounter flush_iterate_add;
+            AtomicDurationCounter flush_finish;
+            AtomicDurationCounter flush_file_sync;
+            AtomicDurationCounter flush_directory_sync;
+            AtomicDurationCounter flush_reader_open;
+            AtomicDurationCounter flush_manifest_commit;
+            AtomicDurationCounter flush_publish;
+            AtomicDurationCounter flush_reclaim;
+            AtomicDurationCounter compaction_plan;
+            AtomicDurationCounter compaction_prepare;
+            AtomicDurationCounter compaction_run;
+            AtomicDurationCounter compaction_commit;
+            AtomicDurationCounter compaction_directory_sync;
+            AtomicDurationCounter compaction_reader_open;
+            AtomicDurationCounter compaction_manifest_commit;
+            AtomicDurationCounter compaction_reclaim;
             std::atomic<size_t> immutable_memtables_peak{ 0 };  // 队列峰值（个）；CAS 循环取 max
             std::atomic<uint64_t> user_write_bytes{ 0 };      // 用户 key+value 字节累计（字节）
             std::atomic<uint64_t> flush_bytes{ 0 };           // flush 输出字节（字节）
