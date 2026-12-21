@@ -253,9 +253,10 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     std::printf("[SCHEDULE-SUBMIT] flush=%.0f compaction=%.0f est_ns/op\n",
         ns_per_op(EstimatedDurationDelta(before.flush_schedule_submit, after.flush_schedule_submit)),
         ns_per_op(EstimatedDurationDelta(before.compaction_schedule_submit, after.compaction_schedule_submit)));
-    std::printf("[WAL-MICRO] node_acquire=%.0f reserve=%.0f enqueue_link=%.0f queue_drain=%.0f "
+    std::printf("[WAL-MICRO] node_acquire=%.0f node_recycle=%.0f reserve=%.0f enqueue_link=%.0f queue_drain=%.0f "
         "batch_assemble=%.0f io_lock=%.0f buffer_build=%.0f prepare_write=%.0f durable_boundary=%.0f est_ns/op\n",
         ns_per_op(EstimatedDurationDelta(before.wal_cas_node_acquire, after.wal_cas_node_acquire)),
+        ns_per_op(EstimatedDurationDelta(before.wal_cas_node_recycle, after.wal_cas_node_recycle)),
         ns_per_op(EstimatedDurationDelta(before.wal_cas_enqueue_reserve, after.wal_cas_enqueue_reserve)),
         ns_per_op(EstimatedDurationDelta(before.wal_cas_enqueue_link, after.wal_cas_enqueue_link)),
         ns_per_op(EstimatedDurationDelta(before.wal_cas_queue_drain, after.wal_cas_queue_drain)),
@@ -266,6 +267,7 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
         ns_per_op(EstimatedDurationDelta(before.wal_durable_boundary, after.wal_durable_boundary)));
     std::printf("[WAL-MICRO-SAMPLES]");
     PrintDurationCoverage("node_acquire", before.wal_cas_node_acquire, after.wal_cas_node_acquire);
+    PrintDurationCoverage("node_recycle", before.wal_cas_node_recycle, after.wal_cas_node_recycle);
     PrintDurationCoverage("reserve", before.wal_cas_enqueue_reserve, after.wal_cas_enqueue_reserve);
     PrintDurationCoverage("link", before.wal_cas_enqueue_link, after.wal_cas_enqueue_link);
     PrintDurationCoverage("drain", before.wal_cas_queue_drain, after.wal_cas_queue_drain);

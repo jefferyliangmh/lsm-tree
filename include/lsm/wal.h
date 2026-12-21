@@ -79,6 +79,7 @@ namespace lsm {
             DurationSnapshot cas_batch_wait; // CAS leader 主动聚批窗口；与批完成等待重叠
             // CAS 入队拆分：节点分配/复用、tail 预留 CAS、next 链接发布、消费者 drain。
             DurationSnapshot cas_node_acquire;
+            DurationSnapshot cas_node_recycle;
             DurationSnapshot cas_enqueue_reserve;
             DurationSnapshot cas_enqueue_link;
             DurationSnapshot cas_queue_drain;
@@ -383,6 +384,7 @@ namespace lsm {
         AtomicDurationCounter cas_batch_wait_duration_;
         AtomicDurationCounter metadata_commit_duration_;
         AtomicDurationCounter cas_node_acquire_duration_;
+        AtomicDurationCounter cas_node_recycle_duration_;
         AtomicDurationCounter cas_enqueue_reserve_duration_;
         AtomicDurationCounter cas_enqueue_link_duration_;
         AtomicDurationCounter cas_queue_drain_duration_;

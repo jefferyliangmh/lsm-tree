@@ -179,6 +179,7 @@ namespace lsm {
         uint64_t completion_max_pending_ranges = 0;
         // WAL 内部拆分：CAS 队列节点/预留/链接/消费、IO 锁、缓冲组装和持久边界。
         DurationSnapshot wal_cas_node_acquire;
+        DurationSnapshot wal_cas_node_recycle;
         DurationSnapshot wal_cas_enqueue_reserve;
         DurationSnapshot wal_cas_enqueue_link;
         DurationSnapshot wal_cas_queue_drain;
@@ -900,6 +901,7 @@ namespace lsm {
             AtomicDurationCounter wal_group_commit_wait;
             AtomicDurationCounter wal_cas_batch_wait;
             AtomicDurationCounter wal_cas_node_acquire;
+            AtomicDurationCounter wal_cas_node_recycle;
             AtomicDurationCounter wal_cas_enqueue_reserve;
             AtomicDurationCounter wal_cas_enqueue_link;
             AtomicDurationCounter wal_cas_queue_drain;

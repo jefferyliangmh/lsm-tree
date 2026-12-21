@@ -129,6 +129,7 @@ int main() {
                 duration_complete(value.write_path.rotation) &&
                 duration_complete(value.write_path.wal_encode) &&
                 duration_complete(value.write_path.wal_cas_node_acquire) &&
+                duration_complete(value.write_path.wal_cas_node_recycle) &&
                 duration_complete(value.write_path.wal_cas_enqueue_reserve) &&
                 duration_complete(value.write_path.wal_cas_enqueue_link) &&
                 duration_complete(value.write_path.wal_cas_queue_drain) &&
@@ -226,6 +227,7 @@ int main() {
         REQUIRE_METRIC(stats.write_path.wal_metadata_commit.calls > 0);
         // 默认 WAL CAS 路径：验证从节点准备、队列预留/链接到 drain 和 I/O 锁均真实经过。
         REQUIRE_METRIC(stats.write_path.wal_cas_node_acquire.calls > 0);
+        REQUIRE_METRIC(stats.write_path.wal_cas_node_recycle.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_cas_enqueue_reserve.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_cas_enqueue_link.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_cas_queue_drain.calls > 0);

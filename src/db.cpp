@@ -578,7 +578,8 @@ namespace lsm {
         impl_->stats_.wal_cas_batch_wait.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
         for (AtomicDurationCounter* stage : {
-            &impl_->stats_.wal_cas_node_acquire, &impl_->stats_.wal_cas_enqueue_reserve,
+            &impl_->stats_.wal_cas_node_acquire, &impl_->stats_.wal_cas_node_recycle,
+            &impl_->stats_.wal_cas_enqueue_reserve,
             &impl_->stats_.wal_cas_enqueue_link, &impl_->stats_.wal_cas_queue_drain,
             &impl_->stats_.wal_cas_batch_assemble, &impl_->stats_.wal_io_mutex_wait,
             &impl_->stats_.wal_batch_buffer_build, &impl_->stats_.wal_prepare_write,
@@ -3061,6 +3062,7 @@ namespace lsm {
                 impl_->stats_.wal_group_commit_wait.Merge(old_wal_stats.group_commit_wait);
                 impl_->stats_.wal_cas_batch_wait.Merge(old_wal_stats.cas_batch_wait);
                 impl_->stats_.wal_cas_node_acquire.Merge(old_wal_stats.cas_node_acquire);
+                impl_->stats_.wal_cas_node_recycle.Merge(old_wal_stats.cas_node_recycle);
                 impl_->stats_.wal_cas_enqueue_reserve.Merge(old_wal_stats.cas_enqueue_reserve);
                 impl_->stats_.wal_cas_enqueue_link.Merge(old_wal_stats.cas_enqueue_link);
                 impl_->stats_.wal_cas_queue_drain.Merge(old_wal_stats.cas_queue_drain);
@@ -6377,6 +6379,7 @@ namespace lsm {
                 return total;
             };
             s.write_path.wal_cas_node_acquire = merge_duration(impl_->stats_.wal_cas_node_acquire.Snapshot(), wal_stats.cas_node_acquire);
+            s.write_path.wal_cas_node_recycle = merge_duration(impl_->stats_.wal_cas_node_recycle.Snapshot(), wal_stats.cas_node_recycle);
             s.write_path.wal_cas_enqueue_reserve = merge_duration(impl_->stats_.wal_cas_enqueue_reserve.Snapshot(), wal_stats.cas_enqueue_reserve);
             s.write_path.wal_cas_enqueue_link = merge_duration(impl_->stats_.wal_cas_enqueue_link.Snapshot(), wal_stats.cas_enqueue_link);
             s.write_path.wal_cas_queue_drain = merge_duration(impl_->stats_.wal_cas_queue_drain.Snapshot(), wal_stats.cas_queue_drain);

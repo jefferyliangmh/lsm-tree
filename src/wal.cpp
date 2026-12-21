@@ -178,6 +178,7 @@ namespace lsm {
         group_commit_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_batch_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_node_acquire_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        cas_node_recycle_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_enqueue_reserve_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_enqueue_link_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_queue_drain_duration_.SetSamplingInterval(tuning_.stats_sample_every);
@@ -310,6 +311,8 @@ namespace lsm {
 
     void WAL::RecycleCasNode(CasQNode* node) noexcept {
         if (!node) return;
+        ScopedDurationRecorder recycle_timer(cas_node_recycle_duration_,
+            collect_write_path_stats_);
         node->next.store(nullptr, std::memory_order_relaxed);
         node->value.seq = 0;
         node->value.sync = false;
@@ -549,8 +552,11 @@ namespace lsm {
 
         // CAS 竞争 leader：成功者自己批量刷盘（无跨线程调度）。
         bool expect = false;
-        if (cas_leader_.compare_exchange_strong(expect, true,
-            std::memory_order_acq_rel)) {
+        const bool became_leader = cas_leader_.compare_exchange_strong(expect, true,
+            std::memory_order_acq_rel);
+        if (!became_leader && collect_write_path_stats_)
+            cas_leader_contention_.fetch_add(1, std::memory_order_relaxed);
+        if (became_leader) {
             // 聚批窗口（tuning_.cas_batch_us>0 时）：拿权后微自旋等更多写者
             // 入队，批大 → 刷盘/交接次数少（云端批小 ~1.8 条时批固定开销主导）。
             // 自适应：按 ~1µs 片轮询队列序号，连续 ≈2µs 无新写者即提前带队
@@ -1006,8 +1012,11 @@ namespace lsm {
             cas_hole_cv_.notify_all();
 
             bool expect = false;
-            if (cas_leader_.compare_exchange_strong(expect, true,
-                std::memory_order_acq_rel)) {
+            const bool became_leader = cas_leader_.compare_exchange_strong(expect, true,
+                std::memory_order_acq_rel);
+            if (!became_leader && collect_write_path_stats_)
+                cas_leader_contention_.fetch_add(1, std::memory_order_relaxed);
+            if (became_leader) {
                 DrainCasGuarded();
                 cas_leader_.store(false, std::memory_order_release);
                 // 复查（与 AppendCasLeader 同协议）：IsEmpty/cas_hold_ 仅在
@@ -1015,7 +1024,11 @@ namespace lsm {
                 for (;;) {
                     bool e = false;
                     if (!cas_leader_.compare_exchange_strong(e, true,
-                        std::memory_order_acq_rel)) break;
+                        std::memory_order_acq_rel)) {
+                        if (collect_write_path_stats_)
+                            cas_leader_contention_.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
                     if (cas_queue_.IsEmpty() && cas_hold_head_ == nullptr) {
                         cas_leader_.store(false, std::memory_order_release);
                         break;
@@ -1681,8 +1694,6 @@ namespace lsm {
     Status WAL::CommitDurableBoundary(uint32_t segment, uint64_t durable_size,
         uint64_t last_sequence) {
         if (!metadata_callbacks_.durable_boundary) return Status::OK();
-        ScopedDurationRecorder boundary_timer(durable_boundary_duration_,
-            collect_write_path_stats_);
         // B18 测试暂停点：one-shot exchange 消费武装。四个调用点均已释放
         // mu_/io_mu_（见 wal.h 声明处注释），此处不持任何 WAL 内部锁，
         // 暂停期间其他写者/封口可继续推进，从而确定性制造跨段乱序提交。
@@ -1694,8 +1705,11 @@ namespace lsm {
                 return g_boundary_pause_release.load(std::memory_order_acquire);
             });
         }
+        // 从此处才开始计 durable boundary；前面的确定性测试暂停不属于运行成本。
+        ScopedDurationRecorder boundary_timer(durable_boundary_duration_,
+            collect_write_path_stats_);
         ScopedDurationRecorder metadata_timer(metadata_commit_duration_, collect_write_path_stats_);
-        try { return metadata_callbacks_.durable_boundary(segment, durable_size, last_sequence); }
+        try { return metadata_callbacks_.durable_boundary(segment, durable_size, last_sequence);}
         catch (const std::exception& e) {
             return Status::IOError(std::string("WAL durable-boundary callback threw: ") + e.what());
         }
@@ -2187,6 +2201,7 @@ namespace lsm {
         stats.metadata_commit = metadata_commit_duration_.Snapshot();
         stats.cas_batch_wait = cas_batch_wait_duration_.Snapshot();
         stats.cas_node_acquire = cas_node_acquire_duration_.Snapshot();
+        stats.cas_node_recycle = cas_node_recycle_duration_.Snapshot();
         stats.cas_enqueue_reserve = cas_enqueue_reserve_duration_.Snapshot();
         stats.cas_enqueue_link = cas_enqueue_link_duration_.Snapshot();
         stats.cas_queue_drain = cas_queue_drain_duration_.Snapshot();
