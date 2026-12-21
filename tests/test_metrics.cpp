@@ -189,6 +189,27 @@ int main() {
         REQUIRE_METRIC(d.max_ns == 107);
         REQUIRE_METRIC(d.ObservedSamplingRatio() == 0.25);
         REQUIRE_METRIC(d.EstimatedTotalNs() == 840);
+        REQUIRE_METRIC(!d.EstimatedTotalNsOverflowed());
+
+        // 原始样本和未加总的累计值均未溢出，但按 eligible/sample 外推后
+        // 超过 uint64_t 上限时，必须单独暴露“估算饱和”状态。
+        DurationSnapshot estimated_overflow;
+        estimated_overflow.total_ns =
+            (std::numeric_limits<uint64_t>::max)() / 2 + 1;
+        estimated_overflow.calls = 1;
+        estimated_overflow.eligible_calls = 2;
+        estimated_overflow.sampling_interval = 64;
+        REQUIRE_METRIC(!estimated_overflow.total_ns_overflow);
+        REQUIRE_METRIC(estimated_overflow.EstimatedTotalNsOverflowed());
+        REQUIRE_METRIC(estimated_overflow.EstimatedTotalNs() ==
+            (std::numeric_limits<uint64_t>::max)());
+
+        // 精确触及 uint64_t 上限也采用保守的不可精确报告语义。
+        DurationSnapshot exact_ceiling;
+        exact_ceiling.total_ns = (std::numeric_limits<uint64_t>::max)();
+        exact_ceiling.calls = 1;
+        exact_ceiling.eligible_calls = 1;
+        REQUIRE_METRIC(exact_ceiling.EstimatedTotalNsOverflowed());
 
         AtomicDurationCounter merged;
         merged.SetSamplingInterval(4);
@@ -198,6 +219,7 @@ int main() {
         REQUIRE_METRIC(m.calls == 2);
         REQUIRE_METRIC(m.total_ns == 210);
         REQUIRE_METRIC(m.EstimatedTotalNs() == 840);
+        REQUIRE_METRIC(!m.EstimatedTotalNsOverflowed());
 
         AtomicDurationCounter disabled;
         disabled.SetSamplingInterval(0);
