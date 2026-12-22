@@ -26,8 +26,8 @@
 //     时保留。Subcompaction 将 operand 元数据集中到首段，因此还会按每 key
 //     最小 operand sequence 精确保留需要的 Delete 屏障；无旧 operand 依赖的
 //     bottommost tombstone 仍可回收。
-//   - pipelined_compaction_io=true：Run 前先 PrefetchDataBlocks 批量
-//     异步预取输入文件数据块（随机读转顺序读），归并计算与读 I/O 重叠。
+//   - pipelined_compaction_io=true：归并前按 32 块窗口预取输入 SST，私有缓冲
+//     受单轮 16MiB 总预算约束；当前实现是有界 read-ahead，尚非与归并并发的流水线。
 // 性能相关: compaction 是写放大主因；输入选取决定归并量，归并循环是
 //   CPU 热点（堆/线性开关与 Slice 比较均为此）。
 // 注意事项: 本文件只产出 SST 与元数据（outputs），VersionEdit 提交由
@@ -1839,12 +1839,11 @@ namespace lsm {
         return st;
     }
 
-    // 功能: 流水线 compaction 入口（pipelined_compaction_io=true 时使用）：
-    //       归并计算前先用异步 I/O 后端批量预取全部输入 SST 的数据块进
-    //       block cache，再委托 SyncCompactionIO::Run 执行同样的归并。
-    // 原理: 预取把归并期间的逐块随机读转成批量异步顺序读，读 I/O 提前
-    //   完成后归并循环从 cache 命中取块，读盘与归并计算在时间上重叠，
-    //   降低 compaction 总时长。归并逻辑与同步路径完全共用，输出一致。
+    // 功能: compaction 有界 read-ahead 入口（pipelined_compaction_io=true 时使用）：
+    //       按 32 块窗口预取输入 SST 到私有缓冲，再委托 SyncCompactionIO::Run 归并。
+    // 原理: 单轮所有输入 reader 的未消费私有缓冲总预算为 16MiB；超预算尾部块
+    //   由 Iterator 同步读取。当前预取在归并前完成，尚未与归并计算并发重叠。
+    //   归并逻辑与同步路径完全共用，输出一致。
     // 参数/返回: 与 SyncCompactionIO::Run 完全相同。
     // 线程安全: 每个 compaction 任务独占调用；预取只写共享 block cache
     //   （分片 LRU 自带锁）。
@@ -1860,12 +1859,15 @@ namespace lsm {
         // 分支: 有可用异步后端才预取；无后端（平台不支持/未启用）直接
         // 走同步归并，行为与 SyncCompactionIO 完全一致。
         if (AsyncIOBackend* io = AsyncIOBackend::Default()) {
-            // 循环: 逐个输入文件批量预取数据块；null reader 跳过（Run 内
-            // 会统一报参数错误）。C4: 启用独立预取缓冲——输入块每块只读一次，
-            // 预取进私有缓冲供归并迭代器消费，不灌共享 cache 挤点查热块。
+            // 循环: 逐个输入文件按窗口预取；所有 reader 的私有缓冲合计受
+            // 16MiB 上限约束。null reader 跳过（Run 内会统一报参数错误）。
+            constexpr size_t kCompactionPrefetchBudgetBytes = 16ull * 1024 * 1024;
+            const size_t reader_count = std::max<size_t>(1, readers.size());
+            const size_t per_reader_budget =
+                kCompactionPrefetchBudgetBytes / reader_count;
             for (const auto& reader : readers) {
                 if (!reader) continue;
-                reader->EnablePrivatePrefetch(true);
+                reader->EnablePrivatePrefetch(true, per_reader_budget);
                 Status st;
                 {
                     ScopedDurationRecorder input_timer(phase_metrics_.input_read,

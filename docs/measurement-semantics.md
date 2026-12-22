@@ -204,8 +204,9 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 ## 16. SST 顺序迭代器 I/O 计数口径
 
 - `block_reads` / `block_read_bytes` 统计同步 SST 读取并通过 CRC 校验的逻辑数据块；既包含点查 `ReadBlock`，也包含顺序迭代器直接读取。由 `PrefetchDataBlocks` 提前读取的块由 `prefetch_blocks` / `prefetch_bytes` 单独统计，不重复计入同步读取；字节数包含块 trailer，不等同于用户数据字节。
-- `block_cache_lookups`、`block_cache_hits`、`block_cache_misses` 是同一组实际 `ShardedLRUCache::Lookup` 事件的进程级计数；命中率按 `hits/(hits+misses)` 或 `hits/lookups` 计算，不能把绕过 cache 的 `block_reads` 当作 miss。预取前的 cache 探测也计入 Lookup；绕过 cache、无 cache 实例的读取不计入。
-- `iterator_direct_read_calls` / `iterator_direct_read_bytes` 只统计 `TableReader::Iterator` 自身发起的同步文件读取请求及实际返回字节。预取命中后的 trailer 读取也计入；通过 `ReadBlock` 回退的压缩块读取仍由逻辑块计数覆盖，不重复计入此“直接读取”口径。
+- `block_cache_lookups`、`block_cache_hits`、`block_cache_misses` 是同一组实际 `ShardedLRUCache::Lookup` 事件的进程级计数；命中率按 `hits/(hits+misses)` 或 `hits/lookups` 计算，不能把绕过 cache 的 `block_reads` 当作 miss。共享 cache 模式下的预取前探测计入 Lookup；私有 compaction 预取绕过 cache，不计入 Lookup；无 cache 实例的读取同样不计入。
+- `iterator_direct_read_calls` / `iterator_direct_read_bytes` 只统计 `TableReader::Iterator` 自身发起的同步文件读取请求及实际返回字节。私有预取命中完全从缓冲消费，不产生直接文件读取；预算外块按同步读取统计。
+- `prefetch_bytes` 统计成功预取块的完整 SST 文件字节数，包含 5B block trailer；私有预取保留完整块与 trailer，Iterator 命中后在内存中校验并解压，不再为压缩类型二次读文件。私有预取单轮总预算为 16MiB，按输入 reader 均分；超预算的剩余块走同步 Iterator 路径。
 - 这些计数描述逻辑文件接口工作量，不代表物理设备 I/O 或系统调用数：mmap/page cache、异步批量请求和预取都可能改变底层 I/O 粒度。
 - 两项新增迭代器请求计数是进程级 relaxed 原子快照，多 DB 并发时会混合；基准必须在无其他 DB 干扰的独立进程中运行，并在轮次边界调用 `EngineCounters::Reset()`。
 - DB 级 `Stats` 暴露上述请求计数，`metrics_integration` 必须在真实后台 Compaction 后断言逻辑块读取与直接文件请求均非零。

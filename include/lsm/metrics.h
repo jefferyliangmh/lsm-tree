@@ -403,7 +403,7 @@ namespace lsm {
         static std::atomic<uint64_t> block_cache_hits;    // Lookup 命中次数
         static std::atomic<uint64_t> block_cache_misses;  // Lookup 未命中次数
         static std::atomic<uint64_t> prefetch_blocks;     // 预取的数据块数（块，迭代器扫描/compaction 流水线）
-        static std::atomic<uint64_t> prefetch_bytes;      // 预取的字节数（字节）
+        static std::atomic<uint64_t> prefetch_bytes;      // 预取完整 SST 文件字节数（含 5B trailer）
         static std::atomic<uint64_t> iterator_direct_read_calls; // Iterator 直接文件读取请求数（次）
         static std::atomic<uint64_t> iterator_direct_read_bytes; // Iterator 直接读取返回字节数（字节，含预读窗口）
 

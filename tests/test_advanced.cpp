@@ -1141,49 +1141,82 @@ static void TestC3TrivialMove() {
 // block cache（点查热块不被 compaction 输入挤掉）；迭代器消费私有缓冲后
 // 数据逐条正确，缓冲随消费收敛到空。未启用时保持旧行为（灌共享缓存）。
 static void TestC4PrivatePrefetch() {
-    auto opt = BaseOptions("c4_prefetch");
-    opt.memtable_entries = 100000;
-    opt.block_cache_capacity = 8ull << 20;
-    {
-        lsm::DB db(opt);
-        // 造一个多块 SST（值 200B × 300 条 ≈ 60KB > 4KB 块 → 十余块）。
-        const std::string val(200, 'v');
-        for (int i = 0; i < 300; ++i)
-            CHECK(db.Put("k" + std::to_string(i), val).ok());
-        CHECK(db.Flush().ok());
-    }
-    // 直接打开 SST 读取器验证预取分流（绕开 DB 读路径的缓存干扰）。
-    namespace fs = std::filesystem;
-    std::string sst_path;
-    {
-        std::error_code ec;
-        for (auto it = fs::directory_iterator(opt.db_path, ec);
-             !ec && it != fs::directory_iterator(); it.increment(ec)) {
-            if (it->path().extension() == ".sst") { sst_path = it->path().string(); break; }
+    auto run_case = [](const std::string& name, lsm::CompressionType compression,
+        bool use_mmap, size_t budget, bool expect_complete_prefetch) {
+        auto opt = BaseOptions(name);
+        opt.memtable_entries = 100000;
+        opt.block_cache_capacity = 8ull << 20;
+        opt.block_size = 1024;
+        opt.compression = compression;
+        const std::string value(200, 'v');
+        {
+            lsm::DB db(opt);
+            for (int i = 0; i < 300; ++i)
+                CHECK(db.Put("k" + std::to_string(i), value).ok());
+            CHECK(db.Flush().ok());
         }
-    }
-    CHECK(!sst_path.empty());
-    if (!sst_path.empty()) {
-        auto cache = std::make_shared<lsm::ShardedLRUCache>(8ull << 20, 2);
-        auto reader = lsm::TableReader::Open(sst_path, cache);
-        CHECK(reader != nullptr);
-        if (reader) {
-            lsm::AsyncIOBackend* io = lsm::AsyncIOBackend::Default();
-            // 启用独立缓冲 → 预取后共享 cache 占用应为 0（块全进私有缓冲）。
-            reader->EnablePrivatePrefetch(true);
-            if (io) {
-                CHECK(reader->PrefetchDataBlocks(io).ok());
-                CHECK(cache->TotalCharge() == 0);
+
+        namespace fs = std::filesystem;
+        std::string sst_path;
+        {
+            std::error_code ec;
+            for (auto it = fs::directory_iterator(opt.db_path, ec);
+                 !ec && it != fs::directory_iterator(); it.increment(ec)) {
+                if (it->path().extension() == ".sst") {
+                    sst_path = it->path().string();
+                    break;
+                }
             }
-            // 迭代器消费私有缓冲：300 条逐条正确（块从私有缓冲取，免磁盘读）。
-            auto it = reader->NewIterator();
-            int count = 0;
-            while (it.Valid()) { ++count; it.Next(); }
-            CHECK(it.status().ok());
-            CHECK(count == 300);
         }
-    }
-    CleanupDir(opt.db_path);
+        CHECK(!sst_path.empty());
+        if (!sst_path.empty()) {
+            auto cache = std::make_shared<lsm::ShardedLRUCache>(8ull << 20, 2);
+            auto reader = lsm::TableReader::Open(sst_path, cache, use_mmap, false);
+            CHECK(reader != nullptr);
+            if (reader) {
+                auto* io = lsm::AsyncIOBackend::Default();
+                reader->EnablePrivatePrefetch(true, budget);
+                lsm::EngineCounters::Reset();
+                CHECK(io != nullptr);
+                if (io) CHECK(reader->PrefetchDataBlocks(io).ok());
+                const uint64_t prefetched =
+                    lsm::EngineCounters::prefetch_blocks.load(std::memory_order_relaxed);
+                const uint64_t prefetch_bytes =
+                    lsm::EngineCounters::prefetch_bytes.load(std::memory_order_relaxed);
+                CHECK(prefetched > 0);
+                CHECK(prefetch_bytes > 0);
+                CHECK(prefetch_bytes <= budget);
+                CHECK(cache->TotalCharge() == 0);
+
+                auto it = reader->NewIterator();
+                int count = 0;
+                while (it.Valid()) {
+                    CHECK(it.value().ToString() == value);
+                    ++count;
+                    it.Next();
+                }
+                CHECK(it.status().ok());
+                CHECK(count == 300);
+                const uint64_t direct_reads =
+                    lsm::EngineCounters::iterator_direct_read_calls.load(
+                        std::memory_order_relaxed);
+                if (expect_complete_prefetch) CHECK(direct_reads == 0);
+                else CHECK(direct_reads > 0);
+            }
+        }
+        CleanupDir(opt.db_path);
+    };
+
+    run_case("c4_prefetch_uncompressed_native", lsm::CompressionType::kNone,
+        false, 1ull << 20, true);
+    run_case("c4_prefetch_uncompressed_mmap", lsm::CompressionType::kNone,
+        true, 1ull << 20, true);
+    run_case("c4_prefetch_lz4_native", lsm::CompressionType::kLZ4,
+        false, 1ull << 20, true);
+    run_case("c4_prefetch_lz4_mmap", lsm::CompressionType::kLZ4,
+        true, 1ull << 20, true);
+    run_case("c4_prefetch_bounded", lsm::CompressionType::kNone,
+        true, 8ull << 10, false);
 }
 
 // 验证意图: C4 压实失败退避——注入归并输出路径的写失败后，后台工单进入

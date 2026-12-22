@@ -1088,144 +1088,266 @@ private:
     //   不过仅跳过该块，不报错——后续 ReadBlock 会同步重读并如实报错。
     // 线程安全: const 可并发；cache 自带分片锁，后端需支持并发提交。
     Status TableReader::PrefetchDataBlocks(AsyncIOBackend* backend) const {
-        // 分支: 无后端/无文件/无数据块 → 无事可做，直接成功。
         if (!backend || !file_ || index_.empty()) return Status::OK();
 
-        // Pending: 一个待预取块的句柄与接收缓冲（块体+trailer）。
+        const bool private_prefetch =
+            private_prefetch_.load(std::memory_order_acquire);
+        if (!private_prefetch && !cache_) return Status::OK();
+
         struct Pending {
             BlockHandle handle;
             std::string buf;
+            size_t reserved_bytes = 0;
         };
-        std::vector<Pending> pending;
-        pending.reserve(index_.size());
-        // 循环: 筛出需要预取的块——已在 cache 的跳过（避免重复 I/O），
-        // 句柄越界的跳过（损坏块留给 ReadBlock 报错）。
-        for (const auto& entry : index_) {
-            if (cache_) {
-                ShardedLRUCache::CacheKey ck{ file_number_, entry.handle.offset };
-                EngineCounters::block_cache_lookups.fetch_add(1, std::memory_order_relaxed);
-                const auto cached = cache_->Lookup(ck);
-                if (cached) {
-                    EngineCounters::block_cache_hits.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                EngineCounters::block_cache_misses.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (entry.handle.size > SIZE_MAX - kBlockTrailerSize ||
-                !InRange(entry.handle.offset,
-                    entry.handle.size + kBlockTrailerSize, file_size_))
-                continue;
-            Pending item;
-            item.handle = entry.handle;
-            item.buf.resize(entry.handle.size + kBlockTrailerSize);
-            pending.push_back(std::move(item));
-        }
-
-        // kWindow: 单批异步请求数上界（32），限制在途 I/O 与缓冲内存。
         constexpr size_t kWindow = 32;
+        constexpr size_t kDefaultPrefetchBudgetBytes = 16ull * 1024 * 1024;
+        const size_t budget_bytes = private_prefetch
+            ? private_prefetch_limit_bytes_.load(std::memory_order_relaxed)
+            : kDefaultPrefetchBudgetBytes;
 
-        // mmap 文件路径: NativeHandle()==nullptr 表示 mmap 文件（无原生句柄
-        // 供异步 I/O 后端使用）。改用同步 Read（从映射区域 memcpy）逐块预取。
-        // 这保持了预取计数器正确性和测试兼容性。
-        if (file_->NativeHandle() == nullptr) {
-            for (auto& item : pending) {
-                Slice result;
-                Status rs = file_->Read(item.handle.offset,
-                    item.handle.size + kBlockTrailerSize, &result, item.buf.data());
-                if (!rs.ok() || result.size() != item.handle.size + kBlockTrailerSize)
+        const auto reserve_private = [this](size_t bytes) noexcept {
+            size_t current =
+                private_prefetch_buffered_bytes_.load(std::memory_order_relaxed);
+            const size_t limit =
+                private_prefetch_limit_bytes_.load(std::memory_order_relaxed);
+            for (;;) {
+                if (current > limit || bytes > limit - current) return false;
+                if (private_prefetch_buffered_bytes_.compare_exchange_weak(
+                    current, current + bytes,
+                    std::memory_order_relaxed, std::memory_order_relaxed))
+                    return true;
+            }
+        };
+        const auto release_item = [this](Pending& item) noexcept {
+            if (item.reserved_bytes != 0) {
+                private_prefetch_buffered_bytes_.fetch_sub(
+                    item.reserved_bytes, std::memory_order_relaxed);
+                item.reserved_bytes = 0;
+            }
+        };
+        const auto release_all = [&release_item](std::vector<Pending>& items) noexcept {
+            for (auto& item : items) release_item(item);
+        };
+        const auto store_private = [this, &release_item](Pending& item) noexcept {
+            try {
+                std::lock_guard<std::mutex> lk(prefetch_mu_);
+                const bool inserted = prefetch_buf_.try_emplace(
+                    item.handle.offset, std::move(item.buf)).second;
+                if (inserted) {
+                    item.reserved_bytes = 0;
+                    return true;
+                }
+            } catch (...) {
+                // 内存不足时放弃预取，后续 Iterator 走同步读取。
+            }
+            release_item(item);
+            return false;
+        };
+        const auto validate_block = [](const Pending& item,
+            CompressionType* type) noexcept {
+            if (item.buf.size() != item.handle.size + kBlockTrailerSize) return false;
+            *type = static_cast<CompressionType>(
+                static_cast<uint8_t>(item.buf[item.handle.size]));
+            uint32_t stored_crc = 0;
+            std::memcpy(&stored_crc,
+                item.buf.data() + item.handle.size + 1, sizeof(stored_crc));
+            return stored_crc == CRC32C::Compute(item.buf.data(), item.handle.size);
+        };
+        const auto record_prefetch = [](size_t bytes) noexcept {
+            EngineCounters::prefetch_blocks.fetch_add(1, std::memory_order_relaxed);
+            EngineCounters::prefetch_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        };
+
+        size_t cursor = 0;
+        while (cursor < index_.size()) {
+            std::vector<Pending> pending;
+            size_t pending_bytes = 0;
+            try {
+                pending.reserve(kWindow);
+            } catch (...) {
+                return Status(Code::kIOError);
+            }
+
+            // 每轮只物化最多 32 块；字节预算约束这一批与尚未消费的私有缓冲。
+            while (cursor < index_.size() && pending.size() < kWindow) {
+                const auto& entry = index_[cursor++];
+                // 私有模式的 Iterator 不读取共享 cache，不能因 cache 命中而跳过。
+                if (!private_prefetch && cache_) {
+                    ShardedLRUCache::CacheKey ck{ file_number_, entry.handle.offset };
+                    EngineCounters::block_cache_lookups.fetch_add(
+                        1, std::memory_order_relaxed);
+                    if (cache_->Lookup(ck)) {
+                        EngineCounters::block_cache_hits.fetch_add(
+                            1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    EngineCounters::block_cache_misses.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
+
+                if (entry.handle.size > SIZE_MAX - kBlockTrailerSize ||
+                    !InRange(entry.handle.offset,
+                        entry.handle.size + kBlockTrailerSize, file_size_))
                     continue;
-                // CRC 校验（与 ReadBlock 一致：CRC32C::Compute + memcpy）
-                const char* data = result.data();
-                const CompressionType ctype = static_cast<CompressionType>(
-                    static_cast<uint8_t>(data[item.handle.size]));
-                uint32_t stored_crc = 0;
-                std::memcpy(&stored_crc, data + item.handle.size + 1, 4);
-                const uint32_t actual_crc = CRC32C::Compute(data, item.handle.size);
-                if (stored_crc != actual_crc) continue;
-                // 压缩块解压后入缓存
-                std::string block_body;
-                if (ctype == CompressionType::kNone) {
-                    block_body.assign(data, item.handle.size);
-                } else {
-                    Status dec_st = DecompressBlock(
-                        Slice(data, item.handle.size), ctype, 0, &block_body);
-                    if (!dec_st.ok()) continue;
-                }
-                // 入缓存（惰性：原始字节，eager=false）
-                if (cache_) {
-                    ShardedLRUCache::CacheKey ck{ file_number_, item.handle.offset };
-                    cache_->Insert(ck, std::move(block_body), false);
-                }
-                EngineCounters::prefetch_blocks.fetch_add(1, std::memory_order_relaxed);
-                EngineCounters::prefetch_bytes.fetch_add(item.buf.size(),
-                    std::memory_order_relaxed);
-            }
-            return Status::OK();
-        }
+                const size_t bytes = entry.handle.size + kBlockTrailerSize;
+                if (pending_bytes > budget_bytes ||
+                    bytes > budget_bytes - pending_bytes)
+                    continue;
 
-        // 循环: 按窗口分批预取；每轮 Submit 一批 → Wait 全部完成 →
-        // 逐块校验入缓存；扫完全部待取块终止。
-        for (size_t start = 0; start < pending.size(); start += kWindow) {
-            const size_t n = std::min(kWindow, pending.size() - start);
-            std::vector<AsyncIOBackend::Request> reqs;
-            reqs.reserve(n);
-            // 循环: 组装本批请求；user_data=批内下标，完成时据此对号。
-            for (size_t i = 0; i < n; ++i) {
-                auto& item = pending[start + i];
-                AsyncIOBackend::Request req;
-                req.file = file_.get();
-                req.offset = item.handle.offset;
-                req.buf = item.buf.data();
-                req.len = item.buf.size();
-                req.user_data = i;
-                reqs.push_back(req);
+                Pending item;
+                item.handle = entry.handle;
+                if (private_prefetch) {
+                    if (!reserve_private(bytes)) continue;
+                    item.reserved_bytes = bytes;
+                }
+                try {
+                    item.buf.resize(bytes);
+                    pending.push_back(std::move(item));
+                    pending_bytes += bytes;
+                } catch (...) {
+                    release_item(item);
+                    release_all(pending);
+                    return Status(Code::kIOError);
+                }
             }
-            Status st = backend->Submit(reqs);
-            if (!st.ok()) return st;
-            std::vector<uint64_t> done;
+            if (pending.empty()) continue;
+
+            if (file_->NativeHandle() == nullptr) {
+                // mmap/无原生句柄：同步读取一个有界窗口；私有模式保存完整 trailer。
+                for (auto& item : pending) {
+                    Slice result;
+                    Status read_status;
+                    try {
+                        read_status = file_->Read(item.handle.offset, item.buf.size(),
+                            &result, item.buf.data());
+                    } catch (...) {
+                        release_item(item);
+                        continue;
+                    }
+                    if (!read_status.ok() || result.size() != item.buf.size()) {
+                        release_item(item);
+                        continue;
+                    }
+                    CompressionType type = CompressionType::kNone;
+                    if (!validate_block(item, &type)) {
+                        release_item(item);
+                        continue;
+                    }
+                    if (private_prefetch) {
+                        if (store_private(item))
+                            record_prefetch(item.handle.size + kBlockTrailerSize);
+                        continue;
+                    }
+
+                    std::string block_body;
+                    try {
+                        if (type == CompressionType::kNone) {
+                            block_body.assign(item.buf.data(), item.handle.size);
+                        } else {
+                            Status dec = DecompressBlock(
+                                Slice(item.buf.data(), item.handle.size), type, 0,
+                                &block_body);
+                            if (!dec.ok()) continue;
+                        }
+                        ShardedLRUCache::CacheKey ck{
+                            file_number_, item.handle.offset };
+                        cache_->Insert(ck, std::move(block_body), false);
+                    } catch (...) {
+                        release_all(pending);
+                        return Status(Code::kIOError);
+                    }
+                    record_prefetch(item.handle.size + kBlockTrailerSize);
+                }
+                continue;
+            }
+
+            std::vector<AsyncIOBackend::Request> requests;
+            try {
+                requests.reserve(pending.size());
+                for (size_t i = 0; i < pending.size(); ++i) {
+                    AsyncIOBackend::Request request;
+                    request.file = file_.get();
+                    request.offset = pending[i].handle.offset;
+                    request.buf = pending[i].buf.data();
+                    request.len = pending[i].buf.size();
+                    request.user_data = i;
+                    requests.push_back(request);
+                }
+            } catch (...) {
+                release_all(pending);
+                return Status(Code::kIOError);
+            }
+
+            Status st = backend->Submit(requests);
+            if (!st.ok()) {
+                release_all(pending);
+                return st;
+            }
+            std::vector<uint64_t> completed;
             std::vector<Status> statuses;
-            st = backend->Wait(static_cast<unsigned>(n), &done, &statuses);
-            if (!st.ok()) return st;
-            // 分支: 完成数与请求数不符 → 后端异常，报错（调用方降级）。
-            if (done.size() != n || statuses.size() != n)
-                return Status::IOError("prefetch completion count mismatch");
-
-            // order: 批内下标 → 完成序号的映射（完成顺序可能乱序）。
-            std::vector<int> order(n, -1);
-            // 循环: 按完成事件里的 user_data 对号；越界 tag 即后端异常。
-            for (size_t k = 0; k < n; ++k) {
-                if (done[k] >= n)
-                    return Status::IOError("prefetch tag out of range");
-                order[done[k]] = static_cast<int>(k);
+            st = backend->Wait(static_cast<unsigned>(pending.size()),
+                &completed, &statuses);
+            if (!st.ok()) {
+                release_all(pending);
+                return st;
             }
-            // 循环: 逐块验收——读失败/长度不符/压缩类型非 0/CRC 不符
-            // 一律跳过（不污染 cache，同步路径会重读并报错）；通过则
-            // 剥 trailer、计数并以惰性模式插入缓存。
-            for (size_t i = 0; i < n; ++i) {
-                if (order[i] < 0 || !statuses[static_cast<size_t>(order[i])].ok())
+            if (completed.size() != pending.size() ||
+                statuses.size() != pending.size()) {
+                release_all(pending);
+                return Status(Code::kIOError);
+            }
+
+            std::vector<int> order;
+            try {
+                order.assign(pending.size(), -1);
+            } catch (...) {
+                release_all(pending);
+                return Status(Code::kIOError);
+            }
+            for (size_t k = 0; k < completed.size(); ++k) {
+                if (completed[k] >= pending.size() ||
+                    order[completed[k]] != -1) {
+                    release_all(pending);
+                    return Status(Code::kIOError);
+                }
+                order[completed[k]] = static_cast<int>(k);
+            }
+
+            for (size_t i = 0; i < pending.size(); ++i) {
+                auto& item = pending[i];
+                if (order[i] < 0 || !statuses[static_cast<size_t>(order[i])].ok()) {
+                    release_item(item);
                     continue;
-                auto& item = pending[start + i];
-                if (item.buf.size() != item.handle.size + kBlockTrailerSize) continue;
-                if (item.buf[item.handle.size] != 0) continue;
-                uint32_t stored_crc = 0;
-                std::memcpy(&stored_crc, item.buf.data() + item.handle.size + 1, 4);
-                const uint32_t actual = CRC32C::Compute(item.buf.data(), item.handle.size);
-                if (stored_crc != actual) continue;
-                item.buf.resize(item.handle.size);
-                EngineCounters::prefetch_blocks.fetch_add(1, std::memory_order_relaxed);
-                EngineCounters::prefetch_bytes.fetch_add(item.buf.size(),
-                    std::memory_order_relaxed);
-                // C4: 启用独立缓冲 → 只进私有 map，不灌共享 cache（compaction
-                // 输入块每块只读一次，灌共享缓存挤掉点查热块得不偿失）。
-                if (private_prefetch_.load(std::memory_order_acquire)) {
-                    std::lock_guard<std::mutex> lk(prefetch_mu_);
-                    prefetch_buf_[item.handle.offset] = std::move(item.buf);
                 }
-                else if (cache_) {
-                    ShardedLRUCache::CacheKey ck{ file_number_, item.handle.offset };
-                    // 5.4：默认 eager=false——只缓存原始字节，不构造 Block。
-                    cache_->Insert(ck, std::move(item.buf));
+                CompressionType type = CompressionType::kNone;
+                if (!validate_block(item, &type)) {
+                    release_item(item);
+                    continue;
                 }
+                if (private_prefetch) {
+                    if (store_private(item))
+                        record_prefetch(item.handle.size + kBlockTrailerSize);
+                    continue;
+                }
+
+                std::string block_body;
+                try {
+                    if (type == CompressionType::kNone) {
+                        block_body.assign(item.buf.data(), item.handle.size);
+                    } else {
+                        Status dec = DecompressBlock(
+                            Slice(item.buf.data(), item.handle.size), type, 0,
+                            &block_body);
+                        if (!dec.ok()) continue;
+                    }
+                    ShardedLRUCache::CacheKey ck{
+                        file_number_, item.handle.offset };
+                    cache_->Insert(ck, std::move(block_body), false);
+                } catch (...) {
+                    release_all(pending);
+                    return Status(Code::kIOError);
+                }
+                record_prefetch(item.handle.size + kBlockTrailerSize);
             }
         }
         return Status::OK();
@@ -1282,10 +1404,19 @@ private:
         if (r_->private_prefetch_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(r_->prefetch_mu_);
             auto it = r_->prefetch_buf_.find(h.offset);
-            if (it != r_->prefetch_buf_.end() && it->second.size() == h.size) {
-                buf_ = std::move(it->second);
-                r_->prefetch_buf_.erase(it);
-                from_prefetch = true;
+            if (it != r_->prefetch_buf_.end()) {
+                const size_t stored_bytes = it->second.size();
+                if (stored_bytes == h.size + kBlockTrailerSize) {
+                    buf_ = std::move(it->second);
+                    r_->prefetch_buf_.erase(it);
+                    r_->private_prefetch_buffered_bytes_.fetch_sub(
+                        stored_bytes, std::memory_order_relaxed);
+                    from_prefetch = true;
+                } else {
+                    r_->prefetch_buf_.erase(it);
+                    r_->private_prefetch_buffered_bytes_.fetch_sub(
+                        stored_bytes, std::memory_order_relaxed);
+                }
             }
         }
 
@@ -1295,27 +1426,27 @@ private:
         //   type≠0 压缩块解压后再解析。
         CompressionType ctype = CompressionType::kNone;
         if (from_prefetch) {
-            // 预取命中: 额外读 1 字节 trailer 首字节（压缩类型）。
-            //   预取时已校验 CRC，此处只取类型字节。
-            char type_byte = 0;
-            Slice tb;
-            Status ts = r_->file_->Read(h.offset + h.size, 1, &tb, &type_byte);
-            EngineCounters::iterator_direct_read_calls.fetch_add(1, std::memory_order_relaxed);
-            EngineCounters::iterator_direct_read_bytes.fetch_add(tb.size(), std::memory_order_relaxed);
-            if (!ts.ok() || tb.size() != 1) {
-                status_ = Status::Corruption("truncated block trailer: " + r_->path_);
+            // 私有预取保留完整 payload+trailer；Iterator 直接在内存中取得类型和 CRC。
+            if (buf_.size() != h.size + kBlockTrailerSize) {
+                status_ = Status::Corruption("invalid private prefetch block size: " + r_->path_);
                 return false;
             }
-            ctype = static_cast<CompressionType>(static_cast<uint8_t>(type_byte));
-            if (ctype != CompressionType::kNone) {
-                // 压缩块回退 ReadBlock: 预取缓冲的压缩字节无法直接解析，
-                //   ReadBlock 内部解压后返回已解压 Block。compaction 场景
-                //   每块只读一次，走 cache 不影响性能（不存在热块被挤出）。
-                std::shared_ptr<Block> blk;
-                Status rs = r_->ReadBlock(h, &blk);
-                if (!rs.ok()) { status_ = rs; return false; }
-                // 从 Block 内部提取块体字节到 buf_（复用既有解析路径）。
-                buf_.assign(blk->data_ptr(), blk->size());
+            ctype = static_cast<CompressionType>(
+                static_cast<uint8_t>(buf_[h.size]));
+            uint32_t stored_crc = 0;
+            std::memcpy(&stored_crc, buf_.data() + h.size + 1, sizeof(stored_crc));
+            if (stored_crc != CRC32C::Compute(buf_.data(), h.size)) {
+                status_ = Status::Corruption("private prefetch checksum mismatch: " + r_->path_);
+                return false;
+            }
+            if (ctype == CompressionType::kNone) {
+                buf_.resize(h.size);
+            } else {
+                std::string decompressed;
+                Status ds = DecompressBlock(
+                    Slice(buf_.data(), h.size), ctype, 0, &decompressed);
+                if (!ds.ok()) { status_ = ds; return false; }
+                buf_ = std::move(decompressed);
             }
         } else {
             // 同步读取: 一次读块体+trailer 并逐项校验（与 ReadBlock 同格式约束）。

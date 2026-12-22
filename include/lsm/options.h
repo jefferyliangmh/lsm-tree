@@ -348,8 +348,9 @@ namespace lsm {
         // compaction 排队（含正在执行）达到该值时，写路径额外减速。默认 2，
         // 须 > 0（构造校验）。防归并积压导致层数/文件数失控。
         size_t      max_compaction_backlog = 2;
-        // compaction 读阶段用 AsyncIOBackend 预取数据块，再与归并重叠。
-        // 默认 true（PipelinedCompactionIO）；false 走 SyncCompactionIO 逐块同步读。
+        // compaction 读阶段启用有界 read-ahead：按 32 块窗口预取，单轮私有
+        // 缓冲总预算 16MiB；预算外块由 Iterator 同步读取。当前预取在归并前完成，
+        // 尚未实现与归并并发的生产者/消费者重叠。默认 true；false 走纯同步读取。
         bool        pipelined_compaction_io = true;
         // Compaction Filter：compaction 时对每个 user key 的最新版本做丢弃/保留
         // 裁决（TTL 过期、敏感数据清除、逻辑删除下沉等）。默认空 = 不过滤。

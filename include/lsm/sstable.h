@@ -248,8 +248,8 @@ namespace lsm {
         // 单个块失败不会使整个预取失败；Submit/Wait 失败则返回错误。
         // 原理: 跳过已缓存/越界块，按 32 块窗口批量 Submit+Wait；逐块校验 crc。
         // C4 独立缓冲：启用后预取块只进本读取器的私有缓冲（prefetch_buf_），
-        //   不灌共享 block cache——compaction 输入块每块只读一次，灌共享缓存
-        //   只会挤掉点查热块；迭代器 LoadBlock 优先消费私有缓冲，消费即移除。
+        //   不灌共享 block cache；私有缓冲保存完整块（含 trailer），迭代器消费即移除。
+        //   max_buffer_bytes 限制未消费数据，超出预算的块由 Iterator 同步读取。
         //   未启用时保持旧行为（惰性 Insert 进共享缓存）。
         // 参数: backend 异步后端（空指针/空表为无操作）。
         // 线程安全: const 可并发调用预取（私有缓冲自带锁）；启用独立缓冲的
@@ -257,8 +257,12 @@ namespace lsm {
         Status PrefetchDataBlocks(AsyncIOBackend* backend) const;
 
         // C4: 启用/关闭独立预取缓冲（compaction 输入专用）。启用后预取不再
-        // 写共享 cache，迭代器从私有缓冲取块。应在创建迭代器前设置。
-        void EnablePrivatePrefetch(bool enable) const {
+        // 写共享 cache，最多保留 max_buffer_bytes 的完整磁盘块；Iterator 消费即归还预算。
+        // 应在调用 PrefetchDataBlocks 与创建迭代器前设置。
+        void EnablePrivatePrefetch(bool enable,
+            size_t max_buffer_bytes = 16ull * 1024 * 1024) const {
+            private_prefetch_limit_bytes_.store(enable ? max_buffer_bytes : 0,
+                std::memory_order_relaxed);
             private_prefetch_.store(enable, std::memory_order_release);
         }
 
@@ -452,11 +456,12 @@ namespace lsm {
         uint32_t                          index_crc_ = 0;     // Q2: footer 中的 index 区 CRC32C（0=空区跳过）
         std::shared_ptr<ShardedLRUCache>  cache_;       // 共享块缓存（可为空=不缓存）
 
-        // C4 独立预取缓冲：块偏移 → 已校验块体（不含 trailer）。仅启用
-        // private_prefetch_ 时填充；迭代器 LoadBlock 命中即取走（move+erase）。
-        // mutable + 自带锁：预取（const）与迭代器消费可并发，不污染共享 cache。
+        // C4 独立预取缓冲：块偏移 → 已校验完整磁盘块（含 5B trailer）。
+        // Iterator 消费时 move+erase 并归还预算；预算覆盖 map 中尚未消费的数据。
         mutable std::mutex prefetch_mu_;
         mutable std::unordered_map<uint64_t, std::string> prefetch_buf_;
+        mutable std::atomic<size_t> private_prefetch_limit_bytes_{ 0 };
+        mutable std::atomic<size_t> private_prefetch_buffered_bytes_{ 0 };
         mutable std::atomic<bool> private_prefetch_{ false };
 
         BloomFilter             bloom_;         // 本表过滤器（不可变，可并发查询）
