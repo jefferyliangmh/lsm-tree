@@ -101,7 +101,7 @@ static void Latency(const char* label, std::vector<uint64_t> samples) {
         return;
     }
     std::sort(samples.begin(), samples.end());
-    std::printf("[%s] n=%zu p50=%llu p95=%llu p99=%llu max=%llu us method=nearest_rank\n",
+    std::printf("[%s] n=%zu p50=%llu p95=%llu p99=%llu max=%llu ns method=nearest_rank\n",
         label, samples.size(),
         static_cast<unsigned long long>(NearestRank(samples, 0.50)),
         static_cast<unsigned long long>(NearestRank(samples, 0.95)),
@@ -186,7 +186,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             samples.push_back(static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
+                std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()));
         }
         if (!file.Close() || !Remove(path)) return 1;
         Latency("write4K+sync", std::move(samples));

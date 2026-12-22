@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -25,13 +26,22 @@ int main(int argc, char** argv) {
     const int sync_wal = argc > 4 ? std::atoi(argv[4]) : 1;
     const int cas = argc > 5 ? std::atoi(argv[5]) : 1;
     if (threads < 1 || threads > 256 || batch_size < 1 || batch_size > 1000000 ||
-        total < 100 || total > 100000000 || (sync_wal != 0 && sync_wal != 1) ||
+        total < 100 || total > 20000000 || (sync_wal != 0 && sync_wal != 1) ||
         (cas != 0 && cas != 1)) {
         std::fprintf(stderr, "usage: %s [threads:1..256] [batch:1..1000000] "
             "[total:100..100000000] [sync_wal:0|1] [cas:0|1]\n", argv[0]);
         return 2;
     }
     namespace fs = std::filesystem;
+    // key 预构造移出 Put/WriteBatch 计时；限制总量以控制 SSO 字符串数组内存。
+    std::vector<std::string> keys;
+    keys.reserve(static_cast<size_t>(total));
+    for (uint64_t i = 0; i < total; ++i) {
+        char key[32];
+        std::snprintf(key, sizeof(key), "k%08llu",
+            static_cast<unsigned long long>(i));
+        keys.emplace_back(key);
+    }
     const fs::path dir = fs::temp_directory_path() / "lsm_wb_bench";
     std::error_code ec;
     fs::remove_all(dir, ec);
@@ -44,7 +54,10 @@ int main(int argc, char** argv) {
     opt.wal_cas = cas != 0;
     opt.wal_bytes_per_sync = 1048576;
     opt.wal_sync_interval_us = 10000;
-    opt.memtable_entries = 20000000;
+    opt.bg_interval_ms = 3600000;
+    opt.memtable_entries = static_cast<size_t>(total + 1);
+    opt.memtable_bytes = 16ull * 1024 * 1024 * 1024;
+    opt.level0_trigger = 100000;
     bool ok = true;
     {
         lsm::DB db(opt);
@@ -61,14 +74,13 @@ int main(int argc, char** argv) {
             const uint64_t count = base + (static_cast<uint64_t>(t) < rem ? 1u : 0u);
             workers.emplace_back([&, begin, count] {
                 lsm::WriteBatch batch;
+                batch.entries.reserve(static_cast<size_t>(std::min<uint64_t>(
+                    static_cast<uint64_t>(batch_size), count)));
                 bool worker_failed = false;
                 ready.fetch_add(1, std::memory_order_release);
                 while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
                 for (uint64_t i = 0; i < count; ++i) {
-                    char key[32];
-                    std::snprintf(key, sizeof(key), "k%08llu",
-                        static_cast<unsigned long long>(begin + i));
-                    batch.Put(key, value);
+                    batch.Put(keys[static_cast<size_t>(begin + i)], value);
                     if (batch.Count() >= static_cast<size_t>(batch_size)) {
                         const auto st = db.Write(batch);
                         if (!st.ok()) {
@@ -103,10 +115,14 @@ int main(int argc, char** argv) {
             ok = false;
         } else {
             const double payload_mib = static_cast<double>(total * 34ull) / (1024.0 * 1024.0);
-            std::printf("[write-batch] threads=%d batch=%d records=%llu sync_wal=%d cas=%d "
+            std::printf("[write-batch] repeats=1 threads=%d batch=%d records=%llu key_prebuilt=1 "
+                "sync_wal=%d sync_policy=%s wal_sync_interval_us=%llu wal_bytes_per_sync=%llu cas=%d "
                 "seconds=%.3f records/s=%.0f user_payload_MiB=%.2f payload_MiB/s=%.1f "
-                "puts_delta=%llu errors=0\n",
-                threads, batch_size, static_cast<unsigned long long>(total), sync_wal, cas,
+                "puts_delta=%llu errors=0\\n",
+                threads, batch_size, static_cast<unsigned long long>(total), sync_wal,
+                sync_wal ? "budgeted_background" : "disabled",
+                static_cast<unsigned long long>(opt.wal_sync_interval_us),
+                static_cast<unsigned long long>(opt.wal_bytes_per_sync), cas,
                 seconds, static_cast<double>(total) / seconds, payload_mib,
                 payload_mib / seconds,
                 static_cast<unsigned long long>(after.puts - before.puts));

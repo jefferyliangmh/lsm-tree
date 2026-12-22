@@ -787,23 +787,24 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - Windows MSVC 在开发阶段继续跳过；合并主分支前补做 Windows 整体测试。
 
 
-## 34. 2026-12-22 WAL-CAS completion spin 计数口径修正
+## 30. 同步探针、批量写与 A/B harness 复核（2026-12-22）
 
-### 审查发现
+### 本轮修正
 
-- `WAL::Append` 与 `WAL::AppendBatch` 的 CAS completion wait 原先都在每次未完成轮询时递增 `spins`，随后把该值累计到 `cas_completion_spin_iterations`。但达到 `cas_completion_spin_iterations` 预算后，等待循环会调用 `TryHelpCasLeader()` 和 `std::this_thread::yield()`，并未执行 `port::CpuRelax()`；旧指标因此把轮询总次数误称为 spin 次数。
-- 该错配会高估实际 CPU-relax 次数，尤其在预算耗尽后等待较长时；同时会污染 completion spin-budget 的 A/B 解释。历史归档 Section 33 中的 `completion_spin_iterations` 数值沿用旧实现口径，不能解释为真实 CpuRelax 次数，也不能直接用于推断 CPU 消耗或调参。
+- benchmarks/bench_dual_sync.cpp：sync=true 明确由 WriteOptions.sync 控制，全局/周期同步关闭；每轮用 WAL sync counter 验证 n 次 Put 恰好产生 n 次 WAL sync，sync=false 必须为 0。五轮交错执行 sync/async，输出逐轮配对中位数差和 median/MAD/CV。MAD 改为围绕中位数计算，不再误用均值中心。裸 pwrite+fsync 每轮写入长度与对应 WAL record framing + key/value 估算长度相同；只作为文件系统控制组。清理仅删除本轮唯一子目录，不删除用户指定的根目录。
+- benchmarks/bench_disk_raw.cpp：Write+Sync 延迟样本改用 steady_clock 纳秒单位，避免微秒截断。
+- benchmarks/bench_wb.cpp：固定格式 key 计时前预构造；限制总记录数以控制预构造内存；WriteBatch 预留实际 per-worker batch 容量；memtable 阈值高于本轮总负载，避免把非预期 flush 混入纯 WriteBatch 窗口。输出显式列出 sync_wal 的 budgeted-background 策略、10ms/1MiB 预算及单轮口径，不把它误称为每批严格 fsync。
+- benchmarks/bench_write_path_profile.cpp：PROFILE-ENV 的 cpu_model 格式字段补齐，诊断元数据 schema 与 baseline schema 同步为 4。
+- .github/workflows/ci.yml：同 runner TLS-cache A/B 使用完全相同的 bench_metrics_overhead.cpp harness；日志记录真实 HEAD SHA，而非硬编码缓存提交 SHA。若 HEAD 不包含缓存提交，或缓存提交之后存在任何 library source 变化，则显式 skip，避免把不同 benchmark harness 或不同库实现混成一个性能结论。
 
-### 修正
+### 结果解释边界
 
-- 两条等待路径均拆分 `poll_iterations`、`spin_iterations` 和 `yields`。轮询次数仅用于预算策略判断；只有实际执行 `port::CpuRelax()` 后才增加 `spin_iterations`；yield 分支只增加 `yields`。
-- Append 与 AppendBatch 使用相同统计语义；聚合计数器 `cas_completion_spin_iterations` 现在严格表示实际 CpuRelax 调用次数，`cas_completion_yields` 表示实际 yield 次数。
-- 基准输出标签改为 `completion_cpu_relax_iterations`，避免把该计数误读为所有轮询次数；公开统计字段与 Tuning 注释同步说明语义。
-- 不改变预算边界函数、默认预算 4000、leader/follower 协作、WAL 编码、Append/Sync 顺序、durable boundary 或任何持久化行为。
+- bench_dual_sync 的裸文件控制组只匹配估算 record 长度，不代表 LSM WAL/MANIFEST 写入路径；性能差值不可解释为“引擎额外 Sync 次数”的直接测量。
+- bench_wb 的 sync_wal=1 是预算式后台刷盘（10ms/1MiB），不是每个 WriteBatch 返回前都严格 fsync；严格每批同步由 bench_dual_sync 的 WriteOptions.sync 探针单独测量。
+- 同 runner A/B 必须同时固定 library revision、benchmark harness、编译配置和 runner。只要库源或 harness 不一致，就必须跳过或标记不可比较。
 
-### 测试与证据边界
+### 验证状态
 
-- 既有 WAL recovery case55 对 `ShouldCpuRelaxForCasCompletion` 的 0/1/4000/1000 边界做确定性断言，覆盖预算内 CpuRelax 与预算耗尽后 yield 的决策；本修正保持该策略函数和边界不变。
-- 不新增依赖操作系统调度时序的“必须发生 yield”断言：在并发负载下，是否观察到 yield 受调度影响，不能作为稳定单元测试前提。计数器与分支动作一一对应，由两处实现审查保证；后续 CI 负责编译、回归和 TSan 验证。
-- 本次没有重跑性能 A/B，也没有修改默认 spin budget。Section 33 的旧计数仅保留为历史观测，不纳入真实 CpuRelax 轮数基线；必须在修正后的 SHA 上重新采集诊断数据后，才可用于新一轮预算比较。
-- 验证状态：源代码口径修正待提交后 Linux GCC 全量构建、CTest、quick smoke 与 TSan；Windows 开发期跳过；长性能矩阵保持 opt-in 且本批不运行。
+- 上一批 f0d856b 的 Linux GCC Release 全量构建和 CTest 29/29 通过，Linux TSan 通过，Windows MSVC 按开发约定跳过。
+- GCC 同时报告 1 条新格式警告：bench_write_path_profile.cpp 的 PROFILE-ENV 格式串缺少 cpu_model 占位符。本节修正了格式串与 schema 输出；该修正仍待下一轮 GCC/TSan CI 验证。
+- 本节新增同步探针和 WriteBatch 基准修正也尚待 CI 编译及 smoke 验证。

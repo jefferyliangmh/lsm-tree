@@ -764,9 +764,9 @@ int main(int argc, char** argv) {
         ";hardware_threads=" + std::to_string(std::thread::hardware_concurrency()) +
         ";cpu_model=" + ProfileCpuModel();
 
-    std::printf("[LSM-DIAGNOSTIC-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\n");
+    std::printf("[LSM-DIAGNOSTIC-META] schema=4 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\n");
     std::printf("[PROFILE-ENV] commit=%s compiler=%s compiler_version=%s build_type=%s "
-        "os=%s arch=%s hardware_threads=%u\n",
+        "os=%s arch=%s hardware_threads=%u cpu_model=%s\n",
         LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,
         LSM_PROFILE_COMPILER_VERSION, LSM_PROFILE_BUILD_TYPE,
         ProfileOsName(), ProfileArchName(), std::thread::hardware_concurrency(),

@@ -102,17 +102,31 @@ jobs:
           set -o pipefail
           mkdir -p out/ci
           ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
-      - name: Same-runner parent-vs-HEAD metrics overhead A/B
+      - name: Same-runner fixed baseline vs TLS-cache metrics overhead A/B
         if: inputs.run_performance == true && startsWith(github.ref, 'refs/heads/correctness/')
         run: |
           set -euo pipefail
           mkdir -p out/ci
           baseline_sha="84546f9c246b92ab6af0cab05bb793314c18f9b3"
-          head_sha="57661d7dd048d15c34ec9d896efe73fc4b8634e6"
-          git cat-file -e "${baseline_sha}^{commit}"
-          git cat-file -e "${head_sha}^{commit}"
-          echo "[same_runner_ab] baseline_sha=$baseline_sha head_sha=$head_sha comparison=pre_tls_cache_vs_tls_cache" | tee out/ci/metrics-overhead-same-runner.log
+          tls_cache_sha="57661d7dd048d15c34ec9d896efe73fc4b8634e6"
+          head_sha="$(git rev-parse HEAD)"
+          git cat-file -e "$baseline_sha^{commit}"
+          git cat-file -e "$tls_cache_sha^{commit}"
+          git cat-file -e "$head_sha^{commit}"
+          if ! git merge-base --is-ancestor "$tls_cache_sha" "$head_sha"; then
+            echo "[same_runner_ab] status=skipped reason=head_does_not_contain_tls_cache_commit head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
+            exit 0
+          fi
+          if ! git diff --quiet "$tls_cache_sha" "$head_sha" -- src include/lsm; then
+            echo "[same_runner_ab] status=skipped reason=library_sources_changed_after_tls_cache baseline_sha=$baseline_sha tls_cache_sha=$tls_cache_sha head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
+            exit 0
+          fi
+          echo "[same_runner_ab] baseline_sha=$baseline_sha tls_cache_sha=$tls_cache_sha head_sha=$head_sha comparison=pre_tls_cache_vs_tls_cache" | tee out/ci/metrics-overhead-same-runner.log
           git worktree add --detach /tmp/lsm-metrics-baseline "$baseline_sha"
+          # 两个 library revision 必须使用完全相同的 benchmark harness，避免基准源码变化污染 A/B。
+          cp "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" /tmp/lsm-metrics-baseline/benchmarks/bench_metrics_overhead.cpp
+          cmp "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" /tmp/lsm-metrics-baseline/benchmarks/bench_metrics_overhead.cpp
+          sha256sum "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" | tee -a out/ci/metrics-overhead-same-runner.log
           cmake -S /tmp/lsm-metrics-baseline -B /tmp/lsm-metrics-baseline-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/lsm-metrics-baseline-build --target lsm_bench_metrics_overhead --parallel 2
           for round in 1 2 3 4 5; do
