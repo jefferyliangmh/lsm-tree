@@ -1473,4 +1473,8 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - **比较方案**：五行使用相同的四批写入/Flush 边界，Put 计时排除显式 Flush 时间；读窗口仍以维护静止快照为起点，并验证读窗口内层文件、Flush/Compaction 计数和后台任务状态不变。
 - **支持调参**：Soak 最终报告补充 quiescent 直方图窗口及 immutable 入队到读视图发布累计值；运行中队列深度、backlog、inflight 和 oldest age 仍用于识别持续积压。Smoke 仅验证工作负载和测量契约，不用于生产默认值决策。
 
+
+
+- **Compaction 延迟口径复核**：最终延迟项命名为 `compaction_call`，明确其计时对象是 `CompactLocked` 调用（可能包含 no-op/drain 调用），不能将样本数等同于成功 Compaction 数。成功完成量仍以 `compaction_completed_delta`、`compaction_output_bytes_delta` 和 Soak 覆盖门禁报告；调度器 submitted/started/completed 用于判断任务生命周期是否闭合。CI #1585 实测中调用延迟样本为 529，实际完成 Compaction 为 443，二者是不同事件口径，不应强求相等。
+
 本节记录的是代码实现目标和验收口径；是否完成必须以本次提交 SHA 的 Linux 构建、CTest、TSan、测量 Smoke 与实际归档输出为证。Windows 按既定流程暂缓，合并前再补整体验证。

@@ -1328,7 +1328,9 @@ int main(int argc, char** argv) {
             run_end_stats.write_path.flush_latency);
         emit_histogram("flush_build", run_start_stats.write_path.flush_build_latency,
             run_end_stats.write_path.flush_build_latency);
-        emit_histogram("compaction", run_start_stats.write_path.compaction_latency,
+        // 该直方图统计 CompactLocked 调用耗时，包含可能的 no-op/drain 调用；
+        // 它不是成功 Compaction 数。实际完成量以 compactions delta / 输出字节单独报告。
+        emit_histogram("compaction_call", run_start_stats.write_path.compaction_latency,
             run_end_stats.write_path.compaction_latency);
         const uint64_t immutable_publish_delta =
             run_end_stats.write_path.immutable_publish_ns >= run_start_stats.write_path.immutable_publish_ns
