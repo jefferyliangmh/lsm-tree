@@ -22,6 +22,7 @@
 // 注意事项: 延迟采样在每 32 次操作的窗口末尾取 1 个（((i+1)&31)==0）；行数固定 4。
 // ============================================================================
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -32,6 +33,19 @@
 #include <vector>
 #include "lsm/db.h"
 #include "lsm/metrics.h"
+
+// 功能: 严格解析十进制整数，拒绝非法字符、越界与整数溢出。
+static bool ParseBoundedInt(const char* text, int minimum, int maximum, int* value) {
+    if (!text || !value) return false;
+    const char* end = text;
+    while (*end != '\0') ++end;
+    int parsed = 0;
+    const auto result = std::from_chars(text, end, parsed);
+    if (result.ec != std::errc{} || result.ptr != end ||
+        parsed < minimum || parsed > maximum) return false;
+    *value = parsed;
+    return true;
+}
 
 // 功能: 返回自 t0 起经过的秒数。
 static double Secs(std::chrono::steady_clock::time_point t0) {
@@ -83,6 +97,11 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     const auto path = root / row.style;
     std::error_code ec;
     std::filesystem::remove_all(path, ec);
+    if (ec) {
+        std::fprintf(stderr, "cannot clear benchmark row directory %s: %s\n",
+            path.string().c_str(), ec.message().c_str());
+        return false;
+    }
     // 全局引擎计数器清零：本行的 block_reads/filter 计数不受上一行污染。
     lsm::EngineCounters::Reset();
 
@@ -105,12 +124,13 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     opt.hybrid_write_heavy_ratio = 2.0;      // 默认 4.0；调低使本写密集负载
                                              // 的 hybrid 年轻层确定走 tiered
 
-    std::vector<uint64_t> write_us;
-    std::vector<uint64_t> read_us;
-    write_us.reserve(static_cast<size_t>(keys / 32));
-    read_us.reserve(static_cast<size_t>(reads / 32));
+    std::vector<uint64_t> write_latency_ns;
+    std::vector<uint64_t> read_latency_ns;
+    write_latency_ns.reserve(static_cast<size_t>(keys / 32));
+    read_latency_ns.reserve(static_cast<size_t>(reads / 32));
 
-    double write_sec = 0;
+    double write_put_sec = 0;
+    double flush_sec = 0;
     double read_sec = 0;
     lsm::Stats st;
     uint64_t read_stage_block_reads = 0;
@@ -118,28 +138,31 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     uint64_t block_reads_before_gets = 0, gets_before_gets = 0;
     {
         lsm::DB db(opt);
-        auto t0 = std::chrono::steady_clock::now();
-        // 循环: 顺序写 keys 个键；每 32 次采 1 个延迟样本（((i+1)&31)==0）。
+        const auto write_started = std::chrono::steady_clock::now();
+        // 吞吐与样本都覆盖 Put 循环，采样终点在 Put 返回后立即取得。
+        // 本基准有意将 key/value 格式化成本包含在两个指标中；尾部 Flush 单独计时。
         for (int i = 0; i < keys; ++i) {
-            auto op = std::chrono::steady_clock::now();
+            const auto op = std::chrono::steady_clock::now();
             std::string key = "k" + std::to_string(i);
-            // 写失败直接放弃本行（其余行继续），错误已打印。
-            if (!db.Put(key, "value-" + std::to_string(i)).ok()) {
+            const auto put_status = db.Put(key, "value-" + std::to_string(i));
+            const auto operation_end = std::chrono::steady_clock::now();
+            if (((i + 1) & 31) == 0) {
+                write_latency_ns.push_back(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        operation_end - op).count()));
+            }
+            if (!put_status.ok()) {
                 std::fprintf(stderr, "put failed at %d\n", i);
                 return false;
             }
-            if (((i + 1) & 31) == 0) {
-                write_us.push_back(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - op).count()));
-            }
         }
-        // 写计时含收尾 Flush：残余 memtable 落盘后读阶段布局确定。
+        write_put_sec = Secs(write_started);
+        const auto flush_started = std::chrono::steady_clock::now();
         if (!db.Flush().ok()) {
             std::fprintf(stderr, "flush failed\n");
             return false;
         }
-        write_sec = Secs(t0);
+        flush_sec = Secs(flush_started);
 
         // 预生成查询 key 和期望值，避免把字符串格式化/分配计入 Get 吞吐与延迟。
         std::vector<std::string> read_keys;
@@ -153,13 +176,14 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             expected_read_values.push_back(want_miss ? std::string{} :
                 ("value-" + std::to_string(i % keys)));
         }
-        t0 = std::chrono::steady_clock::now();
-        const lsm::Stats read_before = db.GetStats();
+        const lsm::Stats read_before = db.GetStats(true);
         block_reads_before_gets = read_before.block_reads;
         gets_before_gets = read_before.gets;
         std::string value;
         int missing = 0;
         const lsm::Stats filter_before = read_before;
+        // 读窗口在基线快照与所有查询准备完成后开始，只覆盖 Get + 校验循环。
+        const auto read_started = std::chrono::steady_clock::now();
         // 单次流式读窗口不做预热；10% 不存在键用于观察 Bloom reject/FPR。
         for (int i = 0; i < reads; ++i) {
             auto op = std::chrono::steady_clock::now();
@@ -173,21 +197,21 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
                 ++missing;
             }
             if (((i + 1) & 31) == 0) {
-                read_us.push_back(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
+                read_latency_ns.push_back(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - op).count()));
             }
         }
-        read_sec = Secs(t0);
+        read_sec = Secs(read_started);
         // 在 Compact 前捕获读阶段快照，避免把归并迭代器读取混入 RA 分子。
-        const lsm::Stats filter_after = db.GetStats();
+        const lsm::Stats filter_after = db.GetStats(true);
         if (filter_after.block_reads < block_reads_before_gets ||
             filter_after.gets < gets_before_gets ||
             filter_after.gets - gets_before_gets != static_cast<uint64_t>(reads) ||
             filter_after.block_read_bytes < filter_before.block_read_bytes ||
             filter_after.filter_false_positives < filter_before.filter_false_positives ||
             filter_after.filter_rejects < filter_before.filter_rejects) {
-            std::fprintf(stderr, "read-stage statistics counter regressed\\n");
+            std::fprintf(stderr, "read-stage statistics counter regressed\n");
             return false;
         }
         read_stage_block_reads = filter_after.block_reads - block_reads_before_gets;
@@ -203,17 +227,17 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             std::fprintf(stderr, "compact failed\n");
             return false;
         }
-        st = db.GetStats();
+        st = db.GetStats(true);
     }
 
     // 放大系数计算（分母防 0：无写入/无读时按 1 处理）。
     uint64_t space = 0;
     if (!DirectoryBytes(path, &space)) {
-        std::fprintf(stderr, "directory byte accounting failed\\n");
+        std::fprintf(stderr, "directory byte accounting failed\n");
         return false;
     }
     if (st.user_write_bytes == 0) {
-        std::fprintf(stderr, "user_write_bytes is zero; amplification denominator unavailable\\n");
+        std::fprintf(stderr, "user_write_bytes is zero; amplification denominator unavailable\n");
         return false;
     }
     const double user = static_cast<double>(st.user_write_bytes);
@@ -229,14 +253,17 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     const double fpr = fpr_den == 0 ? 0.0 :
         static_cast<double>(read_filter_false_positives) / static_cast<double>(fpr_den);
 
-    std::printf("%-14s %-18s %-16s write=%7.0f op/s p99=%6llu us  "
-        "read=%7.0f op/s p99=%6llu us  SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s "
-        "flush=%llu compact_out=%llu prefetch=%llu\n",
+    std::printf("%-14s %-18s %-16s write_put=%7.0f op/s p99=%8llu ns "
+        "samples=%zu interval=32 window=Put_loop_including_key_value_construction "
+        "flush=%6.3f s read_get_validate=%7.0f op/s p99=%8llu ns samples=%zu interval=32 "
+        "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s flush_bytes=%llu compact_out=%llu prefetch=%llu\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
-        keys / (write_sec == 0 ? 1 : write_sec),
-        static_cast<unsigned long long>(Percentile(write_us, 0.99)),
+        keys / (write_put_sec == 0 ? 1 : write_put_sec),
+        static_cast<unsigned long long>(Percentile(write_latency_ns, 0.99)),
+        write_latency_ns.size(), flush_sec,
         reads / (read_sec == 0 ? 1 : read_sec),
-        static_cast<unsigned long long>(Percentile(read_us, 0.99)),
+        static_cast<unsigned long long>(Percentile(read_latency_ns, 0.99)),
+        read_latency_ns.size(),
         sst_write_amp, read_amp, space_amp,
         fpr_den == 0 ? "unavailable" : std::to_string(fpr).c_str(),
         static_cast<unsigned long long>(st.flush_bytes),
@@ -247,18 +274,27 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
 }
 
 // 功能: 入口。依次跑 4 行配置组合并输出放大系数矩阵。
-// 参数: argv[1]=键数(默认 4000) argv[2]=读次数(默认 4000)，下限均 100。
-// 返回: 恒 0（单行失败只跳过该行）。
+// 参数: argv[1]=键数(默认 4000) argv[2]=读次数(默认 4000)，范围 100..1000000。
+// 返回: 任一配置行失败时非零退出。
 int main(int argc, char** argv) {
-    int keys = 4000;    // 小工作集 + 小阈值：秒级完成且放大可测
+    int keys = 4000;
     int reads = 4000;
-    if (argc > 1) keys = std::atoi(argv[1]);
-    if (argc > 2) reads = std::atoi(argv[2]);
-    if (keys < 100) keys = 100;
-    if (reads < 100) reads = 100;
+    if (argc > 3 || (argc > 1 && !ParseBoundedInt(argv[1], 100, 1000000, &keys)) ||
+        (argc > 2 && !ParseBoundedInt(argv[2], 100, 1000000, &reads))) {
+        std::fprintf(stderr,
+            "usage: %s [keys:100..1000000] [reads:100..1000000]\n", argv[0]);
+        return 2;
+    }
 
-    const auto root = std::filesystem::temp_directory_path() / "lsm_amp_bench";
-    std::filesystem::create_directories(root);
+    const auto root = std::filesystem::temp_directory_path() / ("lsm_amp_bench-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::error_code root_error;
+    std::filesystem::create_directories(root, root_error);
+    if (root_error) {
+        std::fprintf(stderr, "cannot create amplification benchmark root: %s\n",
+            root_error.message().c_str());
+        return 1;
+    }
     std::printf("amplification bench keys=%d reads=%d\n", keys, reads);
     std::printf("WA=(flush+compaction bytes)/user bytes; RA=synchronous logical SST block reads during Get/get; "
         "SA=directory bytes/user bytes\n");
@@ -281,5 +317,10 @@ int main(int argc, char** argv) {
         if (!RunRow(row, keys, reads, root)) all_ok = false;
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
+    if (ec) {
+        std::fprintf(stderr, "cannot remove amplification benchmark root: %s\n",
+            ec.message().c_str());
+        all_ok = false;
+    }
     return all_ok ? 0 : 1;
 }

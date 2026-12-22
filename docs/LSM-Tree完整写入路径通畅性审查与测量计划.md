@@ -857,3 +857,34 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - #1543：Linux TSan 通过；Linux GCC 全目标构建无 compiler warning，CTest 29/29 通过，soak PASS；measurement smoke 在首个 dual-sync probe 因未启用统计采集而失败。此失败已定位并修复，后续 smoke 尚待重跑。
 - 新版固定 revision 双 worktree A/B workflow 和 dual-sync 统计采集修复尚待 CI 验证。
+
+
+## 34. 2026-12-22 剩余测量项全量复核与口径修正
+
+### 审查边界与结构一致性
+
+- 以 `a255209f3bc2872535519643cc88e9742cdcf9e6` 为本轮初始基线，并把期间进入分支的同步探针/A-B harness 修订（至 `89d799a03d58541d968c0a530a737fac885c7141`）纳入最终审查。交叉检查 Metrics 数据结构、DB::GetStats/GetProperty、WAL 统计、测试、CI measurement smoke，以及写路径、并发混合、放大、读布局、I/O、WriteBatch、Soak 和代理微基准。
+- 自动比对 `WritePathStats` 声明、`DB::GetStats` 填充和 `lsm.write-path` 输出：93 项 `DurationSnapshot` 均有填充和属性映射；四项不同名称通过显式 inclusive 别名导出；`wal_batch_hist` 通过循环填充。未发现缺失的 duration 字段映射。
+- 继续保留 weak/quiescent snapshot 边界：普通并发快照不用于正确性/持久性判断；阶段估算必须依赖静止端点、同采样配置、完整单调计数和无溢出。父子/并行阶段时间重叠时不能相加。
+
+### 已确认并修复的测量缺陷
+
+- `bench_mt` 混合阶段固定偶数索引 Put、奇数索引 Get，却按总索引每 64 次采样，导致 Get 样本为零。现在按每类操作各自 1/64 分层采样，保留合并分布，并额外报告 Put/Get 独立分位；运行时核对各自样本数，使用奇数操作数覆盖尾窗。
+- `bench_ab_rocksdb` 混合阶段存在相同奇偶采样偏差。现在同一并发 helper 提供 mixed sampling 模式，每 128 个总索引采相邻的 Put/Get 各一次（每类 1/64），只对 mixed phase 启用，纯写/纯读采样不变。
+- `bench_amplification` 之前把尾部 Flush 计入写吞吐窗口，却只对单次 Put 记录延迟；微秒分辨率会将短操作截断为零。现在 Put throughput 和每 32 次操作的 P99 样本使用同一个 Put-only 窗口，Flush 独立计时，延迟使用 steady_clock 纳秒并输出样本数/采样间隔。读吞吐/延迟标为 Get+校验窗口；CLI 严格解析并限制输入范围。
+- `bench_read_scale` 及 `bench_read_amp` 原先把 Compact 后 L0 文件数必须严格为 0 当作静止布局条件。CI #1544 实际观测到 L0=1、pending bytes=0，且无后台 Compaction；单个不能再合并的 L0 文件不代表仍有维护任务。现在 ReadScale 允许这样的稳定残留文件，但每轮前后核对层级文件列表、Compaction 计数、pending 与 immutable 均不变化；ReadAmp 要求 Compact 实际减少 L0 文件、Compaction 计数推进、pending/immutable 清零，且每个 ReadPass 前后层级布局保持完全相同。
+- `lsm.write-path` 的四项 histogram sampling ratio 原先从 weak snapshot 输出，但没有可用性位。现在 schema 升为 4，兼容保留旧 ratio 键；不可外推时 ratio 返回 0 且配套 `*_available=0`。集成测试覆盖四个字段的弱一致状态，避免监控端把弱快照比例误认成精确采样率。
+- 全量 benchmark 格式串扫描发现 45 处双重转义换行，会将字面量 `\\n` 写进日志而不换行。已修正 `bench_mt`、`bench_amplification`、`bench_flush_breakdown`、`bench_io_account`、`bench_metrics_overhead`、`bench_read_amp`、`bench_read_scale`、`bench_wb`、`bench_write_contention`、`bench_write_path_profile` 和 `lsm_soak` 的 45 处日志换行；`ops_report.h` 中 JSON 字符串转义使用的 `\\n` 是正确行为，保持不变。
+- 将奇数操作数 `bench_mt` 和 `bench_amplification` 小规模 smoke 并入现有 Linux `measurement-smoke` 步骤与 `measurement-smoke.log` artifact，不新增 job。ReadScale/ReadAmp 的静止布局检查也继续留在同一个 smoke 序列。
+
+### 历史数据与生产语义边界
+
+- WAL completion spin 统计已在前一修复中改为只累计真实 `CpuRelax()` 调用，yield 单独累计；旧版归档 `completion_spin_iterations` 仍是混合轮询次数，不能解释成 CPU-relax 次数或推断 CPU 时间。
+- `bench_mt` 并发阶段的细分 duration 仍要求 quiescent snapshot；普通阶段快照仍按 N/A 处理，不放宽静止快照条件。
+- 双同步控制组只匹配 WAL record 估算长度，是文件系统代理而不是完整 WAL/MANIFEST 路径；WriteBatch 的 sync_wal 预算式后台 Sync 与 WriteOptions.sync 严格每批同步保持不同语义。
+- 本轮不修改 WAL Sync/durable boundary、MANIFEST commit、completion watermark、SuperVersion publication/reclamation、spin budget、MemTable 数据结构或生产写策略。未运行长性能 A/B，不据此宣称性能收益。
+
+### 验证状态与前置失败解释
+
+- CI #1544：Linux GCC 全目标构建成功、CTest 成功、quick tune 和 Soak profile smoke 成功，Linux TSan 成功；measurement smoke 中 dual-sync/WriteBatch/L1/MPSC/MemTable 通过，ReadScale 因“L0 必须为 0”的过严条件失败（实际 L0=1、pending=0）。本节修正的是该失败条件和剩余采样/导出缺陷；修正后的 CI 仍须完整通过后才能标记验收。
+- Windows MSVC 开发期继续按既有约定跳过；合并主分支前补完整 Windows 测试。长性能矩阵保持 opt-in，不在本轮默认 smoke 中运行。

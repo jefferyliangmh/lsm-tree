@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
     const int vbytes = argc > 3 ? std::atoi(argv[3]) : 100;
     if (rounds < 1 || rounds > 1000 || entries < 100 || entries > 1000000 ||
         vbytes < 1 || vbytes > 1024 * 1024) {
-        std::fprintf(stderr, "usage: %s [rounds:1..1000] [entries:100..1000000] [value_bytes:1..1048576]\\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [rounds:1..1000] [entries:100..1000000] [value_bytes:1..1048576]\n", argv[0]);
         return 2;
     }
     namespace fs = std::filesystem;
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
     }
     std::printf("=== flush component proxy (NOT DB flush breakdown): rounds=%d entries=%d value=%dB ===\n",
         rounds, entries, vbytes);
-    std::printf("NOTE: standalone component timings; not additive and not the DB transaction path.\\n");
+    std::printf("NOTE: standalone component timings; not additive and not the DB transaction path.\n");
     build.Report("proxy.iter+Add");
     finish.Report("proxy.Finish(total)");
     drain.Report("proxy.raw drain(Flush)");

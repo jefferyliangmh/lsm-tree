@@ -191,7 +191,7 @@ namespace {
                 stats.write_successes - stats_before.write_successes != operations ||
                 stats.write_failures - stats_before.write_failures != 0))) {
             std::fprintf(stderr,
-                "mode=%s repeat=%d write request accounting mismatch calls=%llu success=%llu fail=%llu\\n",
+                "mode=%s repeat=%d write request accounting mismatch calls=%llu success=%llu fail=%llu\n",
                 mode, repeat, static_cast<unsigned long long>(stats.write_calls - stats_before.write_calls),
                 static_cast<unsigned long long>(stats.write_successes - stats_before.write_successes),
                 static_cast<unsigned long long>(stats.write_failures - stats_before.write_failures));
@@ -200,7 +200,7 @@ namespace {
         if (stats.write_path.write_latency.eligible_count <
                 stats_before.write_path.write_latency.eligible_count ||
             stats.write_path.write_latency.count < stats_before.write_path.write_latency.count) {
-            std::fprintf(stderr, "write latency measurement counters regressed\\n");
+            std::fprintf(stderr, "write latency measurement counters regressed\n");
             std::exit(1);
         }
         out.eligible = stats.write_path.write_latency.eligible_count -
@@ -290,7 +290,7 @@ namespace {
              (sample_every == 0 && sample_delta != 0) ||
              (sample_every > 0 && sample_delta != expected_write_samples)))) {
             std::fprintf(stderr,
-                "mode=%s repeat=%d Put sampling or explicit Flush coverage is invalid\\n",
+                "mode=%s repeat=%d Put sampling or explicit Flush coverage is invalid\n",
                 mode, repeat);
             std::exit(1);
         }

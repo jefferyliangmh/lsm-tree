@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
     // 键格式 io_<t>_<i>：长度可精确推算（WAL 字节核算用）。
     const uint64_t total_ops = static_cast<uint64_t>(threads) * static_cast<uint64_t>(ops);
     if (total_ops > 5000000) {
-        std::fprintf(stderr, "total operations exceed the prebuilt-key safety limit (5000000)\\n");
+        std::fprintf(stderr, "total operations exceed the prebuilt-key safety limit (5000000)\n");
         return 2;
     }
     // 计时前构造 key，并精确累计用户字节与 WAL record 格式估算字节。
@@ -123,7 +123,7 @@ int main(int argc, char** argv) {
 
     uint64_t io_before = 0;
     if (!ProcessWriteBytes(&io_before)) {
-        std::fprintf(stderr, "OS process write-byte counter unavailable\\n");
+        std::fprintf(stderr, "OS process write-byte counter unavailable\n");
         return 1;
     }
     const auto t0 = Clock::now();
@@ -162,7 +162,7 @@ int main(int argc, char** argv) {
         mid_stats = db.GetStats();
         if (mid_stats.puts != total_ops ||
             mid_stats.user_write_bytes != expected_user_bytes) {
-            std::fprintf(stderr, "write-phase Put/user-byte accounting mismatch\\n");
+            std::fprintf(stderr, "write-phase Put/user-byte accounting mismatch\n");
             return 1;
         }
         // 收尾：显式 Flush+Compact 把全部后台写计入测量窗口（否则析构里的
@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
     const uint64_t os_bytes = io_after - io_before;
     if (stats.puts != total_ops || stats.user_write_bytes != expected_user_bytes ||
         stats.compaction_conflict_blocked > stats.compaction_conflict_candidates) {
-        std::fprintf(stderr, "invalid user-byte or compaction-conflict accounting\\n");
+        std::fprintf(stderr, "invalid user-byte or compaction-conflict accounting\n");
         return 1;
     }
     const uint64_t selected_accounted_bytes =
@@ -193,12 +193,12 @@ int main(int argc, char** argv) {
     std::printf("wall=%.2fs ops=%llu throughput=%.0f ops/s\n", secs,
         (unsigned long long)total_ops, total_ops / secs);
     std::printf("[engine-accounted] user=%.1fMiB estimated_wal_record=%.1fMiB "
-        "flush_sst=%.1fMiB compaction_output=%.1fMiB compaction_input=%.1fMiB\\n",
+        "flush_sst=%.1fMiB compaction_output=%.1fMiB compaction_input=%.1fMiB\n",
         stats.user_write_bytes / MiB, estimated_wal_record_bytes / MiB,
         stats.flush_bytes / MiB, stats.compaction_output_bytes / MiB,
         stats.compaction_input_bytes / MiB);
     std::printf("[engine-accounted] selected_classes=%.1fMiB selected_class_rate=%.1fMiB/s "
-        "selected_class_amplification=%.2fx scope=wal_records_plus_sst_outputs\\n",
+        "selected_class_amplification=%.2fx scope=wal_records_plus_sst_outputs\n",
         selected_accounted_bytes / MiB, selected_accounted_bytes / MiB / secs,
         static_cast<double>(selected_accounted_bytes) /
             std::max<uint64_t>(1, stats.user_write_bytes));
@@ -224,7 +224,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
         std::printf("[put-window] secs=%.2f ops/s=%.0f estimated_wal_record=%.1fMiB/s "
             "process_write=%.1fMiB/s reference_util=%.1f%% "
-            "note=process_write_includes_concurrent_background_io\\n",
+            "note=process_write_includes_concurrent_background_io\n",
             write_secs, total_ops / write_secs,
             estimated_wal_record_bytes / MiB / write_secs,
             mid_os / MiB / write_secs,
@@ -232,7 +232,7 @@ int main(int argc, char** argv) {
 #else
         std::printf("[put-window] secs=%.2f ops/s=%.0f estimated_wal_record=%.1fMiB/s "
             "process_write=%.1fMiB/s reference_util=unavailable "
-            "note=process_write_includes_concurrent_background_io\\n",
+            "note=process_write_includes_concurrent_background_io\n",
             write_secs, total_ops / write_secs,
             estimated_wal_record_bytes / MiB / write_secs,
             mid_os / MiB / write_secs);
@@ -251,7 +251,7 @@ int main(int argc, char** argv) {
         std::printf("[conflict] candidates=0 blocked=0 rate=unavailable\n");
     // 写放大分层分解：各目标层产出字节与任务数。
     if (stats.compaction_output_by_level.size() != stats.compaction_tasks_by_level.size()) {
-        std::fprintf(stderr, "compaction per-level output/task vector size mismatch\\n");
+        std::fprintf(stderr, "compaction per-level output/task vector size mismatch\n");
         return 1;
     }
     std::printf("[wa-by-level]");
@@ -273,7 +273,7 @@ int main(int argc, char** argv) {
             wp.rotation.EstimatedTotalNsAvailable();
         if (!stages_available) {
             std::printf("[stages] unavailable=1 reason=weak_snapshot_or_stage_without_samples "
-                "window=full_lifecycle\\n");
+                "window=full_lifecycle\n");
         } else {
             const uint64_t capacity = wp.capacity_wait.EstimatedTotalNs();
             const uint64_t write_lock = wp.write_lock_wait.EstimatedTotalNs();
@@ -285,14 +285,14 @@ int main(int argc, char** argv) {
                 memtable_add + rotation;
             if (sum == 0) {
                 std::printf("[stages] unavailable=1 reason=no_sampled_stage_time "
-                    "window=full_lifecycle\\n");
+                    "window=full_lifecycle\n");
             } else {
                 const double denom = static_cast<double>(sum);
                 std::printf("[stages] window=full_lifecycle selected_stage_sum=%.3fms "
                     "capacity=%.1f%% write_lock=%.1f%% wal=%.1f%% memtable_lock=%.1f%% "
                     "memtable_add=%.1f%% rotation=%.1f%% "
                     "avg_ns_per_put(capacity=%llu write_lock=%llu wal=%llu "
-                    "memtable_lock=%llu memtable_add=%llu rotation=%llu)\\n",
+                    "memtable_lock=%llu memtable_add=%llu rotation=%llu)\n",
                     denom / 1e6,
                     100.0 * capacity / denom, 100.0 * write_lock / denom,
                     100.0 * wal / denom, 100.0 * memtable_lock / denom,
@@ -306,13 +306,13 @@ int main(int argc, char** argv) {
             }
         }
         if (wp.background_flushes > 0) {
-            std::printf("[bg-flush] count=%llu aggregate_ms=%.3f avg_ms=%.3f\\n",
+            std::printf("[bg-flush] count=%llu aggregate_ms=%.3f avg_ms=%.3f\n",
                 static_cast<unsigned long long>(wp.background_flushes),
                 wp.background_flush_ns / 1e6,
                 static_cast<double>(wp.background_flush_ns) /
                     static_cast<double>(wp.background_flushes) / 1e6);
         } else {
-            std::printf("[bg-flush] count=0 aggregate_ms=N/A avg_ms=N/A\\n");
+            std::printf("[bg-flush] count=0 aggregate_ms=N/A avg_ms=N/A\n");
         }
     }
     fs::remove_all(root, ec);

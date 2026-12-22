@@ -42,12 +42,12 @@ int main(int argc, char** argv) {
     const int mt_entries = argc > 2 ? std::atoi(argv[2]) : 400000;
     if (total < 100 || total > 10000000 || mt_entries < 100 ||
         mt_entries > total * 2) {
-        std::fprintf(stderr, "usage: %s [total:100..10000000] [memtable_entries:100..2*total; max 256 flush files]\\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [total:100..10000000] [memtable_entries:100..2*total; max 256 flush files]\n", argv[0]);
         return 2;
     }
     const int estimated_flushes = (total + mt_entries - 1) / mt_entries;
     if (estimated_flushes > 256) {
-        std::fprintf(stderr, "estimated flush file count exceeds 256; increase memtable_entries\\n");
+        std::fprintf(stderr, "estimated flush file count exceeds 256; increase memtable_entries\n");
         return 2;
     }
     const fs::path dir = fs::temp_directory_path() / ("lsm_read_scale-" +
@@ -58,6 +58,10 @@ int main(int argc, char** argv) {
     fs::create_directories(dir, ec);
     if (ec) return 1;
     bool ok = true;
+    size_t stable_l0_files = 0;
+    std::vector<size_t> stable_level_files;
+    uint64_t stable_flushes = 0;
+    uint64_t stable_compactions = 0;
     {
         lsm::Options opt;
         opt.db_path = dir.string();
@@ -82,7 +86,7 @@ int main(int argc, char** argv) {
         if (ok) {
             const auto compact_status = db.Compact();
             if (!compact_status.ok()) {
-                std::fprintf(stderr, "pre-read Compact failed: %s\\n",
+                std::fprintf(stderr, "pre-read Compact failed: %s\n",
                     compact_status.ToString().c_str());
                 ok = false;
             }
@@ -91,16 +95,24 @@ int main(int argc, char** argv) {
             const auto layout = db.GetStats(true);
             const size_t l0_files = layout.level_files.empty() ? 0 : layout.level_files[0];
             std::printf("[read-scale-layout] L0_files=%zu pending_bytes=%llu "
-                "flushes=%llu compactions=%llu\\n",
+                "flushes=%llu compactions=%llu\n",
                 l0_files,
                 static_cast<unsigned long long>(layout.pending_compaction_bytes),
                 static_cast<unsigned long long>(layout.flushes),
                 static_cast<unsigned long long>(layout.compactions));
-            if (l0_files != 0 || layout.pending_compaction_bytes != 0 ||
-                layout.immutable_memtables != 0) {
-                std::fprintf(stderr, "read-scale layout is not quiescent after Compact\\n");
+            // Compact 后允许保留一个无法再合并的 L0 文件；“稳定”要求
+            // 无待压缩字节、无 immutable，且后续只读窗口内层级布局不再变化。
+            if (layout.pending_compaction_bytes != 0 || layout.immutable_memtables != 0) {
+                std::fprintf(stderr,
+                    "read-scale layout has pending maintenance after Compact: L0=%zu pending=%llu immutable=%zu\n",
+                    l0_files, static_cast<unsigned long long>(layout.pending_compaction_bytes),
+                    layout.immutable_memtables);
                 ok = false;
             }
+            stable_l0_files = l0_files;
+            stable_level_files = layout.level_files;
+            stable_flushes = layout.flushes;
+            stable_compactions = layout.compactions;
         }
         // Warm the full key set before comparing concurrency levels.
         std::string value;
@@ -142,15 +154,29 @@ int main(int argc, char** argv) {
                 for (auto& worker : workers) worker.join();
                 const double seconds = Seconds(t0);
                 const auto after = db.GetStats(true);
+                const size_t after_l0_files =
+                    after.level_files.empty() ? 0 : after.level_files[0];
                 if (seconds <= 0.0 || errors.load() != 0 ||
                     hits.load() != static_cast<uint64_t>(total) ||
                     after.gets < before.gets ||
                     after.gets - before.gets != static_cast<uint64_t>(total) ||
                     after.block_reads < before.block_reads ||
-                    after.block_read_bytes < before.block_read_bytes) {
-                    std::fprintf(stderr, "read scale invalid threads=%d round=%d errors=%llu hits=%llu\n",
+                    after.block_read_bytes < before.block_read_bytes ||
+                    after_l0_files != stable_l0_files ||
+                    before.level_files != stable_level_files ||
+                    after.level_files != stable_level_files ||
+                    before.flushes != stable_flushes || after.flushes != stable_flushes ||
+                    after.pending_compaction_bytes != 0 ||
+                    after.immutable_memtables != 0 ||
+                    after.compactions != stable_compactions) {
+                    std::fprintf(stderr,
+                        "read scale invalid threads=%d round=%d errors=%llu hits=%llu L0=%zu/%zu pending=%llu immutable=%zu compactions=%llu/%llu\n",
                         threads, round + 1, static_cast<unsigned long long>(errors.load()),
-                        static_cast<unsigned long long>(hits.load()));
+                        static_cast<unsigned long long>(hits.load()), after_l0_files, stable_l0_files,
+                        static_cast<unsigned long long>(after.pending_compaction_bytes),
+                        after.immutable_memtables,
+                        static_cast<unsigned long long>(after.compactions),
+                        static_cast<unsigned long long>(stable_compactions));
                     ok = false;
                     break;
                 }

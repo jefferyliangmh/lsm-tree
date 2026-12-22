@@ -299,7 +299,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
         if (stats.flushes != 0 || stats.compactions != 0 ||
             stats.immutable_memtables != 0) {
             std::fprintf(stderr, "[write_bench] Put-only window unexpectedly triggered maintenance "
-                "flushes=%llu compactions=%llu immutable=%zu\\n",
+                "flushes=%llu compactions=%llu immutable=%zu\n",
                 static_cast<unsigned long long>(stats.flushes),
                 static_cast<unsigned long long>(stats.compactions),
                 stats.immutable_memtables);

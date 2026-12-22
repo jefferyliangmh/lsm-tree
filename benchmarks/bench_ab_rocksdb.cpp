@@ -233,7 +233,8 @@ static Prepared Prepare(const Params& p) {
 // fn(thread, i) 返回 false 表示这一次操作失败（调用方自己记下原因）。
 // 计时不含线程创建；每个线程只碰自己的采样向量。
 template <class Fn>
-static PhaseResult RunParallel(int threads, int n, Fn&& fn) {
+static PhaseResult RunParallel(int threads, int n, Fn&& fn,
+    bool balanced_mixed_sampling = false) {
     std::vector<std::vector<uint64_t>> samples(static_cast<size_t>(threads));
     std::atomic<uint64_t> errors{0};
     std::atomic<int> ready{0};
@@ -247,7 +248,11 @@ static PhaseResult RunParallel(int threads, int n, Fn&& fn) {
             ready.fetch_add(1, std::memory_order_release);
             while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
             for (int i = 0; i < n; ++i) {
-                const bool sample = (i & (kSampleInterval - 1)) == 0;
+                // mixed workload uses even Put / odd Get. Sample the first index
+                // of both classes every 128 total operations (1/64 per class).
+                const bool sample = balanced_mixed_sampling
+                    ? ((i % (2 * kSampleInterval)) < 2)
+                    : ((i & (kSampleInterval - 1)) == 0);
                 const auto t0 = sample ? Clock::now() : Clock::time_point{};
                 const bool ok = fn(t, i);
                 if (sample) mine.push_back(UsSince(t0));
@@ -601,7 +606,7 @@ static EngineResult BenchOur(const Params& p, Mode mode, const Prepared& w, cons
             return false;
         }
         return true;
-    });
+    }, true);
     r.shape_final = OurShape(db->GetStats(), "final", logical);
 
     const uint64_t op_errors = r.write.errors + r.read_live.errors + r.read_settled.errors +
@@ -723,7 +728,7 @@ static EngineResult BenchRocks(const Params& p, Mode mode, const Prepared& w, co
             return false;
         }
         return true;
-    });
+    }, true);
     r.shape_final = RocksShape(db.get(), "final", logical);
 
     const uint64_t op_errors = r.write.errors + r.read_live.errors + r.read_settled.errors +

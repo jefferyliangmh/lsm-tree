@@ -93,7 +93,7 @@ static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
 // 功能: 累计计数器求差；after<before 属于测量不变量破坏，必须失败而非伪装为 0。
 static uint64_t Delta(uint64_t before, uint64_t after) {
     if (after < before) {
-        std::fprintf(stderr, "measurement counter regressed: before=%llu after=%llu\\n",
+        std::fprintf(stderr, "measurement counter regressed: before=%llu after=%llu\n",
             static_cast<unsigned long long>(before), static_cast<unsigned long long>(after));
         std::exit(1);
     }
@@ -179,7 +179,7 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
         !quiescent(before.memtable_add) || !quiescent(after.memtable_add) ||
         !quiescent(before.rotation) || !quiescent(after.rotation)) {
         std::printf("[WRITE-PATH] measured-stage sum=N/A reason=weak_or_non_quiescent_snapshot; "
-            "duration attribution intentionally suppressed\\n");
+            "duration attribution intentionally suppressed\n");
         return;
     }
     const uint64_t capacity = EstimatedDurationDelta(before.capacity_wait, after.capacity_wait);
@@ -576,7 +576,7 @@ int main(int argc, char** argv) {
         if (write_after_stats.puts < write_before_stats.puts ||
             write_after_stats.puts - write_before_stats.puts !=
                 static_cast<uint64_t>(num_threads) * static_cast<uint64_t>(ops_per_thread)) {
-            std::fprintf(stderr, "concurrent write Put accounting mismatch\\n");
+            std::fprintf(stderr, "concurrent write Put accounting mismatch\n");
             return 1;
         }
         // 任一写失败即整体失败：吞吐数字必须建立在完整写入之上。
@@ -610,7 +610,7 @@ int main(int argc, char** argv) {
         auto t_compact = Clock::now();
         const auto st_compact = db.Compact();
         const double compact_secs = SecsSince(t_compact);
-        std::printf("  Compact: %.3fs, status=%s\\n",
+        std::printf("  Compact: %.3fs, status=%s\n",
             compact_secs, st_compact.ok() ? "OK" : st_compact.ToString().c_str());
         if (!st_compact.ok()) return 1;
 
@@ -731,7 +731,7 @@ int main(int argc, char** argv) {
         if (read_after_stats.gets < read_before_stats.gets ||
             read_after_stats.gets - read_before_stats.gets !=
                 static_cast<uint64_t>(num_threads) * static_cast<uint64_t>(kOpsPerThread)) {
-            std::fprintf(stderr, "concurrent read Get accounting mismatch\\n");
+            std::fprintf(stderr, "concurrent read Get accounting mismatch\n");
             return 1;
         }
         std::printf("[MT-READ] %d threads × %d ops in %.3fs  =>  %.0f ops/s  "
@@ -754,7 +754,8 @@ int main(int argc, char** argv) {
         // 守护不变量: 写触发的轮转/flush/背压不得让并发读丢键或串值。
         std::printf("--- Concurrent mixed read/write phase (%d threads; 50%% puts) ---\n",
             num_threads);
-        std::vector<std::vector<uint64_t>> mixed_latency_by_thread(num_threads);
+        std::vector<std::vector<uint64_t>> mixed_put_latency_by_thread(num_threads);
+        std::vector<std::vector<uint64_t>> mixed_get_latency_by_thread(num_threads);
         std::atomic<uint64_t> mixed_errors{ 0 };
         ts.clear();
         ts.reserve(num_threads);
@@ -765,15 +766,20 @@ int main(int argc, char** argv) {
         // 循环: 启动混合线程；RNG 只用于读键选择（分流由下标奇偶决定）。
         for (int t = 0; t < num_threads; ++t) {
             ts.emplace_back([&, t] {
-                auto& latency = mixed_latency_by_thread[t];
-                latency.reserve(static_cast<size_t>(kOpsPerThread / 64 + 1));
+                auto& put_latency = mixed_put_latency_by_thread[t];
+                auto& get_latency = mixed_get_latency_by_thread[t];
+                put_latency.reserve(static_cast<size_t>(kOpsPerThread / 128 + 2));
+                get_latency.reserve(static_cast<size_t>(kOpsPerThread / 128 + 2));
                 std::mt19937_64 rng(static_cast<uint64_t>(t) * 987654321ULL + 17);
                 std::string value;
                 mixed_ready.fetch_add(1, std::memory_order_release);
                 while (!mixed_start_gate.load(std::memory_order_acquire)) std::this_thread::yield();
-                // 循环: 每线程 kOpsPerThread 次操作，1/64 延迟抽样。
+                // Put 固定落在偶数索引，Get 固定落在奇数索引。按每类自己的
+                // 操作序号 1/64 分层采样，避免总索引抽样只覆盖偶数 Put。
                 for (int i = 0; i < kOpsPerThread; ++i) {
-                    const auto operation_start = (i % 64 == 0)
+                    const bool sample_put = (i % 128) == 0;
+                    const bool sample_get = (i % 128) == 1;
+                    const auto operation_start = (sample_put || sample_get)
                         ? Clock::now() : Clock::time_point{};
                     // 分支: 偶数下标 → 写线程独占新键 mix_<t>_<i>；
                     // 奇数下标 → 随机读基线键并校验值。
@@ -791,8 +797,12 @@ int main(int argc, char** argv) {
                         if (!status.ok() || value != val)
                             mixed_errors.fetch_add(1, std::memory_order_relaxed);
                     }
-                    if (i % 64 == 0)
-                        latency.push_back(static_cast<uint64_t>(
+                    if (sample_put)
+                        put_latency.push_back(static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                Clock::now() - operation_start).count()));
+                    else if (sample_get)
+                        get_latency.push_back(static_cast<uint64_t>(
                             std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 Clock::now() - operation_start).count()));
                 }
@@ -811,7 +821,7 @@ int main(int argc, char** argv) {
             mixed_after_stats.gets < mixed_before_stats.gets ||
             mixed_after_stats.puts - mixed_before_stats.puts != mixed_puts_expected ||
             mixed_after_stats.gets - mixed_before_stats.gets != mixed_total_ops - mixed_puts_expected) {
-            std::fprintf(stderr, "mixed phase Put/Get accounting mismatch\\n");
+            std::fprintf(stderr, "mixed phase Put/Get accounting mismatch\n");
             return 1;
         }
         std::printf("[MT-MIXED] %llu ops in %.3fs => %.0f ops/s (puts=%llu gets=%llu errors=%llu)\n",
@@ -819,11 +829,43 @@ int main(int argc, char** argv) {
             (unsigned long long)mixed_puts_expected,
             (unsigned long long)(mixed_total_ops - mixed_puts_expected),
             (unsigned long long)mixed_errors.load(std::memory_order_relaxed));
+        std::vector<uint64_t> mixed_put_latency_ns;
+        std::vector<uint64_t> mixed_get_latency_ns;
+        for (int t = 0; t < num_threads; ++t) {
+            const auto& put_samples = mixed_put_latency_by_thread[static_cast<size_t>(t)];
+            const auto& get_samples = mixed_get_latency_by_thread[static_cast<size_t>(t)];
+            mixed_put_latency_ns.insert(mixed_put_latency_ns.end(),
+                put_samples.begin(), put_samples.end());
+            mixed_get_latency_ns.insert(mixed_get_latency_ns.end(),
+                get_samples.begin(), get_samples.end());
+        }
+        const uint64_t mixed_puts_per_thread =
+            (static_cast<uint64_t>(kOpsPerThread) + 1) / 2;
+        const uint64_t mixed_gets_per_thread =
+            static_cast<uint64_t>(kOpsPerThread) / 2;
+        const uint64_t expected_put_samples =
+            static_cast<uint64_t>(num_threads) * ((mixed_puts_per_thread + 63) / 64);
+        const uint64_t expected_get_samples =
+            static_cast<uint64_t>(num_threads) * ((mixed_gets_per_thread + 63) / 64);
+        if (mixed_put_latency_ns.size() != expected_put_samples ||
+            mixed_get_latency_ns.size() != expected_get_samples) {
+            std::fprintf(stderr,
+                "mixed latency sample accounting mismatch put=%zu/%llu get=%zu/%llu\n",
+                mixed_put_latency_ns.size(),
+                static_cast<unsigned long long>(expected_put_samples),
+                mixed_get_latency_ns.size(),
+                static_cast<unsigned long long>(expected_get_samples));
+            return 1;
+        }
         std::vector<uint64_t> mixed_latency_ns;
-        // 循环: 合并各线程样本统一算分位。
-        for (auto& samples : mixed_latency_by_thread)
-            mixed_latency_ns.insert(mixed_latency_ns.end(), samples.begin(), samples.end());
+        mixed_latency_ns.reserve(mixed_put_latency_ns.size() + mixed_get_latency_ns.size());
+        mixed_latency_ns.insert(mixed_latency_ns.end(),
+            mixed_put_latency_ns.begin(), mixed_put_latency_ns.end());
+        mixed_latency_ns.insert(mixed_latency_ns.end(),
+            mixed_get_latency_ns.begin(), mixed_get_latency_ns.end());
         PrintLatency("MT-MIXED", std::move(mixed_latency_ns));
+        PrintLatency("MT-MIXED-PUT", std::move(mixed_put_latency_ns));
+        PrintLatency("MT-MIXED-GET", std::move(mixed_get_latency_ns));
         if (mixed_errors.load(std::memory_order_relaxed) != 0) return 1;
         // 诊断分母只用 puts 数（读操作不走写路径，计入会稀释 ns/op）。
         if (opt.collect_write_path_stats)

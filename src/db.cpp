@@ -6322,7 +6322,7 @@ namespace lsm {
             const auto& wp = s.write_path;
             // 不输出阶段百分比：WAL Append 与其 queue/encode/append/Sync 子项、
             // Flush/Compaction 父子阶段以及并行任务可能重叠，不能构造一个可加总分母。
-            out += "schema=3 units=ns counters=since_open validity=explicit timing=overlap-aware\n";
+            out += "schema=4 units=ns counters=since_open validity=explicit timing=overlap-aware\n";
             out += "snapshot_consistency=weak\nattribution=overlapping_not_additive\n";
             append_kv("write_path_stats_enabled", s.write_path_stats_enabled ? 1 : 0);
             append_kv("write_path_timing_sample_interval", wp.write_latency.sampling_interval);
@@ -6498,12 +6498,20 @@ namespace lsm {
                 append_kv((prefix + "_lower_ns").c_str(), bounds.lower_bound_ns);
                 append_kv((prefix + "_upper_ns").c_str(), bounds.upper_bound_ns);
             };
-            std::snprintf(buf, sizeof(buf),
-                "write_latency_sampling_ratio=%.6f\nflush_latency_sampling_ratio=%.6f\n"
-                "flush_build_latency_sampling_ratio=%.6f\ncompaction_latency_sampling_ratio=%.6f\n",
-                wp.write_latency.ObservedSamplingRatio(), wp.flush_latency.ObservedSamplingRatio(),
-                wp.flush_build_latency.ObservedSamplingRatio(), wp.compaction_latency.ObservedSamplingRatio());
-            out += buf;
+            auto append_sampling_ratio = [&](const char* name,
+                const LatencyHistogramSnapshot& histogram) {
+                const bool available = histogram.ObservedSamplingRatioAvailable();
+                append_kv((std::string(name) + "_available").c_str(), available ? 1 : 0);
+                std::snprintf(buf, sizeof(buf), "%s=%.6f\n",
+                    name, available ? histogram.ObservedSamplingRatio() : 0.0);
+                out += buf;
+            };
+            // GetProperty 使用 weak snapshot；分片 eligible/sample 不是原子同刻快照，
+            // 因此保留旧 ratio 键，但不可用时输出 0 并附带 *_available=0。
+            append_sampling_ratio("write_latency_sampling_ratio", wp.write_latency);
+            append_sampling_ratio("flush_latency_sampling_ratio", wp.flush_latency);
+            append_sampling_ratio("flush_build_latency_sampling_ratio", wp.flush_build_latency);
+            append_sampling_ratio("compaction_latency_sampling_ratio", wp.compaction_latency);
             append_percentile("write_latency_p50_approx", wp.write_latency, 50);
             append_percentile("write_latency_p95_approx", wp.write_latency, 95);
             append_percentile("write_latency_p99_approx", wp.write_latency, 99);

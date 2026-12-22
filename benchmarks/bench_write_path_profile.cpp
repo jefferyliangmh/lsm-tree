@@ -854,7 +854,7 @@ int main(int argc, char** argv) {
         }
         const auto after_stats = db.GetStats(true);
         if (after_stats.puts != total_ops) {
-            std::fprintf(stderr, "Put accounting mismatch: actual=%llu expected=%llu\\n",
+            std::fprintf(stderr, "Put accounting mismatch: actual=%llu expected=%llu\n",
                 static_cast<unsigned long long>(after_stats.puts),
                 static_cast<unsigned long long>(total_ops));
             return 1;

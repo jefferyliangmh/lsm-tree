@@ -747,7 +747,7 @@ int main(int argc, char** argv) {
             const Sample& prev = samples.size() > 1 ? samples[samples.size() - 2] : empty;
             const double elapsed_delta = s.elapsed_s - prev.elapsed_s;
             if (elapsed_delta <= 0.0) {
-                SoakLog(report, "[measurement_error] non-positive sample window: now=%.9f previous=%.9f\\n",
+                SoakLog(report, "[measurement_error] non-positive sample window: now=%.9f previous=%.9f\n",
                     s.elapsed_s, prev.elapsed_s);
                 errors.fetch_add(1, std::memory_order_relaxed);
             }
@@ -756,7 +756,7 @@ int main(int argc, char** argv) {
             auto delta = [&](uint64_t now, uint64_t before) -> uint64_t {
                 if (now < before) {
                     if (!counter_regression_seen) {
-                        SoakLog(report, "[measurement_error] cumulative counter regressed\\n");
+                        SoakLog(report, "[measurement_error] cumulative counter regressed\n");
                         errors.fetch_add(1, std::memory_order_relaxed);
                         counter_regression_seen = true;
                     }

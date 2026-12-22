@@ -284,6 +284,10 @@ jobs:
           ./build-linux/lsm_bench_read_amp 800001 2 0 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_io_account 2 1000 256 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_metrics_overhead 1000 3 2>&1 | tee -a out/ci/measurement-smoke.log
+          # 奇数操作数覆盖混合 Put/Get 两类各自的 1/64 样本尾窗。
+          ./build-linux/lsm_bench_mt 4 128 257 0 /tmp/lsm_bench_mt_measurement_smoke 0 2>&1 | tee -a out/ci/measurement-smoke.log
+          # 放大系数基准同时校验 Put-only 窗口与独立 Flush 耗时的报告口径。
+          ./build-linux/lsm_bench_amp 4000 4000 2>&1 | tee -a out/ci/measurement-smoke.log
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
