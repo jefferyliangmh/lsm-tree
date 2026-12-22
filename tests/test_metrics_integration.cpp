@@ -242,6 +242,10 @@ int main() {
         REQUIRE_METRIC(stats.write_path.completion_lock_hold.calls == stats.write_path.completion_lock_hold.eligible_calls);
         REQUIRE_METRIC(stats.write_path.flush_mutex_hold_ns > 0);
         REQUIRE_METRIC(stats.write_path.compaction_lock_hold_ns > 0);
+        REQUIRE_METRIC(stats.write_path.flush_mutex_wait_latency.sampling_interval == 1);
+        REQUIRE_METRIC(stats.write_path.flush_mutex_hold_latency.sampling_interval == 1);
+        REQUIRE_METRIC(stats.write_path.compaction_mutex_wait_latency.sampling_interval == 1);
+        REQUIRE_METRIC(stats.write_path.compaction_mutex_hold_latency.sampling_interval == 1);
         REQUIRE_METRIC(stats.write_path.flush_mutex_wait_latency.eligible_count > 0);
         REQUIRE_METRIC(stats.write_path.flush_mutex_hold_latency.eligible_count > 0);
         REQUIRE_METRIC(stats.write_path.compaction_mutex_wait_latency.eligible_count > 0);

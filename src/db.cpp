@@ -596,11 +596,13 @@ namespace lsm {
         impl_->stats_.flush_latency.SetSamplingInterval(1);
         impl_->stats_.flush_build_latency.SetSamplingInterval(1);
         impl_->stats_.compaction_latency.SetSamplingInterval(1);
+        // Flush/Compaction 锁事件远少于前台写入；全量采样才能避免短 Profile
+        // 在 1/64 抽样下出现 eligible>0 但 samples=0，且额外开销局限于维护锁路径。
         for (AtomicLatencyHistogram* histogram : {
             &impl_->stats_.flush_mutex_wait_latency, &impl_->stats_.flush_mutex_hold_latency,
             &impl_->stats_.compaction_mutex_wait_latency,
             &impl_->stats_.compaction_mutex_hold_latency })
-            histogram->SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
+            histogram->SetSamplingInterval(1);
         impl_->stats_.capacity_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_mutex_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_recheck_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
