@@ -553,3 +553,32 @@ CI Run `50806981039` / commit `90853dfb591ba04e87c31454d857e0bbce0a9718` 的 `me
 - Soak 的计时窗口在 calls 或 eligible 累计计数发生饱和时，不再输出看似精确的数值差分；改为输出 `unavailable` 和对应 overflow 标记。
 - 写入、Flush、Flush Build、Compaction 直方图的采样比例只有在 count 与 eligible 都未溢出时才标记 available；eligible 饱和后不得继续把 sampled/eligible 比例当作精确值。
 - 验收包含 interval=8 的真实显式同步写，确认 WAL metadata 回调的 active 与 DB 汇总口径一致；并通过 Linux GCC/CTest/TSan 和完整写入性能矩阵。
+
+
+## 25. 测量结果可用性、弱一致直方图与扰动分布（2026-12-22）
+
+### 当前 HEAD 的测量扰动实测
+
+CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Linux GCC Release 下执行 `lsm_bench_metrics_overhead 20000 5`。负载为每轮 20,000 次 256B Put，关闭 Sync WAL；线程预热和分片初始化在计时窗口外；计时只覆盖并发 Put，Flush/Compact 在计时外。每个线程数下四种模式按轮次交错，报告使用 5 次测量的中位数。
+
+| writer threads | disabled | counters only | 1/64 | 1/1 |
+|---:|---:|---:|---:|---:|
+| 1 | 616.1 ns/op | 866.9 (+40.71%) | 911.2 (+47.90%) | 2,766.6 (+349.05%) |
+| 4 | 1,220.7 ns/op | 1,369.6 (+12.20%) | 1,490.7 (+22.12%) | 2,184.5 (+78.95%) |
+
+1/64 是实际 observed ratio 312/20,000=1.56%，而不是性能成本比例。计数器仅开启就造成显著扰动，因此正式写入吞吐基线采用 `collect_write_path_stats=false`；启用测量的数据仅用于归因，并必须附带对应 overhead calibration。
+
+### 本轮口径修正
+
+- 采样比例的可用条件为 eligible 分母非零、eligible/calls 未饱和，且弱一致快照没有出现 sampled 大于 eligible。只计数模式在 eligible 非零时可以报告有效的 0% 实际样本比例；空窗口必须报告 unavailable。
+- 直方图分位数只有在桶计数总和与样本 count 完全一致时才可用。Record 在桶更新与 count 更新之间被并发 Snapshot 观察到时，快照仍然是合法弱一致快照，但不输出伪精确分位数。
+- 阶段耗时外推同样要求 sampled calls 不大于 eligible calls；违反关系说明当前弱一致快照不能支撑估算。
+- Soak 对 write/flush/build/compaction 分别输出采样范围和混合间隔状态，避免只披露写延迟的 sampling scope。
+- Metrics overhead 基准对每种模式输出 min/max、MAD、变异系数，并按相同 repeat 与 disabled 配对输出 overhead 中位数和范围。测量轮数不足以支持统计显著性检验时，不以 p-value 或置信区间作结论。
+
+### 本轮修改后的验收条件
+
+1. 零分母、计数饱和、sampled 大于 eligible、桶总和不等于 count 的数据必须被标记 unavailable，不得以 0 或某个桶边界伪装成有效结果。
+2. overhead 基准同时保留逐轮原始数据、稳健离散度和同轮配对结果；性能判断必须参考中位数与离散程度，而非单轮最佳值。
+3. 在新 HEAD 的 Linux GCC Release 全量 CTest、metrics 单元测试、metrics overhead、实际写入矩阵、Soak 和 Linux TSan 通过之前，本节代码修正不得登记为验证完成。
+4. 当前校准数据表明即使 1/64 采样，单线程延迟成本仍约为 47.90%；不得将带观测的阶段延迟/吞吐混作生产无观测性能。

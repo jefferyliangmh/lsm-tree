@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
@@ -39,6 +41,8 @@ namespace {
         uint32_t output_build_sample_every = 1;
         uint32_t write_sample_every = 0;
         bool write_sampling_per_shard = false;
+        bool write_sampling_ratio_available = false;
+        bool output_build_sampling_ratio_available = false;
     };
 
     double Median(std::vector<double> values) {
@@ -46,6 +50,31 @@ namespace {
         std::sort(values.begin(), values.end());
         const size_t mid = values.size() / 2;
         return values.size() % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2.0;
+    }
+
+    double MedianAbsoluteDeviation(const std::vector<double>& values) {
+        if (values.empty()) return 0;
+        const double median = Median(values);
+        std::vector<double> deviations;
+        deviations.reserve(values.size());
+        for (const double value : values)
+            deviations.push_back(std::abs(value - median));
+        return Median(std::move(deviations));
+    }
+
+    double CoefficientOfVariationPct(const std::vector<double>& values) {
+        if (values.size() < 2) return 0;
+        const double mean = std::accumulate(values.begin(), values.end(), 0.0) /
+            static_cast<double>(values.size());
+        if (mean == 0) return 0;
+        double squared_deviation = 0;
+        for (const double value : values) {
+            const double delta = value - mean;
+            squared_deviation += delta * delta;
+        }
+        const double population_stddev = std::sqrt(
+            squared_deviation / static_cast<double>(values.size()));
+        return population_stddev / mean * 100.0;
     }
 
     Result RunOne(const std::string& root, const char* mode, bool enabled,
@@ -172,6 +201,8 @@ namespace {
             static_cast<double>(out.sampled) / static_cast<double>(out.eligible);
         out.write_sample_every = stats.write_path.write_latency.sampling_interval;
         out.write_sampling_per_shard = stats.write_path.write_latency.per_shard_sampling;
+        out.write_sampling_ratio_available =
+            stats.write_path.write_latency.ObservedSamplingRatioAvailable();
         out.flushes = stats.flushes;
         out.compactions = stats.compactions;
         // sampled calls 表示真正进入延迟样本的次数；eligible calls 表示阶段被执行次数。
@@ -225,6 +256,8 @@ namespace {
         out.output_finish_calls = stats.write_path.compaction_output_finish.calls;
         out.output_finish_eligible_calls = stats.write_path.compaction_output_finish.eligible_calls;
         out.output_build_sample_every = stats.write_path.compaction_output_build.sampling_interval;
+        out.output_build_sampling_ratio_available =
+            stats.write_path.compaction_output_build.ObservedSamplingRatioAvailable();
         uint64_t expected_write_samples = 0;
         if (sample_every > 0) {
             for (uint32_t worker = 0; worker < writer_threads; ++worker) {
@@ -311,14 +344,17 @@ int main(int argc, char** argv) {
                 std::printf("[run] threads=%u mode=%s repeat=%d order_slot=%zu "
                     "elapsed_ms=%.3f ns_per_op=%.1f effective_put_ops_per_sec=%.0f "
                     "eligible=%llu sampled=%llu sample_every=%u sampling_scope=%s observed_ratio=%.6f "
-                    "flushes=%llu compactions=%llu flush_stage_eligible=%llu flush_stage_sampled=%llu "
+                    "write_ratio_available=%d flushes=%llu compactions=%llu "
+                    "flush_stage_eligible=%llu flush_stage_sampled=%llu "
                     "compaction_stage_eligible=%llu compaction_stage_sampled=%llu "
                     "output_build_eligible=%llu output_build_sampled=%llu output_build_sample_every=%u "
-                    "output_build_ratio=%.6f output_finish_eligible=%llu output_finish_sampled=%llu\n",
+                    "output_build_ratio=%.6f output_build_ratio_available=%d "
+                    "output_finish_eligible=%llu output_finish_sampled=%llu\n",
                     writer_threads, modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op,
                     r.ops_per_sec, static_cast<unsigned long long>(r.eligible),
                     static_cast<unsigned long long>(r.sampled), r.write_sample_every,
                     r.write_sampling_per_shard ? "per_slot" : "legacy_or_unknown", r.sampling_ratio,
+                    r.write_sampling_ratio_available ? 1 : 0,
                     static_cast<unsigned long long>(r.flushes),
                     static_cast<unsigned long long>(r.compactions),
                     static_cast<unsigned long long>(r.flush_stage_eligible_calls),
@@ -330,6 +366,7 @@ int main(int argc, char** argv) {
                     r.output_build_sample_every,
                     r.output_build_eligible == 0 ? 0.0 :
                         static_cast<double>(r.output_build_sampled) / r.output_build_eligible,
+                    r.output_build_sampling_ratio_available ? 1 : 0,
                     static_cast<unsigned long long>(r.output_finish_eligible_calls),
                     static_cast<unsigned long long>(r.output_finish_calls));
             }
@@ -344,10 +381,17 @@ int main(int argc, char** argv) {
                 throughput.push_back(r.ops_per_sec);
             }
             medians[m] = Median(ns);
-            std::printf("[median] threads=%u mode=%s elapsed_ms=%.3f ns_per_op=%.1f "
-                "effective_put_ops_per_sec=%.0f\n",
-                writer_threads, modes[m].name, Median(elapsed), medians[m],
-                Median(throughput));
+            const double min_ns = ns.empty() ? 0.0 :
+                *std::min_element(ns.begin(), ns.end());
+            const double max_ns = ns.empty() ? 0.0 :
+                *std::max_element(ns.begin(), ns.end());
+            const double mad_ns = MedianAbsoluteDeviation(ns);
+            const double cv_pct = CoefficientOfVariationPct(ns);
+            std::printf("[median] threads=%u mode=%s repeats=%zu elapsed_ms=%.3f "
+                "ns_per_op=%.1f min_ns_per_op=%.1f max_ns_per_op=%.1f "
+                "mad_ns_per_op=%.1f cv_pct=%.2f effective_put_ops_per_sec=%.0f\n",
+                writer_threads, modes[m].name, ns.size(), Median(elapsed), medians[m],
+                min_ns, max_ns, mad_ns, cv_pct, Median(throughput));
         }
         const double base = medians[0] > 0 ? medians[0] : 1.0;
         std::printf("[overhead] threads=%u hot_path_counters_only_vs_disabled=%.2f%% "
@@ -355,6 +399,28 @@ int main(int argc, char** argv) {
             writer_threads, (medians[1] / base - 1.0) * 100.0,
             (medians[2] / base - 1.0) * 100.0,
             (medians[3] / base - 1.0) * 100.0);
+        // 同一 repeat 内的 disabled/metrics 成对比较，降低跨轮机器负载漂移的影响。
+        // 同时输出配对分布的中位数与范围，不以单个比值掩盖测量离散度。
+        for (size_t m = 1; m < 4; ++m) {
+            std::vector<double> paired_overhead;
+            const size_t paired_count = std::min(results[0].size(), results[m].size());
+            paired_overhead.reserve(paired_count);
+            for (size_t i = 0; i < paired_count; ++i) {
+                if (results[0][i].ns_per_op > 0) {
+                    paired_overhead.push_back(
+                        (results[m][i].ns_per_op / results[0][i].ns_per_op - 1.0) * 100.0);
+                }
+            }
+            const double paired_min = paired_overhead.empty() ? 0.0 :
+                *std::min_element(paired_overhead.begin(), paired_overhead.end());
+            const double paired_max = paired_overhead.empty() ? 0.0 :
+                *std::max_element(paired_overhead.begin(), paired_overhead.end());
+            std::printf("[paired_overhead] threads=%u mode=%s pairs=%zu "
+                "median_pct=%.2f min_pct=%.2f max_pct=%.2f mad_pct=%.2f\n",
+                writer_threads, modes[m].name, paired_overhead.size(),
+                Median(paired_overhead), paired_min, paired_max,
+                MedianAbsoluteDeviation(paired_overhead));
+        }
     }
 
     std::filesystem::remove_all(root, ec);

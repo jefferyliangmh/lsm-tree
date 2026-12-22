@@ -213,10 +213,25 @@ struct LatencyHistogramSnapshot {
             static_cast<double>(count) / static_cast<double>(eligible_count);
     }
 
+    // 零 eligible 代表本窗口没有可观测机会，而不是观测比例为 0%。
+    // 快照可能弱一致；若样本数短暂大于 eligible 数，也不能将其当成有效比例。
+    bool ObservedSamplingRatioAvailable() const noexcept {
+        return eligible_count != 0 && !count_overflow && !eligible_count_overflow &&
+            count <= eligible_count;
+    }
+
     LatencyPercentileBounds PercentileBounds(double percentile) const noexcept {
         // count 或桶计数发生饱和后，rank/累积分布均不再完整，不能报告分位数。
         if (count == 0 || count_overflow || buckets_overflow || std::isnan(percentile))
             return {};
+        // 多个 relaxed 原子独立读取形成弱一致快照。单个 Record 先更新桶、再更新 count，
+        // 因此并发 Snapshot 可能观察到桶总数与 count 暂时不相等；此时不返回分位数。
+        uint64_t bucket_total = 0;
+        for (const uint64_t bucket_count : buckets) {
+            if (bucket_count > UINT64_MAX - bucket_total) return {};
+            bucket_total += bucket_count;
+        }
+        if (bucket_total != count) return {};
         percentile = std::clamp(percentile, 0.0, 100.0);
         const uint64_t rank = std::max<uint64_t>(1,
             static_cast<uint64_t>(std::ceil(static_cast<long double>(count) *
@@ -476,10 +491,18 @@ struct DurationSnapshot {
             static_cast<double>(calls) / static_cast<double>(eligible_calls);
     }
 
+    // 与直方图相同：没有 eligible 事件时比例不可用；弱一致快照出现 calls > eligible
+    // 时也不可用。sampling_interval=0 且 eligible>0 则表示明确的只计数模式，比例为 0。
+    bool ObservedSamplingRatioAvailable() const noexcept {
+        return eligible_calls != 0 && !calls_overflow && !eligible_calls_overflow &&
+            calls <= eligible_calls;
+    }
+
     // 只有原始样本完整、采样已启用、分母非零且配置一致时，才允许外推阶段总耗时。
     // interval=0 表示只计数不计时；不能因 eligible/calls 饱和而伪造一个 UINT64_MAX 耗时。
     bool EstimatedTotalNsAvailable() const noexcept {
         return sampling_interval != 0 && calls != 0 && eligible_calls != 0 &&
+            calls <= eligible_calls &&
             !total_ns_overflow && !calls_overflow && !eligible_calls_overflow &&
             !mixed_sampling_intervals;
     }

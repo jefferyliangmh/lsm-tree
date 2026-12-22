@@ -984,13 +984,16 @@ int main(int argc, char** argv) {
                 "write_eligible_overflow=%d write_ratio_available=%d "
                 "write_sampling_scope=%s write_mixed_sampling_intervals=%d "
                 "flush_eligible=%llu flush_sampled=%llu flush_ratio=%.6f flush_ratio_available=%d flush_every=%u "
+                "flush_sampling_scope=%s flush_mixed_sampling_intervals=%d "
                 "flush_p95_ms_approx=[%.3f,%.3f] flush_p95_available=%d flush_total_ns_overflow=%d "
                 "flush_count_overflow=%d flush_buckets_overflow=%d flush_eligible_overflow=%d "
                 "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_ratio_available=%d build_every=%u "
+                "build_sampling_scope=%s build_mixed_sampling_intervals=%d "
                 "build_p95_ms_approx=[%.3f,%.3f] build_p95_available=%d build_total_ns_overflow=%d "
                 "build_count_overflow=%d build_buckets_overflow=%d build_eligible_overflow=%d "
                 "compaction_eligible=%llu compaction_sampled=%llu compaction_ratio=%.6f compaction_ratio_available=%d "
-                "compaction_every=%u compaction_p95_ms_approx=[%.3f,%.3f] compaction_p95_available=%d "
+                "compaction_every=%u compaction_sampling_scope=%s compaction_mixed_sampling_intervals=%d "
+                "compaction_p95_ms_approx=[%.3f,%.3f] compaction_p95_available=%d "
                 "compaction_total_ns_overflow=%d compaction_count_overflow=%d compaction_buckets_overflow=%d "
                 "compaction_eligible_overflow=%d\n",
                 static_cast<unsigned long long>(p.write_latency.eligible_count),
@@ -1010,14 +1013,16 @@ int main(int argc, char** argv) {
                 p.write_latency.count_overflow ? 1 : 0,
                 p.write_latency.buckets_overflow ? 1 : 0,
                 p.write_latency.eligible_count_overflow ? 1 : 0,
-                (!p.write_latency.count_overflow && !p.write_latency.eligible_count_overflow) ? 1 : 0,
+                p.write_latency.ObservedSamplingRatioAvailable() ? 1 : 0,
                 p.write_latency.per_shard_sampling ? "per_slot" : "legacy_or_unknown",
                 p.write_latency.mixed_sampling_intervals ? 1 : 0,
                 static_cast<unsigned long long>(p.flush_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_latency.count),
                 p.flush_latency.ObservedSamplingRatio(),
-                (!p.flush_latency.count_overflow && !p.flush_latency.eligible_count_overflow) ? 1 : 0,
+                p.flush_latency.ObservedSamplingRatioAvailable() ? 1 : 0,
                 p.flush_latency.sampling_interval,
+                p.flush_latency.per_shard_sampling ? "per_slot" : "legacy_or_unknown",
+                p.flush_latency.mixed_sampling_intervals ? 1 : 0,
                 flush_p95.available ? flush_p95.lower_bound_ns / 1.0e6 : 0.0,
                 flush_p95.available ? flush_p95.upper_bound_ns / 1.0e6 : 0.0,
                 flush_p95.available ? 1 : 0,
@@ -1028,8 +1033,10 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(p.flush_build_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_build_latency.count),
                 p.flush_build_latency.ObservedSamplingRatio(),
-                (!p.flush_build_latency.count_overflow && !p.flush_build_latency.eligible_count_overflow) ? 1 : 0,
+                p.flush_build_latency.ObservedSamplingRatioAvailable() ? 1 : 0,
                 p.flush_build_latency.sampling_interval,
+                p.flush_build_latency.per_shard_sampling ? "per_slot" : "legacy_or_unknown",
+                p.flush_build_latency.mixed_sampling_intervals ? 1 : 0,
                 build_p95.available ? build_p95.lower_bound_ns / 1.0e6 : 0.0,
                 build_p95.available ? build_p95.upper_bound_ns / 1.0e6 : 0.0,
                 build_p95.available ? 1 : 0,
@@ -1040,8 +1047,10 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(p.compaction_latency.eligible_count),
                 static_cast<unsigned long long>(p.compaction_latency.count),
                 p.compaction_latency.ObservedSamplingRatio(),
-                (!p.compaction_latency.count_overflow && !p.compaction_latency.eligible_count_overflow) ? 1 : 0,
+                p.compaction_latency.ObservedSamplingRatioAvailable() ? 1 : 0,
                 p.compaction_latency.sampling_interval,
+                p.compaction_latency.per_shard_sampling ? "per_slot" : "legacy_or_unknown",
+                p.compaction_latency.mixed_sampling_intervals ? 1 : 0,
                 compact_p95.available ? compact_p95.lower_bound_ns / 1.0e6 : 0.0,
                 compact_p95.available ? compact_p95.upper_bound_ns / 1.0e6 : 0.0,
                 compact_p95.available ? 1 : 0,

@@ -32,6 +32,7 @@ int main() {
         AtomicLatencyHistogram histogram;
         auto empty = histogram.Snapshot();
         REQUIRE_METRIC(empty.count == 0);
+        REQUIRE_METRIC(!empty.ObservedSamplingRatioAvailable());
         REQUIRE_METRIC(empty.PercentileNs(50) == 0);
         histogram.Record(0);
         histogram.Record(1);
@@ -70,6 +71,27 @@ int main() {
         saturated_count.count_overflow = false;
         saturated_count.buckets_overflow = true;
         REQUIRE_METRIC(!saturated_count.PercentileBounds(50).available);
+
+        LatencyHistogramSnapshot zero_sample_ratio;
+        zero_sample_ratio.eligible_count = 64;
+        REQUIRE_METRIC(zero_sample_ratio.ObservedSamplingRatioAvailable());
+        REQUIRE_METRIC(zero_sample_ratio.ObservedSamplingRatio() == 0.0);
+        zero_sample_ratio.eligible_count = 0;
+        REQUIRE_METRIC(!zero_sample_ratio.ObservedSamplingRatioAvailable());
+        zero_sample_ratio.eligible_count = 64;
+        zero_sample_ratio.count = 65;
+        REQUIRE_METRIC(!zero_sample_ratio.ObservedSamplingRatioAvailable());
+
+        // 弱一致快照可能在 Record 的“先桶、后 count”之间被读取；
+        // 两类不一致方向都必须使分位数不可用，而不是返回貌似精确的边界。
+        LatencyHistogramSnapshot bucket_ahead;
+        bucket_ahead.count = 1;
+        bucket_ahead.buckets[0] = 2;
+        REQUIRE_METRIC(!bucket_ahead.PercentileBounds(50).available);
+        LatencyHistogramSnapshot count_ahead;
+        count_ahead.count = 2;
+        count_ahead.buckets[0] = 1;
+        REQUIRE_METRIC(!count_ahead.PercentileBounds(50).available);
     }
     {
         // 独立使用直方图时仍保持历史默认 1/64，不依赖 DB 显式配置。
@@ -116,6 +138,15 @@ int main() {
     }
     {
         const uint64_t max = (std::numeric_limits<uint64_t>::max)();
+        DurationSnapshot no_events;
+        REQUIRE_METRIC(!no_events.ObservedSamplingRatioAvailable());
+        no_events.eligible_calls = 8;
+        REQUIRE_METRIC(no_events.ObservedSamplingRatioAvailable());
+        REQUIRE_METRIC(no_events.ObservedSamplingRatio() == 0.0);
+        no_events.calls = 9;
+        REQUIRE_METRIC(!no_events.ObservedSamplingRatioAvailable());
+        REQUIRE_METRIC(!no_events.EstimatedTotalNsAvailable());
+
         DurationSnapshot base;
         base.total_ns = max - 4;
         base.calls = 2;
