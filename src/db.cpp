@@ -588,6 +588,7 @@ namespace lsm {
     // 后台线程，恢复全程零文件改动（详见各分支注释与 OpenReadOnly 声明）。
     DB::DB(Options opt, bool read_only)
         : impl_(std::make_unique<Impl>(std::move(opt), read_only)) {
+        const auto recovery_total_started = std::chrono::steady_clock::now();
 
         // 在启动后台线程/打开 WAL 前配置高频阶段计时器；之后采样间隔只读。
         impl_->stats_.write_latency.SetSamplingInterval(
@@ -772,8 +773,17 @@ namespace lsm {
 
         // 关键: 恢复第一步——回放 MANIFEST（VersionEdit 日志）重建 VersionSet：
         // 各层 SST 清单、last_sequence、log_number。此时尚无 WAL 重放。
+        const auto manifest_recovery_started = std::chrono::steady_clock::now();
         auto st = impl_->versions_.Recover(impl_->read_only_);
         if (!st.ok()) throw std::runtime_error("VersionSet recover: " + st.ToString());
+        impl_->stats_.recovery_manifest_ns = ElapsedNanos(manifest_recovery_started);
+        if (const auto recovered_version = impl_->versions_.Current()) {
+            for (const auto& level : recovered_version->levels) {
+                impl_->stats_.recovery_sst_files += level.size();
+                for (const auto& file : level)
+                    impl_->stats_.recovery_sst_bytes += file.file_size;
+            }
+        }
 
         // MANIFEST 中的最大序列号必须落在 internal key 可表达的 56 位写入域内；
         // kMaxSequenceNumber 本身保留为隐式读快照的探测哨兵。
@@ -790,6 +800,7 @@ namespace lsm {
         // 收集目录中的 WAL：兼容旧版单文件 "wal.log"（代际 0）、
         // "WAL-<代际>.log"，以及预算换段的 "WAL-<代际>_<段号>.log"。
         // 先按代际、再按段号排序，重放必须从旧到新。
+        const auto wal_scan_started = std::chrono::steady_clock::now();
         std::vector<std::string> children;
         st = FileSystem::Default()->GetChildren(impl_->opt_.db_path, &children);
         if (!st.ok()) throw std::runtime_error("list WAL files: " + st.ToString());
@@ -988,10 +999,14 @@ namespace lsm {
             if (!probe_status.ok())
                 throw std::runtime_error("probe WAL size " + wal_inputs[i].path +
                     ": " + probe_status.ToString());
-            if (probe->Size() != 0) later_nonempty_wal_count[i] = 1;
+            const uint64_t wal_size = probe->Size();
+            impl_->stats_.recovery_wal_bytes += wal_size;
+            if (wal_size != 0) later_nonempty_wal_count[i] = 1;
         }
         for (size_t i = wal_inputs.size(); i > 0; --i)
             later_nonempty_wal_count[i - 1] += later_nonempty_wal_count[i];
+        impl_->stats_.recovery_wal_files = wal_inputs.size();
+        impl_->stats_.recovery_wal_scan_ns = ElapsedNanos(wal_scan_started);
 
         // 恢复第二步——WAL 重放：所有未固化记录进同一个新建 memtable
         //（恢复期单线程，无并发写）。recovered_sequence 单调推进，
@@ -1009,6 +1024,7 @@ namespace lsm {
         uint64_t pit_stopped_generation = 0;
         uint32_t pit_stopped_segment = 0;
         size_t pit_replayed_count = 0;
+        const auto wal_replay_started = std::chrono::steady_clock::now();
         for (size_t wi = 0; wi < wal_inputs.size(); ++wi) {
             const auto& input = wal_inputs[wi];
             if (recovered_sequence > kMaxAssignableSequenceNumber)
@@ -1046,6 +1062,7 @@ namespace lsm {
                 recovery_mode, &stopped_early, impl_->read_only_,
                 durable_size, durable_last_sequence);
             if (!st.ok()) throw std::runtime_error("WAL recover: " + st.ToString());
+            impl_->stats_.recovery_wal_records_scanned += records.size();
             // 循环意图: 逐条重放本代 WAL 记录。
             for (const auto& record : records) {
                 // 关键（幂等性）: sequence <= manifest_sequence 的记录已随
@@ -1063,6 +1080,7 @@ namespace lsm {
                 // 委托写原语应用记录（唯一实现数据区 + meta 区联动）。
                 detail::ApplyWrite(impl_->mutable_mem_.get(), record.type,
                     record.key, record.value, record.sequence);
+                ++impl_->stats_.recovery_wal_records_applied;
                 recovered_sequence = record.sequence;
             }
             // 仅 kPointInTime 把"提前停止"当作停点；tolerate 的尾部截断
@@ -1109,6 +1127,8 @@ namespace lsm {
                         entry.segment > pit_stopped_segment;
                 }), wal_generations.end());
         }
+
+        impl_->stats_.recovery_wal_replay_ns = ElapsedNanos(wal_replay_started);
 
         // 打开活动 WAL 供后续写入：有代际文件则续写最新一代（追加模式），
         // 否则用旧版 wal.log。起始序列号 = recovered_sequence + 1，与重放无缝衔接。
@@ -1218,6 +1238,8 @@ namespace lsm {
         }
         // 构造成功：解除栈上守卫，锁所有权交还 impl_->lock_handle_ 成员，由 ~DB 释放。
         // 此后不再有任何抛异常路径，守卫即便保留也无副作用，dismiss 仅为语义清晰。
+        impl_->stats_.recovery_total_ns = ElapsedNanos(recovery_total_started);
+        impl_->stats_.recovery_metrics_available = true;
         ctor_lock_guard.dismissed = true;
     }
 
@@ -6798,6 +6820,17 @@ namespace lsm {
         s.iterator_direct_read_calls = EngineCounters::iterator_direct_read_calls.load(std::memory_order_relaxed);
         s.iterator_direct_read_bytes = EngineCounters::iterator_direct_read_bytes.load(std::memory_order_relaxed);
         s.io_overlap_events = impl_->stats_.overlap_events.load(std::memory_order_relaxed);
+        s.recovery_metrics_available = impl_->stats_.recovery_metrics_available;
+        s.recovery_total_ns = impl_->stats_.recovery_total_ns;
+        s.recovery_manifest_ns = impl_->stats_.recovery_manifest_ns;
+        s.recovery_wal_scan_ns = impl_->stats_.recovery_wal_scan_ns;
+        s.recovery_wal_replay_ns = impl_->stats_.recovery_wal_replay_ns;
+        s.recovery_wal_files = impl_->stats_.recovery_wal_files;
+        s.recovery_wal_bytes = impl_->stats_.recovery_wal_bytes;
+        s.recovery_wal_records_scanned = impl_->stats_.recovery_wal_records_scanned;
+        s.recovery_wal_records_applied = impl_->stats_.recovery_wal_records_applied;
+        s.recovery_sst_files = impl_->stats_.recovery_sst_files;
+        s.recovery_sst_bytes = impl_->stats_.recovery_sst_bytes;
         // B.3: 活跃快照数（无锁原子计数）；长期不降 = 快照泄漏信号。
         s.active_snapshots = impl_->snapshots_->Count();
         s.tuned_bloom_bits = TunedBloomBits();

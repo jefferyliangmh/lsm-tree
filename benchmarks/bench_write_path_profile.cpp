@@ -656,6 +656,18 @@ int main(int argc, char** argv) {
     try {
         lsm::DB db(opt);
         const auto before_stats = db.GetStats();
+        std::printf("[PROFILE-RECOVERY] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu\\n",
+            before_stats.recovery_metrics_available ? 1 : 0,
+            static_cast<unsigned long long>(before_stats.recovery_total_ns),
+            static_cast<unsigned long long>(before_stats.recovery_manifest_ns),
+            static_cast<unsigned long long>(before_stats.recovery_wal_scan_ns),
+            static_cast<unsigned long long>(before_stats.recovery_wal_replay_ns),
+            static_cast<unsigned long long>(before_stats.recovery_wal_files),
+            static_cast<unsigned long long>(before_stats.recovery_wal_bytes),
+            static_cast<unsigned long long>(before_stats.recovery_wal_records_scanned),
+            static_cast<unsigned long long>(before_stats.recovery_wal_records_applied),
+            static_cast<unsigned long long>(before_stats.recovery_sst_files),
+            static_cast<unsigned long long>(before_stats.recovery_sst_bytes));
         std::atomic<uint64_t> failures{ 0 };
         const std::string value(cfg.value_bytes, 'v');
         // 每次 Put 的 key 在计时窗口外构造，避免把基准程序自己的 to_string/字符串分配

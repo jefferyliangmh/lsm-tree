@@ -133,6 +133,10 @@ int main() {
                 return d.sampling_interval == 1 && d.calls == d.eligible_calls;
             };
             return histogram_complete(value.write_path.write_latency) &&
+                histogram_complete(value.write_path.flush_mutex_wait_latency) &&
+                histogram_complete(value.write_path.flush_mutex_hold_latency) &&
+                histogram_complete(value.write_path.compaction_mutex_wait_latency) &&
+                histogram_complete(value.write_path.compaction_mutex_hold_latency) &&
                 histogram_complete(value.write_path.flush_latency) &&
                 histogram_complete(value.write_path.flush_build_latency) &&
                 histogram_complete(value.write_path.compaction_latency) &&
@@ -203,6 +207,11 @@ int main() {
         REQUIRE_METRIC(settled);
 
         REQUIRE_METRIC(stats.weakly_consistent);
+        REQUIRE_METRIC(stats.recovery_metrics_available);
+        REQUIRE_METRIC(stats.recovery_total_ns > 0);
+        REQUIRE_METRIC(stats.recovery_manifest_ns > 0);
+        REQUIRE_METRIC(stats.recovery_wal_scan_ns > 0);
+        REQUIRE_METRIC(stats.recovery_wal_records_applied <= stats.recovery_wal_records_scanned);
         REQUIRE_METRIC(stats.puts >= 257);
         REQUIRE_METRIC(stats.write_calls >= 257);
         REQUIRE_METRIC(stats.write_calls == stats.write_successes + stats.write_failures);
@@ -233,6 +242,14 @@ int main() {
         REQUIRE_METRIC(stats.write_path.completion_lock_hold.calls == stats.write_path.completion_lock_hold.eligible_calls);
         REQUIRE_METRIC(stats.write_path.flush_mutex_hold_ns > 0);
         REQUIRE_METRIC(stats.write_path.compaction_lock_hold_ns > 0);
+        REQUIRE_METRIC(stats.write_path.flush_mutex_wait_latency.eligible_count > 0);
+        REQUIRE_METRIC(stats.write_path.flush_mutex_hold_latency.eligible_count > 0);
+        REQUIRE_METRIC(stats.write_path.compaction_mutex_wait_latency.eligible_count > 0);
+        REQUIRE_METRIC(stats.write_path.compaction_mutex_hold_latency.eligible_count > 0);
+        REQUIRE_METRIC(stats.write_path.flush_mutex_wait_latency.count == stats.write_path.flush_mutex_wait_latency.eligible_count);
+        REQUIRE_METRIC(stats.write_path.flush_mutex_hold_latency.count == stats.write_path.flush_mutex_hold_latency.eligible_count);
+        REQUIRE_METRIC(stats.write_path.compaction_mutex_wait_latency.count == stats.write_path.compaction_mutex_wait_latency.eligible_count);
+        REQUIRE_METRIC(stats.write_path.compaction_mutex_hold_latency.count == stats.write_path.compaction_mutex_hold_latency.eligible_count);
         REQUIRE_METRIC(stats.write_path.wal_append.calls > 0);
         REQUIRE_METRIC(stats.write_path.wal_append.calls == stats.write_path.wal_append.eligible_calls);
         REQUIRE_METRIC(stats.write_path.memtable_add.calls > 0);
