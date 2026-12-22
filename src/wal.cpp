@@ -180,6 +180,7 @@ namespace lsm {
         // WAL 编码是高频热路径；按 DB 选项采样，Flush/Sync 等 I/O 阶段保持全量。
         encoding_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         group_commit_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
+        metadata_commit_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_batch_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_hole_wait_duration_.SetSamplingInterval(tuning_.stats_sample_every);
         cas_node_acquire_duration_.SetSamplingInterval(tuning_.stats_sample_every);

@@ -483,6 +483,37 @@ int main() {
         REQUIRE_METRIC(count_only_stats.write_path.memtable_add.calls == 0);
     }
     fs::remove_all(count_only_dir, ec);
+    // WAL metadata callback 的活动计时器与 DB 轮转累计器必须采用相同采样间隔。
+    // 24 次显式同步写会真实触发 durable-boundary -> MANIFEST 元数据回调；
+    // 大 MemTable 避免 Flush/WAL generation rotation 引入额外 callback 次数。
+    const fs::path metadata_dir = dir.string() + "_metadata_sampled";
+    fs::remove_all(metadata_dir, ec);
+    {
+        lsm::Options metadata_opt;
+        metadata_opt.db_path = metadata_dir.string();
+        metadata_opt.memtable_bytes = 64ull * 1024 * 1024;
+        metadata_opt.memtable_entries = 100000;
+        metadata_opt.level0_trigger = 100;
+        metadata_opt.sync_wal = false;
+        metadata_opt.collect_write_path_stats = true;
+        metadata_opt.write_path_stats_sample_every = 8;
+        lsm::DB metadata_db(metadata_opt);
+        lsm::WriteOptions explicit_sync;
+        explicit_sync.sync = true;
+        for (int i = 0; i < 24; ++i) {
+            const std::string key = "metadata-sampling-" + std::to_string(i);
+            REQUIRE_METRIC(metadata_db.Put(key, "durable", explicit_sync).ok());
+        }
+        const auto metadata_stats = metadata_db.GetStats();
+        const auto& metadata = metadata_stats.write_path.wal_metadata_commit;
+        REQUIRE_METRIC(metadata.eligible_calls >= 24);
+        REQUIRE_METRIC(metadata.calls > 0);
+        REQUIRE_METRIC(metadata.sampling_interval == 8);
+        REQUIRE_METRIC(metadata.per_shard_sampling);
+        REQUIRE_METRIC(!metadata.mixed_sampling_intervals);
+        REQUIRE_METRIC(metadata.calls < metadata.eligible_calls);
+    }
+    fs::remove_all(metadata_dir, ec);
     fs::remove_all(dir, ec);
     return 0;
 }

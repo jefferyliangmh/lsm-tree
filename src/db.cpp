@@ -605,6 +605,8 @@ namespace lsm {
         impl_->stats_.write_commit_accounting.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_encode.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.wal_metadata_commit.SetSamplingInterval(
+            impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_group_commit_wait.SetSamplingInterval(
             impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.wal_cas_batch_wait.SetSamplingInterval(

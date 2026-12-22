@@ -544,3 +544,12 @@ CI Run `50806981039` / commit `90853dfb591ba04e87c31454d857e0bbce0a9718` 的 `me
 - 每个计数器的槽目录（mutex、129 个原子分片指针和 owned shard 列表）改为首次使用时 CAS 发布的懒分配对象。未启用/未触碰的指标仅保留一个目录指针和后备计数器，避免大量 DB 统计字段常驻 129 个指针表。
 - 目录在计数器析构时统一销毁；DB/WAL 析构必须先停止并 join 所有使用该对象的工作线程。Snapshot 通过目录互斥锁遍历 owned 分片，单个分片数据仍由 relaxed atomic 保持弱一致快照语义。
 - 性能验收必须重新跑关闭观测、仅计数、1/64、1/1 四模式与实际 DB 写入矩阵；同时跑 160+ 并发 overflow slot、线程 churn、Linux TSan。若单写者快路径不能在基准中降低开销，或引入任何丢计数/竞态，则回退，不改变计数正确性契约。
+
+
+## 24. WAL metadata commit 采样一致性与 Soak 溢出输出收尾
+
+- `metadata_commit_duration_` 覆盖 WAL durable-boundary 与段范围 MANIFEST 元数据回调，属于 WAL 高频写路径的一部分；它必须与 `stats_sample_every` 一致，不能因默认 interval=1 而意外全量计时。
+- DB 侧 `wal_metadata_commit` 汇总器与活动 WAL 同样采用 `write_path_stats_sample_every`。WAL 代际轮转后合并快照不得将相同阶段误标记为 mixed sampling。
+- Soak 的计时窗口在 calls 或 eligible 累计计数发生饱和时，不再输出看似精确的数值差分；改为输出 `unavailable` 和对应 overflow 标记。
+- 写入、Flush、Flush Build、Compaction 直方图的采样比例只有在 count 与 eligible 都未溢出时才标记 available；eligible 饱和后不得继续把 sampled/eligible 比例当作精确值。
+- 验收包含 interval=8 的真实显式同步写，确认 WAL metadata 回调的 active 与 DB 汇总口径一致；并通过 Linux GCC/CTest/TSan 和完整写入性能矩阵。
