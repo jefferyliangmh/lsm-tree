@@ -69,7 +69,7 @@ static uint64_t Percentile(std::vector<uint64_t> samples, double p) {
 // 口径: submitted == started == completed，队列/在途/immutable/pending 均归零；
 //       另要求实际 compaction 次数与输出字节相对基线增长，避免把 no-op 任务当作归并。
 static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
-    lsm::Stats* snapshot, int timeout_ms = 30000) {
+    lsm::Stats* snapshot, int level0_trigger, int timeout_ms = 30000) {
     if (!snapshot || timeout_ms <= 0) return false;
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(timeout_ms);
@@ -81,11 +81,13 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
         const bool compaction_tasks_closed =
             current.compaction_tasks_submitted == current.compaction_tasks_started &&
             current.scheduler_compaction_tasks == current.compaction_tasks_submitted;
+        const size_t l0_files = current.level_files.empty() ? 0 : current.level_files[0];
         const bool maintenance_idle =
             current.immutable_memtables == 0 &&
             current.flush_backlog_depth == 0 && current.flush_tasks_inflight == 0 &&
             current.compaction_backlog_depth == 0 && current.compaction_tasks_inflight == 0 &&
             current.pending_compaction_bytes == 0 &&
+            level0_trigger > 0 && l0_files < static_cast<size_t>(level0_trigger) &&
             flush_tasks_closed && compaction_tasks_closed;
         const bool actual_compaction =
             current.compactions > baseline.compactions &&
@@ -188,14 +190,17 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         // 吞吐与样本都覆盖 Put 循环，采样终点在 Put 返回后立即取得。
         // 本基准有意将 key/value 格式化成本包含在两个指标中；尾部 Flush 单独计时。
         for (int i = 0; i < keys; ++i) {
-            const auto op = std::chrono::steady_clock::now();
-            std::string key = "k" + std::to_string(i);
+            const bool sample = ((i + 1) & 31) == 0;
+            const auto op = sample ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
+            char key_buffer[32];
+            std::snprintf(key_buffer, sizeof(key_buffer), "k%08d", i);
+            const std::string key(key_buffer);
             const auto put_status = db.Put(key, "value-" + std::to_string(i));
-            const auto operation_end = std::chrono::steady_clock::now();
-            if (((i + 1) & 31) == 0) {
+            if (sample) {
                 write_latency_ns.push_back(static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        operation_end - op).count()));
+                        std::chrono::steady_clock::now() - op).count()));
             }
             if (!put_status.ok()) {
                 std::fprintf(stderr, "put failed at %d\n", i);
@@ -214,7 +219,8 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         // 此等待窗口单独报告，不混入 Put 吞吐、Put P99 或 Get RA。
         const auto maintenance_started = std::chrono::steady_clock::now();
         lsm::Stats maintenance_stats;
-        if (!WaitForCompactionQuiescence(db, maintenance_baseline, &maintenance_stats)) {
+        if (!WaitForCompactionQuiescence(
+                db, maintenance_baseline, &maintenance_stats, opt.level0_trigger)) {
             std::fprintf(stderr,
                 "real compaction did not quiesce: flush=%llu/%llu/%llu compaction=%llu/%llu/%llu "
                 "backlog=%zu/%zu inflight=%zu/%zu pending=%llu immutable=%zu compact_out=%llu\n",
@@ -251,12 +257,38 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         expected_read_values.reserve(static_cast<size_t>(reads));
         for (int i = 0; i < reads; ++i) {
             const bool want_miss = (i % 10) == 0;
-            read_keys.push_back(want_miss ? ("miss-" + std::to_string(i))
-                : ("k" + std::to_string(i % keys)));
-            expected_read_values.push_back(want_miss ? std::string{} :
-                ("value-" + std::to_string(i % keys)));
+            if (want_miss) {
+                // 在已有键的排序区间内部构造不存在键：k00000123x 位于
+                // k00000123 与 k00000124 之间，避免 key-range 检查绕过 Bloom。
+                const int anchor = 1 + static_cast<int>(
+                    (static_cast<uint64_t>(i) * 104729ULL + 17ULL) %
+                    static_cast<uint64_t>(keys - 2));
+                char miss_buffer[40];
+                std::snprintf(miss_buffer, sizeof(miss_buffer), "k%08dx", anchor);
+                read_keys.emplace_back(miss_buffer);
+                expected_read_values.emplace_back();
+            } else {
+                const int key_index = i % keys;
+                char key_buffer[32];
+                std::snprintf(key_buffer, sizeof(key_buffer), "k%08d", key_index);
+                read_keys.emplace_back(key_buffer);
+                expected_read_values.push_back("value-" + std::to_string(key_index));
+            }
         }
         const lsm::Stats read_before = db.GetStats(true);
+        const size_t read_before_l0 =
+            read_before.level_files.empty() ? 0 : read_before.level_files[0];
+        if (read_before_l0 >= static_cast<size_t>(opt.level0_trigger) ||
+            read_before.pending_compaction_bytes != 0 ||
+            read_before.immutable_memtables != 0 ||
+            read_before.flush_backlog_depth != 0 || read_before.flush_tasks_inflight != 0 ||
+            read_before.compaction_backlog_depth != 0 || read_before.compaction_tasks_inflight != 0) {
+            std::fprintf(stderr,
+                "read phase entered with eligible maintenance: L0=%zu trigger=%d pending=%llu\n",
+                read_before_l0, opt.level0_trigger,
+                static_cast<unsigned long long>(read_before.pending_compaction_bytes));
+            return false;
+        }
         block_reads_before_gets = read_before.block_reads;
         gets_before_gets = read_before.gets;
         std::string value;
@@ -266,7 +298,9 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         const auto read_started = std::chrono::steady_clock::now();
         // 单次流式读窗口不做预热；10% 不存在键用于观察 Bloom reject/FPR。
         for (int i = 0; i < reads; ++i) {
-            auto op = std::chrono::steady_clock::now();
+            const bool sample = ((i + 1) & 31) == 0;
+            const auto op = sample ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
             const bool want_miss = (i % 10) == 0;
             auto status = db.Get(read_keys[static_cast<size_t>(i)], &value);
             // 校验分支: miss 查询必须 NotFound；命中查询必须 OK。
@@ -276,7 +310,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             } else if (!status.ok() || value != expected_read_values[static_cast<size_t>(i)]) {
                 ++missing;
             }
-            if (((i + 1) & 31) == 0) {
+            if (sample) {
                 read_latency_ns.push_back(static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - op).count()));
@@ -297,6 +331,8 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             filter_after.level_files != filter_before.level_files ||
             filter_after.flushes != filter_before.flushes ||
             filter_after.compactions != filter_before.compactions ||
+            filter_after.flush_bytes != filter_before.flush_bytes ||
+            filter_after.compaction_output_bytes != filter_before.compaction_output_bytes ||
             filter_after.pending_compaction_bytes != 0 ||
             filter_after.immutable_memtables != 0 ||
             filter_after.flush_backlog_depth != 0 || filter_after.flush_tasks_inflight != 0 ||
@@ -324,28 +360,23 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         read_filter_false_positives = filter_after.filter_false_positives -
             filter_before.filter_false_positives;
         read_filter_rejects = filter_after.filter_rejects - filter_before.filter_rejects;
+        if (write_latency_ns.size() != static_cast<size_t>(keys / 32) ||
+            read_latency_ns.size() != static_cast<size_t>(reads / 32)) {
+            std::fprintf(stderr,
+                "latency sample accounting mismatch write=%zu/%d read=%zu/%d\n",
+                write_latency_ns.size(), keys / 32, read_latency_ns.size(), reads / 32);
+            return false;
+        }
         if (missing) {
             std::fprintf(stderr, "unexpected read mismatches: %d\n", missing);
             return false;
         }
-        // WA/SA 使用 Compact 后的最终态；读阶段计数保持上述独立快照。
-        if (!db.Compact().ok()) {
-            std::fprintf(stderr, "compact failed\n");
-            return false;
-        }
-        st = db.GetStats(true);
-        if (st.compactions < maintenance_baseline.compactions + measured_compactions ||
-            st.compaction_output_bytes < maintenance_baseline.compaction_output_bytes +
-                measured_compaction_output_bytes ||
-            st.immutable_memtables != 0 ||
-            st.flush_backlog_depth != 0 || st.flush_tasks_inflight != 0 ||
-            st.compaction_backlog_depth != 0 || st.compaction_tasks_inflight != 0 ||
-            st.pending_compaction_bytes != 0 ||
-            st.flush_tasks_submitted != st.flush_tasks_started ||
-            st.scheduler_flush_tasks != st.flush_tasks_submitted ||
-            st.compaction_tasks_submitted != st.compaction_tasks_started ||
-            st.scheduler_compaction_tasks != st.compaction_tasks_submitted) {
-            std::fprintf(stderr, "final compaction counters/layout not quiescent\n");
+        // 读窗口后不再调用 Compact：归并已在读阶段之前排空；最终 WA 使用该静止快照。
+        st = filter_after;
+        if (st.compactions != maintenance_baseline.compactions + measured_compactions ||
+            st.compaction_output_bytes != maintenance_baseline.compaction_output_bytes +
+                measured_compaction_output_bytes) {
+            std::fprintf(stderr, "read phase changed settled compaction totals\n");
             return false;
         }
     }
@@ -370,7 +401,21 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         static_cast<double>(reads == 0 ? 1 : reads);
     // FPR: 假阳性 / (假阳性 + 正确拒绝)——只在"键不存在"的 filter 查询中统计。
     const uint64_t fpr_den = read_filter_false_positives + read_filter_rejects;
-    const double fpr = fpr_den == 0 ? 0.0 :
+    const uint64_t expected_missing_queries =
+        (static_cast<uint64_t>(reads) + 9) / 10;
+    const uint64_t minimum_filter_decisions = (expected_missing_queries + 1) / 2;
+    if (fpr_den < minimum_filter_decisions) {
+        std::fprintf(stderr,
+            "Bloom filter probe coverage too low: decisions=%llu expected_missing=%llu minimum=%llu "
+            "rejects=%llu false_positives=%llu\n",
+            static_cast<unsigned long long>(fpr_den),
+            static_cast<unsigned long long>(expected_missing_queries),
+            static_cast<unsigned long long>(minimum_filter_decisions),
+            static_cast<unsigned long long>(read_filter_rejects),
+            static_cast<unsigned long long>(read_filter_false_positives));
+        return false;
+    }
+    const double fpr =
         static_cast<double>(read_filter_false_positives) / static_cast<double>(fpr_den);
 
     std::printf("%-14s %-18s %-16s write_put=%7.0f op/s p99=%8llu ns "
@@ -378,7 +423,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         "flush=%6.3f s post_flush_maintenance_drain=%6.3f s measured_flushes=%llu measured_compactions=%llu measured_compact_out=%llu "
         "read_get_validate=%7.0f op/s p99=%8llu ns samples=%zu interval=32 "
         "RA_cache_lookups=%llu RA_cache_hits=%llu RA_cache_misses=%llu "
-        "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s flush_bytes=%llu compact_out=%llu prefetch=%llu\n",
+        "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s FPR_probes=%llu flush_bytes=%llu compact_out=%llu prefetch=%llu\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
         keys / (write_put_sec == 0 ? 1 : write_put_sec),
         static_cast<unsigned long long>(Percentile(write_latency_ns, 0.99)),
@@ -393,7 +438,8 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         static_cast<unsigned long long>(read_stage_cache_hits),
         static_cast<unsigned long long>(read_stage_cache_misses),
         sst_write_amp, read_amp, space_amp,
-        fpr_den == 0 ? "unavailable" : std::to_string(fpr).c_str(),
+        std::to_string(fpr).c_str(),
+        static_cast<unsigned long long>(fpr_den),
         static_cast<unsigned long long>(st.flush_bytes),
         static_cast<unsigned long long>(st.compaction_output_bytes),
         static_cast<unsigned long long>(st.prefetch_blocks));

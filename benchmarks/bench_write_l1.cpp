@@ -79,7 +79,7 @@ static bool RunRound(const fs::path& dir, int threads, int per_thread,
     const auto before = db.GetStats(true);
     std::atomic<int> ready{0};
     std::atomic<bool> start{false};
-    std::atomic<uint64_t> successes{0}, errors{0};
+    std::atomic<uint64_t> errors{0};
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(threads));
     for (int t = 0; t < threads; ++t) {
@@ -89,8 +89,7 @@ static bool RunRound(const fs::path& dir, int threads, int per_thread,
                 std::this_thread::yield();
             for (const auto& key : keys[static_cast<size_t>(t)]) {
                 const auto status = db.Put(key, value);
-                if (status.ok()) successes.fetch_add(1, std::memory_order_relaxed);
-                else {
+                if (!status.ok()) {
                     errors.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
@@ -113,13 +112,12 @@ static bool RunRound(const fs::path& dir, int threads, int per_thread,
     const uint64_t compaction_delta = after.compactions >= before.compactions
         ? after.compactions - before.compactions : 0;
     if (!monotonic || !maintenance_monotonic || delta != total ||
-        successes.load() != total || errors.load() != 0 || seconds <= 0.0 ||
+        errors.load() != 0 || seconds <= 0.0 ||
         flush_delta != 0 || compaction_delta != 0 ||
         after.immutable_memtables != 0) {
         std::fprintf(stderr, "[L1-round] round=%d invalid puts_delta=%llu "
-            "successes=%llu errors=%llu flushes=%llu compactions=%llu immutable=%zu\n",
+            "errors=%llu flushes=%llu compactions=%llu immutable=%zu\n",
             round, static_cast<unsigned long long>(delta),
-            static_cast<unsigned long long>(successes.load()),
             static_cast<unsigned long long>(errors.load()),
             static_cast<unsigned long long>(flush_delta),
             static_cast<unsigned long long>(compaction_delta),

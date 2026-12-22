@@ -152,6 +152,7 @@ int main(int argc, char** argv) {
         for (int threads : {1, 2, 4, 8, 16}) {
             if (!ok) break;
             std::vector<double> ops_s, block_reads_get, block_bytes_get;
+            std::vector<double> cache_lookups_get, cache_hit_pct;
             for (int round = 0; round < 3; ++round) {
                 std::atomic<int> ready{0};
                 std::atomic<bool> start{false};
@@ -188,12 +189,22 @@ int main(int argc, char** argv) {
                 const uint64_t hits = static_cast<uint64_t>(total) - errors;
                 const size_t after_l0_files =
                     after.level_files.empty() ? 0 : after.level_files[0];
+                const uint64_t cache_lookups =
+                    after.block_cache_lookups - before.block_cache_lookups;
+                const uint64_t cache_hits =
+                    after.block_cache_hits - before.block_cache_hits;
+                const uint64_t cache_misses =
+                    after.block_cache_misses - before.block_cache_misses;
                 if (seconds <= 0.0 || errors != 0 ||
                     hits != static_cast<uint64_t>(total) ||
+                    cache_lookups != cache_hits + cache_misses ||
                     after.gets < before.gets ||
                     after.gets - before.gets != static_cast<uint64_t>(total) ||
                     after.block_reads < before.block_reads ||
                     after.block_read_bytes < before.block_read_bytes ||
+                    after.block_cache_lookups < before.block_cache_lookups ||
+                    after.block_cache_hits < before.block_cache_hits ||
+                    after.block_cache_misses < before.block_cache_misses ||
                     after_l0_files != stable_l0_files ||
                     before.level_files != stable_level_files ||
                     after.level_files != stable_level_files ||
@@ -233,11 +244,16 @@ int main(int argc, char** argv) {
                     after.block_reads - before.block_reads) / total);
                 block_bytes_get.push_back(static_cast<double>(
                     after.block_read_bytes - before.block_read_bytes) / total);
+                cache_lookups_get.push_back(static_cast<double>(cache_lookups) / total);
+                cache_hit_pct.push_back(cache_lookups == 0 ? -1.0 :
+                    static_cast<double>(cache_hits) / cache_lookups * 100.0);
             }
-            if (ok) std::printf("[read-scale] threads=%d rounds=%zu ops/s median=%.0f MAD=%.0f "
-                "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f\n",
+            if (ok) std::printf("[read-scale] mode=prewarmed-cache threads=%d rounds=%zu ops/s median=%.0f MAD=%.0f "
+                "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f "
+                "block_cache_lookups/get median=%.4f cache_hit_pct median=%.2f%%\n",
                 threads, ops_s.size(), Median(ops_s), Mad(ops_s),
-                Median(block_reads_get), Median(block_bytes_get));
+                Median(block_reads_get), Median(block_bytes_get),
+                Median(cache_lookups_get), Median(cache_hit_pct));
         }
     }
     fs::remove_all(dir, ec);

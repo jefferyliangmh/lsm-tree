@@ -1134,3 +1134,28 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - 本轮源代码修正集中在 `benchmarks/bench_amplification.cpp`；当前分支上的修正提交后，将由默认 Linux GCC/CTest/TSan/measurement-smoke 重新验证。默认 smoke `lsm_bench_amp 4000 4000` 要求四行均有至少四次 Flush、真实 compaction 次数和非零归并输出字节；若任何策略没有真实工作，测试将明确失败。
 - #1553：GCC 全目标构建、CTest 29/29、quick tune、Soak profile、Linux TSan 和完整 measurement smoke 均通过；该轮旧放大基准的 `compact_out=0` 数值只用于识别本节缺陷，不作 compaction WA 结论。
 - 不改变生产 Compaction policy、L0 trigger、MemTable 默认值、WAL 持久化顺序或公共 API；仅修正 benchmark 的负载规模、维护排空和统计窗口。没有运行长性能 A/B，不能据此宣称性能收益。Windows 完整验证留待合并主分支前执行，PR #22 保持 Draft。
+
+
+## 48. 2026-12-22 WriteL1 热路径、预热读伸缩与 FPR 探针修正
+
+### #1554 / #1555 结果复核
+
+- #1555（SHA `b050abeec7f7b6431371746b621fc5b4d895b3e6`）：Linux GCC 全目标构建、CTest 29/29、quick tune、Soak profile、measurement-smoke 全部通过；Linux TSan build + smoke 通过；Windows 按开发期策略 skipped。
+- #1554 的 amplification 四行均真实执行 1 次 Compaction，输出字节约 94.9KB、93.1KB、92.5KB、95.4KB，证明 Section 47 的四 Flush/真实 compaction 强制条件有效。
+- 但 #1554 的 FPR 仍有两行 unavailable、一行仅 7 次 Bloom 决策。原因是 miss 键使用 `miss-<n>` 前缀，可能落在 SST 的 key range 外部，在进入 TableReader Bloom filter 前就被文件范围判断排除。此类查询虽返回 NotFound，却没有形成 Bloom FPR 样本，不能把 unavailable/极少样本的 FPR 当作滤波器效果。
+
+### 修正
+
+- Amplification 的 Put/Get 延迟仍为每 32 次操作采一个样本，但只有样本操作才调用 `steady_clock::now()`；非样本操作不再承担无用时钟读取。Put 的计时窗口继续包含格式化与 Put；Get 窗口只覆盖 Get 和结果校验。运行时检查样本数量分别严格等于 `floor(keys/32)` 和 `floor(reads/32)`。
+- 键统一改为固定宽度排序形式 `k%08d`。10% miss 探针构造为 `k%08dx`，使它排序在对应真实键与下一个真实键之间，确保缺失键位于 SST key range 内，确实进入 Bloom 决策路径，而不是被文件范围检查提前排除。
+- FPR 分母仍严格为 `false_positives + bloom_rejects`，并新增探针覆盖门槛：Bloom 决策数至少达到预期 miss 查询数的一半。样本不足时明确 fail-closed 并打印 rejects/false positives，不再输出貌似精确的 FPR。
+- Flush/Compaction 排空同时要求 L0 文件数严格低于 `level0_trigger`；读阶段前后继续比较层级文件、Flush/Compaction、Flush/Compaction 输出字节、cache/filter counters、队列/inflight 和 scheduler 工单计数，保证 RA/FPR 不包含后台维护 I/O。
+- 读窗口后移除额外的 `DB::Compact()`；因为读前已经要求维护完全排空，重复 Compact 既没有必要，也会把读阶段后的额外归并混进最终 WA/SA 统计。最终放大值使用读阶段之后确认不变的静止快照。
+- ReadScale 明确标为 `mode=prewarmed-cache`，并报告 cache lookups/Get 与 cache hit 百分比。它的 0 block reads/Get 是预热后缓存驻留读伸缩，不是冷读/设备 I/O 测量；报告同时给出 cache 指标，避免单独看到零读放大而误解。
+- WriteL1 删除每次成功 Put 执行的共享 `successes.fetch_add`；成功数由 DB 的 `puts` 统计 delta 精确核对，失败计数仍只在失败路径更新，避免验证器在每次 Put 上制造额外缓存行争用。
+
+### 验证状态
+
+- #1554：GCC 全目标构建、CTest、quick smoke、Soak profile、TSan、完整 measurement-smoke 均通过；四个放大配置各有 125 个 Put/Get latency samples，但 Bloom miss 探针覆盖不足（两行 unavailable、一行 7 决策），该轮 FPR 不能作结论。
+- #1555：GCC 全目标构建、CTest、quick smoke、Soak profile、TSan、完整 measurement-smoke 均通过；实际 measured_flushes=4/4/5/4、measured_compactions=1/1/1/1、measured_compact_out 非零，确认写放大真实覆盖 Compaction。该轮仍是旧的 per-op Clock 和 range-external miss probe，故不作为新 FPR 采样和低扰动时钟修正的验证。
+- 本节源码修正待提交并由下一轮 Linux GCC/CTest/TSan/完整 measurement-smoke 验证。未运行长性能 A/B，不据 smoke 数据宣称性能收益；PR #22 继续 Draft，不合并主分支。Windows 完整验证留待合并前执行。
