@@ -639,7 +639,7 @@ int main(int argc, char** argv) {
         ";lock_free_bp=" + std::to_string(opt.lock_free_backpressure ? 1 : 0) +
         ";async_rotation=" + std::to_string(opt.async_rotation_io ? 1 : 0);
 
-    std::printf("[PROFILE-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\\n");
+    std::printf("[LSM-DIAGNOSTIC-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\\n");
     std::printf("[PROFILE-ENV] commit=%s compiler=%s compiler_version=%s build_type=%s "
         "os=%s arch=%s hardware_threads=%u\n",
         LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,

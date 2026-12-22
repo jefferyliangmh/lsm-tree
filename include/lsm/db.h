@@ -727,8 +727,8 @@ namespace lsm {
                 lk.lock();
                 if (collect) {
                     const auto now = std::chrono::steady_clock::now();
-                    const auto ns = wait_sampled
-                        ? std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_started).count() : 0;
+                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        now - wait_started).count();
                     wait_counter.fetch_add(ns > 0 ? static_cast<uint64_t>(ns) : 0,
                         std::memory_order_relaxed);
                     if (wait_sampled) wait_histogram.Record(ns > 0 ? static_cast<uint64_t>(ns) : 0);

@@ -47,6 +47,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -182,6 +183,38 @@ namespace {
         size_t flush_inflight = 0, compaction_inflight = 0;
         lsm::WritePathStats write_path;
     };
+    
+    // 直方图窗口分位数：累计桶先做窗口差分；无样本、采样分母缺失或桶溢出均显式 unavailable。
+    std::string HistogramWindowSummary(const lsm::LatencyHistogramSnapshot& before,
+        const lsm::LatencyHistogramSnapshot& after) {
+        lsm::LatencyHistogramSnapshot window;
+        window.sampling_interval = after.sampling_interval;
+        window.count = after.count >= before.count ? after.count - before.count : 0;
+        window.eligible_count = after.eligible_count >= before.eligible_count
+            ? after.eligible_count - before.eligible_count : 0;
+        for (size_t i = 0; i < window.buckets.size(); ++i)
+            window.buckets[i] = after.buckets[i] >= before.buckets[i]
+                ? after.buckets[i] - before.buckets[i] : 0;
+        if (after.count_overflow || before.count_overflow ||
+            after.eligible_overflow || before.eligible_overflow ||
+            after.bucket_overflow || before.bucket_overflow)
+            return "status=unavailable reason=overflow";
+        if (window.count == 0 || window.eligible_count == 0)
+            return "status=unavailable reason=no_samples";
+        const auto p50 = window.PercentileBounds(50.0);
+        const auto p95 = window.PercentileBounds(95.0);
+        const auto p99 = window.PercentileBounds(99.0);
+        if (!p50.available || !p95.available || !p99.available)
+            return "status=unavailable reason=incomplete_buckets";
+        std::ostringstream out;
+        out << "status=available samples=" << window.count
+            << " eligible=" << window.eligible_count
+            << " sample_every=" << window.sampling_interval
+            << " p50_ns=" << p50.upper_bound_ns
+            << " p95_ns=" << p95.upper_bound_ns
+            << " p99_ns=" << p99.upper_bound_ns;
+        return out.str();
+    }
 
     // ---------------- 平台采样 ----------------
     // 功能: 取当前进程 RSS（字节）。失败返回 0（趋势判定自动跳过）。
@@ -532,6 +565,7 @@ int main(int argc, char** argv) {
         if (!report) { std::fprintf(stderr, "cannot open report %s\n", cfg.report.c_str()); return 2; }
     }
 
+    SoakLog(report, "[LSM-DIAGNOSTIC-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\\n");
     SoakLog(report, "[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d "
         "profile=%d measure_write_path=%d sample_every=%u dir=%s\n",
         cfg.seconds, static_cast<unsigned long long>(cfg.keys), cfg.threads,
@@ -585,6 +619,19 @@ int main(int argc, char** argv) {
     std::unique_ptr<lsm::DB> db;
     try {
         db = std::make_unique<lsm::DB>(opt);
+        const auto recovery = db->GetStats();
+        SoakLog(report, "[recovery] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu\\n",
+            recovery.recovery_metrics_available ? 1 : 0,
+            static_cast<unsigned long long>(recovery.recovery_total_ns),
+            static_cast<unsigned long long>(recovery.recovery_manifest_ns),
+            static_cast<unsigned long long>(recovery.recovery_wal_scan_ns),
+            static_cast<unsigned long long>(recovery.recovery_wal_replay_ns),
+            static_cast<unsigned long long>(recovery.recovery_wal_files),
+            static_cast<unsigned long long>(recovery.recovery_wal_bytes),
+            static_cast<unsigned long long>(recovery.recovery_wal_records_scanned),
+            static_cast<unsigned long long>(recovery.recovery_wal_records_applied),
+            static_cast<unsigned long long>(recovery.recovery_sst_files),
+            static_cast<unsigned long long>(recovery.recovery_sst_bytes));
         // 写混排（Put/Delete/Merge）需要 Merge 操作符（用户配置不持久化，
         // 重开校验段同样要重设）。
         db->SetMergeOperator(std::make_shared<lsm::StringAppendOperator>());
@@ -730,6 +777,18 @@ int main(int argc, char** argv) {
                 ? static_cast<double>(bg_flush_ns_delta) /
                     static_cast<double>(bg_flush_count_delta) / 1.0e6
                 : 0.0;
+            SoakLog(report, "[lock_latency] flush_wait %s\\n",
+                HistogramWindowSummary(prev.write_path.flush_mutex_wait_latency,
+                    s.write_path.flush_mutex_wait_latency).c_str());
+            SoakLog(report, "[lock_latency] flush_hold %s\\n",
+                HistogramWindowSummary(prev.write_path.flush_mutex_hold_latency,
+                    s.write_path.flush_mutex_hold_latency).c_str());
+            SoakLog(report, "[lock_latency] compaction_wait %s\\n",
+                HistogramWindowSummary(prev.write_path.compaction_mutex_wait_latency,
+                    s.write_path.compaction_mutex_wait_latency).c_str());
+            SoakLog(report, "[lock_latency] compaction_hold %s\\n",
+                HistogramWindowSummary(prev.write_path.compaction_mutex_hold_latency,
+                    s.write_path.compaction_mutex_hold_latency).c_str());
             SoakLog(report,
                 "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f flush_mu_hold_delta_ms=%.3f "
                 "compaction_mu_wait_delta_ms=%.3f compaction_lock_owned_hold_delta_ms=%.3f "

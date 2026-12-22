@@ -371,6 +371,12 @@ int main() {
         REQUIRE_METRIC(stats.compaction_tasks_submitted > 0);
         REQUIRE_METRIC(stats.compaction_tasks_started > 0);
         REQUIRE_METRIC(stats.scheduler_compaction_tasks > 0);
+        // 静止且 backlog/inflight 已归零后，已接受任务必须全部进入并完成；
+        // 这些等式只在排空窗口成立，不能套用到普通弱一致快照。
+        REQUIRE_METRIC(stats.flush_tasks_submitted == stats.flush_tasks_started);
+        REQUIRE_METRIC(stats.flush_tasks_started == stats.scheduler_flush_tasks);
+        REQUIRE_METRIC(stats.compaction_tasks_submitted == stats.compaction_tasks_started);
+        REQUIRE_METRIC(stats.compaction_tasks_started == stats.scheduler_compaction_tasks);
 
     }
 
