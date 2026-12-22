@@ -91,9 +91,10 @@ namespace {
         opt.sync_wal = false;
         opt.collect_write_path_stats = enabled;
         opt.write_path_stats_sample_every = sample_every;
-        // 每个 writer 在计时窗口外先执行预热 Put，建立该线程实际会触碰的计数器分片。
-        // 预热完成整数个采样周期；计时窗口从周期边界开始，基线快照只统计后续负载。
-        const uint64_t warmup_per_thread = sample_every > 1 ? sample_every : 1;
+        // 所有观测模式使用相同预热工作量，避免不同预热规模改变计时起点的
+        // MemTable 状态或分配布局；64 次同时是 1/64、1/1 采样周期的整数倍。
+        // 计时窗口从各线程采样周期边界开始，基线快照只统计后续负载。
+        constexpr uint64_t warmup_per_thread = 64;
         const uint64_t total_warmup = warmup_per_thread * writer_threads;
         // 通过大 MemTable 避免预热与 Put 计时区间触发后台轮转；维护路径在计时外显式排空。
         opt.memtable_bytes = std::max<size_t>(512ull * 1024,
