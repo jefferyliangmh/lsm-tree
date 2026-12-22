@@ -14,6 +14,10 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <cstdlib>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 #define REQUIRE_METRIC(condition) do { \
     if (!(condition)) { \
@@ -23,8 +27,30 @@
     } \
 } while (false)
 
-int main() {
+int main(int argc, char** argv) {
     namespace fs = std::filesystem;
+
+    // 子进程模式：写入并逐条 fsync 后立即终止进程，不执行 DB 析构。
+    // 这样保留真正需要恢复的非空活动 WAL，而不是被正常析构的 final Flush
+    // 转换成 SST 后再误称为 WAL replay 覆盖。
+    if (argc == 3 && std::string(argv[1]) == "--recovery-wal-child") {
+        lsm::Options child_opt;
+        child_opt.db_path = argv[2];
+        child_opt.memtable_bytes = 64ull * 1024 * 1024;
+        child_opt.memtable_entries = 100000;
+        child_opt.level0_trigger = 100;
+        child_opt.sync_wal = false;
+        lsm::DB child(child_opt);
+        lsm::WriteOptions durable;
+        durable.sync = true;
+        for (int i = 0; i < 24; ++i) {
+            const std::string key = "recovery-metric-key-" + std::to_string(i);
+            const std::string value = "recovery-metric-value-" + std::to_string(i);
+            if (!child.Put(key, value, durable).ok()) std::_Exit(2);
+        }
+        std::fflush(nullptr);
+        std::_Exit(0); // 故意绕过析构，保留活动 WAL 与目录现场。
+    }
     using namespace std::chrono_literals;
 
     const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -556,19 +582,15 @@ int main() {
         recovery_opt.sync_wal = false;
         recovery_opt.collect_write_path_stats = true;
         recovery_opt.write_path_stats_sample_every = 1;
-        {
-            lsm::DB writer(recovery_opt);
-            lsm::WriteOptions durable;
-            durable.sync = true;
-            for (int i = 0; i < 24; ++i) {
-                const std::string key = "recovery-metric-key-" + std::to_string(i);
-                const std::string value = "recovery-metric-value-" + std::to_string(i);
-                REQUIRE_METRIC(writer.Put(key, value, durable).ok());
-            }
-            const auto before_close = writer.GetStats();
-            REQUIRE_METRIC(before_close.puts == 24);
-            REQUIRE_METRIC(before_close.flushes == 0);
-        }
+        const std::string child_command = std::string("\"") + argv[0] +
+            "\" --recovery-wal-child \"" + recovery_dir.string() + "\"";
+        const int child_status = std::system(child_command.c_str());
+#ifdef _WIN32
+        REQUIRE_METRIC(child_status == 0);
+#else
+        REQUIRE_METRIC(child_status != -1 && WIFEXITED(child_status) &&
+            WEXITSTATUS(child_status) == 0);
+#endif
 
         {
             lsm::DB recovered(recovery_opt);
