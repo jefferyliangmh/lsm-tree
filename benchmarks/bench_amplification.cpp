@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -152,17 +153,18 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     opt.compaction_style = row.compaction;
     opt.memtable_type = row.memtable;
     opt.filter_kind = row.filter;
-    // 小阈值组（远小于库默认）：每行至少产生 4 代 MemTable/SST，
-    // 使 leveled/tiered/hybrid 的 level0_trigger/tiered_fanout=4 真正选中归并任务。
-    // 256KiB SST、1MiB L1 保留小工作集放大观察能力；具体 entry threshold 见下方。
-    // 将阈值设为 keys/4 + 1：前三个阈值触发自动 Flush，最后一批由显式 Flush 固化，
-    // 避免恰好整除时最后一次 Put 与显式 Flush 的轮转竞态造成 4/5 张 SST 不一致。
-    opt.memtable_entries = std::max<size_t>(100,
-        static_cast<size_t>(keys) / 4 + 1);
-    // 按输入规模放大字节阈值，确保本基准由 entry threshold 而非 bytes/WAL 阈值决定代数。
+    // 小阈值组（远小于库默认）：把自动轮转阈值设在本轮总写入量之上，
+    // 由四个明确的前台 Flush 批次各固化一张 MemTable/SST。
+    // 这样五种配置使用完全相同的 Flush 触发边界，不再依赖后台自动轮转与
+    // 最后一笔 Put/显式 Flush 的竞态；输出会明确标记为 foreground_explicit。
+    // 256KiB SST、1MiB L1 保留小工作集放大观察能力，level0_trigger/fanout=4。
+    opt.memtable_entries = static_cast<size_t>(keys) + 1;
+    // 确保本基准不会在四个显式批次之间因字节阈值或 WAL 阈值自动轮转。
     opt.memtable_bytes = std::max<uint64_t>(1ull << 20,
-        static_cast<uint64_t>(keys) * 64);
-    opt.max_file_size = 256 * 1024;          // 256KiB（默认 2MiB）
+        static_cast<uint64_t>(keys) * 1024 + 1);
+    opt.max_wal_bytes = 0;                   // 关闭 WAL 字节阈值轮转，Flush 代数只由本基准显式批次决定。
+    opt.max_file_size = std::max<uint64_t>(256 * 1024,
+        static_cast<uint64_t>(keys) * 64);    // 至少 256KiB，并随最大输入规模扩展以容纳单批 SST。
     opt.level0_trigger = 4;                  // 同默认
     opt.tiered_fanout = 4;                   // tiered 同层攒 4 个文件才合并晋升
     opt.max_bytes_for_level_base = 1ull << 20;  // L1 1MiB（默认 64MiB）
@@ -184,17 +186,22 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     uint64_t measured_flushes = 0;
     uint64_t measured_compactions = 0;
     uint64_t measured_compaction_output_bytes = 0;
+    size_t settled_l0_files = 0;
     lsm::Stats st;
-    uint64_t read_stage_block_reads = 0;
+    uint64_t read_stage_block_reads = 0, read_stage_filter_lookups = 0;
     uint64_t read_filter_false_positives = 0, read_filter_rejects = 0;
     uint64_t block_reads_before_gets = 0, gets_before_gets = 0;
     uint64_t read_stage_cache_lookups = 0, read_stage_cache_hits = 0, read_stage_cache_misses = 0;
     {
         lsm::DB db(opt);
         const lsm::Stats maintenance_baseline = db.GetStats(true);
+        // 四个相同大小的写入批次；Put 计时不包含显式 Flush 时间。
+        // 每批同步调用一次 Flush，确保实际输出四张 SST，且触发方式在各行一致。
+        const int flush_batches = 4;
+        const int batch_size = (keys + flush_batches - 1) / flush_batches;
         const auto write_started = std::chrono::steady_clock::now();
-        // 吞吐与样本都覆盖 Put 循环，采样终点在 Put 返回后立即取得。
-        // 本基准有意将 key/value 格式化成本包含在两个指标中；尾部 Flush 单独计时。
+        auto put_segment_started = write_started;
+        uint64_t explicit_flushes = 0;
         for (int i = 0; i < keys; ++i) {
             const bool sample = ((i + 1) & 31) == 0;
             const auto op = sample ? std::chrono::steady_clock::now()
@@ -212,14 +219,36 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
                 std::fprintf(stderr, "put failed at %d\n", i);
                 return false;
             }
+            if (((i + 1) % batch_size) == 0 || i + 1 == keys) {
+                write_put_sec += std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - put_segment_started).count();
+                const auto flush_started = std::chrono::steady_clock::now();
+                const auto flush_status = db.Flush();
+                flush_sec += Secs(flush_started);
+                if (!flush_status.ok()) {
+                    std::fprintf(stderr, "explicit flush batch %llu failed: %s\n",
+                        static_cast<unsigned long long>(explicit_flushes + 1),
+                        flush_status.ToString().c_str());
+                    return false;
+                }
+                ++explicit_flushes;
+                const auto after_flush = db.GetStats();
+                if (after_flush.flushes != maintenance_baseline.flushes + explicit_flushes) {
+                    std::fprintf(stderr,
+                        "explicit flush accounting mismatch: batch=%llu expected_total=%llu actual_total=%llu\n",
+                        static_cast<unsigned long long>(explicit_flushes),
+                        static_cast<unsigned long long>(maintenance_baseline.flushes + explicit_flushes),
+                        static_cast<unsigned long long>(after_flush.flushes));
+                    return false;
+                }
+                put_segment_started = std::chrono::steady_clock::now();
+            }
         }
-        write_put_sec = Secs(write_started);
-        const auto flush_started = std::chrono::steady_clock::now();
-        if (!db.Flush().ok()) {
-            std::fprintf(stderr, "flush failed\n");
+        if (explicit_flushes != static_cast<uint64_t>(flush_batches)) {
+            std::fprintf(stderr, "explicit flush batch count mismatch: expected=4 actual=%llu\n",
+                static_cast<unsigned long long>(explicit_flushes));
             return false;
         }
-        flush_sec = Secs(flush_started);
 
         // Flush 到至少四个 L0 SST 后，等待触发阈值对应的真实后台归并完成。
         // 此等待窗口单独报告，不混入 Put 吞吐、Put P99 或 Get RA。
@@ -296,6 +325,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
                 static_cast<unsigned long long>(read_before.pending_compaction_bytes));
             return false;
         }
+        settled_l0_files = read_before_l0;
         block_reads_before_gets = read_before.block_reads;
         gets_before_gets = read_before.gets;
         std::string value;
@@ -333,6 +363,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             filter_after.block_cache_lookups < filter_before.block_cache_lookups ||
             filter_after.block_cache_hits < filter_before.block_cache_hits ||
             filter_after.block_cache_misses < filter_before.block_cache_misses ||
+            filter_after.filter_lookups < filter_before.filter_lookups ||
             filter_after.filter_false_positives < filter_before.filter_false_positives ||
             filter_after.filter_rejects < filter_before.filter_rejects ||
             filter_after.level_files != filter_before.level_files ||
@@ -364,6 +395,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             std::fprintf(stderr, "read-stage cache lookup accounting mismatch\n");
             return false;
         }
+        read_stage_filter_lookups = filter_after.filter_lookups - filter_before.filter_lookups;
         read_filter_false_positives = filter_after.filter_false_positives -
             filter_before.filter_false_positives;
         read_filter_rejects = filter_after.filter_rejects - filter_before.filter_rejects;
@@ -409,7 +441,19 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     const double read_amp = static_cast<double>(read_stage_block_reads) /
         static_cast<double>(reads == 0 ? 1 : reads);
     // FPR: 假阳性 / (假阳性 + 正确拒绝)——只在"键不存在"的 filter 查询中统计。
+    if (read_filter_false_positives >
+        (std::numeric_limits<uint64_t>::max)() - read_filter_rejects) {
+        std::fprintf(stderr, "Bloom filter decision counter sum overflowed\n");
+        return false;
+    }
     const uint64_t fpr_den = read_filter_false_positives + read_filter_rejects;
+    if (fpr_den > read_stage_filter_lookups) {
+        std::fprintf(stderr,
+            "Bloom filter decision accounting exceeds lookups: decisions=%llu lookups=%llu\n",
+            static_cast<unsigned long long>(fpr_den),
+            static_cast<unsigned long long>(read_stage_filter_lookups));
+        return false;
+    }
     const uint64_t expected_missing_queries =
         (static_cast<uint64_t>(reads) + 9) / 10;
     const uint64_t minimum_filter_decisions = (expected_missing_queries + 1) / 2;
@@ -430,11 +474,13 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
 
     std::printf("%-14s %-18s %-16s write_put=%7.0f op/s p99=%8llu ns "
         "samples=%zu interval=32 window=Put_loop_including_key_value_construction "
-        "flush=%6.3f s post_flush_maintenance_drain=%6.3f s measured_flushes=%llu measured_compactions=%llu measured_compact_out=%llu "
+        "flush=%6.3f s flush_trigger=foreground_explicit_batches flush_batches=4 "
+        "post_flush_maintenance_drain=%6.3f s measured_flushes=%llu measured_compactions=%llu measured_compact_out=%llu "
+        "L0_files=%zu L0_static_during_read=1 "
         "read_get_validate=%7.0f op/s p99=%8llu ns samples=%zu interval=32 "
         "RA_cache_lookups=%llu RA_cache_hits=%llu RA_cache_misses=%llu "
         "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s FPR_probes=%llu "
-        "filter_fp=%llu filter_rejects=%llu user_bytes=%llu flush_bytes=%llu "
+        "filter_lookups=%llu filter_fp=%llu filter_rejects=%llu user_bytes=%llu flush_bytes=%llu "
         "compact_out=%llu space_bytes=%llu read_block_reads=%llu get_ops=%d prefetch=%llu\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
         keys / (write_put_sec == 0 ? 1 : write_put_sec),
@@ -443,6 +489,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         static_cast<unsigned long long>(measured_flushes),
         static_cast<unsigned long long>(measured_compactions),
         static_cast<unsigned long long>(measured_compaction_output_bytes),
+        settled_l0_files,
         reads / (read_sec == 0 ? 1 : read_sec),
         static_cast<unsigned long long>(Percentile(read_latency_ns, 0.99)),
         read_latency_ns.size(),
@@ -452,6 +499,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         sst_write_amp, read_amp, space_amp,
         std::to_string(fpr).c_str(),
         static_cast<unsigned long long>(fpr_den),
+        static_cast<unsigned long long>(read_stage_filter_lookups),
         static_cast<unsigned long long>(read_filter_false_positives),
         static_cast<unsigned long long>(read_filter_rejects),
         static_cast<unsigned long long>(st.user_write_bytes),

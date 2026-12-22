@@ -1462,3 +1462,15 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 当开发者能够使用现有报告定位主要瓶颈、解释测量代价、在可比条件下判断方案差异，并用结果验证参数假设时，测量体系即达到本计划所要求的“可用”状态。剩余的低价值字段覆盖和微观观测可以留待确有决策需求时再做，不阻塞库设计优化与调参工作。
 
+
+
+## 59. 2026-12-23 四标准整体复核与本轮修正
+
+本轮按第 58 节四项可用性标准审查，不以字段数量作为完成目标。
+
+- **定位瓶颈**：Soak 的运行中窗口继续标记 weak snapshot；结束时在写线程 join、Flush/Compact 收尾后核对 Flush/Compaction 的 queued、inflight、submitted/started/completed 与 immutable 状态。只有后台维护闭合时才输出最终静止窗口延迟分布，否则明确 unavailable 并令 Soak 失败，避免把队列尚未静止的数据伪装成完整累计分布。
+- **判断代价**：放大基准将自动 MemTable/WAL 轮转阈值置于本轮写入总量之上，按输入规模设置 SST 上限以保证每批单 SST，拆成四个显式前台 Flush 批次；逐批验证实际 Flush 计数增量，五行统一要求四张实际 Flush 输出。输出明确标记 `flush_trigger=foreground_explicit_batches`，不得解释成自然后台 Flush。FPR 分母增加溢出检查，并验证假阳性与正确拒绝之和不超过读窗口内 Filter lookup 数；报告 Filter lookup 总数、FPR probes、实际 Compaction 输出字节及读窗口 L0 文件数，确认 L0 在读窗口保持静止。
+- **比较方案**：五行使用相同的四批写入/Flush 边界，Put 计时排除显式 Flush 时间；读窗口仍以维护静止快照为起点，并验证读窗口内层文件、Flush/Compaction 计数和后台任务状态不变。
+- **支持调参**：Soak 最终报告补充 quiescent 直方图窗口及 immutable 入队到读视图发布累计值；运行中队列深度、backlog、inflight 和 oldest age 仍用于识别持续积压。Smoke 仅验证工作负载和测量契约，不用于生产默认值决策。
+
+本节记录的是代码实现目标和验收口径；是否完成必须以本次提交 SHA 的 Linux 构建、CTest、TSan、测量 Smoke 与实际归档输出为证。Windows 按既定流程暂缓，合并前再补整体验证。

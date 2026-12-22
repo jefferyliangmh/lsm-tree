@@ -1271,7 +1271,89 @@ int main(int argc, char** argv) {
     }
     // 所有写线程已 join，显式 Flush/Compact 已返回；用 quiescent snapshot
     // 核实真实 Compaction 次数和输出字节，拒绝把 Compact() 的 OK/no-op 当覆盖。
-    const lsm::Stats run_end_stats = db->GetStats(true);
+    // 写线程已 join 且 Flush/Compact 返回后，先用弱快照检查维护队列是否静止。
+    // 只有静止条件成立才请求 quiescent 指标快照，避免先把仍在更新的计数器
+    // 强行标记为静止快照。
+    const lsm::Stats pre_final_stats = db->GetStats();
+    const bool pre_final_maintenance_quiescent =
+        pre_final_stats.immutable_memtables == 0 &&
+        pre_final_stats.flush_backlog_depth == 0 && pre_final_stats.flush_tasks_inflight == 0 &&
+        pre_final_stats.compaction_backlog_depth == 0 && pre_final_stats.compaction_tasks_inflight == 0 &&
+        pre_final_stats.flush_tasks_submitted == pre_final_stats.flush_tasks_started &&
+        pre_final_stats.flush_tasks_started == pre_final_stats.scheduler_flush_tasks &&
+        pre_final_stats.compaction_tasks_submitted == pre_final_stats.compaction_tasks_started &&
+        pre_final_stats.compaction_tasks_started == pre_final_stats.scheduler_compaction_tasks;
+    const lsm::Stats run_end_stats = db->GetStats(pre_final_maintenance_quiescent);
+    // 只有前置静止检查和最终快照都闭合，才报告本轮累计直方图。
+    const bool final_maintenance_quiescent =
+        pre_final_maintenance_quiescent &&
+        run_end_stats.immutable_memtables == 0 &&
+        run_end_stats.flush_backlog_depth == 0 && run_end_stats.flush_tasks_inflight == 0 &&
+        run_end_stats.compaction_backlog_depth == 0 && run_end_stats.compaction_tasks_inflight == 0 &&
+        run_end_stats.flush_tasks_submitted == run_end_stats.flush_tasks_started &&
+        run_end_stats.flush_tasks_started == run_end_stats.scheduler_flush_tasks &&
+        run_end_stats.compaction_tasks_submitted == run_end_stats.compaction_tasks_started &&
+        run_end_stats.compaction_tasks_started == run_end_stats.scheduler_compaction_tasks;
+    SoakLog(report,
+        "[soak] final_measurement_quiescence snapshot=%s status=%s "
+        "flush_backlog=%zu flush_inflight=%zu compaction_backlog=%zu compaction_inflight=%zu "
+        "immutable=%zu flush_submitted_started_completed=%llu/%llu/%llu "
+        "compaction_submitted_started_completed=%llu/%llu/%llu\n",
+        final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
+        final_maintenance_quiescent ? "PASS" : "FAIL",
+        run_end_stats.flush_backlog_depth, run_end_stats.flush_tasks_inflight,
+        run_end_stats.compaction_backlog_depth, run_end_stats.compaction_tasks_inflight,
+        run_end_stats.immutable_memtables,
+        static_cast<unsigned long long>(run_end_stats.flush_tasks_submitted),
+        static_cast<unsigned long long>(run_end_stats.flush_tasks_started),
+        static_cast<unsigned long long>(run_end_stats.scheduler_flush_tasks),
+        static_cast<unsigned long long>(run_end_stats.compaction_tasks_submitted),
+        static_cast<unsigned long long>(run_end_stats.compaction_tasks_started),
+        static_cast<unsigned long long>(run_end_stats.scheduler_compaction_tasks));
+    if (!final_maintenance_quiescent) errors.fetch_add(1, std::memory_order_relaxed);
+    if (cfg.profile) {
+        const auto emit_histogram = [&](const char* name,
+            const lsm::LatencyHistogramSnapshot& before,
+            const lsm::LatencyHistogramSnapshot& after) {
+            const std::string summary = final_maintenance_quiescent
+                ? HistogramWindowSummary(before, after)
+                : "status=unavailable reason=maintenance_not_quiescent";
+            SoakLog(report, "[latency_final] metric=%s snapshot=%s %s\n",
+                name, final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
+                summary.c_str());
+        };
+        emit_histogram("write", run_start_stats.write_path.write_latency,
+            run_end_stats.write_path.write_latency);
+        emit_histogram("flush", run_start_stats.write_path.flush_latency,
+            run_end_stats.write_path.flush_latency);
+        emit_histogram("flush_build", run_start_stats.write_path.flush_build_latency,
+            run_end_stats.write_path.flush_build_latency);
+        emit_histogram("compaction", run_start_stats.write_path.compaction_latency,
+            run_end_stats.write_path.compaction_latency);
+        const uint64_t immutable_publish_delta =
+            run_end_stats.write_path.immutable_publish_ns >= run_start_stats.write_path.immutable_publish_ns
+            ? run_end_stats.write_path.immutable_publish_ns -
+                run_start_stats.write_path.immutable_publish_ns : 0;
+        const bool immutable_publish_monotonic =
+            run_end_stats.write_path.immutable_publish_ns >= run_start_stats.write_path.immutable_publish_ns;
+        const std::string immutable_publish_ms =
+            final_maintenance_quiescent && immutable_publish_monotonic
+            ? std::to_string(static_cast<double>(immutable_publish_delta) / 1.0e6)
+            : "unavailable";
+        SoakLog(report,
+            "[profile_final] snapshot=%s immutable_enqueue_to_publish_latency_sum_ms=%s "
+            "flush_completed_delta=%llu compaction_completed_delta=%llu "
+            "compaction_output_bytes_delta=%llu\n",
+            final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
+            immutable_publish_ms.c_str(),
+            static_cast<unsigned long long>(run_end_stats.flushes >= run_start_stats.flushes
+                ? run_end_stats.flushes - run_start_stats.flushes : 0),
+            static_cast<unsigned long long>(run_end_stats.compactions >= run_start_stats.compactions
+                ? run_end_stats.compactions - run_start_stats.compactions : 0),
+            static_cast<unsigned long long>(run_end_stats.compaction_output_bytes >=
+                run_start_stats.compaction_output_bytes
+                ? run_end_stats.compaction_output_bytes - run_start_stats.compaction_output_bytes : 0));
+    }
     const uint64_t compactions_delta = run_end_stats.compactions >= run_start_stats.compactions
         ? run_end_stats.compactions - run_start_stats.compactions : 0;
     const uint64_t compaction_output_delta =
