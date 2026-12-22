@@ -22,7 +22,7 @@
 #include <thread>
 #include <utility>
 #include <vector>
-#include "lsm/db->h"
+#include "lsm/db.h"
 #include "lsm/options.h"
 
 using Clock = std::chrono::steady_clock;

@@ -908,3 +908,10 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - #1545：GCC build、CTest、quick tune、Soak profile 和 TSan 均通过；measurement smoke 因 ReadAmp 低于 L0 trigger 而失败。ReadScale 新稳定布局检查已通过。上述新修正尚待后续 Linux GCC/CTest/TSan/measurement-smoke 再验证。
 - 本次不改生产 Compaction policy、自动触发阈值算法或公共 API；仅调整基准的阶段配置/实例边界和输出语义。Windows 仍在开发期跳过，长性能矩阵不运行。
+
+
+## 36. 2026-12-22 ReadAmp unique_ptr 重开实现编译修复
+
+- CI #1546 在 Linux GCC 全目标编译到 `bench_read_amp.cpp` 时，发现 include 被机械替换为 `#include "lsm/db->h"`。这是把栈对象改为 `unique_ptr` 时全文件替换 `db.` 产生的编辑错误，与 C++ API/Compact 运行逻辑无关。
+- 已恢复为 `#include "lsm/db.h"`，并检查所有 include 行没有 `->` 或异常路径；DB 生命周期仍由两个 `std::make_unique<lsm::DB>` 实例和 `db.reset()` 明确隔离，成员调用均使用 `db->`，before/after 读测分别使用对应实例。
+- CI #1546：Linux TSan build + smoke 成功；Linux GCC 因上述 include 错误在约 57% 全目标编译时失败，尚未运行 CTest/measurement-smoke。该提交修复后必须重新完整执行 Linux GCC/CTest/measurement-smoke；不能将 #1546 记为通过。
