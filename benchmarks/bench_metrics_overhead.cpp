@@ -38,6 +38,7 @@ namespace {
         uint64_t output_finish_calls = 0, output_finish_eligible_calls = 0;
         uint32_t output_build_sample_every = 1;
         uint32_t write_sample_every = 0;
+        bool write_sampling_per_shard = false;
     };
 
     double Median(std::vector<double> values) {
@@ -151,6 +152,7 @@ namespace {
         out.sampled = stats.write_path.write_latency.count;
         out.sampling_ratio = stats.write_path.write_latency.ObservedSamplingRatio();
         out.write_sample_every = stats.write_path.write_latency.sampling_interval;
+        out.write_sampling_per_shard = stats.write_path.write_latency.per_shard_sampling;
         out.flushes = stats.flushes;
         out.compactions = stats.compactions;
         // sampled calls 表示真正进入延迟样本的次数；eligible calls 表示阶段被执行次数。
@@ -204,12 +206,22 @@ namespace {
         out.output_finish_calls = stats.write_path.compaction_output_finish.calls;
         out.output_finish_eligible_calls = stats.write_path.compaction_output_finish.eligible_calls;
         out.output_build_sample_every = stats.write_path.compaction_output_build.sampling_interval;
+        uint64_t expected_write_samples = 0;
+        if (sample_every > 0) {
+            for (uint32_t worker = 0; worker < writer_threads; ++worker) {
+                const uint64_t worker_operations = operations / writer_threads +
+                    (worker < (operations % writer_threads) ? 1 : 0);
+                expected_write_samples += worker_operations / sample_every;
+            }
+        }
         if (stats.flushes == 0 || (enabled &&
             (out.flush_stage_eligible_calls == 0 ||
              stats.write_path.write_latency.eligible_count != operations ||
              stats.write_path.write_latency.sampling_interval != sample_every ||
+             !stats.write_path.write_latency.per_shard_sampling ||
              (sample_every == 0 && stats.write_path.write_latency.count != 0) ||
-             (sample_every > 0 && stats.write_path.write_latency.count != operations / sample_every)))) {
+             (sample_every > 0 &&
+                stats.write_path.write_latency.count != expected_write_samples)))) {
             std::fprintf(stderr,
                 "mode=%s repeat=%d Put sampling or explicit Flush coverage is invalid\\n",
                 mode, repeat);
@@ -273,14 +285,15 @@ int main(int argc, char** argv) {
                 results[m].push_back(r);
                 std::printf("[run] threads=%u mode=%s repeat=%d order_slot=%zu "
                     "elapsed_ms=%.3f ns_per_op=%.1f effective_put_ops_per_sec=%.0f "
-                    "eligible=%llu sampled=%llu sample_every=%u observed_ratio=%.6f "
+                    "eligible=%llu sampled=%llu sample_every=%u sampling_scope=%s observed_ratio=%.6f "
                     "flushes=%llu compactions=%llu flush_stage_eligible=%llu flush_stage_sampled=%llu "
                     "compaction_stage_eligible=%llu compaction_stage_sampled=%llu "
                     "output_build_eligible=%llu output_build_sampled=%llu output_build_sample_every=%u "
                     "output_build_ratio=%.6f output_finish_eligible=%llu output_finish_sampled=%llu\n",
                     writer_threads, modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op,
                     r.ops_per_sec, static_cast<unsigned long long>(r.eligible),
-                    static_cast<unsigned long long>(r.sampled), r.write_sample_every, r.sampling_ratio,
+                    static_cast<unsigned long long>(r.sampled), r.write_sample_every,
+                    r.write_sampling_per_shard ? "per_shard" : "legacy_or_unknown", r.sampling_ratio,
                     static_cast<unsigned long long>(r.flushes),
                     static_cast<unsigned long long>(r.compactions),
                     static_cast<unsigned long long>(r.flush_stage_eligible_calls),

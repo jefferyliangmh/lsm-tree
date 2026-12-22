@@ -105,6 +105,7 @@ int main() {
         REQUIRE_METRIC(base.eligible_calls == 9);
         REQUIRE_METRIC(base.max_ns == 11);
         REQUIRE_METRIC(base.sampling_interval == 64);
+        REQUIRE_METRIC(base.mixed_sampling_intervals);
         REQUIRE_METRIC(base.weakly_consistent);
 
         DurationSnapshot active_overflow;
@@ -305,8 +306,7 @@ int main() {
         REQUIRE_METRIC(partial_snapshot.EstimatedTotalNs() == 10000);
     }
     {
-        // 多线程同时进入同一计时器：eligible 与 sampled 必须无丢失，
-        // 且采样序号在所有线程之间共享，精确保持每 8 次抽取 1 次。
+        // 多线程同时进入同一计时器：eligible 准确汇总，分片采样数按各线程求和。
         AtomicDurationCounter concurrent;
         concurrent.SetSamplingInterval(8);
         constexpr uint64_t kPerThread = 10000;
@@ -370,6 +370,95 @@ int main() {
             REQUIRE_METRIC(repeated.total_ns == stopped.total_ns);
         }
         REQUIRE_METRIC(duration.Snapshot().calls == 1);
+    }
+    {
+        AtomicDurationCounter sharded;
+        sharded.SetSamplingInterval(8);
+        constexpr uint64_t kPerThread = 10003;
+        constexpr uint32_t kThreads = 4;
+        std::thread workers[kThreads];
+        for (uint32_t i = 0; i < kThreads; ++i) {
+            workers[i] = std::thread([&] {
+                for (uint64_t n = 0; n < kPerThread; ++n)
+                    if (sharded.MarkEligible()) sharded.Record(13);
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        const auto s = sharded.Snapshot();
+        const uint64_t expected = kThreads * (kPerThread / 8);
+        REQUIRE_METRIC(s.eligible_calls == kThreads * kPerThread);
+        REQUIRE_METRIC(s.calls == expected);
+        REQUIRE_METRIC(s.total_ns == expected * 13);
+        REQUIRE_METRIC(s.max_ns == 13);
+        REQUIRE_METRIC(s.per_shard_sampling);
+        REQUIRE_METRIC(!s.eligible_calls_overflow && !s.calls_overflow);
+        REQUIRE_METRIC(s.sampling_interval == 8);
+    }
+    {
+        AtomicLatencyHistogram histogram;
+        constexpr uint64_t kPerThread = 4096;
+        constexpr uint32_t kThreads = 4;
+        std::thread workers[kThreads];
+        for (uint32_t i = 0; i < kThreads; ++i) {
+            workers[i] = std::thread([&] {
+                for (uint64_t n = 0; n < kPerThread; ++n) {
+                    ScopedLatencyTimer timer(histogram, true, 16);
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        const auto s = histogram.Snapshot();
+        uint64_t bucket_sum = 0;
+        for (const auto count : s.buckets) bucket_sum += count;
+        REQUIRE_METRIC(s.eligible_count == kThreads * kPerThread);
+        REQUIRE_METRIC(s.count == kThreads * (kPerThread / 16));
+        REQUIRE_METRIC(bucket_sum == s.count);
+        REQUIRE_METRIC(s.per_shard_sampling);
+        REQUIRE_METRIC(!s.eligible_count_overflow && !s.count_overflow);
+        REQUIRE_METRIC(s.sampling_interval == 16);
+        REQUIRE_METRIC(s.PercentileBounds(50).available);
+    }
+    {
+        AtomicDurationCounter counters[40];
+        constexpr uint32_t kThreads = 4;
+        constexpr uint64_t kCalls = 1000;
+        std::thread workers[kThreads];
+        for (uint32_t t = 0; t < kThreads; ++t) {
+            workers[t] = std::thread([&, t] {
+                for (uint64_t n = 0; n < kCalls; ++n) {
+                    const size_t index = static_cast<size_t>((n * 17 + t * 11) % 40);
+                    if (counters[index].MarkEligible()) counters[index].Record(1);
+                }
+            });
+        }
+        for (auto& worker : workers) worker.join();
+        uint64_t all_eligible = 0, all_calls = 0;
+        for (auto& counter : counters) {
+            const auto s = counter.Snapshot();
+            all_eligible += s.eligible_calls;
+            all_calls += s.calls;
+        }
+        REQUIRE_METRIC(all_eligible == kThreads * kCalls);
+        REQUIRE_METRIC(all_calls == all_eligible);
+    }
+    {
+        AtomicLatencyHistogram histogram;
+        std::thread a([&] {
+            for (int i = 0; i < 100; ++i) {
+                ScopedLatencyTimer timer(histogram, true, 4);
+            }
+        });
+        std::thread b([&] {
+            for (int i = 0; i < 100; ++i) {
+                ScopedLatencyTimer timer(histogram, true, 8);
+            }
+        });
+        a.join();
+        b.join();
+        const auto s = histogram.Snapshot();
+        REQUIRE_METRIC(s.eligible_count == 200);
+        REQUIRE_METRIC(s.mixed_sampling_intervals);
+        REQUIRE_METRIC(s.per_shard_sampling);
     }
     return 0;
 }
