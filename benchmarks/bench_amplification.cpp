@@ -159,7 +159,9 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     // 避免恰好整除时最后一次 Put 与显式 Flush 的轮转竞态造成 4/5 张 SST 不一致。
     opt.memtable_entries = std::max<size_t>(100,
         static_cast<size_t>(keys) / 4 + 1);
-    opt.memtable_bytes = 1ull << 20;         // 1MiB（默认 4MiB）
+    // 按输入规模放大字节阈值，确保本基准由 entry threshold 而非 bytes/WAL 阈值决定代数。
+    opt.memtable_bytes = std::max<uint64_t>(1ull << 20,
+        static_cast<uint64_t>(keys) * 64);
     opt.max_file_size = 256 * 1024;          // 256KiB（默认 2MiB）
     opt.level0_trigger = 4;                  // 同默认
     opt.tiered_fanout = 4;                   // tiered 同层攒 4 个文件才合并晋升
