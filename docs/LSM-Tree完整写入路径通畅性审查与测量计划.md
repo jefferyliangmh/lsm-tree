@@ -1556,3 +1556,14 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 - 普通 push/PR 不启用该输入，不增加常规 CI 成本。
 
 定向校准入口：GitHub Actions → ci → Run workflow，选择当前 correctness 分支，仅勾选 `run_metrics_overhead`。必须保存每个线程数/模式的 5 次原始值、median、MAD、CV 和配对开销范围；若 runner 噪声过大，先报告不可判定，不据单轮结果调默认采样率。
+
+
+## 63. 2026-12-22 测量开销校准 CI #1591 结果与同 runner 对照修复
+
+- 手动触发 Run #1591（event=workflow_dispatch），HEAD 为 `fdee6aa4af9caaa24faac0a2af79e0e49abede7d`。Linux GCC 全量构建、CTest、Tune/Soak smoke 和 Linux TSan 均通过；Windows 按开发分支策略跳过。
+- 独立 Put-only 校准命令 `lsm_bench_metrics_overhead 20000 5` 成功，1/4 writer threads 各 5 repeats；value=256 bytes、sync_wal=0、maintenance outside timer、sampling_scope=per_slot。每种模式计时只覆盖 Put。
+- 1 thread 中位数 ns/op：disabled 892.3（CV 14.88%）、hot_path_counters_only 1110.3（CV 1.18%）、low_1_64 1163.3（CV 1.99%）、full_1_1 3111.9（CV 0.99%）。相对 disabled 的汇总开销分别为 +24.43%、+30.37%、+248.75%；配对开销 median/MAD：counters +24.43%/11.55、1/64 +28.89%/16.44、1/1 +246.62%/35.27（范围分别 -4.52..35.98%、-1.21..45.32%、160.96..281.89%）。
+- 4 threads 中位数 ns/op：disabled 1092.1（CV 1.69%）、hot_path_counters_only 1332.7（CV 22.33%）、low_1_64 1355.3（CV 1.62%）、full_1_1 2182.5（CV 1.80%）。相对 disabled 汇总开销 +22.04%、+24.10%、+99.85%；配对开销 median/MAD：counters +22.74%/2.22、1/64 +24.10%/0.92、1/1 +100.32%/2.95（范围分别 16.97..104.47%、23.19..29.47%、94.16..112.37%）。
+- 解释限制：4-thread counters-only 有单轮 2154.3 ns/op 离群值，CV 22.33%、配对最大值 104.47%，因此该项暂不能视为稳定的精确开销估计；应保留原始轮次并复测。1-thread disabled 基线 CV 14.88%，配对结果也应优先于非配对汇总值解读。1/64 与 1/1 的 4-thread CV 较低，但这只是该 runner/负载的测量开销，不可直接外推生产环境。
+- 同 runner pre-cache/TLS-cache 对照失败于基准 harness 编译：历史 worktree 缺少当前 harness 引入的 `benchmarks/bench_temp_dir.h`。旧脚本只复制 `bench_metrics_overhead.cpp`，未复制该头文件；不是库实现编译失败，也未产生任何 A/B 性能样本。
+- 修复：对 baseline 与 TLS-cache 两个 worktree 同步复制并比较 `bench_metrics_overhead.cpp` 和 `bench_temp_dir.h`，再分别构建。修复提交后的 CI 必须重新运行；在成功完成五轮交错 A/B 前，该比较仍标记为未验证。

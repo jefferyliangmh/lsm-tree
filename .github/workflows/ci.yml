@@ -140,7 +140,12 @@ jobs:
           # 两个 library revision 使用同一份当前 benchmark harness，隔离库实现差异。
           cp "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" /tmp/lsm-metrics-baseline/benchmarks/bench_metrics_overhead.cpp
           cp "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" /tmp/lsm-metrics-cache/benchmarks/bench_metrics_overhead.cpp
+          # The current harness includes this shared helper; copy it into both historical
+          # worktrees so the exact same driver can compile against each library revision.
+          cp "$GITHUB_WORKSPACE/benchmarks/bench_temp_dir.h" /tmp/lsm-metrics-baseline/benchmarks/bench_temp_dir.h
+          cp "$GITHUB_WORKSPACE/benchmarks/bench_temp_dir.h" /tmp/lsm-metrics-cache/benchmarks/bench_temp_dir.h
           cmp /tmp/lsm-metrics-baseline/benchmarks/bench_metrics_overhead.cpp /tmp/lsm-metrics-cache/benchmarks/bench_metrics_overhead.cpp
+          cmp /tmp/lsm-metrics-baseline/benchmarks/bench_temp_dir.h /tmp/lsm-metrics-cache/benchmarks/bench_temp_dir.h
           sha256sum "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" | tee -a out/ci/metrics-overhead-same-runner.log
           cmake -S /tmp/lsm-metrics-baseline -B /tmp/lsm-metrics-baseline-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/lsm-metrics-baseline-build --target lsm_bench_metrics_overhead --parallel 2
