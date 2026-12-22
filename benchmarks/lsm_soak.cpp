@@ -859,7 +859,9 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(delta(s.write_error_not_found, prev.write_error_not_found)));
 
             const uint64_t flush_wait_delta = delta(s.flush_mutex_wait_ns, prev.flush_mutex_wait_ns);
-            const uint64_t publish_delta = delta(s.immutable_publish_ns, prev.immutable_publish_ns);
+            // 这是 immutable 入队到进入读视图的累计延迟，不是 Publish 阶段自身耗时。
+            const uint64_t immutable_enqueue_to_publish_delta =
+                delta(s.immutable_publish_ns, prev.immutable_publish_ns);
             const uint64_t flush_hold_delta = delta(s.flush_mutex_hold_ns, prev.flush_mutex_hold_ns);
             const uint64_t compact_wait_delta =
                 delta(s.compaction_mutex_wait_ns, prev.compaction_mutex_wait_ns);
@@ -886,13 +888,13 @@ int main(int argc, char** argv) {
             SoakLog(report,
                 "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f flush_mu_hold_delta_ms=%.3f "
                 "compaction_mu_wait_delta_ms=%.3f compaction_lock_owned_hold_delta_ms=%.3f "
-                "immutable_publish_delta_ms=%.3f background_flush_avg_ms=%.3f "
+                "immutable_enqueue_to_publish_latency_sum_ms=%.3f background_flush_avg_ms=%.3f "
                 "background_flushes_delta=%llu\n",
                 static_cast<double>(flush_wait_delta) / 1.0e6,
                 static_cast<double>(flush_hold_delta) / 1.0e6,
                 static_cast<double>(compact_wait_delta) / 1.0e6,
                 static_cast<double>(compact_hold_delta) / 1.0e6,
-                static_cast<double>(publish_delta) / 1.0e6,
+                static_cast<double>(immutable_enqueue_to_publish_delta) / 1.0e6,
                 bg_flush_avg_ms,
                 static_cast<unsigned long long>(bg_flush_count_delta));
 
