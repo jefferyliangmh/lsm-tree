@@ -6370,13 +6370,38 @@ namespace lsm {
                 std::string calls(prefix); calls += "_calls";
                 std::string total(prefix); total += "_total_ns";
                 std::string maximum(prefix); maximum += "_max_ns";
+                // 兼容保留旧键；明确标注原始累计值只覆盖实际采样事件，
+                // 避免将 sampled total 误读为所有 eligible 阶段的总耗时。
                 append_kv(calls.c_str(), duration.calls);
                 append_kv(total.c_str(), duration.total_ns);
                 append_kv(maximum.c_str(), duration.max_ns);
+                append_kv((std::string(prefix) + "_sampled_calls").c_str(), duration.calls);
+                append_kv((std::string(prefix) + "_sampled_total_ns").c_str(), duration.total_ns);
+                append_kv((std::string(prefix) + "_sampled_max_ns").c_str(), duration.max_ns);
                 append_kv((std::string(prefix) + "_eligible_calls").c_str(),
                     duration.eligible_calls);
                 append_kv((std::string(prefix) + "_sampling_interval").c_str(),
                     duration.sampling_interval);
+                const bool sampled_avg_available = duration.calls != 0 &&
+                    !duration.total_ns_overflow && !duration.calls_overflow;
+                append_kv((std::string(prefix) + "_sampled_avg_available").c_str(),
+                    sampled_avg_available ? 1 : 0);
+                std::snprintf(buf, sizeof(buf), "%s_sampled_avg_ns=%.3f\\n",
+                    prefix, sampled_avg_available
+                        ? static_cast<double>(duration.total_ns) /
+                            static_cast<double>(duration.calls)
+                        : 0.0);
+                out += buf;
+                append_kv((std::string(prefix) + "_sampled_total_overflow").c_str(),
+                    duration.total_ns_overflow ? 1 : 0);
+                append_kv((std::string(prefix) + "_sampled_calls_overflow").c_str(),
+                    duration.calls_overflow ? 1 : 0);
+                append_kv((std::string(prefix) + "_eligible_calls_overflow").c_str(),
+                    duration.eligible_calls_overflow ? 1 : 0);
+                append_kv((std::string(prefix) + "_mixed_sampling_intervals").c_str(),
+                    duration.mixed_sampling_intervals ? 1 : 0);
+                append_kv((std::string(prefix) + "_weakly_consistent").c_str(),
+                    duration.weakly_consistent ? 1 : 0);
                 const bool estimate_available = duration.EstimatedTotalNsAvailable();
                 append_kv((std::string(prefix) + "_estimated_total_ns_available").c_str(),
                     estimate_available ? 1 : 0);

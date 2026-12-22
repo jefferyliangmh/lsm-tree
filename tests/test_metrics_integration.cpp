@@ -399,13 +399,24 @@ int main(int argc, char** argv) {
         REQUIRE_METRIC(sizeof(duration_properties) / sizeof(duration_properties[0]) == 93);
         for (const char* prefix : duration_properties) {
             const std::string calls_key = std::string(prefix) + "_calls=";
+            const std::string sampled_calls_key = std::string(prefix) + "_sampled_calls=";
+            const std::string sampled_total_key = std::string(prefix) + "_sampled_total_ns=";
+            const std::string sampled_avg_key = std::string(prefix) + "_sampled_avg_ns=";
+            const std::string sampled_avg_available_key =
+                std::string(prefix) + "_sampled_avg_available=";
             const std::string eligible_key = std::string(prefix) + "_eligible_calls=";
             const std::string interval_key = std::string(prefix) + "_sampling_interval=";
+            const std::string weak_key = std::string(prefix) + "_weakly_consistent=1\\n";
             const std::string estimate_available_key =
-                std::string(prefix) + "_estimated_total_ns_available=0\n";
+                std::string(prefix) + "_estimated_total_ns_available=0\\n";
             REQUIRE_METRIC(write_path_property.find(calls_key) != std::string::npos);
+            REQUIRE_METRIC(write_path_property.find(sampled_calls_key) != std::string::npos);
+            REQUIRE_METRIC(write_path_property.find(sampled_total_key) != std::string::npos);
+            REQUIRE_METRIC(write_path_property.find(sampled_avg_key) != std::string::npos);
+            REQUIRE_METRIC(write_path_property.find(sampled_avg_available_key) != std::string::npos);
             REQUIRE_METRIC(write_path_property.find(eligible_key) != std::string::npos);
             REQUIRE_METRIC(write_path_property.find(interval_key) != std::string::npos);
+            REQUIRE_METRIC(write_path_property.find(weak_key) != std::string::npos);
             // GetProperty 使用普通 weak snapshot；禁止把不可外推的估算值伪装成 0ns 真值。
             REQUIRE_METRIC(write_path_property.find(estimate_available_key) != std::string::npos);
         }
