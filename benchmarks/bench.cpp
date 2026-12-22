@@ -15,7 +15,7 @@
 //   - batch_size=1 走逐条 Put（与历史基线一致）；>1 走 WriteBatch 批量提交（P1-8），
 //     把 N 条记录摊成一次 WAL append（sync=1 时一次 fsync）。
 //   - 延迟采样：每 64 次操作取 1 个样本（1/64 抽样），把时钟调用的测量开销
-//     摊薄到可忽略，报告 min/p50/p95/p99/max（微秒）。
+//     摊薄到可忽略，报告 min/p50/p95/p99/max（纳秒）。
 //   - LSM_HEAP_MERGE 可覆盖阶段 4.1 堆归并做 A/B（=0 关、非 0 开）；默认随引擎开。
 // 性能相关: 输出 ops/s 与分位延迟，是验收报告（sync=0、Release、多轮取中位）的数据来源。
 // 注意事项: 数据库目录带时间戳唯一命名并在退出时清理；读阶段逐条校验值，
@@ -68,7 +68,7 @@ static bool ParsePositiveInt(const char* text, int* value) {
     return ParseInt(text, 1, (std::numeric_limits<int>::max)(), value);
 }
 
-// 功能: 打印一个阶段的延迟分位报告（单位微秒）。
+// 功能: 打印一个阶段的延迟分位报告（单位纳秒）。
 // 原理: 样本按值传参（调用处 std::move 进来），排序后按最近下标取分位，
 //       不做插值——样本量约 ops/64，足够刻画分布形状。
 // 参数: phase=阶段名（WRITE/READ-H/READ-M/MIXED）; samples=延迟样本(µs)。
@@ -85,8 +85,8 @@ static void PrintLatency(const char* phase, std::vector<uint64_t> samples) {
             std::ceil(percentile * static_cast<double>(samples.size()))));
         return samples[std::min(samples.size() - 1, rank - 1)];
     };
-    std::printf("[%s-LAT] sampled=%zu min=%llu us p50=%llu us p95=%llu us "
-        "p99=%llu us max=%llu us\n", phase, samples.size(),
+    std::printf("[%s-LAT] sampled=%zu min=%llu ns p50=%llu ns p95=%llu ns "
+        "p99=%llu ns max=%llu ns\n", phase, samples.size(),
         (unsigned long long)samples.front(), (unsigned long long)at(0.50),
         (unsigned long long)at(0.95), (unsigned long long)at(0.99),
         (unsigned long long)samples.back());
@@ -196,9 +196,9 @@ int main(int argc, char** argv) {
         // 作用域 1：写入与读写各阶段。离开作用域时 ~DB 落盘收尾，
         // 为后面的"重启校验"制造真实的关闭-重开边界。
         lsm::DB db(opt);
-        std::vector<uint64_t> write_latency_us;
+        std::vector<uint64_t> write_latency_ns;
         // 预留 1/64 抽样容量，避免 push_back 扩容干扰测量。
-        write_latency_us.reserve(static_cast<size_t>(kNumKeys / 64 + 1));
+        write_latency_ns.reserve(static_cast<size_t>(kNumKeys / 64 + 1));
         auto t0 = Clock::now();
         // 分支: batch_size<=1 走逐条 Put 基线；否则走 WriteBatch 批量提交。
         if (batch_size <= 1) {
@@ -218,8 +218,8 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 if (i % 64 == 0)
-                    write_latency_us.push_back(static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::microseconds>(
+                    write_latency_ns.push_back(static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
                             Clock::now() - operation_start).count()));
             }
         } else {
@@ -249,8 +249,8 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     if (sample)
-                        write_latency_us.push_back(static_cast<uint64_t>(
-                            std::chrono::duration_cast<std::chrono::microseconds>(
+                        write_latency_ns.push_back(static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 Clock::now() - operation_start).count()));
                     ++submitted_batches;
                     batch.Clear();   // 复用同一 batch 对象（保留容量），减少反复分配
@@ -277,12 +277,12 @@ int main(int argc, char** argv) {
                     st.immutable_memtables_peak,
                     (unsigned long long)st.write_slowdowns,
                     (unsigned long long)st.write_stops);
-        PrintLatency("WRITE", std::move(write_latency_us));
+        PrintLatency("WRITE", std::move(write_latency_ns));
 
         // 命中读阶段：固定种子 42 保证键序列可复现（跨运行/跨引擎可比）。
         std::mt19937_64 rng(42);
-        std::vector<uint64_t> hit_latency_us;
-        hit_latency_us.reserve(static_cast<size_t>(kReads / 64 + 1));
+        std::vector<uint64_t> hit_latency_ns;
+        hit_latency_ns.reserve(static_cast<size_t>(kReads / 64 + 1));
         t0 = Clock::now();
         int hits = 0;
         std::string v;
@@ -300,20 +300,20 @@ int main(int argc, char** argv) {
             }
             ++hits;
             if (i % 64 == 0)
-                hit_latency_us.push_back(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
+                hit_latency_ns.push_back(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
                         Clock::now() - operation_start).count()));
         }
         double rt = SecsSince(t0);
         std::printf("[READ-H] %d gets in %.3fs  =>  %.0f ops/s  (hits=%d)\n",
                     kReads, rt, kReads / rt, hits);
-        PrintLatency("READ-H", std::move(hit_latency_us));
+        PrintLatency("READ-H", std::move(hit_latency_ns));
 
         // 未命中读阶段：查询从未写入的 missing_i 键。
         // 意图: 检验 Bloom filter 拦截无效磁盘读的能力（读放大控制核心），
         // 期望绝大多数请求在 filter 层被拒绝，不触发数据块 I/O。
-        std::vector<uint64_t> miss_latency_us;
-        miss_latency_us.reserve(static_cast<size_t>(kReads / 64 + 1));
+        std::vector<uint64_t> miss_latency_ns;
+        miss_latency_ns.reserve(static_cast<size_t>(kReads / 64 + 1));
         t0 = Clock::now();
         // 循环: kReads 次必然未命中的查询，同样 1/64 延迟抽样。
         for (int i = 0; i < kReads; ++i) {
@@ -326,21 +326,21 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (i % 64 == 0)
-                miss_latency_us.push_back(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
+                miss_latency_ns.push_back(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
                         Clock::now() - operation_start).count()));
         }
         double mt = SecsSince(t0);
         std::printf("[READ-M] %d gets in %.3fs  =>  %.0f ops/s\n",
                     kReads, mt, kReads / mt);
-        PrintLatency("READ-M", std::move(miss_latency_us));
+        PrintLatency("READ-M", std::move(miss_latency_ns));
 
         // 混合阶段：写仍按 write_batch_size 成批提交。
         // sync_wal=true 且未开预算时，逐条 Put 约 25 万次 fsync，数分钟且无输出。
         std::fprintf(stderr, "[progress] mixed phase start, batch=%d\n", batch_size);
         rng.seed(7);
-        std::vector<uint64_t> mixed_latency_us;
-        mixed_latency_us.reserve(static_cast<size_t>(kReads / 64 + 1));
+        std::vector<uint64_t> mixed_latency_ns;
+        mixed_latency_ns.reserve(static_cast<size_t>(kReads / 64 + 1));
         int mixed_puts = 0, mixed_gets = 0;
         lsm::WriteBatch mixed_batch;
         mixed_batch.entries.reserve(static_cast<size_t>(std::max(1, batch_size)));
@@ -357,8 +357,8 @@ int main(int argc, char** argv) {
                 return false;
             }
             if (sample)
-                mixed_latency_us.push_back(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
+                mixed_latency_ns.push_back(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
                         Clock::now() - operation_start).count()));
             mixed_keys.insert(mixed_keys.end(), mixed_pending.begin(), mixed_pending.end());
             mixed_puts += static_cast<int>(mixed_pending.size());
@@ -393,7 +393,7 @@ int main(int argc, char** argv) {
         double xt = SecsSince(t0);
         std::printf("[MIXED] %d ops in %.3fs  =>  %.0f ops/s (puts=%d gets=%d)\n",
                     kReads, xt, kReads / xt, mixed_puts, mixed_gets);
-        PrintLatency("MIXED", std::move(mixed_latency_us));
+        PrintLatency("MIXED", std::move(mixed_latency_ns));
     }
 
     // 作用域 2：重启校验。上一个 DB 已析构关闭，这里重新打开同一目录，

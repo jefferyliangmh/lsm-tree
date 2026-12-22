@@ -83,8 +83,8 @@ static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
             std::ceil(percentile * static_cast<double>(samples.size()))));
         return samples[std::min(samples.size() - 1, rank - 1)];
     };
-    std::printf("[%s-LAT] sampled=%zu min=%llu us p50=%llu us p95=%llu us "
-        "p99=%llu us max=%llu us\n", label, samples.size(),
+    std::printf("[%s-LAT] sampled=%zu min=%llu ns p50=%llu ns p95=%llu ns "
+        "p99=%llu ns max=%llu ns\n", label, samples.size(),
         (unsigned long long)samples.front(), (unsigned long long)at(0.50),
         (unsigned long long)at(0.95), (unsigned long long)at(0.99),
         (unsigned long long)samples.back());
@@ -107,16 +107,27 @@ static uint64_t EstimatedDurationDelta(const lsm::DurationSnapshot& before,
     const lsm::DurationSnapshot& after) {
     // 阶段增量只能从两个静止窗口快照计算；弱一致端点不允许外推。
     if (before.weakly_consistent || after.weakly_consistent ||
-        !before.quiescent_snapshot || !after.quiescent_snapshot) return 0;
-    const uint64_t sampled_ns = Delta(before.total_ns, after.total_ns);
-    const uint64_t samples = Delta(before.calls, after.calls);
-    const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
-    if (samples == 0 || eligible == 0) return 0;
+        !before.quiescent_snapshot || !after.quiescent_snapshot ||
+        before.total_ns_overflow || after.total_ns_overflow ||
+        before.calls_overflow || after.calls_overflow ||
+        before.eligible_calls_overflow || after.eligible_calls_overflow ||
+        before.mixed_sampling_intervals || after.mixed_sampling_intervals ||
+        before.sampling_interval == 0 ||
+        before.sampling_interval != after.sampling_interval ||
+        before.per_shard_sampling != after.per_shard_sampling ||
+        before.total_ns > after.total_ns || before.calls > after.calls ||
+        before.eligible_calls > after.eligible_calls ||
+        before.calls > before.eligible_calls || after.calls > after.eligible_calls)
+        return 0;
+    const uint64_t sampled_ns = after.total_ns - before.total_ns;
+    const uint64_t samples = after.calls - before.calls;
+    const uint64_t eligible = after.eligible_calls - before.eligible_calls;
+    if (samples == 0 || eligible == 0 || samples > eligible) return 0;
     const long double estimate = static_cast<long double>(sampled_ns) *
         static_cast<long double>(eligible) / static_cast<long double>(samples);
     const auto maximum = std::numeric_limits<uint64_t>::max();
     return estimate >= static_cast<long double>(maximum)
-        ? maximum : static_cast<uint64_t>(estimate);
+        ? 0 : static_cast<uint64_t>(estimate);
 }
 
 // 打印一个阶段的采样覆盖，便于判断估算是否有足够样本支撑。
@@ -124,12 +135,24 @@ static void PrintDurationCoverage(const char* name,
     const lsm::DurationSnapshot& before, const lsm::DurationSnapshot& after) {
     // 弱一致端点的分子/分母可能来自不同时间点，不展示伪精确采样覆盖率。
     if (before.weakly_consistent || after.weakly_consistent ||
-        !before.quiescent_snapshot || !after.quiescent_snapshot) {
+        !before.quiescent_snapshot || !after.quiescent_snapshot ||
+        before.calls_overflow || after.calls_overflow ||
+        before.eligible_calls_overflow || after.eligible_calls_overflow ||
+        before.mixed_sampling_intervals || after.mixed_sampling_intervals ||
+        before.sampling_interval == 0 ||
+        before.sampling_interval != after.sampling_interval ||
+        before.per_shard_sampling != after.per_shard_sampling ||
+        before.calls > before.eligible_calls || after.calls > after.eligible_calls ||
+        after.calls < before.calls || after.eligible_calls < before.eligible_calls) {
         std::printf(" %s=unavailable", name);
         return;
     }
-    const uint64_t calls = Delta(before.calls, after.calls);
-    const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
+    const uint64_t calls = after.calls - before.calls;
+    const uint64_t eligible = after.eligible_calls - before.eligible_calls;
+    if (calls == 0 || eligible == 0 || calls > eligible) {
+        std::printf(" %s=unavailable", name);
+        return;
+    }
     const uint32_t interval = after.sampling_interval;
     const double ratio = eligible == 0 ? 0.0 :
         static_cast<double>(calls) / static_cast<double>(eligible);
@@ -146,12 +169,25 @@ static void PrintDurationCoverage(const char* name,
 //       纯写阶段=总写数；混合阶段=仅 puts 数）。
 static void PrintWritePathDelta(const lsm::WritePathStats& before,
     const lsm::WritePathStats& after, uint64_t operations) {
-    const uint64_t capacity = Delta(before.capacity_wait_ns, after.capacity_wait_ns);
-    const uint64_t lock = Delta(before.write_lock_wait_ns, after.write_lock_wait_ns);
-    const uint64_t wal = Delta(before.wal_append_ns, after.wal_append_ns);
-    const uint64_t mem_lock = Delta(before.memtable_lock_wait_ns, after.memtable_lock_wait_ns);
-    const uint64_t mem_add = Delta(before.memtable_add_ns, after.memtable_add_ns);
-    const uint64_t rotation = Delta(before.rotation_ns, after.rotation_ns);
+    const auto quiescent = [](const lsm::DurationSnapshot& snapshot) {
+        return !snapshot.weakly_consistent && snapshot.quiescent_snapshot;
+    };
+    if (!quiescent(before.capacity_wait) || !quiescent(after.capacity_wait) ||
+        !quiescent(before.write_lock_wait) || !quiescent(after.write_lock_wait) ||
+        !quiescent(before.wal_append) || !quiescent(after.wal_append) ||
+        !quiescent(before.memtable_lock_wait) || !quiescent(after.memtable_lock_wait) ||
+        !quiescent(before.memtable_add) || !quiescent(after.memtable_add) ||
+        !quiescent(before.rotation) || !quiescent(after.rotation)) {
+        std::printf("[WRITE-PATH] measured-stage sum=N/A reason=weak_or_non_quiescent_snapshot; "
+            "duration attribution intentionally suppressed\\n");
+        return;
+    }
+    const uint64_t capacity = EstimatedDurationDelta(before.capacity_wait, after.capacity_wait);
+    const uint64_t lock = EstimatedDurationDelta(before.write_lock_wait, after.write_lock_wait);
+    const uint64_t wal = EstimatedDurationDelta(before.wal_append, after.wal_append);
+    const uint64_t mem_lock = EstimatedDurationDelta(before.memtable_lock_wait, after.memtable_lock_wait);
+    const uint64_t mem_add = EstimatedDurationDelta(before.memtable_add, after.memtable_add);
+    const uint64_t rotation = EstimatedDurationDelta(before.rotation, after.rotation);
     // measured = 六个已计时分段之和（不含未插桩部分），作为占比分母。
     const uint64_t measured = capacity + lock + wal + mem_lock + mem_add + rotation;
     const auto ns_per_op = [operations](uint64_t value) {
@@ -407,6 +443,9 @@ int main(int argc, char** argv) {
     opt.db_path = path.string();
     opt.sync_wal = sync_wal_arg != 0;
     opt.level0_trigger = 4;                    // 同默认：L0 满 4 文件触发 compaction
+    // 避免周期定时任务在只读阶段额外读取 SST；阈值触发的正常后台 Compaction
+    // 仍在写入负载期间保留，写后显式 Compact 再进入只读测量。
+    opt.bg_interval_ms = 3600000;
     // memtable 用库默认 64MiB/400000 条。持续写 A/B：16MiB 时 4KiB 约 380MB/s、
     // 64KiB 约 403MB/s；64MiB 时分别约 574MB/s、879MB/s，且停写/减速次数下降。
     opt.max_file_size = 16ull * 1024 * 1024;   // 默认 2MiB → 16MiB：减少碎 SST
@@ -521,7 +560,7 @@ int main(int argc, char** argv) {
                     }
                     if (i % 64 == 0)
                         samples.push_back(static_cast<uint64_t>(
-                            std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 Clock::now() - operation_start).count()));
                 }
             });
@@ -546,17 +585,17 @@ int main(int argc, char** argv) {
                 (unsigned long long)concurrent_write_errors.load());
             return 1;
         }
-        std::vector<uint64_t> write_latency_us;
+        std::vector<uint64_t> write_latency_ns;
         // 循环: 合并各线程样本后统一算分位（此时已 join，无并发访问）。
         for (auto& samples : latency_by_thread)
-            write_latency_us.insert(write_latency_us.end(), samples.begin(), samples.end());
+            write_latency_ns.insert(write_latency_ns.end(), samples.begin(), samples.end());
         // 总写数 = 线程数 × 每线程操作数（默认 8×200000 = 160 万）。
         const uint64_t concurrent_ops = static_cast<uint64_t>(num_threads) *
             static_cast<uint64_t>(ops_per_thread);
         std::printf("  Writes: %llu ops in %.3fs => %.0f ops/s\n",
             (unsigned long long)concurrent_ops, concurrent_write_secs,
             concurrent_ops / concurrent_write_secs);
-        PrintLatency("MT-WRITE", std::move(write_latency_us));
+        PrintLatency("MT-WRITE", std::move(write_latency_ns));
         // 分支: diagnostics=1 才输出分段诊断（插桩有开销，默认关保口径）。
         if (opt.collect_write_path_stats)
             PrintWritePathDelta(write_path_before, db.GetStats().write_path, concurrent_ops);
@@ -568,6 +607,12 @@ int main(int argc, char** argv) {
         std::printf("  Flush: %.3fs, status=%s\n",
             flush_secs, st_flush.ok() ? "OK" : st_flush.ToString().c_str());
         if (!st_flush.ok()) return 1;
+        auto t_compact = Clock::now();
+        const auto st_compact = db.Compact();
+        const double compact_secs = SecsSince(t_compact);
+        std::printf("  Compact: %.3fs, status=%s\\n",
+            compact_secs, st_compact.ok() ? "OK" : st_compact.ToString().c_str());
+        if (!st_compact.ok()) return 1;
 
         // 引擎计数：flush/compaction 次数、immutable 峰值与背压 slowdown/stop
         // 次数，用于解释吞吐差异（如 P1 背压快路径减少 stop）。
@@ -664,7 +709,7 @@ int main(int argc, char** argv) {
                     else ++hits;
                     if (i % 64 == 0)
                         latency.push_back(static_cast<uint64_t>(
-                            std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 Clock::now() - operation_start).count()));
                 }
                 total_hits.fetch_add(hits, std::memory_order_relaxed);
@@ -696,11 +741,11 @@ int main(int argc, char** argv) {
             (unsigned long long)miss,
             (unsigned long long)wrong,
             total_ops > 0 ? 100.0 * hits / total_ops : 0.0);
-        std::vector<uint64_t> read_latency_us;
+        std::vector<uint64_t> read_latency_ns;
         // 循环: 合并各线程延迟样本统一算分位。
         for (auto& samples : read_latency_by_thread)
-            read_latency_us.insert(read_latency_us.end(), samples.begin(), samples.end());
-        PrintLatency("MT-READ", std::move(read_latency_us));
+            read_latency_ns.insert(read_latency_ns.end(), samples.begin(), samples.end());
+        PrintLatency("MT-READ", std::move(read_latency_ns));
         // 读阶段命中率必须 100%（键全部已写入且 Flush 过）。
         if (miss != 0 || wrong != 0) return 1;
 
@@ -748,7 +793,7 @@ int main(int argc, char** argv) {
                     }
                     if (i % 64 == 0)
                         latency.push_back(static_cast<uint64_t>(
-                            std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 Clock::now() - operation_start).count()));
                 }
             });
@@ -774,11 +819,11 @@ int main(int argc, char** argv) {
             (unsigned long long)mixed_puts_expected,
             (unsigned long long)(mixed_total_ops - mixed_puts_expected),
             (unsigned long long)mixed_errors.load(std::memory_order_relaxed));
-        std::vector<uint64_t> mixed_latency_us;
+        std::vector<uint64_t> mixed_latency_ns;
         // 循环: 合并各线程样本统一算分位。
         for (auto& samples : mixed_latency_by_thread)
-            mixed_latency_us.insert(mixed_latency_us.end(), samples.begin(), samples.end());
-        PrintLatency("MT-MIXED", std::move(mixed_latency_us));
+            mixed_latency_ns.insert(mixed_latency_ns.end(), samples.begin(), samples.end());
+        PrintLatency("MT-MIXED", std::move(mixed_latency_ns));
         if (mixed_errors.load(std::memory_order_relaxed) != 0) return 1;
         // 诊断分母只用 puts 数（读操作不走写路径，计入会稀释 ns/op）。
         if (opt.collect_write_path_stats)

@@ -135,6 +135,9 @@ std::string FreshPath(const std::string& suffix) {
 void PrintPercentile(const char* name,
     const lsm::LatencyHistogramSnapshot& histogram, double percentile) {
     const auto bounds = histogram.PercentileBounds(percentile);
+    // PercentileBounds verifies bucket_sum == count and rejects overflow. Keep
+    // this distributional result when complete, but the enclosing Stats snapshot
+    // is still labeled weak below; do not infer a sampling ratio from it.
     if (!bounds.available) {
         std::printf(" %s=N/A", name);
         return;
@@ -165,6 +168,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
     opt.write_path_stats_sample_every = 64;
     opt.memtable_entries = 10'000'000;
     opt.memtable_bytes = 1ull * 1024 * 1024 * 1024;
+    opt.bg_interval_ms = 3600000;
 
     if (threads <= 0 || ops_per_thread == 0 ||
         ops_per_thread > (std::numeric_limits<uint64_t>::max)() /
@@ -289,7 +293,18 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             std::chrono::duration<double>(end - begin).count();
         if (elapsed_seconds <= 0.0) return false;
 
-        const lsm::Stats stats = db.GetStats();
+        // writer 已 join，且本 workload 必须不触发后台轮转；在这个静止边界
+        // 请求 quiescent snapshot，避免把 weak snapshot 的默认 0 当成耗时。
+        const lsm::Stats stats = db.GetStats(!sync);
+        if (stats.flushes != 0 || stats.compactions != 0 ||
+            stats.immutable_memtables != 0) {
+            std::fprintf(stderr, "[write_bench] Put-only window unexpectedly triggered maintenance "
+                "flushes=%llu compactions=%llu immutable=%zu\\n",
+                static_cast<unsigned long long>(stats.flushes),
+                static_cast<unsigned long long>(stats.compactions),
+                stats.immutable_memtables);
+            return false;
+        }
         if (stats.puts != total_operations ||
             (collect_stats && (stats.write_calls != total_operations ||
                 stats.write_successes != total_operations || stats.write_failures != 0)) ||
@@ -302,12 +317,33 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
         }
 
         const auto& wp = stats.write_path;
-        const bool write_lock_hold_estimate_available =
-            wp.write_lock_hold.EstimatedTotalNsAvailable();
-        const std::string write_lock_hold_estimate = write_lock_hold_estimate_available
-            ? std::to_string(static_cast<double>(wp.write_lock_hold.EstimatedTotalNs()) /
-                static_cast<double>(total_operations))
-            : std::string("unavailable");
+        const auto duration_ns_per_op = [total_operations, &stats](
+            const lsm::DurationSnapshot& duration) -> std::string {
+            if (total_operations == 0 || stats.weakly_consistent ||
+                !duration.EstimatedTotalNsAvailable())
+                return "unavailable";
+            return std::to_string(static_cast<double>(duration.EstimatedTotalNs()) /
+                static_cast<double>(total_operations));
+        };
+        const auto raw_ns_per_op = [total_operations, &stats](uint64_t total_ns,
+            uint64_t calls) -> std::string {
+            if (total_operations == 0 || stats.weakly_consistent || calls == 0)
+                return "unavailable";
+            return std::to_string(static_cast<double>(total_ns) /
+                static_cast<double>(total_operations));
+        };
+        const std::string write_lock_wait_estimate =
+            duration_ns_per_op(wp.write_lock_wait);
+        const std::string write_lock_hold_estimate =
+            duration_ns_per_op(wp.write_lock_hold);
+        const std::string memtable_add_estimate =
+            duration_ns_per_op(wp.memtable_add);
+        const std::string wal_append_estimate =
+            duration_ns_per_op(wp.wal_append);
+        const std::string wal_append_io_estimate =
+            raw_ns_per_op(wp.wal_append_io_ns, wp.wal_append_io_calls);
+        const std::string wal_sync_estimate =
+            raw_ns_per_op(wp.wal_sync_ns, wp.wal_sync_calls);
         result->elapsed_ms = elapsed_seconds * 1000.0;
         result->ops_per_sec = static_cast<double>(total_operations) / elapsed_seconds;
         result->operations = total_operations;
@@ -322,9 +358,9 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             "ops_per_sec=%.0f puts=%llu write_calls=%llu write_successes=%llu write_failures=%llu "
             "write_error_io=%llu write_error_corruption=%llu memtable=%s sample_every=%u sampled=%llu eligible=%llu "
             "wal_batches=%llu wal_records=%llu avg_batch=%.3f "
-            "write_lock_wait_est_ns_per_op=%.1f write_lock_hold_est_ns_per_op=%s "
-            "memtable_add_est_ns_per_op=%.1f wal_append_est_ns_per_op=%.1f "
-            "wal_append_io_ns_per_op=%.1f wal_sync_ns_per_op=%.1f adaptive_skips=%llu "
+            "write_lock_wait_est_ns_per_op=%s write_lock_hold_est_ns_per_op=%s "
+            "memtable_add_est_ns_per_op=%s wal_append_est_ns_per_op=%s "
+            "wal_append_io_ns_per_op=%s wal_sync_ns_per_op=%s adaptive_skips=%llu "
             "completion_spin_iterations=%llu completion_yields=%llu",
             sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeat,
             static_cast<unsigned long long>(total_operations),
@@ -341,12 +377,12 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             static_cast<unsigned long long>(wp.write_latency.eligible_count),
             static_cast<unsigned long long>(wp.wal_batches),
             static_cast<unsigned long long>(wp.wal_records), result->avg_batch,
-            static_cast<double>(wp.write_lock_wait_ns) / total_operations,
+            write_lock_wait_estimate.c_str(),
             write_lock_hold_estimate.c_str(),
-            static_cast<double>(wp.memtable_add_ns) / total_operations,
-            static_cast<double>(wp.wal_append_ns) / total_operations,
-            static_cast<double>(wp.wal_append_io_ns) / total_operations,
-            static_cast<double>(wp.wal_sync_ns) / total_operations,
+            memtable_add_estimate.c_str(),
+            wal_append_estimate.c_str(),
+            wal_append_io_estimate.c_str(),
+            wal_sync_estimate.c_str(),
             static_cast<unsigned long long>(wp.wal_cas_batch_adaptive_skips),
             static_cast<unsigned long long>(wp.wal_cas_completion_spin_iterations),
             static_cast<unsigned long long>(wp.wal_cas_completion_yields));

@@ -101,6 +101,7 @@ namespace {
             static_cast<size_t>(operations + total_warmup) * 512ull);
         opt.memtable_entries = static_cast<size_t>(operations + total_warmup) + 1;
         opt.level0_trigger = 2;
+    opt.bg_interval_ms = 3600000;
         opt.flush_threads = 1;
         opt.compaction_threads = 1;
         opt.max_parallel_compactions = 1;
@@ -156,7 +157,7 @@ namespace {
         while (ready.load(std::memory_order_acquire) != writer_threads)
             std::this_thread::yield();
 
-        const auto stats_before = db.GetStats();
+        const auto stats_before = db.GetStats(true);
         const auto begin = Clock::now();
         start.store(true, std::memory_order_release);
         for (auto& worker : workers) worker.join();
@@ -182,7 +183,7 @@ namespace {
         out.elapsed_ms = elapsed_ns / 1.0e6;
         out.ns_per_op = elapsed_ns / static_cast<double>(operations);
         out.ops_per_sec = static_cast<double>(operations) * 1.0e9 / elapsed_ns;
-        const auto stats = db.GetStats();
+        const auto stats = db.GetStats(true);
         if (stats.write_calls < stats_before.write_calls ||
             stats.write_successes < stats_before.write_successes ||
             stats.write_failures < stats_before.write_failures ||

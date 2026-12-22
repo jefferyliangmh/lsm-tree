@@ -68,7 +68,7 @@ static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
 			std::ceil(p * static_cast<double>(samples.size()))));
 		return samples[std::min(samples.size() - 1, rank - 1)];
 	};
-	std::printf("  [%s-LAT] n=%zu p50=%llu us p95=%llu us p99=%llu us max=%llu us\n",
+	std::printf("  [%s-LAT] n=%zu p50=%llu ns p95=%llu ns p99=%llu ns max=%llu ns\n",
 		label, samples.size(), static_cast<unsigned long long>(at(0.50)),
 		static_cast<unsigned long long>(at(0.95)),
 		static_cast<unsigned long long>(at(0.99)),
@@ -270,7 +270,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 			return false;
 		}
 		if (i % 64 == 0)
-			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - op).count()));
+			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 	}
 	const double write_seconds = Seconds(t);
 	std::printf("  [WRITE] %d puts in %.3fs => %.0f ops/s\n", keys, write_seconds, keys / write_seconds);
@@ -290,7 +290,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 			return false;
 		}
 		if (i % 64 == 0)
-			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - op).count()));
+			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 	}
 	const double hit_seconds = Seconds(t);
 	std::printf("  [READ-H] %d gets in %.3fs => %.0f ops/s\n", reads, hit_seconds, reads / hit_seconds);
@@ -308,7 +308,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 			return false;
 		}
 		if (i % 64 == 0)
-			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - op).count()));
+			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 	}
 	const double miss_seconds = Seconds(t);
 	std::printf("  [READ-M] %d gets in %.3fs => %.0f ops/s\n", reads, miss_seconds, reads / miss_seconds);
@@ -340,7 +340,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 			}
 		}
 		if (i % 64 == 0)
-			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - op).count()));
+			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 	}
 	const double mixed_seconds = Seconds(t);
 	std::printf("  [MIXED] %d ops in %.3fs => %.0f ops/s (puts=%d gets=%d)\n",
@@ -370,7 +370,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 				const std::string val = std::to_string(thread) + ":" + std::to_string(i);
 				if (!store.Put(key, val)) concurrent_errors.fetch_add(1, std::memory_order_relaxed);
 				if (i % 64 == 0)
-					samples.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - op).count()));
+					samples.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 			}
 		});
 	}
@@ -420,7 +420,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 				if (!store.Get(key, &thread_value) || thread_value != expected)
 					concurrent_errors.fetch_add(1, std::memory_order_relaxed);
 				if (i % 64 == 0)
-					samples.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - op).count()));
+					samples.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 			}
 		});
 	}

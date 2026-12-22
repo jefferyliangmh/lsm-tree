@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -72,6 +73,28 @@ const char* ProfileArchName() noexcept {
 #endif
 }
 
+std::string ProfileCpuModel() {
+#ifdef _WIN32
+    const char* model = std::getenv("PROCESSOR_IDENTIFIER");
+    return model && *model ? model : "unknown";
+#elif defined(__linux__)
+    std::ifstream cpuinfo("/proc/cpuinfo");
+    std::string line;
+    while (std::getline(cpuinfo, line)) {
+        if (line.rfind("model name", 0) == 0 || line.rfind("Hardware", 0) == 0) {
+            const size_t colon = line.find(':');
+            if (colon != std::string::npos) {
+                const size_t first = line.find_first_not_of(" \\t", colon + 1);
+                if (first != std::string::npos) return line.substr(first);
+            }
+        }
+    }
+    return "unknown";
+#else
+    return "unknown";
+#endif
+}
+
 struct Config {
     int threads = 4;
     uint64_t ops_per_thread = 20000;
@@ -120,75 +143,101 @@ uint64_t Delta(uint64_t before, uint64_t after) {
     return after >= before ? after - before : 0;
 }
 
+bool WindowDurationValid(const lsm::DurationSnapshot& before,
+    const lsm::DurationSnapshot& after) {
+    if (before.weakly_consistent || after.weakly_consistent ||
+        !before.quiescent_snapshot || !after.quiescent_snapshot ||
+        before.total_ns_overflow || after.total_ns_overflow ||
+        before.calls_overflow || after.calls_overflow ||
+        before.eligible_calls_overflow || after.eligible_calls_overflow ||
+        before.mixed_sampling_intervals || after.mixed_sampling_intervals ||
+        before.sampling_interval == 0 ||
+        before.sampling_interval != after.sampling_interval ||
+        before.per_shard_sampling != after.per_shard_sampling ||
+        before.calls > before.eligible_calls || after.calls > after.eligible_calls ||
+        after.calls < before.calls || after.eligible_calls < before.eligible_calls ||
+        after.total_ns < before.total_ns)
+        return false;
+    const uint64_t calls = after.calls - before.calls;
+    const uint64_t eligible = after.eligible_calls - before.eligible_calls;
+    if (calls == 0 || eligible == 0 || calls > eligible) return false;
+    const uint64_t sampled_ns = after.total_ns - before.total_ns;
+    const long double estimate = static_cast<long double>(sampled_ns) *
+        static_cast<long double>(eligible) / static_cast<long double>(calls);
+    return estimate < static_cast<long double>((std::numeric_limits<uint64_t>::max)());
+}
+
 uint64_t EstimatedNs(const lsm::DurationSnapshot& before,
     const lsm::DurationSnapshot& after) {
-    // 饱和累计值无法做窗口差分或样本均值扩展；必须报告不可用，不能把
-    // UINT64_MAX 当成精确窗口耗时。
-    if (before.total_ns_overflow || after.total_ns_overflow) return 0;
-    const uint64_t calls = Delta(before.calls, after.calls);
-    const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
-    if (calls == 0 || eligible == 0) return 0;
-    const uint64_t sampled_ns = Delta(before.total_ns, after.total_ns);
+    if (!WindowDurationValid(before, after)) return 0;
+    const uint64_t calls = after.calls - before.calls;
+    const uint64_t eligible = after.eligible_calls - before.eligible_calls;
+    const uint64_t sampled_ns = after.total_ns - before.total_ns;
     const long double estimated = static_cast<long double>(sampled_ns) *
         static_cast<long double>(eligible) / static_cast<long double>(calls);
     const long double max_value = static_cast<long double>(
         (std::numeric_limits<uint64_t>::max)());
-    return estimated >= max_value ? (std::numeric_limits<uint64_t>::max)()
-        : static_cast<uint64_t>(estimated);
+    return estimated >= max_value ? 0 : static_cast<uint64_t>(estimated);
 }
 
 void AddDuration(std::vector<ProfileRow>* rows, const char* key,
     const char* node, const char* metric,
     const lsm::DurationSnapshot& before, const lsm::DurationSnapshot& after,
     uint64_t operations, const char* method, const char* note = "") {
-    const uint64_t calls = Delta(before.calls, after.calls);
-    const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
-    const uint64_t estimate = EstimatedNs(before, after);
-    const bool overflow = before.total_ns_overflow || after.total_ns_overflow;
-    const bool valid = operations > 0 && calls > 0 && eligible > 0 && !overflow;
+    const bool window_valid = WindowDurationValid(before, after);
+    const uint64_t calls = after.calls >= before.calls ? after.calls - before.calls : 0;
+    const uint64_t eligible = after.eligible_calls >= before.eligible_calls
+        ? after.eligible_calls - before.eligible_calls : 0;
+    const uint64_t estimate = window_valid ? EstimatedNs(before, after) : 0;
+    const bool valid = operations > 0 && window_valid;
     const double ns_per_op = valid
         ? static_cast<double>(estimate) / static_cast<double>(operations) : 0.0;
 
     std::ostringstream details;
     details << "ns/op; calls=" << calls << "; eligible=" << eligible
-        << "; sample_every=" << after.sampling_interval
-        << "; observed_ratio=" << std::fixed << std::setprecision(3)
-        << (eligible == 0 ? 0.0 : static_cast<double>(calls) /
-            static_cast<double>(eligible));
+        << "; sample_every=" << after.sampling_interval;
+    if (window_valid && eligible != 0) {
+        details << "; observed_ratio=" << std::fixed << std::setprecision(3)
+            << static_cast<double>(calls) / static_cast<double>(eligible);
+    } else {
+        details << "; observed_ratio=unavailable";
+    }
     if (note && *note) details << "; " << note;
-    if (overflow) details << "; OVERFLOW_TOTAL_NS_SATURATED; WINDOW_ESTIMATE_INVALID";
+    if (!window_valid) details << "; WINDOW_INVALID_WEAK_OR_MIXED_OR_OVERFLOW_OR_NO_SAMPLES";
     if (eligible == 0) details << "; NOT_TRIGGERED";
     else if (calls == 0) details << "; NO_SAMPLES_NOT_ZERO_COST";
     rows->push_back({ key, node, metric, ns_per_op, valid, method, details.str() });
 }
-
 void AddCounter(std::vector<ProfileRow>* rows, const char* key,
     const char* node, const char* metric,
     uint64_t before, uint64_t after, uint64_t operations,
     const char* unit, const char* method, const char* note = "") {
-    const bool valid = operations != 0;
-    const double value = valid
-        ? static_cast<double>(Delta(before, after)) /
-            static_cast<double>(operations) : 0.0;
-    const uint64_t total = Delta(before, after);
+    const bool monotonic = after >= before;
+    const uint64_t total = monotonic ? after - before : 0;
+    const bool valid = operations != 0 && monotonic;
+    const double value = valid ? static_cast<double>(total) /
+        static_cast<double>(operations) : 0.0;
     std::string details = std::string(unit) + "/write; total_delta=" +
         std::to_string(total);
     if (note && *note) details += std::string("; ") + note;
+    if (!monotonic) details += "; COUNTER_REGRESSED";
+    if (operations == 0) details += "; NO_OPERATIONS";
     rows->push_back({ key, node, metric, value, valid, method, details, 4 });
 }
-
 void AddRawNanos(std::vector<ProfileRow>* rows, const char* key,
     const char* node, const char* metric, uint64_t before, uint64_t after,
     uint64_t operations, const char* method, const char* note = "") {
-    const uint64_t total = Delta(before, after);
-    const bool valid = operations != 0;
+    const bool monotonic = after >= before;
+    const uint64_t total = monotonic ? after - before : 0;
+    const bool valid = operations != 0 && monotonic;
     const double value = valid ? static_cast<double>(total) /
         static_cast<double>(operations) : 0.0;
     std::string details = "ns/op; total_delta_ns=" + std::to_string(total);
     if (note && *note) details += std::string("; ") + note;
+    if (!monotonic) details += "; COUNTER_REGRESSED";
+    if (operations == 0) details += "; NO_OPERATIONS";
     rows->push_back({ key, node, metric, value, valid, method, details, 2 });
 }
-
 void AddGauge(std::vector<ProfileRow>* rows, const char* key,
     const char* node, const char* metric, uint64_t value,
     const char* unit, const char* method, const char* note = "") {
@@ -224,45 +273,69 @@ void AddDerivedRatio(std::vector<ProfileRow>* rows, const char* key,
 void AddLatencyPercentiles(std::vector<ProfileRow>* rows, const char* prefix,
     const char* node, const lsm::LatencyHistogramSnapshot& before,
     const lsm::LatencyHistogramSnapshot& after) {
-    // 直方图桶不可直接对累计快照做百分位；先逐桶做窗口差分，再按窗口样本数求最近秩。
-    // 任一端溢出后无法恢复桶的真实差分，必须输出 N/A。
+    // 仅在两个端点均为静止快照、采样配置一致、计数单调且每个桶可差分时
+    // 计算窗口分位；否则 N/A，不能用被截断的桶差分伪造百分位。
+    bool valid_window =
+        !before.weakly_consistent && !after.weakly_consistent &&
+        before.quiescent_snapshot && after.quiescent_snapshot &&
+        !before.count_overflow && !after.count_overflow &&
+        !before.eligible_count_overflow && !after.eligible_count_overflow &&
+        !before.buckets_overflow && !after.buckets_overflow &&
+        !before.mixed_sampling_intervals && !after.mixed_sampling_intervals &&
+        before.sampling_interval == after.sampling_interval &&
+        before.per_shard_sampling == after.per_shard_sampling &&
+        before.count <= before.eligible_count && after.count <= after.eligible_count &&
+        after.count >= before.count && after.eligible_count >= before.eligible_count;
     lsm::LatencyHistogramSnapshot window;
-    window.weakly_consistent = true;
+    window.weakly_consistent = false;
+    window.quiescent_snapshot = valid_window;
     window.sampling_interval = after.sampling_interval;
-    window.count = Delta(before.count, after.count);
-    window.eligible_count = Delta(before.eligible_count, after.eligible_count);
-    for (size_t i = 0; i < window.buckets.size(); ++i)
-        window.buckets[i] = Delta(before.buckets[i], after.buckets[i]);
+    if (valid_window) {
+        window.count = after.count - before.count;
+        window.eligible_count = after.eligible_count - before.eligible_count;
+        if (window.count > window.eligible_count) valid_window = false;
+        for (size_t i = 0; i < window.buckets.size(); ++i) {
+            if (after.buckets[i] < before.buckets[i]) {
+                valid_window = false;
+                break;
+            }
+            window.buckets[i] = after.buckets[i] - before.buckets[i];
+        }
+    }
+    window.quiescent_snapshot = valid_window;
 
     const char* names[] = { "p50", "p95", "p99" };
     const double percentiles[] = { 50.0, 95.0, 99.0 };
     for (size_t i = 0; i < 3; ++i) {
-        const auto bounds = window.PercentileBounds(percentiles[i]);
-        const bool valid = window.count > 0 && window.eligible_count > 0 && bounds.available;
+        const auto bounds = valid_window
+            ? window.PercentileBounds(percentiles[i])
+            : lsm::LatencyPercentileBounds{};
+        const bool valid = valid_window && window.count > 0 &&
+            window.eligible_count > 0 && bounds.available;
         std::ostringstream details;
         details << "approx_ns; samples=" << window.count
             << "; eligible=" << window.eligible_count
-            << "; sample_every=" << window.sampling_interval
-            << "; observed_ratio=" << std::fixed << std::setprecision(4)
-            << (window.eligible_count == 0 ? 0.0 :
-                static_cast<double>(window.count) / window.eligible_count);
+            << "; sample_every=" << window.sampling_interval;
         if (valid) {
-            details << "; bucket=[" << bounds.lower_bound_ns << ","
+            details << "; observed_ratio=" << std::fixed << std::setprecision(4)
+                << static_cast<double>(window.count) / window.eligible_count
+                << "; bucket=[" << bounds.lower_bound_ns << ","
                 << bounds.upper_bound_ns << "]; rank=" << bounds.rank
                 << "; value_is_bucket_upper_bound";
+        } else if (!valid_window) {
+            details << "; INVALID_WEAK_OR_MIXED_OR_REGRESSED_WINDOW";
         } else if (window.count == 0) {
             details << "; NO_SAMPLES_NOT_ZERO_LATENCY";
         } else {
-            details << "; WEAK_SNAPSHOT_BUCKETS_INCOMPLETE";
+            details << "; INCOMPLETE_HISTOGRAM_BUCKETS";
         }
         const std::string key = std::string(prefix) + "_" + names[i];
         const std::string metric = std::string(prefix) + "_" + names[i] + "_approx_ns";
-        rows->push_back({ key, node, metric.c_str(),
+        rows->push_back({ key, node, metric,
             valid ? static_cast<double>(bounds.upper_bound_ns) : 0.0,
             valid, "最近秩近似百分位（桶上界）", details.str(), 0 });
     }
 }
-
 std::string Number(double value, int precision) {
     std::ostringstream out;
     out << std::fixed << std::setprecision(precision) << value;
@@ -659,9 +732,14 @@ int main(int argc, char** argv) {
     opt.memtable_entries = 2048;
     opt.memtable_bytes = 2ull * 1024 * 1024;
     opt.level0_trigger = 2;
+    // 诊断窗口不启用后台 WAL 预算刷盘；sync_wal=true 时明确测严格批次持久化，
+    // 避免后台 Sync 线程在静止快照边界继续写入 WAL 时长计数。
+    opt.wal_sync_interval_us = 0;
+    opt.wal_bytes_per_sync = 0;
+    opt.bg_interval_ms = 3600000;
 
     const std::string signature =
-        "profile_schema=3;measure=" + std::to_string(cfg.measure ? 1 : 0) +
+        "profile_schema=4;measure=" + std::to_string(cfg.measure ? 1 : 0) +
         ";threads=" + std::to_string(cfg.threads) +
         ";ops_per_thread=" + std::to_string(cfg.ops_per_thread) +
         ";value_bytes=" + std::to_string(cfg.value_bytes) +
@@ -670,19 +748,29 @@ int main(int argc, char** argv) {
         ";memtable_entries=" + std::to_string(opt.memtable_entries) +
         ";memtable_bytes=" + std::to_string(opt.memtable_bytes) +
         ";level0_trigger=" + std::to_string(opt.level0_trigger) +
+        ";wal_sync_interval_us=" + std::to_string(opt.wal_sync_interval_us) +
+        ";wal_bytes_per_sync=" + std::to_string(opt.wal_bytes_per_sync) +
         ";memtable_type=" + std::string(lsm::MemTableTypeName(opt.memtable_type)) +
         ";wal_cas=" + std::to_string(opt.wal_cas ? 1 : 0) +
         ";wal_direct_encode=" + std::to_string(opt.wal_direct_encode ? 1 : 0) +
         ";write_buffer_bytes=" + std::to_string(opt.write_buffer_bytes) +
         ";lock_free_bp=" + std::to_string(opt.lock_free_backpressure ? 1 : 0) +
-        ";async_rotation=" + std::to_string(opt.async_rotation_io ? 1 : 0);
+        ";async_rotation=" + std::to_string(opt.async_rotation_io ? 1 : 0) +
+        ";compiler=" + LSM_PROFILE_COMPILER_ID +
+        ";compiler_version=" + LSM_PROFILE_COMPILER_VERSION +
+        ";build_type=" + LSM_PROFILE_BUILD_TYPE +
+        ";os=" + ProfileOsName() +
+        ";arch=" + ProfileArchName() +
+        ";hardware_threads=" + std::to_string(std::thread::hardware_concurrency()) +
+        ";cpu_model=" + ProfileCpuModel();
 
     std::printf("[LSM-DIAGNOSTIC-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\n");
     std::printf("[PROFILE-ENV] commit=%s compiler=%s compiler_version=%s build_type=%s "
         "os=%s arch=%s hardware_threads=%u\n",
         LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,
         LSM_PROFILE_COMPILER_VERSION, LSM_PROFILE_BUILD_TYPE,
-        ProfileOsName(), ProfileArchName(), std::thread::hardware_concurrency());
+        ProfileOsName(), ProfileArchName(), std::thread::hardware_concurrency(),
+        ProfileCpuModel().c_str());
     std::printf("[PROFILE-CONFIG] threads=%d ops_per_thread=%llu total_ops=%llu value_bytes=%zu "
         "sync_wal=%d measure=%d sample_every=%u baseline=%s db=%s\n",
         cfg.threads, static_cast<unsigned long long>(cfg.ops_per_thread),
@@ -693,7 +781,7 @@ int main(int argc, char** argv) {
 
     try {
         lsm::DB db(opt);
-        const auto before_stats = db.GetStats();
+        const auto before_stats = db.GetStats(true);
         std::printf("[PROFILE-RECOVERY] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu\n",
             before_stats.recovery_metrics_available ? 1 : 0,
             static_cast<unsigned long long>(before_stats.recovery_total_ns),
@@ -764,7 +852,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "final Compact failed: %s\n", compact_status.ToString().c_str());
             return 1;
         }
-        const auto after_stats = db.GetStats();
+        const auto after_stats = db.GetStats(true);
         if (after_stats.puts != total_ops) {
             std::fprintf(stderr, "Put accounting mismatch: actual=%llu expected=%llu\\n",
                 static_cast<unsigned long long>(after_stats.puts),

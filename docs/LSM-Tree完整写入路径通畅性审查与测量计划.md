@@ -751,3 +751,37 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 - metrics overhead 校准自身完成 5 repeats；但 same-runner parent-vs-HEAD A/B 的 baseline/head SHA 为历史 TLS-cache 对照（84546f9c... 与 57661d7d...），不是当前测量修复的代码对照；且仅两组完整配对，第三组中途取消。因此不得将其用于当前代码性能结论。
 - 实际 DB write performance matrix 未运行，当前 HEAD 的关闭插桩正式吞吐基线仍缺失。CAS completion wait 虽是本次阶段值中较大的项目，但由于其 inclusive 定义、采样方式和缺少正式 A/B，现阶段只把它列为候选，不直接改动默认 spin budget 或 WAL leader/follower 算法。
 - 下一轮应通过显式启用 run_performance 的 workflow_dispatch，先补齐当前 SHA 的正式 DB 基线，再执行 completion spin budget 的交错 A/B（0/250/1000/4000 等预算），每个配置固定 SHA、同 runner、足够配对轮数，校验 Put 数、错误数和恢复正确性。性能矩阵未完成前不提交 WAL 热路径策略变更。
+
+
+## 29. 第二轮测量口径复核与编译警告清理（2026-12-22）
+
+本节补充对实际基准源码和 CI 归档的复核结果。目标是避免“计数正确但测量窗口错配”“弱一致快照被当作零耗时”“估算字节被称为总写入量”等误导性输出。
+
+### 本轮修正
+
+- benchmarks/bench_read_scale.cpp：写入后显式 Flush + Compact，读测量期间关闭周期性维护并将 L0 自动触发阈值设到预计 flush 文件数以上；核验 L0、immutable 和 pending-compaction 状态。限制预计 flush 文件不超过 256，避免小 memtable 参数制造失控的 L0 文件数。读阶段前后计数使用静止快照。
+- benchmarks/bench_read_amp.cpp：将自动 L0 Compaction 延后到 before-compact 测量结束之后；要求至少形成两个 L0 文件且 before-compact 阶段没有自动 Compaction；Compact 后核验 L0、immutable 和 pending-compaction 状态。小于两个 flush 文件的输入不再冒充读放大对照。
+- benchmarks/bench_io_account.cpp：key 在计时前预构造；核验 Put 数和 user_write_bytes 与 workload 逐条计算值完全相等。WAL 字节明确命名为 record 格式估算，不再称作完整 WAL/磁盘写入总量；引擎核算只称为 WAL record + SST outputs 的 selected classes。Put-only 窗口只报告 WAL record 估算速率和进程写 I/O 速率，不再把 Put join 时可能仍在进行的后台 Flush/Compaction 弱快照并入完整引擎写入率。全生命周期统计单独覆盖 DB open、Put、Flush、Compact、Close。
+- benchmarks/bench_write_contention.cpp：在可证明无后台轮转的模式下才请求 quiescent snapshot；存在预算式后台 WAL sync 的模式保留 weak snapshot。采样耗时在 weak snapshot 下输出 unavailable，而不是把默认零值显示成 0 ns/op；直方图百分位只在桶计数完整时输出。
+- benchmarks/bench_metrics_overhead.cpp：在工作线程完成并且 Flush/Compact 排空后取得 quiescent snapshot；后台周期任务延后，采样比例只有在快照有效时才报告。
+- benchmarks/bench_write_path_profile.cpp：duration 窗口必须满足静止快照、采样间隔一致、无混合采样、无溢出、计数单调且 sample/eligible 合法；计数回退不再被折算成零增量。直方图分位要求端点有效、桶计数单调且桶总数与样本数一致。baseline schema 升至 4，并把 CPU 型号、硬件线程数、编译器/版本、构建类型、OS 和架构纳入签名，禁止跨机器/编译配置复用基线。profile 显式关闭后台 WAL 预算刷盘，避免静止边界仍有后台 sync 生产者。
+- benchmarks/bench_mt.cpp：弱一致或非静止的写路径阶段快照明确输出 N/A，不再把 0 ns 当成测量结果；写后显式 Compact，读阶段使用稳定 SST 布局。
+- benchmarks/bench.cpp、bench_mt.cpp、bench_ab_rocksdb.cpp、bench_external_compare.cpp：延迟样本统一改用 steady_clock 纳秒精度，避免微秒截断造成大量 0 µs 或分位数台阶。
+- benchmarks/bench_memtable.cpp：5 轮交错顺序，输出 median/MAD/CV；Get 计时区仅做命中与 sequence checksum，完整 value/type/sequence 校验移到计时外，仍严格验证重复键最新版本。
+
+### 编译警告修复
+
+Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧聚合初始化未显式初始化尾字段。现改为 FileMeta m{} 后逐字段赋值，并补齐 VersionEdit 的聚合初始化字段，消除 -Wmissing-field-initializers 的遗漏源。
+
+### 结果解释边界
+
+- bench_io_account 的 estimated_wal_record_bytes 仅按 WAL v2 record framing + key/value 推算，不包括 WAL 文件头、段元数据、MANIFEST/CURRENT 和其它文件系统元数据；selected-class amplification 不是完整设备写放大。
+- process_write_bytes / WriteTransferCount 是进程级 OS I/O 口径，不等于设备物理写入字节；Put-only OS 窗口可能包含同时发生的后台 I/O。
+- bench_mt 在不能证明阶段快照静止时，分段耗时必须显示 N/A；吞吐仍是 Put-only wall time，不得用 unavailable 的分段值补成 0。
+- 纳秒计时分辨率不代表硬件测量精度；仍须报告重复轮数、样本数、离散度，并在同 runner/同硬件下做 A/B。
+
+### 验证状态
+
+- FileMeta 警告修复已进入分支。最新已完成的 TSan job 通过；GCC 全目标编译日志到达 98% 且没有发现 compiler warning，但该 job 被取消，不能视为完整 GCC CI 通过。
+- 本节列出的基准修正尚待提交后的 Linux GCC Release 全量构建、CTest、TSan 和 benchmark smoke/artifact 验证。
+- Windows MSVC 在开发阶段继续跳过；合并主分支前补做 Windows 整体测试。

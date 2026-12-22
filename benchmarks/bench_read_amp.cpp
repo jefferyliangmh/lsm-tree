@@ -84,12 +84,12 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
         });
     }
     while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
-    const auto before = db.GetStats();
+    const auto before = db.GetStats(true);
     const auto t0 = Clock::now();
     start.store(true, std::memory_order_release);
     for (auto& worker : workers) worker.join();
     const double seconds = Seconds(t0);
-    const auto after = db.GetStats();
+    const auto after = db.GetStats(true);
     const uint64_t expected_gets = static_cast<uint64_t>(order.size());
     if (seconds <= 0.0 || errors.load() != 0 || hits.load() != expected_gets ||
         after.gets < before.gets || after.gets - before.gets != expected_gets ||
@@ -139,7 +139,7 @@ static bool MeasureState(lsm::DB& db, const char* label,
             r.cache_hit_pct >= 0.0 ? std::to_string(r.cache_hit_pct).c_str() : "unavailable",
             r.l0_files, static_cast<unsigned long long>(r.pending_bytes));
     }
-    const auto st = db.GetStats();
+    const auto st = db.GetStats(true);
     std::printf("[%s-summary] rounds=3 ops/s median=%.0f MAD=%.0f CV=%.2f%% "
         "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f "
         "cache_hit_pct median=%s L0_files=%zu pending_bytes=%llu\n",
@@ -153,9 +153,9 @@ int main(int argc, char** argv) {
     const int total = argc > 1 ? std::atoi(argv[1]) : 2100000;
     const int readers = argc > 2 ? std::atoi(argv[2]) : 8;
     const int cas = argc > 3 ? std::atoi(argv[3]) : 0;
-    if (total < 100 || total > 10000000 || readers < 1 || readers > 256 ||
+    if (total < 800001 || total > 10000000 || readers < 1 || readers > 256 ||
         (cas != 0 && cas != 1)) {
-        std::fprintf(stderr, "usage: %s [total:100..10000000] [readers:1..256] [cas:0|1]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [total:800001..10000000] [readers:1..256] [cas:0|1]\n", argv[0]);
         return 2;
     }
     const fs::path dir = fs::temp_directory_path() / "lsm_read_amp";
@@ -182,6 +182,11 @@ int main(int argc, char** argv) {
         opt.sync_wal = false;
         opt.wal_cas = cas != 0;
         opt.memtable_entries = 400000;
+        // 保留多个 L0 文件直到 before-compact 读测量结束，避免自动 Compaction
+        // 与读线程争用 I/O 计数；周期性后台维护延后到本轮测试之后。
+        opt.level0_trigger = std::max(4, (total + static_cast<int>(opt.memtable_entries) - 1) /
+            static_cast<int>(opt.memtable_entries) + 1);
+        opt.bg_interval_ms = 3600000;
         lsm::DB db(opt);
         std::printf("[options] total=%d readers=%d wal_cas=%d sync_wal=0 memtable_entries=%zu\n",
             total, readers, cas, opt.memtable_entries);
@@ -192,17 +197,26 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        if (ok && db.GetStats().puts != static_cast<uint64_t>(total)) ok = false;
+        if (ok && db.GetStats(true).puts != static_cast<uint64_t>(total)) ok = false;
         if (ok && !db.Flush().ok()) ok = false;
         if (ok) {
-            const auto st = db.GetStats();
+            const auto st = db.GetStats(true);
+            const size_t l0_files = st.level_files.empty() ? 0 : st.level_files[0];
+            if (st.compactions != 0 || st.immutable_memtables != 0 || l0_files < 2) {
+                std::fprintf(stderr, "before-compact state invalid: compactions=%llu "
+                    "immutable=%zu L0_files=%zu\\n",
+                    static_cast<unsigned long long>(st.compactions),
+                    st.immutable_memtables, l0_files);
+                ok = false;
+            }
             std::printf("[before-compact-state] L0_files=%zu immutable_current=%zu "
-                "immutable_peak=%zu pending_bytes=%llu flushes=%llu\n",
-                st.level_files.empty() ? 0 : st.level_files[0],
-                st.immutable_memtables, st.immutable_memtables_peak,
+                "immutable_peak=%zu pending_bytes=%llu flushes=%llu compactions=%llu\\n",
+                l0_files, st.immutable_memtables, st.immutable_memtables_peak,
                 static_cast<unsigned long long>(st.pending_compaction_bytes),
-                static_cast<unsigned long long>(st.flushes));
-            ok = MeasureState(db, "before-compact-warm", keys, order, value, readers);
+                static_cast<unsigned long long>(st.flushes),
+                static_cast<unsigned long long>(st.compactions));
+            if (ok)
+                ok = MeasureState(db, "before-compact-warm", keys, order, value, readers);
         }
         if (ok) {
             const auto t0 = Clock::now();
@@ -210,8 +224,22 @@ int main(int argc, char** argv) {
             const double elapsed = Seconds(t0);
             if (!st.ok()) ok = false;
             else {
-                std::printf("[compact] seconds=%.3f\n", elapsed);
-                ok = MeasureState(db, "after-compact-warm", keys, order, value, readers);
+                const auto compacted = db.GetStats(true);
+                const size_t l0_files = compacted.level_files.empty() ? 0 :
+                    compacted.level_files[0];
+                if (l0_files != 0 || compacted.pending_compaction_bytes != 0 ||
+                    compacted.immutable_memtables != 0) {
+                    std::fprintf(stderr, "post-compact layout invalid: L0=%zu pending=%llu immutable=%zu\\n",
+                        l0_files,
+                        static_cast<unsigned long long>(compacted.pending_compaction_bytes),
+                        compacted.immutable_memtables);
+                    ok = false;
+                } else {
+                    std::printf("[compact] seconds=%.3f L0_files=%zu pending_bytes=%llu\\n",
+                        elapsed, l0_files,
+                        static_cast<unsigned long long>(compacted.pending_compaction_bytes));
+                    ok = MeasureState(db, "after-compact-warm", keys, order, value, readers);
+                }
             }
         }
     }

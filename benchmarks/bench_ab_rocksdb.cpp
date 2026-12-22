@@ -130,7 +130,7 @@ static double SecsSince(Clock::time_point t0) {
 }
 
 static uint64_t UsSince(Clock::time_point t0) {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         Clock::now() - t0).count());
 }
 
@@ -738,7 +738,7 @@ static EngineResult BenchRocks(const Params& p, Mode mode, const Prepared& w, co
 
 static void PrintPhase(const char* name, const PhaseResult& o, const PhaseResult& b) {
     const double ratio = b.ops > 0 ? o.ops / b.ops : 0;
-    std::printf("  %-12s our %10.0f ops/s p50=%5lluus p99=%5lluus   rocks %10.0f ops/s p50=%5lluus p99=%5lluus   ratio %5.2f\n",
+    std::printf("  %-12s our %10.0f ops/s p50=%5lluns p99=%5lluns   rocks %10.0f ops/s p50=%5lluns p99=%5lluns   ratio %5.2f\n",
         name, o.ops, static_cast<unsigned long long>(o.p50), static_cast<unsigned long long>(o.p99),
         b.ops, static_cast<unsigned long long>(b.p50), static_cast<unsigned long long>(b.p99), ratio);
 }
@@ -830,7 +830,7 @@ static int RunMode(const Params& p, Mode mode, const Prepared& w) {
     PrintPhase("mixed", mm, nm);
     std::printf("  settle_s     our %8.3f   rocks %8.3f   (not a throughput; time to flush and drain compaction)\n",
         Median(oset), Median(rset));
-    std::printf("ratio = our/rocks. >1 means our library did more ops/s. p99 is of 1/%d samples, microsecond resolution.\n\n",
+    std::printf("ratio = our/rocks. >1 means our library did more ops/s. p99 is of 1/%d samples, nanosecond resolution.\n\n",
         kSampleInterval);
     std::fflush(stdout);
     return failed == 0 ? 0 : 1;

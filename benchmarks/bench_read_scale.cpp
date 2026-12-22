@@ -40,8 +40,14 @@ static double Mad(const std::vector<double>& v) {
 int main(int argc, char** argv) {
     const int total = argc > 1 ? std::atoi(argv[1]) : 2000000;
     const int mt_entries = argc > 2 ? std::atoi(argv[2]) : 400000;
-    if (total < 100 || total > 10000000 || mt_entries < 100 || mt_entries > total * 2) {
-        std::fprintf(stderr, "usage: %s [total:100..10000000] [memtable_entries:100..2*total]\n", argv[0]);
+    if (total < 100 || total > 10000000 || mt_entries < 100 ||
+        mt_entries > total * 2) {
+        std::fprintf(stderr, "usage: %s [total:100..10000000] [memtable_entries:100..2*total; max 256 flush files]\\n", argv[0]);
+        return 2;
+    }
+    const int estimated_flushes = (total + mt_entries - 1) / mt_entries;
+    if (estimated_flushes > 256) {
+        std::fprintf(stderr, "estimated flush file count exceeds 256; increase memtable_entries\\n");
         return 2;
     }
     const fs::path dir = fs::temp_directory_path() / "lsm_read_scale";
@@ -55,6 +61,9 @@ int main(int argc, char** argv) {
         lsm::Options opt;
         opt.db_path = dir.string();
         opt.memtable_entries = static_cast<size_t>(mt_entries);
+        // 读测量期间不允许后台 Compaction 争用 block I/O 计数。
+        opt.level0_trigger = std::max(4, (total + mt_entries - 1) / mt_entries + 1);
+        opt.bg_interval_ms = 3600000;
         lsm::DB db(opt);
         const std::string expected(25, 'x');
         std::vector<std::string> keys(static_cast<size_t>(total));
@@ -69,6 +78,29 @@ int main(int argc, char** argv) {
             }
         }
         if (ok && !db.Flush().ok()) ok = false;
+        if (ok) {
+            const auto compact_status = db.Compact();
+            if (!compact_status.ok()) {
+                std::fprintf(stderr, "pre-read Compact failed: %s\\n",
+                    compact_status.ToString().c_str());
+                ok = false;
+            }
+        }
+        if (ok) {
+            const auto layout = db.GetStats(true);
+            const size_t l0_files = layout.level_files.empty() ? 0 : layout.level_files[0];
+            std::printf("[read-scale-layout] L0_files=%zu pending_bytes=%llu "
+                "flushes=%llu compactions=%llu\\n",
+                l0_files,
+                static_cast<unsigned long long>(layout.pending_compaction_bytes),
+                static_cast<unsigned long long>(layout.flushes),
+                static_cast<unsigned long long>(layout.compactions));
+            if (l0_files != 0 || layout.pending_compaction_bytes != 0 ||
+                layout.immutable_memtables != 0) {
+                std::fprintf(stderr, "read-scale layout is not quiescent after Compact\\n");
+                ok = false;
+            }
+        }
         // Warm the full key set before comparing concurrency levels.
         std::string value;
         if (ok) {
@@ -103,12 +135,12 @@ int main(int argc, char** argv) {
                     });
                 }
                 while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
-                const auto before = db.GetStats();
+                const auto before = db.GetStats(true);
                 const auto t0 = Clock::now();
                 start.store(true, std::memory_order_release);
                 for (auto& worker : workers) worker.join();
                 const double seconds = Seconds(t0);
-                const auto after = db.GetStats();
+                const auto after = db.GetStats(true);
                 if (seconds <= 0.0 || errors.load() != 0 ||
                     hits.load() != static_cast<uint64_t>(total) ||
                     after.gets < before.gets ||
