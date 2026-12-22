@@ -212,6 +212,46 @@ struct ShardDirectory {
     std::array<std::atomic<Shard*>, kMetricShardSlotCount> slots{};
 };
 
+/*
+ * 每个线程对同一计数器会反复访问同一个分片。目录和槽指针的首次解析完成后，
+ * 使用线程本地直接映射缓存保存 (计数器唯一键 -> 分片指针)，避免每次阶段计时
+ * 都执行 directory_ 与 slots[slot] 两次 acquire load。
+ *
+ * 缓存按 Shard 类型隔离；键在对象构造时全局分配，防止计数器析构后同一地址
+ * 被新对象复用时误命中旧分片。缓存冲突只导致重新查目录，不影响计数正确性。
+ * 生产者线程退出时 TLS 缓存随线程销毁；计数器析构仍要求先停止并 join 生产者。
+ */
+inline uint64_t NextMetricShardCacheKey() noexcept {
+    static std::atomic<uint64_t> next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+template <class Shard>
+struct ThreadLocalShardCache {
+    static constexpr size_t kCapacity = 512; // 必须为 2 的幂
+    struct Entry {
+        uint64_t key = 0;
+        Shard* shard = nullptr;
+    };
+
+    static Shard* Lookup(uint64_t key) noexcept {
+        const Entry& entry = Entries()[static_cast<size_t>(key) & (kCapacity - 1)];
+        return entry.key == key ? entry.shard : nullptr;
+    }
+
+    static void Store(uint64_t key, Shard* shard) noexcept {
+        Entry& entry = Entries()[static_cast<size_t>(key) & (kCapacity - 1)];
+        entry.shard = shard;
+        entry.key = key;
+    }
+
+private:
+    static std::array<Entry, kCapacity>& Entries() noexcept {
+        static thread_local std::array<Entry, kCapacity> entries{};
+        return entries;
+    }
+};
+
 } // namespace metrics_detail
 
 struct LatencyPercentileBounds {
@@ -308,7 +348,8 @@ private:
     using Directory = metrics_detail::ShardDirectory<Shard>;
 
 public:
-    AtomicLatencyHistogram() noexcept = default;
+    AtomicLatencyHistogram() noexcept
+        : cache_key_(metrics_detail::NextMetricShardCacheKey()) {}
     // 计数器所属 DB/引擎必须先停掉所有写线程，再析构分片目录。
     ~AtomicLatencyHistogram() noexcept {
         delete directory_.load(std::memory_order_relaxed);
@@ -516,17 +557,29 @@ private:
     }
 
     Shard* GetShard(uint32_t slot) const noexcept {
+        // 热路径先查 TLS；缓存仅属于当前线程，且 cache_key_ 不会随对象地址复用。
+        if (Shard* cached =
+            metrics_detail::ThreadLocalShardCache<Shard>::Lookup(cache_key_))
+            return cached;
+
         Directory* directory = GetDirectory();
         if (!directory) return nullptr;
         auto& slot_ptr = directory->slots[slot];
-        if (Shard* cached = slot_ptr.load(std::memory_order_acquire)) return cached;
+        if (Shard* cached = slot_ptr.load(std::memory_order_acquire)) {
+            metrics_detail::ThreadLocalShardCache<Shard>::Store(cache_key_, cached);
+            return cached;
+        }
         try {
             std::lock_guard<std::mutex> lock(directory->mutex);
-            if (Shard* cached = slot_ptr.load(std::memory_order_relaxed)) return cached;
+            if (Shard* cached = slot_ptr.load(std::memory_order_relaxed)) {
+                metrics_detail::ThreadLocalShardCache<Shard>::Store(cache_key_, cached);
+                return cached;
+            }
             auto owned = std::make_unique<Shard>();
             Shard* raw = owned.get();
             directory->owned.push_back(std::move(owned));
             slot_ptr.store(raw, std::memory_order_release);
+            metrics_detail::ThreadLocalShardCache<Shard>::Store(cache_key_, raw);
             return raw;
         } catch (...) {
             return nullptr;
@@ -544,6 +597,7 @@ private:
     std::atomic<bool> fallback_count_overflow_{false}, fallback_total_overflow_{false};
     std::atomic<bool> fallback_eligible_count_overflow_{false}, fallback_buckets_overflow_{false};
     std::atomic<bool> fallback_shared_sampling_slot_{false};
+    const uint64_t cache_key_;
 };
 
 class ScopedLatencyTimer {
@@ -671,7 +725,8 @@ private:
     using Directory = metrics_detail::ShardDirectory<Shard>;
 
 public:
-    AtomicDurationCounter() noexcept = default;
+    AtomicDurationCounter() noexcept
+        : cache_key_(metrics_detail::NextMetricShardCacheKey()) {}
     // DB/WAL 在销毁前必须先停止并 join 所有使用该计数器的工作线程。
     ~AtomicDurationCounter() noexcept {
         delete directory_.load(std::memory_order_relaxed);
@@ -879,17 +934,29 @@ private:
     }
 
     Shard* GetShard(uint32_t slot) const noexcept {
+        // 热路径先查 TLS；缓存仅属于当前线程，且 cache_key_ 不会随对象地址复用。
+        if (Shard* cached =
+            metrics_detail::ThreadLocalShardCache<Shard>::Lookup(cache_key_))
+            return cached;
+
         Directory* directory = GetDirectory();
         if (!directory) return nullptr;
         auto& slot_ptr = directory->slots[slot];
-        if (Shard* cached = slot_ptr.load(std::memory_order_acquire)) return cached;
+        if (Shard* cached = slot_ptr.load(std::memory_order_acquire)) {
+            metrics_detail::ThreadLocalShardCache<Shard>::Store(cache_key_, cached);
+            return cached;
+        }
         try {
             std::lock_guard<std::mutex> lock(directory->mutex);
-            if (Shard* cached = slot_ptr.load(std::memory_order_relaxed)) return cached;
+            if (Shard* cached = slot_ptr.load(std::memory_order_relaxed)) {
+                metrics_detail::ThreadLocalShardCache<Shard>::Store(cache_key_, cached);
+                return cached;
+            }
             auto owned = std::make_unique<Shard>();
             Shard* raw = owned.get();
             directory->owned.push_back(std::move(owned));
             slot_ptr.store(raw, std::memory_order_release);
+            metrics_detail::ThreadLocalShardCache<Shard>::Store(cache_key_, raw);
             return raw;
         } catch (...) {
             return nullptr;
@@ -905,6 +972,7 @@ private:
     std::atomic<bool> fallback_total_overflow_{false}, fallback_calls_overflow_{false};
     std::atomic<bool> fallback_eligible_overflow_{false}, mixed_intervals_{false};
     std::atomic<bool> fallback_weak_source_{false};
+    const uint64_t cache_key_;
 };
 
 // RAII 阶段计时器。未采中的调用不读取时钟；Stop 可以提前结算且可重复调用。

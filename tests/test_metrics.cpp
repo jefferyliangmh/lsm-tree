@@ -8,10 +8,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <future>
 #include <limits>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -769,6 +771,73 @@ int main() {
         REQUIRE_METRIC(s.calls == expected_samples);
         REQUIRE_METRIC(s.total_ns == expected_samples * 5);
         REQUIRE_METRIC(s.per_shard_sampling);
+    }
+    {
+        // TLS 分片缓存采用 512 项直接映射。大量计数器产生缓存冲突时，
+        // 必须回退到目录查找且不能串写其它计数器的分片。
+        AtomicDurationCounter counters[600];
+        for (auto& counter : counters) counter.SetSamplingInterval(1);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (auto& counter : counters) {
+                if (counter.MarkEligible()) counter.Record(7);
+            }
+        }
+        uint64_t eligible = 0, calls = 0, total_ns = 0;
+        for (auto& counter : counters) {
+            const auto snapshot = counter.SnapshotQuiescent();
+            eligible += snapshot.eligible_calls;
+            calls += snapshot.calls;
+            total_ns += snapshot.total_ns;
+            REQUIRE_METRIC(snapshot.eligible_calls == 2);
+            REQUIRE_METRIC(snapshot.calls == 2);
+            REQUIRE_METRIC(snapshot.total_ns == 14);
+        }
+        REQUIRE_METRIC(eligible == 1200 && calls == 1200 && total_ns == 8400);
+    }
+    {
+        // 对象地址复用且 cache key 落在同一直接映射槽时，也不能命中旧分片。
+        alignas(AtomicDurationCounter) std::byte storage[sizeof(AtomicDurationCounter)];
+        auto* first = ::new (static_cast<void*>(storage)) AtomicDurationCounter();
+        first->SetSamplingInterval(1);
+        for (int i = 0; i < 3; ++i) {
+            if (first->MarkEligible()) first->Record(5);
+        }
+        REQUIRE_METRIC(first->SnapshotQuiescent().calls == 3);
+        first->~AtomicDurationCounter();
+
+        AtomicDurationCounter intervening[511]; // 使新对象 key 与旧对象相差 512
+        auto* second = ::new (static_cast<void*>(storage)) AtomicDurationCounter();
+        second->SetSamplingInterval(1);
+        for (int i = 0; i < 4; ++i) {
+            if (second->MarkEligible()) second->Record(9);
+        }
+        const auto reused = second->SnapshotQuiescent();
+        REQUIRE_METRIC(reused.eligible_calls == 4);
+        REQUIRE_METRIC(reused.calls == 4);
+        REQUIRE_METRIC(reused.total_ns == 36);
+        second->~AtomicDurationCounter();
+    }
+    {
+        // 直方图使用独立类型缓存；相同地址复用且映射槽冲突时也不能沿用旧分片。
+        alignas(AtomicLatencyHistogram) std::byte storage[sizeof(AtomicLatencyHistogram)];
+        auto* first = ::new (static_cast<void*>(storage)) AtomicLatencyHistogram();
+        first->SetSamplingInterval(1);
+        for (int i = 0; i < 2; ++i) {
+            ScopedLatencyTimer timer(*first, true);
+        }
+        REQUIRE_METRIC(first->SnapshotQuiescent().count == 2);
+        first->~AtomicLatencyHistogram();
+
+        AtomicLatencyHistogram intervening[511];
+        auto* second = ::new (static_cast<void*>(storage)) AtomicLatencyHistogram();
+        second->SetSamplingInterval(1);
+        for (int i = 0; i < 5; ++i) {
+            ScopedLatencyTimer timer(*second, true);
+        }
+        const auto reused = second->SnapshotQuiescent();
+        REQUIRE_METRIC(reused.eligible_count == 5);
+        REQUIRE_METRIC(reused.count == 5);
+        second->~AtomicLatencyHistogram();
     }
     {
         // 同时活跃线程超过 128 个独立槽位后，额外线程进入共享 overflow 槽。

@@ -597,3 +597,29 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 - 集成门禁：全采样集成测试对全部 93 项阶段逐项检查采样分母、样本数、采样间隔和溢出状态；同时检查任务 submitted/started/completed 闭合关系及 `lsm.pending` 队列属性。
 
 **验收纪律：** 当前 HEAD 的最新 CI 必须以本批完整提交 SHA 为准；Linux GCC、Linux TSan 任一编译/测试失败均不得标记 P1 完成。Windows 在开发阶段按约定跳过，合并主分支前补跑整体 Windows 测试。
+
+
+## 27. 计时分片 TLS 缓存与 Put 热路径减负（2026-12-22）
+
+### 本轮审计结论
+
+- #1521 诊断归档中，20,000 次 256B Put、5 轮交错中位数显示：仅启用热路径计数相对统计关闭，1/4 writer 分别增加 35.27%/25.02%；1/64 分别增加 40.52%/26.23%。全采样分别增加 219.34%/99.03%。
+- 1/64 相比仅计数只额外增加约 5.25/1.21 个百分点，说明主要成本不在 steady_clock 采样，而在每次 eligible 事件的计数分片定位和更新。
+- 代码审计发现：正常 SkipList Put 快路径在 DB 层有约 11 个阶段计时点（另有写延迟直方图）；每条记录进入 MemTable 后还会执行 key encode、shard lock、SkipList search/create/link/accounting、Arena allocate 等微阶段观测。每个独立计数器原先都要经过 directory 指针和 slot 分片指针两次 acquire load。
+- AtomicStats 中 puts、user_write_bytes 等全局原子计数也仍在成功写入路径更新；它们与阶段计时分片定位是不同的成本来源，后续 A/B 需要分离归因，不得将所有开销归因于单一原因。
+
+### 本轮实现
+
+- AtomicDurationCounter 和 AtomicLatencyHistogram 为每个对象分配全局唯一 cache key。
+- 每个线程按 Shard 类型维护 512 项直接映射 TLS 缓存，命中时直接返回该线程已绑定的分片指针，跳过 directory/slot 两次 acquire load。
+- 缓存冲突或首次访问仍走原目录分配/查找；缓存只是定位加速，不改变分片、饱和计数、采样序号、快照或 overflow 语义。
+- 唯一 key 防止对象销毁后同一内存地址被复用时误命中旧分片。生产者线程退出时 TLS 缓存自然销毁；计数器析构前停止并 join 生产者的生命周期要求保持不变。
+- 单次线程最多为 DurationCounter/Histogram 各持有 512 个轻量缓存项；实际只有被访问的项写入分片指针。超过直接映射容量会产生冲突回退，不影响正确性。
+
+### 新增测试与验收
+
+- 600 个计数器交替访问两轮，覆盖 512 项缓存冲突与回退，逐对象验证 eligible/calls/total_ns，防止串写。
+- placement-new 在同一地址销毁并重建 DurationCounter 与 Histogram，并让新旧 key 命中同一直接映射槽，验证不会复用旧分片。
+- 新 HEAD 必须重新通过 Linux GCC Release 全量构建/CTest、Linux TSan；metrics overhead、实际写入矩阵、Soak 均使用同一 SHA 归档。
+- 性能验收以 5 轮交错配对中位数和 MAD/CV 为准：若 1/64 或仅计数模式没有稳定下降，或任何计数、采样、overflow、TSan 测试失败，回退该缓存优化。
+- 不改变 collect_write_path_stats、采样默认值、WAL/MANIFEST 持久化和恢复语义；Windows 仍按开发阶段约定暂跳过，合并前补跑。
