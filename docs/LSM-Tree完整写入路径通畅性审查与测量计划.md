@@ -1478,3 +1478,50 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - **Compaction 延迟口径复核**：最终延迟项命名为 `compaction_call`，明确其计时对象是 `CompactLocked` 调用（可能包含 no-op/drain 调用），不能将样本数等同于成功 Compaction 数。成功完成量仍以 `compaction_completed_delta`、`compaction_output_bytes_delta` 和 Soak 覆盖门禁报告；调度器 submitted/started/completed 用于判断任务生命周期是否闭合。CI #1585 实测中调用延迟样本为 529，实际完成 Compaction 为 443，二者是不同事件口径，不应强求相等。
 
 本节记录的是代码实现目标和验收口径；是否完成必须以本次提交 SHA 的 Linux 构建、CTest、TSan、测量 Smoke 与实际归档输出为证。Windows 按既定流程暂缓，合并前再补整体验证。
+
+
+## 60. 2026-12-23 CI #1590 验证与四标准可用性复核
+
+### 验证身份
+
+- 分支：`correctness/integrity-gate-20261213b`
+- 提交：`f2578a7a8efd8408ff4bfec1120d336a0dc1985d`
+- CI：#1590 / run `51186467892`
+- 平台：Linux Ubuntu 26.04.1、GCC 15.2.0、Release；另有 Linux TSan Debug。
+- Windows MSVC 按开发阶段策略跳过。
+
+### CI 验证结果
+
+- Linux GCC 全目标构建成功；CTest 29/29 通过，总耗时 17.01 秒。
+- Linux TSan 构建及 MPSC、并发写读、快照和 DB 数据完整性 smoke 通过。
+- Tune Quick Smoke、Soak write-path profile smoke、Measurement Smoke 均通过。
+- Soak 负载为 2 秒，写入 43,520 entries、读取 1,144,576 次，运行期 errors=0。
+- Soak 最终快照为 quiescent：Flush backlog/inflight=0/0，Compaction backlog/inflight=0/0，immutable=0；Flush 调度 submitted/started/completed=684/684/684，Compaction 调度=452/452/452。
+- Soak 本轮负载期间完成 Flush 677 次；实际 Compaction 完成 312 次，输出 279,287,767 bytes；merge eligible=312、output-build eligible=34,325。live/reopen 校验错误均为 0，最终 RESULT=PASS。
+- 最终延迟直方图输出 `metric=compaction_call`，samples=453；实际 Compaction 完成量为 312。两个数字分别代表调用样本和成功完成事件，不作相等性约束。
+
+### 放大基准 smoke 的口径核对
+
+五种配置均满足相同的测量契约：
+
+- `flush_trigger=foreground_explicit_batches`、`flush_batches=4`、`measured_flushes=4`。
+- 每行均有 1 次实际 Compaction；输出字节为 96,604 至 97,112 bytes。
+- 读窗口 `L0_files=0` 且 `L0_static_during_read=1`。
+- 每行 `filter_lookups=4000`、`FPR_probes=400`；`filter_fp + filter_rejects=400`，FPR 分母边界通过。
+- 写和读各有 125 个延迟样本，采样间隔均为 32；Put 计时窗口明确包含 key/value 构造，但不包含显式 Flush 时间。
+
+该基准是单次短 smoke：可验证五行测量对象、Flush/Compaction 覆盖、FPR 分母和读窗口静止性；不能据此比较配置优劣或调整生产默认值。
+
+### 四项标准复核
+
+1. **能定位瓶颈**：前台吞吐/延迟、Flush/Compaction 调度生命周期、backlog/inflight、immutable、完成量和输出字节已有可用观测；本轮 Soak 证明后台工作最终闭合。更细的 WAL/锁/后台阶段归因仍按具体调优问题补充，不作为无条件扩展字段的理由。
+2. **能判断代价**：写入分母、采样间隔/样本数、显式 Flush 时间、写放大/空间放大、Filter lookup/FPR 分母和 Compaction 输出均有明确口径；`compaction_call` 与完成量已分离。
+3. **能比较方案**：放大基准五行已统一输入、Flush 批次和读窗口，但当前 CI 仅为单次 smoke；正式性能比较仍需同 runner、同负载、至少五轮 A/B 并报告中位数及波动范围。
+4. **能支持调参**：当前报告可用于发现前台/后台失衡并验证测量路径；尚未完成足够重复的测量开销校准及正式参数 A/B，因此不据此更改生产默认值。
+
+### 未执行与后续边界
+
+- 本轮 instrumentation overhead 20,000 operations × 5 repeats、实际 DB 性能矩阵、CAS/Flush builder A/B 和持续 Flush Soak 均未执行（CI 对应步骤 skipped）。
+- Windows MSVC 整体验证仍待合并主分支前执行。
+- 本轮通过证明测量链路可运行、口径可信和 Soak 收尾闭合；不等于正式性能基线建立，也不表示所有微观阶段均已覆盖。
+- 下一步优先做一次定向、至少五轮的测量开销 A/B（先固定负载与 runner），再依据结果判断默认采样配置是否有可接受扰动；随后选择一个明确瓶颈开展单变量参数实验。避免同时启动无关的全量性能矩阵。
