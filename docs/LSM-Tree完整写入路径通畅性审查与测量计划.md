@@ -723,3 +723,10 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 - run_windows 仍按既有约定仅在合并前手动启用；开发期不触发 Windows。
 - 该门禁从本次策略提交后的新 push 生效；此前已启动的旧 workflow 不会因修改 YAML 自动缩减其正在执行的步骤。
 - 性能 A/B 只在存在明确单变量假设、固定 baseline/head SHA、同 runner/硬件及足够重复轮次时手动启用；编译警告和小型测量修复只跑对应构建/测试，不触发长性能矩阵。
+
+## 32. 2026-12-22 CI 条件表达式复核
+
+- 对第 31 节的性能矩阵 opt-in 修改进行二次 YAML 审查时，发现 Same-runner parent-vs-HEAD metrics overhead A/B 步骤存在两个同级 `if:` 键：一个限制 `run_performance`，另一个限制 correctness 分支。重复映射键不能可靠表达逻辑 AND，且可能导致 GitHub Actions workflow 校验失败。
+- 已合并为单个条件：`inputs.run_performance == true && startsWith(github.ref, 'refs/heads/correctness/')`，保留“显式启用长性能矩阵”与“仅 correctness 分支执行 parent-vs-HEAD A/B”两个限制。
+- 静态复核当前工作流文本：相邻重复 `if:` 条件数为 0；该步骤的组合条件存在。仍需等待修正后的 push workflow 完成，才能将 workflow 语法/执行状态标记为 CI 已验证。
+- 旧 run #1533 由门禁修正前的 workflow 生成，仍可能继续执行旧长性能步骤；新 YAML 不会追溯修改已启动的 run。该 run 的 Linux GCC 全量构建、CTest、quick smoke、短 profile smoke 和 TSan 已通过；长性能矩阵仍在运行，尚无最终结论。
