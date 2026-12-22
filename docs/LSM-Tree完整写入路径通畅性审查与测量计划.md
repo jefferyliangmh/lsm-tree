@@ -1348,3 +1348,31 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - 本次修正需由新提交对应的 Linux GCC 构建、CTest、Soak/Measurement Smoke 与 Linux TSan 验证；在 CI 完成前不宣称已验证。
 - 本轮仅修正一个确认存在的快照契约误用，不把普通弱一致快照升级为 quiescent，也不将 Smoke 结果解释为正式性能结论。
+
+
+## 57. 2026-12-23 CI #1568 验证与快照调用点复核
+
+### CI 验证结果
+
+- CI #1568 / run `51166319721`，HEAD `926d3719a5a1e6806dca19ce0acb3b18332e39f5`：Linux GCC 全目标构建、CTest（29/29）、Tune Quick Smoke、Soak write-path profile smoke、Measurement Smoke、Linux TSan 全部 PASS；Windows MSVC 按开发阶段约定 SKIPPED。
+- Soak smoke：2 秒窗口，写入 50,688 entries（约 25,044 entries/s）、读取 739,328 次（约 365,292 reads/s）；负载期 Flush completed=787（最低要求 2），Compaction completed=364（最低要求 1），Compaction 输出 387,319,326 bytes，merge eligible=364，output-build eligible=40,236；live/reopen 校验均为 128 keys、bad=0，errors=0，最终 RESULT=PASS。
+- Soak 的 `write_outcomes` 窗口记录 calls=27,169、success=27,165、failure=0、applied entries=27,169。calls 在请求入口计数，success/failure 在请求完成后计数；并发窗口边界可能包含尚未完成的请求，因此独立增量不要求瞬时守恒，不能把差值 4 误判为失败。
+- 测量开销 Smoke 使用 1,000 operations、3 repeats、1/4 writer threads。配对中位开销：1 线程 hot-path counters-only=31.47%、low 1/64=45.64%、full 1/1=321.54%；4 线程分别为 31.31%、51.21%、146.57%。样本规模很小，只作为采集开销风险提示，不构成正式性能结论，也不据此调整生产默认策略。
+- Tune Quick Smoke：baseline=1,094,834 ops/s，tuned=1,135,168 ops/s，约 1.04x；该值为 quick smoke，不作为正式性能 A/B 结论。
+- 本次昂贵性能 A/B、同 runner TLS-cache A/B 和持续 Flush Soak 均按工作流配置 SKIPPED；不能记为性能验证通过。长时间稳态、正式测量开销校准和 Windows 合并前验证仍待执行。
+
+### GetStats(true) 快照调用点复核
+
+- 复核了 DB 实现、指标实现/测试，以及主要 benchmark 的 `GetStats(true)` 调用边界。该接口只将各阶段计数器切换到 `SnapshotQuiescent()`，不会暂停或等待后台生产者；调用者必须保证 Record/MarkEligible 生产者在快照窗口内停止。
+- ReadAmp、ReadScale、RangeTombstone Read 的读窗口在工作线程 join 前后取快照，并检查维护队列/inflight、任务提交/启动/完成计数及布局稳定性；ReadAmp/ReadScale 的 worker 快照在 worker join 后取得。
+- MetricsOverhead、WritePathProfile、DualSync、WriteL1 等入口的阶段快照位于对应工作线程退出或维护阶段完成边界；WriteL1 通过大 MemTable、关闭 WAL 上限和维护计数门禁隔离后台 Flush/Compaction。
+- Soak 起始快照位于负载线程创建前；结束快照位于负载线程 join、显式 Flush/Compact 后。Soak 运行中的周期采样仍明确使用弱一致快照，阶段总耗时外推保持 unavailable。
+- Amplification 的 Compaction quiescence 轮询与超时路径已改为普通 `GetStats()`；轮询只判断队列/任务/布局状态，不再把活动维护窗口标记为 quiescent。其读阶段快照在维护静止后、Get 窗口边界取得。
+- 本轮复核未发现新的、可由当前代码证实的 `GetStats(true)` 活动生产者竞态；因此没有为减少调用点而机械替换快照，也没有修改生产代码。后续若新增调用点，必须继续核验生产者边界，而不能仅凭后台线程空闲或队列深度为零推定静止。
+
+### 后续待办
+
+- 以更大 workload 和重复次数定向校准 instrumentation overhead；不触发无关的完整性能矩阵。
+- 验证长时间 Soak 的后台积压、资源趋势和恢复正确性。
+- 合并主分支前补充 Windows MSVC 整体测试。
+- PR #22 继续保持 Draft/Open，不合并。
