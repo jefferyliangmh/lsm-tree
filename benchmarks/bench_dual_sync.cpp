@@ -237,8 +237,8 @@ int main(int argc, char** argv) {
     const fs::path root = argc > 2 ? fs::path(argv[2]) :
         fs::temp_directory_path() / "lsm_dual_sync";
     constexpr int kRounds = 5;
-    if (n < 10 || n > 1000000) {
-        std::fprintf(stderr, "usage: %s [n:10..1000000] [dir]\n", argv[0]);
+    if (n < 10 || n > 20000) {
+        std::fprintf(stderr, "usage: %s [n:10..20000] [dir]\n", argv[0]);
         return 2;
     }
     std::error_code ec;

@@ -141,7 +141,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     const uint64_t total = total_mib * 1024 * 1024;
-    const fs::path root = fs::temp_directory_path() / "lsm_disk_raw_bench";
+    const fs::path root = fs::temp_directory_path() / ("lsm_disk_raw_bench-" +
+        std::to_string(Clock::now().time_since_epoch().count()));
     std::error_code ec;
     fs::remove_all(root, ec);
     if (ec) return 1;

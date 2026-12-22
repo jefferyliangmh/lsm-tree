@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
         total < 100 || total > 20000000 || (sync_wal != 0 && sync_wal != 1) ||
         (cas != 0 && cas != 1)) {
         std::fprintf(stderr, "usage: %s [threads:1..256] [batch:1..1000000] "
-            "[total:100..100000000] [sync_wal:0|1] [cas:0|1]\n", argv[0]);
+            "[total:100..20000000] [sync_wal:0|1] [cas:0|1]\n", argv[0]);
         return 2;
     }
     namespace fs = std::filesystem;
@@ -42,10 +42,9 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(i));
         keys.emplace_back(key);
     }
-    const fs::path dir = fs::temp_directory_path() / "lsm_wb_bench";
+    const fs::path dir = fs::temp_directory_path() / ("lsm_wb_bench-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
-    fs::remove_all(dir, ec);
-    if (ec) return 1;
     fs::create_directories(dir, ec);
     if (ec) return 1;
     lsm::Options opt;
@@ -58,6 +57,8 @@ int main(int argc, char** argv) {
     opt.memtable_entries = static_cast<size_t>(total + 1);
     opt.memtable_bytes = 16ull * 1024 * 1024 * 1024;
     opt.level0_trigger = 100000;
+    opt.max_wal_bytes = 0;
+    opt.max_wal_bytes = 0; // 禁止 WAL size rotation 污染纯 WriteBatch 窗口
     bool ok = true;
     {
         lsm::DB db(opt);

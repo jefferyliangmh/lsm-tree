@@ -68,7 +68,8 @@ int main(int argc, char** argv) {
         return 2;
     }
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / "lsm_flush_breakdown";
+    const fs::path root = fs::temp_directory_path() / ("lsm_flush_breakdown-" +
+        std::to_string(Clock::now().time_since_epoch().count()));
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root, ec);

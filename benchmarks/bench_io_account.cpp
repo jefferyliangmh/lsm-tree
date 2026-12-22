@@ -69,7 +69,8 @@ int main(int argc, char** argv) {
         vbytes < 1 || vbytes > 1024 * 1024) return 2;
 
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / "lsm_io_account";
+    const fs::path root = fs::temp_directory_path() / ("lsm_io_account-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
     fs::remove_all(root, ec);
     if (ec) return 1;

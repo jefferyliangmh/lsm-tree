@@ -158,7 +158,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: %s [total:800001..10000000] [readers:1..256] [cas:0|1]\n", argv[0]);
         return 2;
     }
-    const fs::path dir = fs::temp_directory_path() / "lsm_read_amp";
+    const fs::path dir = fs::temp_directory_path() / ("lsm_read_amp-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::error_code ec;
     fs::remove_all(dir, ec);
     if (ec) return 1;

@@ -117,7 +117,7 @@ jobs:
             echo "[same_runner_ab] status=skipped reason=head_does_not_contain_tls_cache_commit head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
             exit 0
           fi
-          if ! git diff --quiet "$tls_cache_sha" "$head_sha" -- src include/lsm; then
+          if ! git diff --quiet "$tls_cache_sha" "$head_sha" -- src include/lsm CMakeLists.txt cmake CMakePresets.json; then
             echo "[same_runner_ab] status=skipped reason=library_sources_changed_after_tls_cache baseline_sha=$baseline_sha tls_cache_sha=$tls_cache_sha head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
             exit 0
           fi
@@ -260,6 +260,23 @@ jobs:
                   | tee "out/ci/soak-flush${flush_threads}-t${threads}-stdout.log"
             done
           done
+      - name: Run measurement benchmark smoke
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci
+          {
+            echo "[measurement-smoke] head_sha=$(git rev-parse HEAD)"
+            uname -a
+          } | tee out/ci/measurement-smoke.log
+          ./build-linux/lsm_bench_dual_sync 10 /tmp/lsm-dual-sync-smoke 2>&1 | tee -a out/ci/measurement-smoke.log
+          ./build-linux/lsm_bench_wb 2 100 1000 0 0 2>&1 | tee -a out/ci/measurement-smoke.log
+          ./build-linux/lsm_write_l1 2 1000 2 2>&1 | tee -a out/ci/measurement-smoke.log
+          ./build-linux/lsm_mpsc_seq_probe 2 1000 2 2>&1 | tee -a out/ci/measurement-smoke.log
+          ./build-linux/lsm_bench_memtable 1000 2>&1 | tee -a out/ci/measurement-smoke.log
+          ./build-linux/lsm_bench_read_scale 10000 1000 2>&1 | tee -a out/ci/measurement-smoke.log
+          ./build-linux/lsm_bench_read_amp 800001 2 0 2>&1 | tee -a out/ci/measurement-smoke.log
+          ./build-linux/lsm_bench_io_account 2 1000 256 2>&1 | tee -a out/ci/measurement-smoke.log
+          ./build-linux/lsm_bench_metrics_overhead 1000 3 2>&1 | tee -a out/ci/measurement-smoke.log
       - name: Archive write-path diagnostic results
         if: always()
         uses: actions/upload-artifact@v4
@@ -286,6 +303,7 @@ jobs:
             out/ci/write-contention-shards4.log
             out/ci/write-contention-shards8.log
             out/ci/measurement-environment.log
+            out/ci/measurement-smoke.log
           if-no-files-found: warn
           retention-days: 30
 

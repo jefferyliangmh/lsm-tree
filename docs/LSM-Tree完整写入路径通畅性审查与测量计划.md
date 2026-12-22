@@ -808,3 +808,27 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - 上一批 f0d856b 的 Linux GCC Release 全量构建和 CTest 29/29 通过，Linux TSan 通过，Windows MSVC 按开发约定跳过。
 - GCC 同时报告 1 条新格式警告：bench_write_path_profile.cpp 的 PROFILE-ENV 格式串缺少 cpu_model 占位符。本节修正了格式串与 schema 输出；该修正仍待下一轮 GCC/TSan CI 验证。
 - 本节新增同步探针和 WriteBatch 基准修正也尚待 CI 编译及 smoke 验证。
+
+
+## 31. 基准重复性、临时目录隔离与 smoke 覆盖（2026-12-22）
+
+### 本轮修正
+
+- benchmarks/bench_mpsc_seq_probe.cpp：CAS 吞吐探针支持可配置线程数/每线程操作数/轮数；默认 5 轮，每轮重新分配 Node、重建 tail，计时外验证序号区间完整且无重复/缺口，报告 median/MAD/CV。
+- benchmarks/bench_write_l1.cpp：WAL+MemTable 并发 Put 探针默认 3 轮；key 只预构造一次，线程启动与 DB open 不计入 Put 窗口；每轮新 DB，要求 Put 数精确相等且 flush/compaction/immutable 计数不变；报告 median/MAD/CV。
+- benchmarks/bench_dual_sync.cpp：单轮最大样本数收敛到 20,000，五轮合计上限 100,000 次 Put/fsync，避免误配置导致数百万次同步长时间阻塞。
+- benchmarks/bench_wb.cpp：总记录数上限与 usage 同步为 20,000,000；禁用 WAL size rotation，确保本基准只测预构造 key 后的 WriteBatch/WAL 窗口；每个运行使用独立临时目录，输出 repeats=1 和预算式同步配置。
+- benchmarks/bench_read_amp.cpp、bench_read_scale.cpp、bench_io_account.cpp、bench_disk_raw.cpp、bench_flush_breakdown.cpp、bench_fsync_batch_probe.cpp、bench_manifest_sync_probe.cpp：临时目录改为每次运行唯一名称，避免并行基准互删目录或互相污染数据。
+- .github/workflows/ci.yml：新增 Linux measurement benchmark smoke，覆盖 dual-sync、WriteBatch、L1 Put、MPSC sequence、MemTable、read-scale、read-amp、I/O accounting 和 metrics-overhead；日志归档到 measurement-smoke.log。A/B 有效性检查同时覆盖 CMakeLists、cmake/ 和 CMakePresets.json，避免编译配置变化被误当成同配置对照。
+
+### 结果解释边界
+
+- bench_wb 明确是单轮（repeats=1）吞吐探针；它不提供跨轮离散度，不可单独作为性能回归/收益结论。
+- bench_write_l1 与 bench_mpsc_seq_probe 的轮间 median/MAD/CV 是重复运行统计；它们仍是微基准，不代表完整 DB 端到端写入性能。
+- 唯一临时目录只解决路径竞争，不会消除并发进程对 CPU、内存带宽和设备 I/O 的资源竞争；性能 A/B 仍应串行并使用同 runner。
+- smoke 的通过只证明参数下路径可执行、计数不变量成立，不构成性能结论。
+
+### 验证状态
+
+- 前一批 a255209 的 Linux GCC Release 全量构建成功，CTest 29/29 通过，编译警告 0；Linux TSan 通过，编译警告 0；Windows MSVC 按开发阶段约定跳过。
+- 本节新增重复性探针、临时目录隔离和 smoke workflow 尚待下一轮 CI 构建、CTest、TSan 与实际 smoke 执行验证。

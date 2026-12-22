@@ -92,7 +92,8 @@ int main(int argc, char** argv) {
     if (rounds < 5 || rounds > 1000) {
         std::fprintf(stderr, "usage: %s [rounds:5..1000]\n", argv[0]); return 2;
     }
-    const fs::path root = fs::temp_directory_path() / "lsm_manifest_sync_probe";
+    const fs::path root = fs::temp_directory_path() / ("lsm_manifest_sync_probe-" +
+        std::to_string(Clock::now().time_since_epoch().count()));
     std::error_code ec; fs::create_directories(root, ec); if (ec) return 1;
     for (int n : {4, 8, 16}) {
         std::vector<double> a, b, paired;
