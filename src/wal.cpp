@@ -613,13 +613,15 @@ namespace lsm {
 
         // 等 done（短自旋 + 长等待 yield，避免饿死）。分别统计忙等与让出 CPU 的次数，
         // 这两者是不同的 CPU 消耗来源；completion_wait 仍覆盖二者与 leader I/O。
-        uint64_t spins = 0;
+        uint64_t poll_iterations = 0;
+        uint64_t spin_iterations = 0;
         uint64_t yields = 0;
         while (!node->value.done.load(std::memory_order_acquire)) {
-            ++spins;
+            ++poll_iterations;
             if (wal_internal::ShouldCpuRelaxForCasCompletion(
-                spins, tuning_.cas_completion_spin_iterations)) {
+                poll_iterations, tuning_.cas_completion_spin_iterations)) {
                 port::CpuRelax();
+                ++spin_iterations;
             } else {
                 ++yields;
                 TryHelpCasLeader();
@@ -627,7 +629,9 @@ namespace lsm {
             }
         }
         if (collect_write_path_stats_) {
-            cas_completion_spin_iterations_.fetch_add(spins, std::memory_order_relaxed);
+            // 只统计实际执行 CpuRelax 的轮次；yield 轮次单独计数。
+            cas_completion_spin_iterations_.fetch_add(
+                spin_iterations, std::memory_order_relaxed);
             cas_completion_yields_.fetch_add(yields, std::memory_order_relaxed);
         }
         const bool ok = node->value.ok;
@@ -1058,23 +1062,25 @@ namespace lsm {
             }
 
             bool any_bad = false;
-            uint64_t completion_spins = 0;
+            uint64_t completion_spin_iterations = 0;
             uint64_t completion_yields = 0;
             for (auto* n : nodes) {
-                uint64_t spins = 0;
+                uint64_t poll_iterations = 0;
+                uint64_t spin_iterations = 0;
                 uint64_t yields = 0;
                 while (!n->value.done.load(std::memory_order_acquire)) {
-                    ++spins;
+                    ++poll_iterations;
                     if (wal_internal::ShouldCpuRelaxForCasCompletion(
-                        spins, tuning_.cas_completion_spin_iterations)) {
+                        poll_iterations, tuning_.cas_completion_spin_iterations)) {
                         port::CpuRelax();
+                        ++spin_iterations;
                     } else {
                         ++yields;
                         TryHelpCasLeader();
                         std::this_thread::yield();
                     }
                 }
-                completion_spins += spins;
+                completion_spin_iterations += spin_iterations;
                 completion_yields += yields;
                 if (!n->value.ok) any_bad = true;
                 if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
@@ -1083,7 +1089,7 @@ namespace lsm {
             if (collect_write_path_stats_) {
                 cas_completion_wait_ns_.fetch_add(
                     NanosSince(completion_wait_started), std::memory_order_relaxed);
-                cas_completion_spin_iterations_.fetch_add(completion_spins, std::memory_order_relaxed);
+                cas_completion_spin_iterations_.fetch_add(completion_spin_iterations, std::memory_order_relaxed);
                 cas_completion_yields_.fetch_add(completion_yields, std::memory_order_relaxed);
             }
             if (!any_bad) return Status::OK();

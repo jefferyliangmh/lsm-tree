@@ -348,7 +348,7 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     PrintDurationCoverage("boundary", before.wal_durable_boundary, after.wal_durable_boundary);
     std::printf("\n");
     std::printf("[WAL-CAS-WORK] pool_hits=%llu pool_misses=%llu reserve_retries=%llu "
-        "leader_contention=%llu completion_spins=%llu completion_yields=%llu\n",
+        "leader_contention=%llu completion_cpu_relax_iterations=%llu completion_yields=%llu\n",
         (unsigned long long)Delta(before.wal_cas_pool_hits, after.wal_cas_pool_hits),
         (unsigned long long)Delta(before.wal_cas_pool_misses, after.wal_cas_pool_misses),
         (unsigned long long)Delta(before.wal_cas_queue_reserve_retries, after.wal_cas_queue_reserve_retries),

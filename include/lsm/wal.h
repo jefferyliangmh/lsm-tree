@@ -118,7 +118,7 @@ namespace lsm {
             uint64_t cas_queue_reserve_retries = 0;
             uint64_t cas_leader_contention = 0;
             uint64_t cas_batch_adaptive_skips = 0; // 自适应判断后未执行聚批窗口的 leader 次数
-            uint64_t cas_completion_spin_iterations = 0;
+            uint64_t cas_completion_spin_iterations = 0; // 实际执行 CpuRelax() 的轮数，不含 yield。
             uint64_t cas_completion_yields = 0;
         };
 
@@ -183,7 +183,7 @@ namespace lsm {
             // 自适应：仅 writer admission count 超过硬件并发数才执行 CAS 聚批。
             // 追加于末尾，保持旧版 Tuning 聚合初始化字段顺序。
             bool cas_batch_adaptive = false;
-            // CAS follower 等待完成的 CpuRelax 迭代预算；0=立即 yield，默认 4000。
+            // CAS follower 等待完成时允许执行的 CpuRelax 轮数预算；0=立即 yield，默认 4000。
             // 追加于末尾，保持旧版 Tuning 聚合初始化字段顺序。
             uint32_t cas_completion_spin_iterations = 4000;
         };
