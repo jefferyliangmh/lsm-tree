@@ -577,6 +577,11 @@ namespace lsm {
         : impl_(std::make_unique<Impl>(std::move(opt), read_only)) {
 
         // 在启动后台线程/打开 WAL 前配置高频阶段计时器；之后采样间隔只读。
+        impl_->stats_.write_latency.SetSamplingInterval(
+            impl_->opt_.write_path_stats_sample_every);
+        impl_->stats_.flush_latency.SetSamplingInterval(1);
+        impl_->stats_.flush_build_latency.SetSamplingInterval(1);
+        impl_->stats_.compaction_latency.SetSamplingInterval(1);
         impl_->stats_.capacity_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_mutex_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_recheck_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
@@ -1560,8 +1565,7 @@ namespace lsm {
     Status DB::WriteInternalT(const Batch& entries, bool sync) {
         // 纯观测计时，不参与写入、持久化或调度决策。
         ScopedLatencyTimer write_latency_timer(impl_->stats_.write_latency,
-            impl_->opt_.collect_write_path_stats,
-            impl_->opt_.write_path_stats_sample_every);
+            impl_->opt_.collect_write_path_stats);
         // 只跟踪这个区间：WAL 可能已提交，而对应的 MemTable 应用/完成发布
         // 尚未结束。该窗口内的意外异常必须冻结 DB，并让连续读水位停留在
         // 该批之前。
@@ -3365,7 +3369,7 @@ namespace lsm {
         bool defer_sync, std::unique_ptr<TableBuilder>* builder_out) {
         // 纯观测计时，不参与写入、持久化或调度决策。
         ScopedLatencyTimer flush_build_latency_timer(impl_->stats_.flush_build_latency,
-            impl_->opt_.collect_write_path_stats, 1);
+            impl_->opt_.collect_write_path_stats);
         const Options build_opt = TableBuildOptions(0);
         std::unique_ptr<TableBuilder> builder;
         {
@@ -3511,7 +3515,7 @@ namespace lsm {
                 ? impl_->immutable_mems_[1].minimum_log_number : impl_->mutable_log_number_;
         }
         ScopedLatencyTimer flush_latency_timer(impl_->stats_.flush_latency,
-            impl_->opt_.collect_write_path_stats, 1);
+            impl_->opt_.collect_write_path_stats);
 
         uint64_t file_number = 0;
         Status st;
@@ -4430,7 +4434,7 @@ namespace lsm {
     Status DB::CompactLocked(TimedCompactionLock* owner, bool drain) {
         // 纯观测计时，不参与写入、持久化或调度决策。
         ScopedLatencyTimer compaction_latency_timer(impl_->stats_.compaction_latency,
-            impl_->opt_.collect_write_path_stats, 1);
+            impl_->opt_.collect_write_path_stats);
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
             return Status::IOError("reopen required");
         // 从任务准备到提交期间保持活跃快照集合稳定。TimedCompactionLock 在并行

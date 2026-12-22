@@ -59,8 +59,9 @@ int main() {
     }
     {
         AtomicLatencyHistogram histogram;
+        histogram.SetSamplingInterval(64);
         for (int i = 0; i < 100; ++i) {
-            ScopedLatencyTimer timer(histogram, true, 64);
+            ScopedLatencyTimer timer(histogram, true);
         }
         const auto s = histogram.Snapshot();
         REQUIRE_METRIC(s.eligible_count == 100);
@@ -73,13 +74,16 @@ int main() {
         // 采样间隔变更只在值变化时发布；从采样关闭切换为启用、
         // 再关闭时，快照必须反映当前配置，不能残留旧 interval。
         AtomicLatencyHistogram histogram;
-        histogram.MarkEligible(64);
+        histogram.SetSamplingInterval(64);
+        (void)histogram.MarkEligible();
         REQUIRE_METRIC(histogram.Snapshot().sampling_interval == 64);
-        histogram.MarkEligible(0);
+        histogram.SetSamplingInterval(0);
+        (void)histogram.MarkEligible();
         auto disabled = histogram.Snapshot();
         REQUIRE_METRIC(disabled.sampling_interval == 0);
         REQUIRE_METRIC(disabled.eligible_count == 2);
-        histogram.MarkEligible(8);
+        histogram.SetSamplingInterval(8);
+        (void)histogram.MarkEligible();
         const auto enabled = histogram.Snapshot();
         REQUIRE_METRIC(enabled.sampling_interval == 8);
         REQUIRE_METRIC(enabled.eligible_count == 3);
@@ -335,8 +339,9 @@ int main() {
     }
     {
         AtomicLatencyHistogram histogram;
+        histogram.SetSamplingInterval(0);
         for (int i = 0; i < 128; ++i) {
-            ScopedLatencyTimer disabled_distribution(histogram, true, 0);
+            ScopedLatencyTimer disabled_distribution(histogram, true);
         }
         const auto s = histogram.Snapshot();
         REQUIRE_METRIC(s.eligible_count == 128);
@@ -348,8 +353,9 @@ int main() {
     }
     {
         AtomicLatencyHistogram histogram;
+        histogram.SetSamplingInterval(1);
         {
-            ScopedLatencyTimer disabled(histogram, false, 1);
+            ScopedLatencyTimer disabled(histogram, false);
         }
         const auto s = histogram.Snapshot();
         REQUIRE_METRIC(s.eligible_count == 0);
@@ -396,13 +402,14 @@ int main() {
     }
     {
         AtomicLatencyHistogram histogram;
+        histogram.SetSamplingInterval(16);
         constexpr uint64_t kPerThread = 4096;
         constexpr uint32_t kThreads = 4;
         std::thread workers[kThreads];
         for (uint32_t i = 0; i < kThreads; ++i) {
             workers[i] = std::thread([&] {
                 for (uint64_t n = 0; n < kPerThread; ++n) {
-                    ScopedLatencyTimer timer(histogram, true, 16);
+                    ScopedLatencyTimer timer(histogram, true);
                 }
             });
         }
@@ -442,22 +449,51 @@ int main() {
         REQUIRE_METRIC(all_calls == all_eligible);
     }
     {
-        AtomicLatencyHistogram histogram;
+        // 不同直方图允许有不同采样配置；每个对象的配置在启动并发计时前固定。
+        AtomicLatencyHistogram every4, every8;
+        every4.SetSamplingInterval(4);
+        every8.SetSamplingInterval(8);
         std::thread a([&] {
             for (int i = 0; i < 100; ++i) {
-                ScopedLatencyTimer timer(histogram, true, 4);
+                ScopedLatencyTimer timer(every4, true);
             }
         });
         std::thread b([&] {
             for (int i = 0; i < 100; ++i) {
-                ScopedLatencyTimer timer(histogram, true, 8);
+                ScopedLatencyTimer timer(every8, true);
             }
         });
         a.join();
         b.join();
-        const auto s = histogram.Snapshot();
-        REQUIRE_METRIC(s.eligible_count == 200);
-        REQUIRE_METRIC(s.mixed_sampling_intervals);
+        const auto first = every4.Snapshot();
+        const auto second = every8.Snapshot();
+        REQUIRE_METRIC(first.eligible_count == 100);
+        REQUIRE_METRIC(first.count == 25);
+        REQUIRE_METRIC(first.sampling_interval == 4);
+        REQUIRE_METRIC(second.eligible_count == 100);
+        REQUIRE_METRIC(second.count == 12);
+        REQUIRE_METRIC(second.sampling_interval == 8);
+        REQUIRE_METRIC(!first.mixed_sampling_intervals);
+        REQUIRE_METRIC(!second.mixed_sampling_intervals);
+    }
+    {
+        // 反复创建/退出短线程后继续复用有界槽位；总 eligible 和样本数不得丢失。
+        AtomicDurationCounter churn;
+        churn.SetSamplingInterval(8);
+        constexpr uint32_t kThreads = 256;
+        constexpr uint64_t kPerThread = 64;
+        for (uint32_t t = 0; t < kThreads; ++t) {
+            std::thread worker([&] {
+                for (uint64_t n = 0; n < kPerThread; ++n)
+                    if (churn.MarkEligible()) churn.Record(5);
+            });
+            worker.join();
+        }
+        const auto s = churn.Snapshot();
+        const uint64_t expected_samples = kThreads * (kPerThread / 8);
+        REQUIRE_METRIC(s.eligible_calls == kThreads * kPerThread);
+        REQUIRE_METRIC(s.calls == expected_samples);
+        REQUIRE_METRIC(s.total_ns == expected_samples * 5);
         REQUIRE_METRIC(s.per_shard_sampling);
     }
     return 0;

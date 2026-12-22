@@ -50,6 +50,9 @@ jobs:
 
   linux-gcc:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -232,6 +235,9 @@ jobs:
   # 小规模冒烟（4 线程 2 万）加确定性数据完整性用例；race 即失败。
   linux-tsan:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Configure (TSan, Debug)
