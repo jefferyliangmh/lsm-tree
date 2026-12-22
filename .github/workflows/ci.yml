@@ -103,8 +103,7 @@ jobs:
           mkdir -p out/ci
           ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
       - name: Same-runner parent-vs-HEAD metrics overhead A/B
-        if: inputs.run_performance == true
-        if: startsWith(github.ref, 'refs/heads/correctness/')
+        if: inputs.run_performance == true && startsWith(github.ref, 'refs/heads/correctness/')
         run: |
           set -euo pipefail
           mkdir -p out/ci
