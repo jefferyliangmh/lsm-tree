@@ -541,6 +541,59 @@ int main() {
         REQUIRE_METRIC(metadata.calls < metadata.eligible_calls);
     }
     fs::remove_all(metadata_dir, ec);
+
+    // P1-6：使用独立数据库验证非空 WAL 的真实恢复扫描与重放。
+    // 大 MemTable/L0 阈值避免写入期间 Flush；每条写入显式 Sync，
+    // 关闭后重新打开，确保统计来自构造期 WAL replay，而非空库启动。
+    const fs::path recovery_dir = dir.string() + "_nonempty_recovery";
+    fs::remove_all(recovery_dir, ec);
+    {
+        lsm::Options recovery_opt;
+        recovery_opt.db_path = recovery_dir.string();
+        recovery_opt.memtable_bytes = 64ull * 1024 * 1024;
+        recovery_opt.memtable_entries = 100000;
+        recovery_opt.level0_trigger = 100;
+        recovery_opt.sync_wal = false;
+        recovery_opt.collect_write_path_stats = true;
+        recovery_opt.write_path_stats_sample_every = 1;
+        {
+            lsm::DB writer(recovery_opt);
+            lsm::WriteOptions durable;
+            durable.sync = true;
+            for (int i = 0; i < 24; ++i) {
+                const std::string key = "recovery-metric-key-" + std::to_string(i);
+                const std::string value = "recovery-metric-value-" + std::to_string(i);
+                REQUIRE_METRIC(writer.Put(key, value, durable).ok());
+            }
+            const auto before_close = writer.GetStats();
+            REQUIRE_METRIC(before_close.puts == 24);
+            REQUIRE_METRIC(before_close.flushes == 0);
+        }
+
+        {
+            lsm::DB recovered(recovery_opt);
+            const auto recovery = recovered.GetStats();
+            REQUIRE_METRIC(recovery.recovery_metrics_available);
+            REQUIRE_METRIC(recovery.recovery_total_ns > 0);
+            REQUIRE_METRIC(recovery.recovery_manifest_ns > 0);
+            REQUIRE_METRIC(recovery.recovery_wal_scan_ns > 0);
+            REQUIRE_METRIC(recovery.recovery_wal_replay_ns > 0);
+            REQUIRE_METRIC(recovery.recovery_wal_files > 0);
+            REQUIRE_METRIC(recovery.recovery_wal_bytes > 0);
+            REQUIRE_METRIC(recovery.recovery_wal_records_scanned >= 24);
+            REQUIRE_METRIC(recovery.recovery_wal_records_applied >= 24);
+            REQUIRE_METRIC(recovery.recovery_wal_records_applied <=
+                recovery.recovery_wal_records_scanned);
+            for (int i = 0; i < 24; ++i) {
+                const std::string key = "recovery-metric-key-" + std::to_string(i);
+                const std::string expected = "recovery-metric-value-" + std::to_string(i);
+                std::string actual;
+                REQUIRE_METRIC(recovered.Get(key, &actual).ok());
+                REQUIRE_METRIC(actual == expected);
+            }
+        }
+    }
+    fs::remove_all(recovery_dir, ec);
     fs::remove_all(dir, ec);
     return 0;
 }
