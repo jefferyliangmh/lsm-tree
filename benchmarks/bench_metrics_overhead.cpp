@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
     const uint32_t writer_counts[] = { 1, 4 };
     std::printf("[metrics_overhead] operations=%llu repeats=%d value_bytes=256 "
         "sync_wal=0 measured_region=Put_only maintenance=outside_timer writer_threads=1,4 "
-        "shard_warmup=outside_timer sampling_scope=per_shard\n",
+        "shard_warmup=outside_timer sampling_scope=per_slot\n",
         static_cast<unsigned long long>(operations), repeats);
 
     for (size_t thread_index = 0; thread_index < 2; ++thread_index) {
@@ -318,7 +318,7 @@ int main(int argc, char** argv) {
                     writer_threads, modes[m].name, repeat, slot, r.elapsed_ms, r.ns_per_op,
                     r.ops_per_sec, static_cast<unsigned long long>(r.eligible),
                     static_cast<unsigned long long>(r.sampled), r.write_sample_every,
-                    r.write_sampling_per_shard ? "per_shard" : "legacy_or_unknown", r.sampling_ratio,
+                    r.write_sampling_per_shard ? "per_slot" : "legacy_or_unknown", r.sampling_ratio,
                     static_cast<unsigned long long>(r.flushes),
                     static_cast<unsigned long long>(r.compactions),
                     static_cast<unsigned long long>(r.flush_stage_eligible_calls),

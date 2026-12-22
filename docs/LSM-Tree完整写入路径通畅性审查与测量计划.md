@@ -535,3 +535,12 @@ CI Run `50806981039` / commit `90853dfb591ba04e87c31454d857e0bbce0a9718` 的 `me
 - 直方图样本数或桶计数饱和时，百分位边界不可用；阶段耗时外推只有在采样启用、样本与 eligible 分母非零、计数未饱和且配置没有混合时才可用。未采样/配置混合必须报告 unavailable，而不是用 0 或 `UINT64_MAX` 冒充耗时。
 - DB 侧已退役 WAL 汇总器的采样间隔必须与活动 WAL 对应阶段一致，特别是 CAS hole wait；否则轮转合并会把不同采样策略混成一个阶段。
 - 生产默认采集开关不变，写入持久化、WAL/MANIFEST 事务、序列完成水位和恢复语义不变。性能收益以本节最终提交对应的完整 Linux GCC/CTest、metrics overhead 校准、实际写入矩阵和 Linux TSan 结果为准；未完成的 CI 不得登记为 PASS。
+
+
+## 23. 独占槽单写者快路径与分片目录懒分配
+
+- 普通 producer slot 在任一时刻只由一个存活线程持有； eligible、样本 calls、累计耗时、直方图桶和最大值可用 relaxed atomic load/store 完成，不需要每次 CAS RMW。Snapshot 仍读取 atomic，不引入普通非原子数据竞争。 线程退出释放槽位采用 release，后续线程领取槽位采用 acquire，确保复用槽位时新 owner 观察到前一 owner 的最后更新。
+- overflow slot 可能由多个超额线程同时写，继续使用 CAS 饱和加法/增量/最大值更新；分片分配失败的共享后备路径也继续用 CAS。不得把单写者优化套用到这两条共享路径。
+- 每个计数器的槽目录（mutex、129 个原子分片指针和 owned shard 列表）改为首次使用时 CAS 发布的懒分配对象。未启用/未触碰的指标仅保留一个目录指针和后备计数器，避免大量 DB 统计字段常驻 129 个指针表。
+- 目录在计数器析构时统一销毁；DB/WAL 析构必须先停止并 join 所有使用该对象的工作线程。Snapshot 通过目录互斥锁遍历 owned 分片，单个分片数据仍由 relaxed atomic 保持弱一致快照语义。
+- 性能验收必须重新跑关闭观测、仅计数、1/64、1/1 四模式与实际 DB 写入矩阵；同时跑 160+ 并发 overflow slot、线程 churn、Linux TSan。若单写者快路径不能在基准中降低开销，或引入任何丢计数/竞态，则回退，不改变计数正确性契约。

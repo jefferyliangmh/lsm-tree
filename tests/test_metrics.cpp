@@ -24,6 +24,10 @@
 
 int main() {
     using namespace lsm;
+    static_assert(sizeof(AtomicDurationCounter) <= 128,
+        "未启用测量的阶段计数器应保持紧凑，分片目录按需分配");
+    static_assert(sizeof(AtomicLatencyHistogram) <= 1024,
+        "直方图不应在对象内常驻完整分片指针目录");
     {
         AtomicLatencyHistogram histogram;
         auto empty = histogram.Snapshot();
@@ -133,8 +137,8 @@ int main() {
         REQUIRE_METRIC(base.sampling_interval == 64);
         REQUIRE_METRIC(base.mixed_sampling_intervals);
         REQUIRE_METRIC(!base.EstimatedTotalNsAvailable());
-        REQUIRE_METRIC(!base.EstimatedTotalNsOverflowed());
-        REQUIRE_METRIC(base.EstimatedTotalNs() == 0);
+        REQUIRE_METRIC(base.EstimatedTotalNsOverflowed());
+        REQUIRE_METRIC(base.EstimatedTotalNs() == max);
         REQUIRE_METRIC(base.weakly_consistent);
 
         DurationSnapshot active_overflow;
