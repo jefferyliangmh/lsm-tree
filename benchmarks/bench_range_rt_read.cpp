@@ -1,119 +1,288 @@
 // Range-tombstone point-read amplification probe.
-// Build/compact a baseline, delete a centered key range, compact again, then compare
-// identical prebuilt survivor-hit and absent-key workloads. Flush/Compact, key
-// formatting, and warmup are outside timed Get windows. Each phase has 3 rounds and
-// validates returned values/status plus the DB Get counter delta.
+//
+// The same key range is measured before deletion (live hits) and after deletion
+// (range-tombstone misses). Survivor hits and unrelated absent-key misses are
+// controls. Key construction, Flush/Compact, and warmup stay outside timed Get
+// windows. Each class has three rounds with exact counter/layout validation.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
-#include <vector>
 #include <utility>
+#include <vector>
 #include "lsm/db.h"
 #include "lsm/options.h"
+
 using Clock = std::chrono::steady_clock;
 namespace fs = std::filesystem;
-static double Sec(Clock::time_point t) { return std::chrono::duration<double>(Clock::now()-t).count(); }
-static double Median(std::vector<double> v) {
-    std::sort(v.begin(),v.end()); size_t n=v.size();
-    return n%2?v[n/2]:(v[n/2-1]+v[n/2])/2.0;
-}
-static double Mad(const std::vector<double>& v) {
-    double m=Median(v); std::vector<double>d;
-    for(double x:v)d.push_back(std::abs(x-m)); return Median(std::move(d));
-}
-static std::string Key(int i,const char* prefix="key") {
-    char b[40]; std::snprintf(b,sizeof(b),"%s%08d",prefix,i); return b;
-}
-static bool Measure(lsm::DB& db,const char* tag,const std::vector<std::string>& hits,
-    const std::vector<std::string>& misses,const std::string& expected,int reads) {
-    std::string value;
-    for(int i=0;i<reads&&!hits.empty();++i) {
-        auto st=db.Get(hits[static_cast<size_t>(i)%hits.size()],&value);
-        if(!st.ok()||value!=expected)return false;
-    }
-    for(const auto& k:misses) if(!db.Get(k,&value).IsNotFound())return false;
-    std::vector<double> hit_rate,miss_rate,hit_block_reads,miss_block_reads;
-    for(int r=0;r<3;++r) {
-        if(!hits.empty()) {
-            auto before=db.GetStats(); auto t=Clock::now();
-            for(int i=0;i<reads;++i) {
-                auto st=db.Get(hits[static_cast<size_t>(i)%hits.size()],&value);
-                if(!st.ok()||value!=expected)return false;
-            }
-            double sec=Sec(t); auto after=db.GetStats();
-            if(sec<=0||after.gets<before.gets||after.gets-before.gets!=static_cast<uint64_t>(reads)||
-               after.block_reads<before.block_reads||after.block_read_bytes<before.block_read_bytes)return false;
-            hit_rate.push_back(reads/sec);
-            hit_block_reads.push_back(static_cast<double>(after.block_reads-before.block_reads)/reads);
-        }
-        auto before=db.GetStats(); auto t=Clock::now();
-        for(const auto& k:misses) if(!db.Get(k,&value).IsNotFound())return false;
-        double sec=Sec(t); auto after=db.GetStats();
-        if(sec<=0||after.gets<before.gets||after.gets-before.gets!=static_cast<uint64_t>(reads)||
-           after.block_reads<before.block_reads||after.block_read_bytes<before.block_read_bytes)return false;
-        miss_rate.push_back(reads/sec);
-        miss_block_reads.push_back(static_cast<double>(after.block_reads-before.block_reads)/reads);
-    }
-    if(!hit_rate.empty())std::printf("[%s-hit] n=%d rounds=3 ops/s median=%.0f MAD=%.0f "
-        "logical_block_reads/get=%.4f\n",tag,reads,Median(hit_rate),Mad(hit_rate),Median(hit_block_reads));
-    std::printf("[%s-miss] n=%d rounds=3 ops/s median=%.0f MAD=%.0f "
-        "logical_block_reads/get=%.4f\n",tag,reads,Median(miss_rate),Mad(miss_rate),Median(miss_block_reads));
+
+static bool ParseBoundedInt(const char* text, int minimum, int maximum, int* value) {
+    if (!text || !*text || !value) return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(text, &end, 10);
+    if (end == text || *end != '\0' || parsed < minimum || parsed > maximum)
+        return false;
+    *value = static_cast<int>(parsed);
     return true;
 }
-int main(int argc,char**argv) {
-    int total=argc>1?std::atoi(argv[1]):1000000;
-    int value_bytes=argc>2?std::atoi(argv[2]):100;
-    int del_pct=argc>3?std::atoi(argv[3]):50;
-    int reads=argc>4?std::atoi(argv[4]):total;
-    fs::path dir=argc>5?fs::path(argv[5]):fs::path("out/bench_range_rt_read");
-    if(total<100||total>10000000||value_bytes<1||value_bytes>1048576||
-       del_pct<0||del_pct>100||reads<1||reads>10000000)return 2;
-    std::error_code ec; fs::remove_all(dir,ec); if(ec)return 1;
-    fs::create_directories(dir,ec); if(ec)return 1;
-    bool ok=true;
+static double Sec(Clock::time_point t) {
+    return std::chrono::duration<double>(Clock::now() - t).count();
+}
+static double Median(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0;
+}
+static double Mad(const std::vector<double>& v) {
+    if (v.empty()) return 0.0;
+    const double m = Median(v);
+    std::vector<double> d;
+    d.reserve(v.size());
+    for (double x : v) d.push_back(std::abs(x - m));
+    return Median(std::move(d));
+}
+static std::string Key(int i, const char* prefix = "key") {
+    char b[40];
+    std::snprintf(b, sizeof(b), "%s%08d", prefix, i);
+    return b;
+}
+static bool MaintenanceIdle(const lsm::Stats& s) {
+    return s.pending_compaction_bytes == 0 && s.immutable_memtables == 0 &&
+        s.flush_backlog_depth == 0 && s.flush_tasks_inflight == 0 &&
+        s.compaction_backlog_depth == 0 && s.compaction_tasks_inflight == 0 &&
+        s.flush_tasks_submitted == s.flush_tasks_started &&
+        s.scheduler_flush_tasks == s.flush_tasks_submitted &&
+        s.compaction_tasks_submitted == s.compaction_tasks_started &&
+        s.scheduler_compaction_tasks == s.compaction_tasks_submitted;
+}
+static bool SameReadLayout(const lsm::Stats& base,
+    const lsm::Stats& before, const lsm::Stats& after) {
+    return MaintenanceIdle(base) && MaintenanceIdle(before) && MaintenanceIdle(after) &&
+        base.level_files == before.level_files && base.level_files == after.level_files &&
+        base.flushes == before.flushes && base.flushes == after.flushes &&
+        base.compactions == before.compactions && base.compactions == after.compactions &&
+        base.flush_tasks_submitted == before.flush_tasks_submitted &&
+        base.flush_tasks_submitted == after.flush_tasks_submitted &&
+        base.flush_tasks_started == before.flush_tasks_started &&
+        base.flush_tasks_started == after.flush_tasks_started &&
+        base.scheduler_flush_tasks == before.scheduler_flush_tasks &&
+        base.scheduler_flush_tasks == after.scheduler_flush_tasks &&
+        base.compaction_tasks_submitted == before.compaction_tasks_submitted &&
+        base.compaction_tasks_submitted == after.compaction_tasks_submitted &&
+        base.compaction_tasks_started == before.compaction_tasks_started &&
+        base.compaction_tasks_started == after.compaction_tasks_started &&
+        base.scheduler_compaction_tasks == before.scheduler_compaction_tasks &&
+        base.scheduler_compaction_tasks == after.scheduler_compaction_tasks;
+}
+struct ReadResult {
+    std::vector<double> ops_s;
+    std::vector<double> block_reads_per_get;
+    std::vector<double> block_bytes_per_get;
+    std::vector<double> cache_hit_pct;
+};
+static bool RunReadClass(lsm::DB& db, const char* label,
+    const std::vector<std::string>& keys, const std::string& expected,
+    bool expect_not_found, int reads, ReadResult* result) {
+    if (!result || keys.empty() || reads < 1) return keys.empty();
+    std::string value;
+    auto verify_one = [&](const std::string& key) {
+        const auto status = db.Get(key, &value);
+        return expect_not_found ? status.IsNotFound() :
+            (status.ok() && value == expected);
+    };
+
+    // Warm the exact same query sequence before taking the measured baseline.
+    for (int i = 0; i < reads; ++i)
+        if (!verify_one(keys[static_cast<size_t>(i) % keys.size()])) return false;
+    const lsm::Stats stable = db.GetStats(true);
+    if (!MaintenanceIdle(stable)) return false;
+
+    result->ops_s.clear();
+    result->block_reads_per_get.clear();
+    result->block_bytes_per_get.clear();
+    result->cache_hit_pct.clear();
+    for (int round = 0; round < 3; ++round) {
+        const lsm::Stats before = db.GetStats(true);
+        if (!MaintenanceIdle(before)) return false;
+        const auto begin = Clock::now();
+        for (int i = 0; i < reads; ++i) {
+            if (!verify_one(keys[static_cast<size_t>(i) % keys.size()])) {
+                std::fprintf(stderr, "%s round=%d value/status mismatch at op=%d\n",
+                    label, round + 1, i);
+                return false;
+            }
+        }
+        const double seconds = Sec(begin);
+        const lsm::Stats after = db.GetStats(true);
+        if (seconds <= 0.0 || after.gets < before.gets ||
+            after.gets - before.gets != static_cast<uint64_t>(reads) ||
+            after.block_reads < before.block_reads ||
+            after.block_read_bytes < before.block_read_bytes ||
+            after.block_cache_lookups < before.block_cache_lookups ||
+            after.block_cache_hits < before.block_cache_hits ||
+            after.block_cache_misses < before.block_cache_misses ||
+            !SameReadLayout(stable, before, after)) {
+            std::fprintf(stderr, "%s round=%d counters/layout not stable\n", label, round + 1);
+            return false;
+        }
+        const uint64_t block_reads = after.block_reads - before.block_reads;
+        const uint64_t block_bytes = after.block_read_bytes - before.block_read_bytes;
+        const uint64_t lookups = after.block_cache_lookups - before.block_cache_lookups;
+        const uint64_t cache_hits = after.block_cache_hits - before.block_cache_hits;
+        const uint64_t cache_misses = after.block_cache_misses - before.block_cache_misses;
+        if (lookups != cache_hits + cache_misses) {
+            std::fprintf(stderr, "%s round=%d block-cache counters do not reconcile\n",
+                label, round + 1);
+            return false;
+        }
+        result->ops_s.push_back(static_cast<double>(reads) / seconds);
+        result->block_reads_per_get.push_back(static_cast<double>(block_reads) / reads);
+        result->block_bytes_per_get.push_back(static_cast<double>(block_bytes) / reads);
+        if (lookups != 0)
+            result->cache_hit_pct.push_back(static_cast<double>(cache_hits) / lookups * 100.0);
+    }
+    const double cache_hit = result->cache_hit_pct.empty() ? -1.0 :
+        Median(result->cache_hit_pct);
+    std::printf("[%s] n=%d rounds=3 ops/s median=%.0f MAD=%.0f "
+        "logical_block_reads/get=%.4f logical_block_bytes/get=%.1f cache_hit=%s\n",
+        label, reads, Median(result->ops_s), Mad(result->ops_s),
+        Median(result->block_reads_per_get), Median(result->block_bytes_per_get),
+        cache_hit < 0.0 ? "unavailable" : std::to_string(cache_hit).c_str());
+    return true;
+}
+static bool Measure(lsm::DB& db, const char* tag,
+    const std::vector<std::string>& survivors,
+    const std::vector<std::string>& range_keys,
+    const std::vector<std::string>& absent_keys,
+    const std::string& expected, int reads, bool range_deleted) {
+    ReadResult survivor_result, range_result, absent_result;
+    const std::string survivor_label = std::string(tag) + "-survivor-hit";
+    const std::string range_label = std::string(tag) +
+        (range_deleted ? "-deleted-range-miss" : "-range-live-hit");
+    const std::string absent_label = std::string(tag) + "-absent-control-miss";
+    return RunReadClass(db, survivor_label.c_str(), survivors, expected, false,
+               reads, &survivor_result) &&
+        RunReadClass(db, range_label.c_str(), range_keys, expected, range_deleted,
+               reads, &range_result) &&
+        RunReadClass(db, absent_label.c_str(), absent_keys, expected, true,
+               reads, &absent_result);
+}
+
+int main(int argc, char** argv) {
+    int total = 1000000;
+    int value_bytes = 100;
+    int delete_pct = 50;
+    int reads = 0;
+    if (argc > 6 ||
+        (argc > 1 && !ParseBoundedInt(argv[1], 100, 10000000, &total)) ||
+        (argc > 2 && !ParseBoundedInt(argv[2], 1, 1048576, &value_bytes)) ||
+        (argc > 3 && !ParseBoundedInt(argv[3], 0, 100, &delete_pct)) ||
+        (argc > 4 && !ParseBoundedInt(argv[4], 1, 10000000, &reads))) {
+        std::fprintf(stderr, "usage: %s [total:100..10000000] [value_bytes:1..1048576] "
+            "[delete_pct:0..100] [reads:1..10000000] [parent_dir]\n", argv[0]);
+        return 2;
+    }
+    if (argc <= 4) reads = total;
+    const fs::path parent = argc > 5 ? fs::path(argv[5]) : fs::temp_directory_path();
+    if (parent.empty() || parent == parent.root_path()) {
+        std::fprintf(stderr, "unsafe range benchmark parent directory\n");
+        return 2;
+    }
+    // argv[5] is a parent directory, never the DB directory itself. This benchmark
+    // creates and removes only its unique child, so an accidental parent path cannot
+    // cause recursive deletion of user data.
+    const fs::path dir = parent / ("lsm_range_rt_read-" +
+        std::to_string(Clock::now().time_since_epoch().count()));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (ec) return 1;
+    bool ok = true;
     {
-        lsm::Options opt; opt.db_path=dir.string(); opt.sync_wal=false; opt.level0_trigger=1;
-        lsm::DB db(opt); std::string value(static_cast<size_t>(value_bytes),'x');
-        std::vector<std::string> all; all.reserve(total);
-        for(int i=0;i<total;++i)all.push_back(Key(i));
-        int deleted=static_cast<int>(static_cast<int64_t>(total)*del_pct/100);
-        int lo=(total-deleted)/2, hi=lo+deleted;
-        std::vector<std::string> hit; hit.reserve(total-deleted);
-        for(int i=0;i<total;++i)if(i<lo||i>=hi)hit.push_back(all[static_cast<size_t>(i)]);
-        std::vector<std::string> miss; miss.reserve(reads);
-        for(int i=0;i<reads;++i)miss.push_back(Key(i,"zzz"));
-        auto t=Clock::now();
-        for(const auto& k:all)if(!db.Put(k,value).ok()){ok=false;break;}
-        double write_sec=Sec(t);
-        if(ok&&(write_sec<=0||db.GetStats().puts!=static_cast<uint64_t>(total)))ok=false;
-        if(ok&&!db.Flush().ok())ok=false;
-        if(ok&&!db.Compact().ok())ok=false;
-        if(ok) {
-            auto st=db.GetStats();
-            std::printf("[baseline] writes=%d write_sec=%.3f ops/s=%.0f L0=%zu flushes=%llu compactions=%llu\n",
-                total,write_sec,total/write_sec,st.level_files.empty()?0:st.level_files[0],
-                static_cast<unsigned long long>(st.flushes),static_cast<unsigned long long>(st.compactions));
-            ok=Measure(db,"baseline",hit,miss,value,reads);
+        lsm::Options opt;
+        opt.db_path = dir.string();
+        opt.sync_wal = false;
+        opt.level0_trigger = 1;
+        lsm::DB db(opt);
+        const std::string value(static_cast<size_t>(value_bytes), 'x');
+        std::vector<std::string> all;
+        all.reserve(static_cast<size_t>(total));
+        for (int i = 0; i < total; ++i) all.push_back(Key(i));
+
+        const int deleted = static_cast<int>(static_cast<int64_t>(total) * delete_pct / 100);
+        const int lo = (total - deleted) / 2;
+        const int hi = lo + deleted;
+        std::vector<std::string> survivors;
+        std::vector<std::string> range_keys;
+        survivors.reserve(static_cast<size_t>(total - deleted));
+        range_keys.reserve(static_cast<size_t>(deleted));
+        for (int i = 0; i < total; ++i) {
+            if (i < lo || i >= hi) survivors.push_back(all[static_cast<size_t>(i)]);
+            else range_keys.push_back(all[static_cast<size_t>(i)]);
         }
-        if(ok&&deleted>0&&!db.DeleteRange(Key(lo),Key(hi)).ok())ok=false;
-        if(ok&&deleted>0&&!db.Flush().ok())ok=false;
-        if(ok&&deleted>0&&!db.Compact().ok())ok=false;
-        if(ok) {
-            auto st=db.GetStats();
-            std::printf("[range-tombstone] deleted=%d/%d range=[%d,%d) L0=%zu flushes=%llu compactions=%llu\n",
-                deleted,total,lo,hi,st.level_files.empty()?0:st.level_files[0],
-                static_cast<unsigned long long>(st.flushes),static_cast<unsigned long long>(st.compactions));
-            ok=Measure(db,"range-tombstone",hit,miss,value,reads);
+        std::vector<std::string> absent_keys;
+        absent_keys.reserve(static_cast<size_t>(reads));
+        for (int i = 0; i < reads; ++i) absent_keys.push_back(Key(i, "zzz"));
+
+        const auto write_begin = Clock::now();
+        for (const auto& key : all) {
+            if (!db.Put(key, value).ok()) {
+                ok = false;
+                break;
+            }
         }
-        if(ok&&deleted>0) {
+        const double write_sec = Sec(write_begin);
+        if (ok && (write_sec <= 0.0 ||
+            db.GetStats(true).puts != static_cast<uint64_t>(total))) ok = false;
+        if (ok && !db.Flush().ok()) ok = false;
+        if (ok && !db.Compact().ok()) ok = false;
+        if (ok) {
+            const lsm::Stats baseline = db.GetStats(true);
+            if (!MaintenanceIdle(baseline)) ok = false;
+            std::printf("[baseline] writes=%d write_sec=%.3f ops/s=%.0f L0=%zu "
+                "flushes=%llu compactions=%llu\n",
+                total, write_sec, total / write_sec,
+                baseline.level_files.empty() ? 0 : baseline.level_files[0],
+                static_cast<unsigned long long>(baseline.flushes),
+                static_cast<unsigned long long>(baseline.compactions));
+            if (ok) ok = Measure(db, "baseline", survivors, range_keys, absent_keys,
+                value, reads, false);
+        }
+
+        const lsm::Stats before_delete = db.GetStats(true);
+        if (ok && deleted > 0 && !db.DeleteRange(Key(lo), Key(hi)).ok()) ok = false;
+        if (ok && deleted > 0 && !db.Flush().ok()) ok = false;
+        if (ok && deleted > 0 && !db.Compact().ok()) ok = false;
+        if (ok) {
+            const lsm::Stats after_delete = db.GetStats(true);
+            if (!MaintenanceIdle(after_delete)) ok = false;
+            if (deleted > 0 &&
+                (after_delete.compactions <= before_delete.compactions ||
+                 after_delete.compaction_output_bytes <= before_delete.compaction_output_bytes)) {
+                std::fprintf(stderr, "range tombstone did not produce measured compaction output\n");
+                ok = false;
+            }
+            std::printf("[range-tombstone] deleted=%d/%d range=[%d,%d) L0=%zu "
+                "flushes=%llu compactions=%llu compact_out_bytes=%llu\n",
+                deleted, total, lo, hi,
+                after_delete.level_files.empty() ? 0 : after_delete.level_files[0],
+                static_cast<unsigned long long>(after_delete.flushes),
+                static_cast<unsigned long long>(after_delete.compactions),
+                static_cast<unsigned long long>(after_delete.compaction_output_bytes));
+            if (ok) ok = Measure(db, "range-tombstone", survivors, range_keys, absent_keys,
+                value, reads, deleted > 0);
+        }
+        if (ok && deleted > 0) {
             std::string got;
-            if(!db.Get(Key((lo+hi)/2),&got).IsNotFound())ok=false;
-            if(!hit.empty()&&(!db.Get(hit.front(),&got).ok()||got!=value))ok=false;
+            if (!db.Get(Key((lo + hi) / 2), &got).IsNotFound()) ok = false;
+            if (!survivors.empty() &&
+                (!db.Get(survivors.front(), &got).ok() || got != value)) ok = false;
         }
     }
-    fs::remove_all(dir,ec); return ok&&!ec?0:1;
+    fs::remove_all(dir, ec);
+    return ok && !ec ? 0 : 1;
 }

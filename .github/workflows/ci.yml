@@ -278,10 +278,14 @@ jobs:
           ./build-linux/lsm_bench_dual_sync 10 /tmp/lsm-dual-sync-smoke 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_wb 2 100 1000 0 0 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_write_l1 2 1000 2 2>&1 | tee -a out/ci/measurement-smoke.log
+          # WAL Append 探针验证 sequence 唯一连续；成功计数不在 Append 热路径共享原子化。
+          ./build-linux/lsm_wal_probe 2 1000 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_mpsc_seq_probe 2 1000 2 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_memtable 1000 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_read_scale 10000 1000 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_read_amp 800001 2 0 2>&1 | tee -a out/ci/measurement-smoke.log
+          # 同一删除范围键在 tombstone 前后分别验证命中/NotFound，防止只测不相关的 absent key。
+          ./build-linux/lsm_bench_range_rt_read 10000 64 50 10000 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_io_account 2 1000 256 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_metrics_overhead 1000 3 2>&1 | tee -a out/ci/measurement-smoke.log
           # 奇数操作数覆盖混合 Put/Get 两类各自的 1/64 样本尾窗。
