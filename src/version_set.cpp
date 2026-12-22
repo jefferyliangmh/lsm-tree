@@ -362,10 +362,18 @@ namespace lsm {
             throw std::length_error("SST level exceeds Version capacity");
         if (target_level >= levels.size()) levels.resize(target_level + 1);
 
-        FileMeta m{ f.file_number, f.smallest_ikey, f.largest_ikey, f.file_size,
-                   std::move(reader), f.last_sequence, false, {}, {} };
-        // Meta block 快路径: 从 reader 的 meta_off_ 推断 has_meta
-        if (m.reader) m.has_meta = m.reader->HasMeta();
+        // 显式逐字段赋值，避免 FileMeta 后续新增成员时聚合初始化遗漏字段；
+        // 值初始化先将标量置零，字符串/句柄保持空态，再填入持久化元数据。
+        FileMeta m{};
+        m.number = f.file_number;
+        m.smallest_ikey = f.smallest_ikey;
+        m.largest_ikey = f.largest_ikey;
+        m.file_size = f.file_size;
+        m.reader = std::move(reader);
+        m.last_sequence = f.last_sequence;
+        m.has_meta = m.reader && m.reader->HasMeta();
+        m.meta_smallest_user = f.meta_smallest_user;
+        m.meta_largest_user = f.meta_largest_user;
         // Q5 数据/元数据范围分离：meta 区覆盖范围单独记录，供 Overlapping 并集。
         m.meta_smallest_user = f.meta_smallest_user;
         m.meta_largest_user = f.meta_largest_user;
