@@ -364,8 +364,10 @@ inline void MergeDurationSnapshot(DurationSnapshot* total,
     total->eligible_calls_overflow |= active.eligible_calls_overflow;
     total->max_ns = std::max(total->max_ns, active.max_ns);
     if (empty) total->sampling_interval = active.sampling_interval;
-    else if (active.eligible_calls != 0 && total->sampling_interval != active.sampling_interval)
+    else if (active.eligible_calls != 0 && total->sampling_interval != active.sampling_interval) {
+        total->sampling_interval = active.sampling_interval;
         total->mixed_sampling_intervals = true;
+    }
     total->mixed_sampling_intervals |= active.mixed_sampling_intervals;
     total->per_shard_sampling |= active.per_shard_sampling;
     total->weakly_consistent = true;

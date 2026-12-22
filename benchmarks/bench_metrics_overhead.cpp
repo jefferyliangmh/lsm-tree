@@ -63,12 +63,14 @@ namespace {
         opt.sync_wal = false;
         opt.collect_write_path_stats = enabled;
         opt.write_path_stats_sample_every = sample_every;
-        // 通过大 MemTable 避免 Put 计时区间触发后台轮转；维护路径在计时外显式排空。
-        // 真实后台 Flush/Compaction 计时覆盖由 metrics_integration 独立验证。
-        // 当前轮结束后显式 Flush/Compact，相关维护不计入 Put throughput。
+        // 每个 writer 在计时窗口外先执行预热 Put，建立该线程实际会触碰的计数器分片。
+        // 预热条数对齐到采样周期边界；基线快照在预热后取得，计数与吞吐均只统计后续负载。
+        const uint64_t warmup_per_thread = sample_every > 1 ? sample_every - 1 : 1;
+        const uint64_t total_warmup = warmup_per_thread * writer_threads;
+        // 通过大 MemTable 避免预热与 Put 计时区间触发后台轮转；维护路径在计时外显式排空。
         opt.memtable_bytes = std::max<size_t>(512ull * 1024,
-            static_cast<size_t>(operations) * 512ull);
-        opt.memtable_entries = static_cast<size_t>(operations) + 1;
+            static_cast<size_t>(operations + total_warmup) * 512ull);
+        opt.memtable_entries = static_cast<size_t>(operations + total_warmup) + 1;
         opt.level0_trigger = 2;
         opt.flush_threads = 1;
         opt.compaction_threads = 1;
@@ -98,14 +100,26 @@ namespace {
         for (uint32_t worker = 0; worker < writer_threads; ++worker) {
             workers.emplace_back([&, worker] {
                 const auto& worker_keys = keys[worker];
+                for (uint64_t n = 0; n < warmup_per_thread; ++n) {
+                    const std::string warmup_key = "metrics-overhead-warmup-" +
+                        std::to_string(worker) + "-" + std::to_string(n);
+                    const lsm::Status warmup = db.Put(warmup_key, value);
+                    if (!warmup.ok()) {
+                        errors[worker] = "warmup key=" + warmup_key +
+                            " status=" + warmup.ToString();
+                        break;
+                    }
+                }
                 ready.fetch_add(1, std::memory_order_release);
                 while (!start.load(std::memory_order_acquire))
                     std::this_thread::yield();
-                for (const auto& key : worker_keys) {
-                    const lsm::Status st = db.Put(key, value);
-                    if (!st.ok()) {
-                        errors[worker] = "key=" + key + " status=" + st.ToString();
-                        break;
+                if (errors[worker].empty()) {
+                    for (const auto& key : worker_keys) {
+                        const lsm::Status st = db.Put(key, value);
+                        if (!st.ok()) {
+                            errors[worker] = "key=" + key + " status=" + st.ToString();
+                            break;
+                        }
                     }
                 }
             });
@@ -113,6 +127,7 @@ namespace {
         while (ready.load(std::memory_order_acquire) != writer_threads)
             std::this_thread::yield();
 
+        const auto stats_before = db.GetStats();
         const auto begin = Clock::now();
         start.store(true, std::memory_order_release);
         for (auto& worker : workers) worker.join();
@@ -139,18 +154,22 @@ namespace {
         out.ns_per_op = elapsed_ns / static_cast<double>(operations);
         out.ops_per_sec = static_cast<double>(operations) * 1.0e9 / elapsed_ns;
         const auto stats = db.GetStats();
-        if (enabled && (stats.write_calls != operations ||
-            stats.write_successes != operations || stats.write_failures != 0)) {
+        if (enabled && (stats.write_calls - stats_before.write_calls != operations ||
+            stats.write_successes - stats_before.write_successes != operations ||
+            stats.write_failures - stats_before.write_failures != 0)) {
             std::fprintf(stderr,
                 "mode=%s repeat=%d write request accounting mismatch calls=%llu success=%llu fail=%llu\\n",
-                mode, repeat, static_cast<unsigned long long>(stats.write_calls),
-                static_cast<unsigned long long>(stats.write_successes),
-                static_cast<unsigned long long>(stats.write_failures));
+                mode, repeat, static_cast<unsigned long long>(stats.write_calls - stats_before.write_calls),
+                static_cast<unsigned long long>(stats.write_successes - stats_before.write_successes),
+                static_cast<unsigned long long>(stats.write_failures - stats_before.write_failures));
             std::exit(1);
         }
-        out.eligible = stats.write_path.write_latency.eligible_count;
-        out.sampled = stats.write_path.write_latency.count;
-        out.sampling_ratio = stats.write_path.write_latency.ObservedSamplingRatio();
+        out.eligible = stats.write_path.write_latency.eligible_count -
+            stats_before.write_path.write_latency.eligible_count;
+        out.sampled = stats.write_path.write_latency.count -
+            stats_before.write_path.write_latency.count;
+        out.sampling_ratio = out.eligible == 0 ? 0.0 :
+            static_cast<double>(out.sampled) / static_cast<double>(out.eligible);
         out.write_sample_every = stats.write_path.write_latency.sampling_interval;
         out.write_sampling_per_shard = stats.write_path.write_latency.per_shard_sampling;
         out.flushes = stats.flushes;
@@ -214,14 +233,19 @@ namespace {
                 expected_write_samples += worker_operations / sample_every;
             }
         }
+        const uint64_t eligible_delta =
+            stats.write_path.write_latency.eligible_count -
+            stats_before.write_path.write_latency.eligible_count;
+        const uint64_t sample_delta =
+            stats.write_path.write_latency.count -
+            stats_before.write_path.write_latency.count;
         if (stats.flushes == 0 || (enabled &&
             (out.flush_stage_eligible_calls == 0 ||
-             stats.write_path.write_latency.eligible_count != operations ||
+             eligible_delta != operations ||
              stats.write_path.write_latency.sampling_interval != sample_every ||
              !stats.write_path.write_latency.per_shard_sampling ||
-             (sample_every == 0 && stats.write_path.write_latency.count != 0) ||
-             (sample_every > 0 &&
-                stats.write_path.write_latency.count != expected_write_samples)))) {
+             (sample_every == 0 && sample_delta != 0) ||
+             (sample_every > 0 && sample_delta != expected_write_samples)))) {
             std::fprintf(stderr,
                 "mode=%s repeat=%d Put sampling or explicit Flush coverage is invalid\\n",
                 mode, repeat);
@@ -266,7 +290,8 @@ int main(int argc, char** argv) {
     };
     const uint32_t writer_counts[] = { 1, 4 };
     std::printf("[metrics_overhead] operations=%llu repeats=%d value_bytes=256 "
-        "sync_wal=0 measured_region=Put_only maintenance=outside_timer writer_threads=1,4\n",
+        "sync_wal=0 measured_region=Put_only maintenance=outside_timer writer_threads=1,4 "
+        "shard_warmup=outside_timer sampling_scope=per_shard\n",
         static_cast<unsigned long long>(operations), repeats);
 
     for (size_t thread_index = 0; thread_index < 2; ++thread_index) {
