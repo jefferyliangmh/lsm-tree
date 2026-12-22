@@ -1177,6 +1177,8 @@ namespace lsm {
             uint64_t recovery_wal_records_applied = 0;
             uint64_t recovery_sst_files = 0;
             uint64_t recovery_sst_bytes = 0;
+            // 区分 disabled 与 enabled_no_samples；否则全零计时字段无法判定是否启用。
+            bool write_path_stats_enabled = false;
         };
 
     };

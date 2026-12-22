@@ -226,11 +226,32 @@ int main(int argc, char** argv) {
                 stats.compaction_backlog_depth == 0 &&
                 stats.flush_tasks_inflight == 0 &&
                 stats.compaction_tasks_inflight == 0 &&
+                stats.flush_tasks_submitted == stats.flush_tasks_started &&
+                stats.flush_tasks_started == stats.scheduler_flush_tasks &&
+                stats.compaction_tasks_submitted == stats.compaction_tasks_started &&
+                stats.compaction_tasks_started == stats.scheduler_compaction_tasks &&
                 samples_complete(stats);
             if (settled) break;
             std::this_thread::sleep_for(1ms);
         } while (std::chrono::steady_clock::now() < settled_deadline);
         REQUIRE_METRIC(settled);
+        REQUIRE_METRIC(stats.write_path_stats_enabled);
+        REQUIRE_METRIC(stats.flush_tasks_submitted == stats.flush_tasks_started);
+        REQUIRE_METRIC(stats.flush_tasks_started == stats.scheduler_flush_tasks);
+        REQUIRE_METRIC(stats.compaction_tasks_submitted == stats.compaction_tasks_started);
+        REQUIRE_METRIC(stats.compaction_tasks_started == stats.scheduler_compaction_tasks);
+
+        std::string write_path_property;
+        REQUIRE_METRIC(db.GetProperty("lsm.write-path", &write_path_property).ok());
+        for (const char* key : {
+            "schema=3", "write_path_stats_enabled=1",
+            "checkpoint_gate_wait_calls=", "wal_metadata_commit_calls=",
+            "wal_cas_node_acquire_calls=", "memtable_skiplist_search_calls=",
+            "memtable_arena_fast_allocate_calls=", "write_lock_hold_calls=",
+            "completion_lock_hold_calls="
+        }) {
+            REQUIRE_METRIC(write_path_property.find(key) != std::string::npos);
+        }
 
         REQUIRE_METRIC(stats.weakly_consistent);
         REQUIRE_METRIC(stats.recovery_metrics_available);
@@ -539,6 +560,20 @@ int main(int argc, char** argv) {
     // WAL metadata callback 的活动计时器与 DB 轮转累计器必须采用相同采样间隔。
     // 24 次显式同步写会真实触发 durable-boundary -> MANIFEST 元数据回调；
     // 大 MemTable 避免 Flush/WAL generation rotation 引入额外 callback 次数。
+    const fs::path disabled_dir = dir.string() + "_disabled_metrics";
+    fs::remove_all(disabled_dir, ec);
+    {
+        lsm::Options disabled_opt;
+        disabled_opt.db_path = disabled_dir.string();
+        lsm::DB disabled_db(disabled_opt);
+        const auto disabled_stats = disabled_db.GetStats();
+        REQUIRE_METRIC(!disabled_stats.write_path_stats_enabled);
+        std::string disabled_property;
+        REQUIRE_METRIC(disabled_db.GetProperty("lsm.write-path", &disabled_property).ok());
+        REQUIRE_METRIC(disabled_property.find("write_path_stats_enabled=0") != std::string::npos);
+    }
+    fs::remove_all(disabled_dir, ec);
+
     const fs::path metadata_dir = dir.string() + "_metadata_sampled";
     fs::remove_all(metadata_dir, ec);
     {
