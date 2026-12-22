@@ -729,4 +729,25 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 - 对第 31 节的性能矩阵 opt-in 修改进行二次 YAML 审查时，发现 Same-runner parent-vs-HEAD metrics overhead A/B 步骤存在两个同级 `if:` 键：一个限制 `run_performance`，另一个限制 correctness 分支。重复映射键不能可靠表达逻辑 AND，且可能导致 GitHub Actions workflow 校验失败。
 - 已合并为单个条件：`inputs.run_performance == true && startsWith(github.ref, 'refs/heads/correctness/')`，保留“显式启用长性能矩阵”与“仅 correctness 分支执行 parent-vs-HEAD A/B”两个限制。
 - 静态复核当前工作流文本：相邻重复 `if:` 条件数为 0；该步骤的组合条件存在。仍需等待修正后的 push workflow 完成，才能将 workflow 语法/执行状态标记为 CI 已验证。
-- 旧 run #1533 由门禁修正前的 workflow 生成，仍可能继续执行旧长性能步骤；新 YAML 不会追溯修改已启动的 run。该 run 的 Linux GCC 全量构建、CTest、quick smoke、短 profile smoke 和 TSan 已通过；长性能矩阵仍在运行，尚无最终结论。
+- 旧 run #1533 由门禁修正前的 workflow 生成，后续 push 触发分支 concurrency 后该 run 最终以 cancelled 结束；Linux GCC 全量构建、CTest、quick smoke、短 profile smoke 和 TSan 均已通过。metrics overhead 校准与节点归因诊断已完成；same-runner A/B 仅完成两组完整配对并在第三组中途取消，不能作为验收结论；实际 DB 矩阵及后续 WAL-CAS/Flush/Soak 步骤均跳过。
+
+## 33. 2026-12-22 Linux 诊断运行结果与证据边界
+
+### 运行身份
+
+- workflow run：#1533（run id 51006725771），head SHA `f9f88c426b983fb32334dbc70ad9824018fcf312`。
+- 环境：Ubuntu 26.04.1、GCC 15.2.0、Linux x86_64、4 vCPU Intel Xeon Platinum 8573C、ext4；构建类型 Release。
+- 运行最终状态：cancelled。Linux GCC 构建、CTest、quick smoke、2 秒 profile smoke、write-path node attribution、metrics overhead calibration 均成功；Linux TSan 成功；same-runner A/B 在两组完整配对后中断；实际 DB write matrix、CAS/Flush A/B 和 Soak 未执行。
+
+### 已完成的有效诊断数据
+
+- write-path profile：4 threads × 5,000 puts、20,000 次 128B value Put，关闭 WAL sync，collect_write_path_stats 以 1/64 采样。Put 计时窗口 0.080s，20,000 成功、0 失败，约 250,477 Put/s；后续完整 stage-profile 窗口覆盖 Put + Flush + Compact，共 15 Flush、7 Compaction。Flush submitted/started/completed=15/15/15；Compaction=10/10/10；窗口结束 backlog=0/0。该吞吐为单次诊断运行，不能作为多轮性能验收。
+- 统计开销校准（每模式 5 repeats，median）：单线程 disabled=890.1 ns/op、hot counters=1,249.8 ns/op、1/64=1,301.8 ns/op、1/1=3,171.3 ns/op；四线程 disabled=1,380.6 ns/op、hot counters=1,689.1 ns/op、1/64=1,723.3 ns/op、1/1=2,893.8 ns/op。相对 disabled 的非配对中位数增幅分别约为：单线程 +40.4%/+46.3%/+256.3%，四线程 +22.3%/+24.8%/+109.6%。这些数据再次说明 1/64 与全量采样不能用于生产吞吐报告。
+- WAL-CAS 阶段诊断：CAS_writer_completion_wait=2,876.40 ns/write；wal_append_inclusive=3,676.88 ns/write；WritableFile Append=383.47 ns/write；Flush=21.96 ns/write；Sync=1,016.21 ns/write；completion_spin_iterations=49.8494/write；completion_yields=1.7168/write；CAS leader contention=0.2069/write。completion wait 包含等待者等待和 leader 服务/I/O 的重叠区间，禁止与 Append/Sync 相加；本数据是 1/64 采样诊断值，不能直接推导 CPU 时间或收益。
+- 本次诊断观察到 CAS node pool hits=0.9973/write、misses=0.0027/write；MPSC ticket reserve=84.22 ns/op、release link=36.85 ns/op、queue drain=362.56 ns/op、batch assemble=70.63 ns/op。上述阶段均按采样估算解释，且父子项可能 inclusive。
+
+### A/B 完整性与后续决策
+
+- metrics overhead 校准自身完成 5 repeats；但 same-runner parent-vs-HEAD A/B 的 baseline/head SHA 为历史 TLS-cache 对照（84546f9c... 与 57661d7d...），不是当前测量修复的代码对照；且仅两组完整配对，第三组中途取消。因此不得将其用于当前代码性能结论。
+- 实际 DB write performance matrix 未运行，当前 HEAD 的关闭插桩正式吞吐基线仍缺失。CAS completion wait 虽是本次阶段值中较大的项目，但由于其 inclusive 定义、采样方式和缺少正式 A/B，现阶段只把它列为候选，不直接改动默认 spin budget 或 WAL leader/follower 算法。
+- 下一轮应通过显式启用 run_performance 的 workflow_dispatch，先补齐当前 SHA 的正式 DB 基线，再执行 completion spin budget 的交错 A/B（0/250/1000/4000 等预算），每个配置固定 SHA、同 runner、足够配对轮数，校验 Put 数、错误数和恢复正确性。性能矩阵未完成前不提交 WAL 热路径策略变更。
