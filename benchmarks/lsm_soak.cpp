@@ -1342,19 +1342,34 @@ int main(int argc, char** argv) {
             final_maintenance_quiescent && immutable_publish_monotonic
             ? std::to_string(static_cast<double>(immutable_publish_delta) / 1.0e6)
             : "unavailable";
+        // flushes 是成功发布的 immutable/SST 数；scheduler_flush_tasks 是调度器工单数。
+        // 一个工单可发布多个 immutable，前台 DB::Flush 也可直接发布，因此二者不可相等比较。
+        const bool flush_publish_monotonic = run_end_stats.flushes >= run_start_stats.flushes;
+        const bool flush_scheduler_monotonic =
+            run_end_stats.scheduler_flush_tasks >= run_start_stats.scheduler_flush_tasks;
+        const uint64_t flush_published_delta = flush_publish_monotonic
+            ? run_end_stats.flushes - run_start_stats.flushes : 0;
+        const uint64_t flush_scheduler_completed_delta = flush_scheduler_monotonic
+            ? run_end_stats.scheduler_flush_tasks - run_start_stats.scheduler_flush_tasks : 0;
+        const std::string flush_published_value = flush_publish_monotonic
+            ? std::to_string(flush_published_delta) : "unavailable";
+        const std::string flush_scheduler_completed_value = flush_scheduler_monotonic
+            ? std::to_string(flush_scheduler_completed_delta) : "unavailable";
+        const std::string compaction_completed_value =
+            run_end_stats.compactions >= run_start_stats.compactions
+            ? std::to_string(run_end_stats.compactions - run_start_stats.compactions) : "unavailable";
+        const std::string compaction_output_value =
+            run_end_stats.compaction_output_bytes >= run_start_stats.compaction_output_bytes
+            ? std::to_string(run_end_stats.compaction_output_bytes - run_start_stats.compaction_output_bytes)
+            : "unavailable";
         SoakLog(report,
             "[profile_final] snapshot=%s immutable_enqueue_to_publish_latency_sum_ms=%s "
-            "flush_completed_delta=%llu compaction_completed_delta=%llu "
-            "compaction_output_bytes_delta=%llu\n",
+            "flush_published_delta=%s flush_scheduler_completed_delta=%s "
+            "compaction_completed_delta=%s compaction_output_bytes_delta=%s\\n",
             final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
-            immutable_publish_ms.c_str(),
-            static_cast<unsigned long long>(run_end_stats.flushes >= run_start_stats.flushes
-                ? run_end_stats.flushes - run_start_stats.flushes : 0),
-            static_cast<unsigned long long>(run_end_stats.compactions >= run_start_stats.compactions
-                ? run_end_stats.compactions - run_start_stats.compactions : 0),
-            static_cast<unsigned long long>(run_end_stats.compaction_output_bytes >=
-                run_start_stats.compaction_output_bytes
-                ? run_end_stats.compaction_output_bytes - run_start_stats.compaction_output_bytes : 0));
+            immutable_publish_ms.c_str(), flush_published_value.c_str(),
+            flush_scheduler_completed_value.c_str(), compaction_completed_value.c_str(),
+            compaction_output_value.c_str());
     }
     const uint64_t compactions_delta = run_end_stats.compactions >= run_start_stats.compactions
         ? run_end_stats.compactions - run_start_stats.compactions : 0;

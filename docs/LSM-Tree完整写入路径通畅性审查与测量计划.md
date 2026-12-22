@@ -1525,3 +1525,21 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - Windows MSVC 整体验证仍待合并主分支前执行。
 - 本轮通过证明测量链路可运行、口径可信和 Soak 收尾闭合；不等于正式性能基线建立，也不表示所有微观阶段均已覆盖。
 - 下一步优先做一次定向、至少五轮的测量开销 A/B（先固定负载与 runner），再依据结果判断默认采样配置是否有可接受扰动；随后选择一个明确瓶颈开展单变量参数实验。避免同时启动无关的全量性能矩阵。
+
+
+## 61. 2026-12-23 Soak Flush 发布数与调度工单数拆分
+
+CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最终调度器生命周期 `684/684/684`。复核 `DB::FlushOldestImmutable`、`FlushImmutablesParallel`、`DB::Flush` 和 Stats 赋值路径后，确认两组数统计不同对象：
+
+- `Stats::flushes` 在每个 immutable 成功提交并发布后递增，表示成功发布的 immutable/SST 数；前台 `DB::Flush()` 和后台 Flush 工单都可能触发发布，一个后台工单也可能发布多个 immutable。
+- `Stats::scheduler_flush_tasks` 来自调度器 `FlushCompleted()`，表示已完成的后台 Flush 工单数。
+- 因此 685 与 684 的差异不能仅凭差值归因于某一次前台收尾 Flush，也不能要求二者相等。
+
+本轮将最终 Soak 字段拆为：
+
+- `flush_published_delta`：成功发布的 immutable/SST 数。
+- `flush_scheduler_completed_delta`：后台调度器完成工单数。
+
+两个字段分别执行单调性检查；若快照计数回退，输出 `unavailable`，不再静默输出 0。Compaction 的 `compaction_completed_delta` 仍表示实际完成 Compaction 数，调度器生命周期仍由最终 quiescence 行单独报告。
+
+验收：必须核对新字段同时出现、数值与 Stats 差分一致，且 Soak 最终 backlog/inflight=0；不得将发布数量和调度工单数量合并成单一“Flush 完成数”。
