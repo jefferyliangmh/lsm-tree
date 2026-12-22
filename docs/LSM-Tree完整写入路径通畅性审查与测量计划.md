@@ -1066,3 +1066,11 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - #1551 的 ReadAmp 0 block reads/Get 和 100% cache hit 数据仅能说明当前配置下的热缓存吞吐，不能作为读放大对比结论；历史值保留作诊断，不与新 8MiB 缓存结果直接比较。
 - 当前修正已完成静态准备，尚待提交和 Linux GCC/CTest/TSan/measurement-smoke 验证。ReadAmp 新 cache miss 断言如未被实际配置满足，会有意使 smoke 失败，届时需按真实 cache/block 口径复核，不得删除断言来恢复绿灯。
+
+
+## 45. 2026-12-22 ReadAmp post-compact 分支编译修复
+
+- CI #1552：Linux TSan 目标构建与并发/快照/WAL/DB 数据完整性 smoke 通过；Linux GCC 全目标构建在 `bench_read_amp.cpp` 失败。
+- 根因是给 post-compact 多条件 `if` 增加 backlog/inflight/task-counter 检查时，条件末尾误删左花括号。编译器在后续 `else` 报 expected `}`，其余变量未声明错误均为该括号缺失引起的级联诊断。
+- 已恢复 `if (...) {`，保持原有失败分支日志与 `ok=false` 在大括号内、成功分支 `else` 与之配对；不改变 Compact 成功条件、计数口径、缓存容量、读延迟或生产代码。
+- 本次修正尚待新的 Linux GCC 全目标构建、CTest、TSan 和完整 measurement-smoke 验证；#1552 不记为全绿。

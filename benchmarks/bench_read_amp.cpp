@@ -316,7 +316,7 @@ int main(int argc, char** argv) {
                         compacted.flush_tasks_submitted != compacted.flush_tasks_started ||
                         compacted.scheduler_flush_tasks != compacted.flush_tasks_submitted ||
                         compacted.compaction_tasks_submitted != compacted.compaction_tasks_started ||
-                        compacted.scheduler_compaction_tasks != compacted.compaction_tasks_submitted)
+                        compacted.scheduler_compaction_tasks != compacted.compaction_tasks_submitted) {
                         std::fprintf(stderr,
                             "post-compact layout invalid: L0=%zu before=%zu pending=%llu immutable=%zu compactions=%llu before_compactions=%llu\n",
                             l0_files, before_compact_l0,
