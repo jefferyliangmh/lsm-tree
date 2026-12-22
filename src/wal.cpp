@@ -2214,6 +2214,9 @@ namespace lsm {
     WAL::WriteStats WAL::GetWriteStats() const noexcept { return GetWriteStats(false); }
 
     WAL::WriteStats WAL::GetWriteStats(bool quiescent_snapshot) const noexcept {
+        const auto snapshot_metrics = [quiescent_snapshot](const auto& counter) {
+            return quiescent_snapshot ? counter.SnapshotQuiescent() : counter.Snapshot();
+        };
         WriteStats stats;
         stats.mutex_wait_ns = mutex_wait_ns_.load(std::memory_order_relaxed);
         stats.queue_wait_ns = queue_wait_ns_.load(std::memory_order_relaxed);

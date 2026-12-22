@@ -652,10 +652,10 @@ inline void MergeDurationSnapshot(DurationSnapshot* total,
     } else {
         total->quiescent_snapshot = total->quiescent_snapshot && active.quiescent_snapshot;
         total->weakly_consistent = total->weakly_consistent || active.weakly_consistent;
-    }
-    else if (active.eligible_calls != 0 && total->sampling_interval != active.sampling_interval) {
-        total->sampling_interval = active.sampling_interval;
-        total->mixed_sampling_intervals = true;
+        if (active.eligible_calls != 0 && total->sampling_interval != active.sampling_interval) {
+            total->sampling_interval = active.sampling_interval;
+            total->mixed_sampling_intervals = true;
+        }
     }
     total->mixed_sampling_intervals |= active.mixed_sampling_intervals;
     total->per_shard_sampling |= active.per_shard_sampling;

@@ -352,7 +352,7 @@ int main() {
         REQUIRE_METRIC(!reset.eligible_calls_overflow && !reset.mixed_sampling_intervals);
         for (uint64_t i = 0; i < 4; ++i)
             if (duration.MarkEligible()) duration.Record(25);
-        const auto after = duration.Snapshot();
+        const auto after = duration.SnapshotQuiescent();
         REQUIRE_METRIC(after.eligible_calls == 4 && after.calls == 1);
         REQUIRE_METRIC(after.total_ns == 25 && after.sampling_interval == 4);
         REQUIRE_METRIC(after.EstimatedTotalNs() == 100);
@@ -365,7 +365,7 @@ int main() {
         for (uint64_t i = 0; i < 8; ++i) {
             if (duration.MarkEligible()) duration.Record(100 + i);
         }
-        const auto d = duration.Snapshot();
+        const auto d = duration.SnapshotQuiescent();
         REQUIRE_METRIC(d.eligible_calls == 8);
         REQUIRE_METRIC(d.calls == 2);
         REQUIRE_METRIC(d.sampling_interval == 4);
@@ -402,7 +402,7 @@ int main() {
         AtomicDurationCounter merged;
         merged.SetSamplingInterval(4);
         merged.Merge(d);
-        const auto m = merged.Snapshot();
+        const auto m = merged.SnapshotQuiescent();
         REQUIRE_METRIC(m.eligible_calls == 8);
         REQUIRE_METRIC(m.calls == 2);
         REQUIRE_METRIC(m.total_ns == 210);

@@ -92,7 +92,7 @@ static uint64_t Delta(uint64_t before, uint64_t after) {
     return after >= before ? after - before : 0;
 }
 
-// 计算两个弱一致快照间的采样估算总耗时。
+// 计算两个静止窗口快照间的采样估算总耗时。
 // 必须使用“增量样本均值 × 增量 eligible 次数”，不能直接用 sampled total / ops，
 // 否则 1/N 采样会把展示数值低估约 N 倍；也不使用整个生命周期比值替代窗口口径。
 static uint64_t EstimatedDurationDelta(const lsm::DurationSnapshot& before,

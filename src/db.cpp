@@ -6485,6 +6485,10 @@ namespace lsm {
     Stats DB::GetStats() const { return GetStats(false); }
 
     Stats DB::GetStats(bool quiescent_snapshot) const {
+        // 静止标记由调用方承担；本函数不暂停 DB/WAL 工作线程。
+        const auto snapshot_metrics = [quiescent_snapshot](const auto& counter) {
+            return quiescent_snapshot ? counter.SnapshotQuiescent() : counter.Snapshot();
+        };
         Stats s;
         s.puts = impl_->stats_.puts.load(std::memory_order_relaxed);
         s.write_calls = impl_->stats_.write_calls.load(std::memory_order_relaxed);
