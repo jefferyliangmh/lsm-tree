@@ -99,9 +99,9 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out/ci
-          baseline_sha="$(git rev-parse HEAD^)"
-          head_sha="$(git rev-parse HEAD)"
-          echo "[same_runner_ab] baseline_sha=$baseline_sha head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
+          baseline_sha="$(git rev-parse HEAD^^)"
+          head_sha="$(git rev-parse HEAD^)"
+          echo "[same_runner_ab] baseline_sha=$baseline_sha head_sha=$head_sha comparison=pre_tls_cache_vs_tls_cache" | tee out/ci/metrics-overhead-same-runner.log
           git worktree add --detach /tmp/lsm-metrics-baseline "$baseline_sha"
           cmake -S /tmp/lsm-metrics-baseline -B /tmp/lsm-metrics-baseline-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/lsm-metrics-baseline-build --target lsm_bench_metrics_overhead --parallel 2
