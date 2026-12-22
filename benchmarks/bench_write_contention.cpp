@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -111,6 +112,24 @@ double CoefficientOfVariationPct(const std::vector<double>& values) {
     }
     return std::sqrt(variance / static_cast<double>(values.size())) /
         std::abs(mean) * 100.0;
+}
+
+std::string FreshPath(const std::string& suffix) {
+    std::filesystem::path root;
+#ifdef _WIN32
+    char temp[MAX_PATH] = {};
+    if (::GetTempPathA(MAX_PATH, temp) == 0)
+        root = std::filesystem::temp_directory_path();
+    else
+        root = temp;
+#else
+    root = std::filesystem::temp_directory_path();
+#endif
+    const auto path = root / ("lsm_write_contention_" + suffix);
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+    if (ec) throw std::runtime_error("cannot clear benchmark directory: " + ec.message());
+    return path.string();
 }
 
 void PrintPercentile(const char* name,
