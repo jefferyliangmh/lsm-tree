@@ -6337,9 +6337,15 @@ namespace lsm {
             append_kv("compaction_mutex_wait_ns", wp.compaction_mutex_wait_ns);
             append_kv("immutable_publish_ns", wp.immutable_publish_ns);
             append_kv("compaction_lock_hold_ns", wp.compaction_lock_hold_ns);
-            append_kv("write_lock_hold_est_ns", wp.write_lock_hold.EstimatedTotalNs());
-            append_kv("memtable_lock_hold_est_ns", wp.memtable_lock_hold.EstimatedTotalNs());
-            append_kv("completion_lock_hold_est_ns", wp.completion_lock_hold.EstimatedTotalNs());
+            append_kv("write_lock_hold_est_available", wp.write_lock_hold.EstimatedTotalNsAvailable() ? 1 : 0);
+            append_kv("write_lock_hold_est_ns", wp.write_lock_hold.EstimatedTotalNsAvailable()
+                ? wp.write_lock_hold.EstimatedTotalNs() : 0);
+            append_kv("memtable_lock_hold_est_available", wp.memtable_lock_hold.EstimatedTotalNsAvailable() ? 1 : 0);
+            append_kv("memtable_lock_hold_est_ns", wp.memtable_lock_hold.EstimatedTotalNsAvailable()
+                ? wp.memtable_lock_hold.EstimatedTotalNs() : 0);
+            append_kv("completion_lock_hold_est_available", wp.completion_lock_hold.EstimatedTotalNsAvailable() ? 1 : 0);
+            append_kv("completion_lock_hold_est_ns", wp.completion_lock_hold.EstimatedTotalNsAvailable()
+                ? wp.completion_lock_hold.EstimatedTotalNs() : 0);
             append_kv("wal_mutex_wait_ns", wp.wal_mutex_wait_ns);
             append_kv("wal_follower_cv_wait_ns", wp.wal_queue_wait_ns);
             append_kv("wal_ticket_order_wait_ns", wp.wal_ticket_wait_ns);
@@ -6371,8 +6377,11 @@ namespace lsm {
                     duration.eligible_calls);
                 append_kv((std::string(prefix) + "_sampling_interval").c_str(),
                     duration.sampling_interval);
+                const bool estimate_available = duration.EstimatedTotalNsAvailable();
+                append_kv((std::string(prefix) + "_estimated_total_ns_available").c_str(),
+                    estimate_available ? 1 : 0);
                 append_kv((std::string(prefix) + "_estimated_total_ns").c_str(),
-                    duration.EstimatedTotalNs());
+                    estimate_available ? duration.EstimatedTotalNs() : 0);
             };
             // 写路径各阶段分别输出 eligible/sample 分母和估算累计值。
             append_duration("capacity_wait", wp.capacity_wait);
@@ -6627,20 +6636,28 @@ namespace lsm {
         s.write_path.capacity_wait = snapshot_metrics(impl_->stats_.capacity_wait);
         s.write_path.capacity_mutex_wait = snapshot_metrics(impl_->stats_.capacity_mutex_wait);
         s.write_path.capacity_recheck_lock_wait = snapshot_metrics(impl_->stats_.capacity_recheck_lock_wait);
-        s.write_path.capacity_wait_ns = s.write_path.capacity_wait.EstimatedTotalNs();
+        // 普通 GetStats() 返回 weakly-consistent 快照；不可外推时快捷 _ns 字段为 0 占位。
+        // 调用方应检查对应 DurationSnapshot::EstimatedTotalNsAvailable()，不能将 0 当真值。
+        s.write_path.capacity_wait_ns = s.write_path.capacity_wait.EstimatedTotalNsAvailable()
+            ? s.write_path.capacity_wait.EstimatedTotalNs() : 0;
         s.write_path.write_lock_wait = snapshot_metrics(impl_->stats_.write_lock_wait);
         s.write_path.write_lock_hold = snapshot_metrics(impl_->stats_.write_lock_hold);
         s.write_path.memtable_lock_hold = snapshot_metrics(impl_->stats_.memtable_lock_hold);
         s.write_path.completion_lock_hold = snapshot_metrics(impl_->stats_.completion_lock_hold);
-        s.write_path.write_lock_wait_ns = s.write_path.write_lock_wait.EstimatedTotalNs();
+        s.write_path.write_lock_wait_ns = s.write_path.write_lock_wait.EstimatedTotalNsAvailable()
+            ? s.write_path.write_lock_wait.EstimatedTotalNs() : 0;
         s.write_path.wal_append = snapshot_metrics(impl_->stats_.wal_append);
-        s.write_path.wal_append_ns = s.write_path.wal_append.EstimatedTotalNs();
+        s.write_path.wal_append_ns = s.write_path.wal_append.EstimatedTotalNsAvailable()
+            ? s.write_path.wal_append.EstimatedTotalNs() : 0;
         s.write_path.memtable_lock_wait = snapshot_metrics(impl_->stats_.memtable_lock_wait);
-        s.write_path.memtable_lock_wait_ns = s.write_path.memtable_lock_wait.EstimatedTotalNs();
+        s.write_path.memtable_lock_wait_ns = s.write_path.memtable_lock_wait.EstimatedTotalNsAvailable()
+            ? s.write_path.memtable_lock_wait.EstimatedTotalNs() : 0;
         s.write_path.memtable_add = snapshot_metrics(impl_->stats_.memtable_add);
-        s.write_path.memtable_add_ns = s.write_path.memtable_add.EstimatedTotalNs();
+        s.write_path.memtable_add_ns = s.write_path.memtable_add.EstimatedTotalNsAvailable()
+            ? s.write_path.memtable_add.EstimatedTotalNs() : 0;
         s.write_path.rotation = snapshot_metrics(impl_->stats_.rotation);
-        s.write_path.rotation_ns = s.write_path.rotation.EstimatedTotalNs();
+        s.write_path.rotation_ns = s.write_path.rotation.EstimatedTotalNsAvailable()
+            ? s.write_path.rotation.EstimatedTotalNs() : 0;
         s.write_path.checkpoint_gate_wait = snapshot_metrics(impl_->stats_.checkpoint_gate_wait);
         s.write_path.completion_prepare = snapshot_metrics(impl_->stats_.completion_prepare);
         s.write_path.completion_prepare_lock_wait = snapshot_metrics(impl_->stats_.completion_prepare_lock_wait);

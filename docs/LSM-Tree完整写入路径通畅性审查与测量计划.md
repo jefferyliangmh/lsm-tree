@@ -683,3 +683,35 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 - 本轮合并后必须执行 Linux GCC Release 全量构建/CTest、Linux TSan、bench smoke 与 artifact 核查。
 - Windows 专属探针和 Windows 编译仍按开发阶段约定暂跳过；合并主分支前必须补齐 Windows MSVC 整体测试。
 - 固定 SHA 的同 runner TLS-cache A/B 必须确认日志中 baseline 为 \`84546f9c246b92ab6af0cab05bb793314c18f9b3\`、cached 为 \`57661d7dd048d15c34ec9d896efe73fc4b8634e6\`。任何 SHA 不符、构建失败、样本数不符或计数校验失败均不得发布性能结论。
+
+
+## 30. 2026-12-22 全量审查：估算耗时可用性与热路径重构入口
+
+### 已确认并修复的测量缺陷
+
+- DB::GetProperty("lsm.write-path") 原先调用普通 GetStats()，该路径产生 weakly-consistent DurationSnapshot；EstimatedTotalNsAvailable() 明确要求 quiescent snapshot，因此所有估算累计值在属性输出中实际为 0。
+- 原属性同时输出 *_estimated_total_ns，却没有输出可用性状态。监控端无法区分“真实零耗时”和“当前快照不允许外推”，违反第 4.3 节三态/缺失值要求，也会让 P1-7 的 93 项阶段数据产生错误解释。
+- 修复后：每个阶段同时输出 *_estimated_total_ns_available 和 *_estimated_total_ns；仅在可用时输出估算值，否则 0 只作为兼容占位，并由 available=0 明确标识。三项锁持有估算字段采用同样规则。Stats 结构中的六项快捷 _ns 值也只在对应 DurationSnapshot 可外推时赋值；普通快照的 0 必须与对应 snapshot 的可用性一起解释。
+- GetStats() 不会为了生成指标而暂停写线程；没有放宽 quiescent 要求，没有把 weak snapshot 伪装成静止快照，也没有改变任何写入、WAL、MANIFEST、Flush 或 Compaction 行为。
+
+### 审查证据与边界
+
+- include/lsm/metrics.h：核对分片/TLS 缓存、eligible 与 sample 分母、饱和标志、弱一致 Snapshot、quiescent Snapshot 和 nearest-rank 桶边界；TLS 缓存只改变分片定位，不改变采样相位或分片归属。
+- src/db.cpp / include/lsm/db.h：核对 WriteInternal 的背压→WAL→MemTable→完成水位/读视图路径、93 项阶段快照汇总、lsm.write-path 与 lsm.pending 输出；确认普通 GetStats 是弱一致快照，不能用于事务/持久性判定。
+- src/wal.cpp / include/lsm/wal.h：核对 legacy ticket 与 CAS leader/follower 的等待分段、Append/Flush/Sync 与 durable-boundary 的重叠定义；各等待阶段 inclusive，不得相加。
+- src/version_set.cpp / include/lsm/version_set.h：核对 MANIFEST Append+Sync 后发布 Version 的顺序、失败后 commit-state-uncertain 粘滞状态，以及 FileMeta 新增范围字段的值初始化/恢复赋值。
+- tests/test_metrics_integration.cpp：现有集成测试覆盖 93 项阶段属性、任务 submitted/started/completed 闭合、真实后台 Flush/Compaction 阶段和 pending 属性；本次增加普通弱一致属性快照的估算可用性断言。
+- benchmarks/bench_metrics_overhead.cpp / benchmarks/bench_write_path_profile.cpp / benchmarks/lsm_soak.cpp：核对计时窗口、计数增量、采样比例、回退/溢出处理及 Put 与尾部 Flush/Compact 窗口边界。历史 A/B 中硬件不同或两端生产代码相同的样本不作为优化收益证据。
+
+### 进入库代码重构的测量依据
+
+- 已归档的测量扰动基线（20,000 次 256B Put、5 轮交错中位数）显示：单线程关闭统计 616.1 ns/op，仅计数 866.9 ns/op（+40.71%），1/64 为 911.2 ns/op（+47.90%）；四线程分别为 1,220.7、1,369.6（+12.20%）、1,490.7 ns/op（+22.12%）。这些是观测扰动数据，不是当前 HEAD 的生产性能结论。
+- 已有历史审计指出 MemTable Add + mutex 约占写路径 2.7%；因此不以“改成 CAS/无锁 SkipList”作为默认方向。后续优化先用 collect_write_path_stats=false 的真实 DB 基准定位，再对单一候选做同 runner、固定 SHA、交错多轮 A/B。
+- 当前最值得先复核的候选是写成功路径上的全局 AtomicStats 更新、阶段计时点的 eligible 计数/分片查找成本，以及 WAL CAS 完成等待/批次组装；是否重构由关闭插桩基线与独立代理测量共同决定，不能把观测代码自身开销误判为产品路径瓶颈。
+
+### 本批验证状态
+
+- 源码审查与修改：完成；GetProperty 弱一致估算状态缺失已修正。
+- 编译/测试：待针对性 Linux GCC 构建与 metrics integration 测试；本批不运行完整性能矩阵，不触发 Soak、全量 A/B 或 Windows 测试。
+- 性能重构：进入 P2 前的基线复核/候选筛选；当前没有新增性能收益结论。
+- 仍需在当前 SHA 上单独完成的验收：Linux GCC 编译 + metrics_integration；其余全量 correctness/TSan 按功能改动批次安排，性能矩阵仅在有明确单变量假设时触发。

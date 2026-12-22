@@ -389,9 +389,13 @@ int main(int argc, char** argv) {
             const std::string calls_key = std::string(prefix) + "_calls=";
             const std::string eligible_key = std::string(prefix) + "_eligible_calls=";
             const std::string interval_key = std::string(prefix) + "_sampling_interval=";
+            const std::string estimate_available_key =
+                std::string(prefix) + "_estimated_total_ns_available=0\n";
             REQUIRE_METRIC(write_path_property.find(calls_key) != std::string::npos);
             REQUIRE_METRIC(write_path_property.find(eligible_key) != std::string::npos);
             REQUIRE_METRIC(write_path_property.find(interval_key) != std::string::npos);
+            // GetProperty 使用普通 weak snapshot；禁止把不可外推的估算值伪装成 0ns 真值。
+            REQUIRE_METRIC(write_path_property.find(estimate_available_key) != std::string::npos);
         }
 
         std::string pending_property;

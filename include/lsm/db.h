@@ -69,7 +69,8 @@ namespace lsm {
     // WAL 细分项 = 已轮转代际的累计 + 当前活跃 WAL 的实时值。
     struct WritePathStats {
         // 高频阶段各自维护独立采样分母；*_ns 是该阶段样本均值 × eligible 数的估计值。
-        // 每项必须与末尾对应 DurationSnapshot 的 calls/eligible_calls/sampling_interval 一起解读。
+        // 只有对应 DurationSnapshot::EstimatedTotalNsAvailable() 为 true 时才有效；
+        // 普通 GetStats() 弱一致快照的 *_ns 为 0 占位，不代表真实零耗时。
         // sample_every=1 时全采样；sample_every=0 时只累计 eligible 数，不产生时长样本。
         uint64_t capacity_wait_ns = 0;       // WaitForWriteCapacity 整体准入耗时：检查 + 阻塞
         uint64_t write_lock_wait_ns = 0;     // 估计的 write_mu_ 共享锁等待（ns）
@@ -643,7 +644,7 @@ namespace lsm {
         //   "lsm.stats"        全量计数（puts/gets/flushes/compactions/字节/背压等）
         //   "lsm.level-files"  各层文件数（L0=.. L1=.. ...）
         //   "lsm.level-bytes"  各层 SST 字节
-        //   "lsm.write-path"   写路径分段耗时占比
+        //   "lsm.write-path"   写路径阶段耗时、样本分母与估算可用性
         //   "lsm.compaction"   归并输入/输出字节、写放大、分层产出、冲突拦截
         //   "lsm.pending"      待归并字节估算（写停预警）
         // 返回: OK 且 *value 填文本；未知属性名返回 InvalidArgument。
