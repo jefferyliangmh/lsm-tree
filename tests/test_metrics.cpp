@@ -12,6 +12,7 @@
 #include <future>
 #include <limits>
 #include <thread>
+#include <vector>
 
 #define REQUIRE_METRIC(condition) do { \
     if (!(condition)) { \
@@ -56,6 +57,26 @@ int main() {
         REQUIRE_METRIC(p50.lower_bound_ns == 2 && p50.upper_bound_ns == 3);
         REQUIRE_METRIC(s.PercentileNs(50) == 3);
         REQUIRE_METRIC(s.max_ns == std::numeric_limits<uint64_t>::max());
+
+        LatencyHistogramSnapshot saturated_count;
+        saturated_count.count = 1;
+        saturated_count.buckets[0] = 1;
+        saturated_count.count_overflow = true;
+        REQUIRE_METRIC(!saturated_count.PercentileBounds(50).available);
+        saturated_count.count_overflow = false;
+        saturated_count.buckets_overflow = true;
+        REQUIRE_METRIC(!saturated_count.PercentileBounds(50).available);
+    }
+    {
+        // 独立使用直方图时仍保持历史默认 1/64，不依赖 DB 显式配置。
+        AtomicLatencyHistogram default_histogram;
+        for (int i = 0; i < 64; ++i) {
+            ScopedLatencyTimer timer(default_histogram, true);
+        }
+        const auto defaults = default_histogram.Snapshot();
+        REQUIRE_METRIC(defaults.sampling_interval == 64);
+        REQUIRE_METRIC(defaults.eligible_count == 64);
+        REQUIRE_METRIC(defaults.count == 1);
     }
     {
         AtomicLatencyHistogram histogram;
@@ -87,6 +108,7 @@ int main() {
         const auto enabled = histogram.Snapshot();
         REQUIRE_METRIC(enabled.sampling_interval == 8);
         REQUIRE_METRIC(enabled.eligible_count == 3);
+        REQUIRE_METRIC(enabled.mixed_sampling_intervals);
     }
     {
         const uint64_t max = (std::numeric_limits<uint64_t>::max)();
@@ -110,6 +132,9 @@ int main() {
         REQUIRE_METRIC(base.max_ns == 11);
         REQUIRE_METRIC(base.sampling_interval == 64);
         REQUIRE_METRIC(base.mixed_sampling_intervals);
+        REQUIRE_METRIC(!base.EstimatedTotalNsAvailable());
+        REQUIRE_METRIC(!base.EstimatedTotalNsOverflowed());
+        REQUIRE_METRIC(base.EstimatedTotalNs() == 0);
         REQUIRE_METRIC(base.weakly_consistent);
 
         DurationSnapshot active_overflow;
@@ -257,6 +282,7 @@ int main() {
         REQUIRE_METRIC(d.total_ns == 210);
         REQUIRE_METRIC(d.max_ns == 107);
         REQUIRE_METRIC(d.ObservedSamplingRatio() == 0.25);
+        REQUIRE_METRIC(d.EstimatedTotalNsAvailable());
         REQUIRE_METRIC(d.EstimatedTotalNs() == 840);
         REQUIRE_METRIC(!d.EstimatedTotalNsOverflowed());
 
@@ -269,6 +295,7 @@ int main() {
         estimated_overflow.eligible_calls = 2;
         estimated_overflow.sampling_interval = 64;
         REQUIRE_METRIC(!estimated_overflow.total_ns_overflow);
+        REQUIRE_METRIC(estimated_overflow.EstimatedTotalNsAvailable());
         REQUIRE_METRIC(estimated_overflow.EstimatedTotalNsOverflowed());
         REQUIRE_METRIC(estimated_overflow.EstimatedTotalNs() ==
             (std::numeric_limits<uint64_t>::max)());
@@ -298,7 +325,27 @@ int main() {
         REQUIRE_METRIC(off.eligible_calls == 8);
         REQUIRE_METRIC(off.calls == 0);
         REQUIRE_METRIC(off.sampling_interval == 0);
+        REQUIRE_METRIC(!off.EstimatedTotalNsAvailable());
+        REQUIRE_METRIC(!off.EstimatedTotalNsOverflowed());
         REQUIRE_METRIC(off.EstimatedTotalNs() == 0);
+
+        DurationSnapshot count_saturated_but_not_timed;
+        count_saturated_but_not_timed.sampling_interval = 0;
+        count_saturated_but_not_timed.eligible_calls = UINT64_MAX;
+        count_saturated_but_not_timed.eligible_calls_overflow = true;
+        REQUIRE_METRIC(!count_saturated_but_not_timed.EstimatedTotalNsAvailable());
+        REQUIRE_METRIC(!count_saturated_but_not_timed.EstimatedTotalNsOverflowed());
+        REQUIRE_METRIC(count_saturated_but_not_timed.EstimatedTotalNs() == 0);
+
+        DurationSnapshot mixed_samples;
+        mixed_samples.total_ns = 100;
+        mixed_samples.calls = 2;
+        mixed_samples.eligible_calls = 8;
+        mixed_samples.sampling_interval = 4;
+        mixed_samples.mixed_sampling_intervals = true;
+        REQUIRE_METRIC(!mixed_samples.EstimatedTotalNsAvailable());
+        REQUIRE_METRIC(!mixed_samples.EstimatedTotalNsOverflowed());
+        REQUIRE_METRIC(mixed_samples.EstimatedTotalNs() == 0);
 
         AtomicDurationCounter partial;
         partial.SetSamplingInterval(64);
@@ -495,6 +542,41 @@ int main() {
         REQUIRE_METRIC(s.calls == expected_samples);
         REQUIRE_METRIC(s.total_ns == expected_samples * 5);
         REQUIRE_METRIC(s.per_shard_sampling);
+    }
+    {
+        // 同时活跃线程超过 128 个独立槽位后，额外线程进入共享 overflow 槽。
+        // 每个线程恰好贡献 8 次 eligible；普通槽与溢出槽各自的总次数均为 8 的倍数，
+        // 因此无论溢出线程之间如何交错，最终样本数都应恰好等于线程数。
+        AtomicDurationCounter overflow;
+        overflow.SetSamplingInterval(8);
+        constexpr uint32_t kThreads = 160;
+        constexpr uint64_t kPerThread = 8;
+        std::atomic<uint32_t> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (uint32_t i = 0; i < kThreads; ++i) {
+            workers.emplace_back([&] {
+                if (overflow.MarkEligible()) overflow.Record(23);
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
+                for (uint64_t n = 1; n < kPerThread; ++n) {
+                    if (overflow.MarkEligible()) overflow.Record(23);
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != kThreads)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (auto& worker : workers) worker.join();
+        const auto s = overflow.Snapshot();
+        REQUIRE_METRIC(s.eligible_calls == kThreads * kPerThread);
+        REQUIRE_METRIC(s.calls == kThreads);
+        REQUIRE_METRIC(s.total_ns == kThreads * 23);
+        REQUIRE_METRIC(s.max_ns == 23);
+        REQUIRE_METRIC(s.per_shard_sampling);
+        REQUIRE_METRIC(!s.eligible_calls_overflow && !s.calls_overflow);
     }
     return 0;
 }

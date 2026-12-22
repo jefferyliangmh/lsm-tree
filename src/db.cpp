@@ -613,9 +613,9 @@ namespace lsm {
             &impl_->stats_.wal_cas_node_acquire, &impl_->stats_.wal_cas_node_recycle,
             &impl_->stats_.wal_cas_enqueue_reserve,
             &impl_->stats_.wal_cas_enqueue_link, &impl_->stats_.wal_cas_queue_drain,
-            &impl_->stats_.wal_cas_batch_assemble, &impl_->stats_.wal_io_mutex_wait,
-            &impl_->stats_.wal_batch_buffer_build, &impl_->stats_.wal_prepare_write,
-            &impl_->stats_.wal_durable_boundary })
+            &impl_->stats_.wal_cas_batch_assemble, &impl_->stats_.wal_cas_hole_wait,
+            &impl_->stats_.wal_io_mutex_wait, &impl_->stats_.wal_batch_buffer_build,
+            &impl_->stats_.wal_prepare_write, &impl_->stats_.wal_durable_boundary })
             stage->SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         // 高频微阶段使用与外层写路径相同的采样间隔；每项独立维护 eligible 分母。
         impl_->stats_.checkpoint_gate_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);

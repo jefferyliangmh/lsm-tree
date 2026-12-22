@@ -264,9 +264,10 @@ namespace lsm {
         // 不得把 diagnostics=1 的结果作为正式发布 A/B 吞吐结论。
         bool        collect_write_path_stats = false;
         // 高频测量采样间隔：0=只记录 eligible 次数、不读时钟；1=全采样；
-        // N=每 N 个 eligible 调用采 1 个。默认 64。
-        // 每个微阶段使用自己的 eligible 分母，窗口估算必须使用 calls/eligible_calls。
-        // 非全采样时阶段总耗时按样本均值扩展为估计值；快照仍然弱一致。
+        // N=每个生产者槽位独立按 N 个 eligible 调用采 1 个。默认 64。
+        // 多线程 sampled 数是各槽位实际样本之和，不保证等于 floor(全局 eligible/N)；
+        // eligible 总数仍准确累计，观察采样率必须使用实际 sampled/eligible。
+        // 阶段外推仅在采样启用、样本分母非零、计数未溢出且采样配置一致时可用。
         uint32_t    write_path_stats_sample_every = 64;
 
         // --- compaction 策略（默认 leveled，与既有行为一致） ---

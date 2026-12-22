@@ -810,7 +810,15 @@ int main(int argc, char** argv) {
                 window_snapshot.eligible_calls = eligible_calls;
                 window_snapshot.sampling_interval = now.sampling_interval;
                 window_snapshot.total_ns_overflow = total_ns_overflow;
-                const bool estimated_delta_overflow = !total_ns_overflow &&
+                window_snapshot.calls_overflow = now.calls_overflow || before.calls_overflow;
+                window_snapshot.eligible_calls_overflow =
+                    now.eligible_calls_overflow || before.eligible_calls_overflow;
+                window_snapshot.per_shard_sampling = now.per_shard_sampling;
+                window_snapshot.mixed_sampling_intervals =
+                    now.mixed_sampling_intervals || before.mixed_sampling_intervals;
+                const bool estimated_delta_available =
+                    window_snapshot.EstimatedTotalNsAvailable();
+                const bool estimated_delta_overflow = estimated_delta_available &&
                     window_snapshot.EstimatedTotalNsOverflowed();
                 const uint64_t estimated_delta_ns = window_snapshot.EstimatedTotalNs();
                 *line += " ";
@@ -822,6 +830,18 @@ int main(int argc, char** argv) {
                 *line += " ";
                 *line += name;
                 *line += "_sample_every=" + std::to_string(now.sampling_interval);
+                *line += " ";
+                *line += name;
+                *line += "_sampling_scope=" +
+                    std::string(now.per_shard_sampling ? "per_slot" : "legacy_or_unknown");
+                *line += " ";
+                *line += name;
+                *line += "_mixed_sampling_intervals=" +
+                    std::to_string(window_snapshot.mixed_sampling_intervals ? 1 : 0);
+                *line += " ";
+                *line += name;
+                *line += "_estimate_available=" +
+                    std::to_string(estimated_delta_available ? 1 : 0);
                 *line += " ";
                 *line += name;
                 *line += "_sampled_ms_delta=" + (total_ns_overflow
@@ -838,17 +858,24 @@ int main(int argc, char** argv) {
                 *line += "_estimate_overflow=" + std::to_string(estimated_delta_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
-                *line += "_ms_delta=" + ((total_ns_overflow || estimated_delta_overflow)
+                *line += "_ms_delta=" + ((!estimated_delta_available || total_ns_overflow ||
+                    estimated_delta_overflow)
                     ? std::string("unavailable")
                     : std::to_string(static_cast<double>(estimated_delta_ns) / 1.0e6));
-                const bool total_estimate_overflow = !now.total_ns_overflow &&
+                const bool total_estimate_available = now.EstimatedTotalNsAvailable();
+                const bool total_estimate_overflow = total_estimate_available &&
                     now.EstimatedTotalNsOverflowed();
+                *line += " ";
+                *line += name;
+                *line += "_total_estimate_available=" +
+                    std::to_string(total_estimate_available ? 1 : 0);
                 *line += " ";
                 *line += name;
                 *line += "_total_estimate_overflow=" + std::to_string(total_estimate_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
-                *line += "_total_ms=" + ((now.total_ns_overflow || total_estimate_overflow)
+                *line += "_total_ms=" + ((!total_estimate_available || now.total_ns_overflow ||
+                    total_estimate_overflow)
                     ? std::string("unavailable")
                     : std::to_string(static_cast<double>(now.EstimatedTotalNs()) / 1.0e6));
             };
@@ -939,13 +966,17 @@ int main(int argc, char** argv) {
                 "write_p50_us_approx=[%.3f,%.3f] write_p50_available=%d "
                 "write_p95_us_approx=[%.3f,%.3f] write_p95_available=%d "
                 "write_p99_us_approx=[%.3f,%.3f] write_p99_available=%d write_max_sampled_us=%.3f "
-                "write_total_ns_overflow=%d "
+                "write_total_ns_overflow=%d write_count_overflow=%d write_buckets_overflow=%d "
+                "write_eligible_overflow=%d write_sampling_scope=%s write_mixed_sampling_intervals=%d "
                 "flush_eligible=%llu flush_sampled=%llu flush_ratio=%.6f flush_every=%u "
                 "flush_p95_ms_approx=[%.3f,%.3f] flush_p95_available=%d flush_total_ns_overflow=%d "
+                "flush_count_overflow=%d flush_buckets_overflow=%d "
                 "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_every=%u "
                 "build_p95_ms_approx=[%.3f,%.3f] build_p95_available=%d build_total_ns_overflow=%d "
+                "build_count_overflow=%d build_buckets_overflow=%d "
                 "compaction_eligible=%llu compaction_sampled=%llu compaction_ratio=%.6f "
-                "compaction_every=%u compaction_p95_ms_approx=[%.3f,%.3f] compaction_p95_available=%d compaction_total_ns_overflow=%d\n",
+                "compaction_every=%u compaction_p95_ms_approx=[%.3f,%.3f] compaction_p95_available=%d "
+                "compaction_total_ns_overflow=%d compaction_count_overflow=%d compaction_buckets_overflow=%d\n",
                 static_cast<unsigned long long>(p.write_latency.eligible_count),
                 static_cast<unsigned long long>(p.write_latency.count), p.write_latency.ObservedSamplingRatio(),
                 p.write_latency.sampling_interval,
@@ -960,6 +991,11 @@ int main(int argc, char** argv) {
                 write_p99.available ? 1 : 0,
                 p.write_latency.max_ns / 1000.0,
                 p.write_latency.total_ns_overflow ? 1 : 0,
+                p.write_latency.count_overflow ? 1 : 0,
+                p.write_latency.buckets_overflow ? 1 : 0,
+                p.write_latency.eligible_count_overflow ? 1 : 0,
+                p.write_latency.per_shard_sampling ? "per_slot" : "legacy_or_unknown",
+                p.write_latency.mixed_sampling_intervals ? 1 : 0,
                 static_cast<unsigned long long>(p.flush_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_latency.count),
                 p.flush_latency.ObservedSamplingRatio(), p.flush_latency.sampling_interval,
@@ -967,6 +1003,8 @@ int main(int argc, char** argv) {
                 flush_p95.available ? flush_p95.upper_bound_ns / 1.0e6 : 0.0,
                 flush_p95.available ? 1 : 0,
                 p.flush_latency.total_ns_overflow ? 1 : 0,
+                p.flush_latency.count_overflow ? 1 : 0,
+                p.flush_latency.buckets_overflow ? 1 : 0,
                 static_cast<unsigned long long>(p.flush_build_latency.eligible_count),
                 static_cast<unsigned long long>(p.flush_build_latency.count),
                 p.flush_build_latency.ObservedSamplingRatio(), p.flush_build_latency.sampling_interval,
@@ -974,13 +1012,17 @@ int main(int argc, char** argv) {
                 build_p95.available ? build_p95.upper_bound_ns / 1.0e6 : 0.0,
                 build_p95.available ? 1 : 0,
                 p.flush_build_latency.total_ns_overflow ? 1 : 0,
+                p.flush_build_latency.count_overflow ? 1 : 0,
+                p.flush_build_latency.buckets_overflow ? 1 : 0,
                 static_cast<unsigned long long>(p.compaction_latency.eligible_count),
                 static_cast<unsigned long long>(p.compaction_latency.count),
                 p.compaction_latency.ObservedSamplingRatio(), p.compaction_latency.sampling_interval,
                 compact_p95.available ? compact_p95.lower_bound_ns / 1.0e6 : 0.0,
                 compact_p95.available ? compact_p95.upper_bound_ns / 1.0e6 : 0.0,
                 compact_p95.available ? 1 : 0,
-                p.compaction_latency.total_ns_overflow ? 1 : 0);
+                p.compaction_latency.total_ns_overflow ? 1 : 0,
+                p.compaction_latency.count_overflow ? 1 : 0,
+                p.compaction_latency.buckets_overflow ? 1 : 0);
         }
 #ifndef _WIN32
         // 句柄分类诊断行（不参与判定）：区分存活堆积 vs 已删在途。

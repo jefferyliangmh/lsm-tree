@@ -176,7 +176,8 @@ namespace lsm {
             // 0=关（默认，就绪即刷）。自适应：按 1µs 片轮询队列序号，
             // 连续 ≈2µs 无新写者即提前带队（停增即止）。
             uint32_t cas_batch_us = 0;
-            // WAL 编码耗时采样间隔；0=只统计 eligible，1=全量，N=每 N 次采 1 次。
+            // WAL 高频阶段采样间隔；0=只统计 eligible，1=全量，N=每个生产者槽位独立采样。
+            // 多线程真实样本数按各槽位汇总；eligible 总数准确，采样率报告实际 sampled/eligible。
             // 置于原字段之后，保持既有聚合初始化参数顺序。
             uint32_t stats_sample_every = 1;
             // 自适应：仅 writer admission count 超过硬件并发数才执行 CAS 聚批。

@@ -173,7 +173,9 @@ struct LatencyHistogramSnapshot {
     }
 
     LatencyPercentileBounds PercentileBounds(double percentile) const noexcept {
-        if (count == 0 || std::isnan(percentile)) return {};
+        // count 或桶计数发生饱和后，rank/累积分布均不再完整，不能报告分位数。
+        if (count == 0 || count_overflow || buckets_overflow || std::isnan(percentile))
+            return {};
         percentile = std::clamp(percentile, 0.0, 100.0);
         const uint64_t rank = std::max<uint64_t>(1,
             static_cast<uint64_t>(std::ceil(static_cast<long double>(count) *
@@ -209,8 +211,15 @@ private:
 
 public:
     // 必须在工作线程启动前设置；配置发布后由并发计时线程只读。
+    // 若在已有 eligible 数据后顺序更改配置，快照标记 mixed，避免把不同采样窗口
+    // 冒充成同一采样策略。配置变更只发生在控制边界，不进入每次 MarkEligible 热路径。
     void SetSamplingInterval(uint32_t interval) noexcept {
+        if (sampling_interval_configured_ && sampling_interval_ != interval &&
+            HasEligibleCalls()) {
+            mixed_sampling_intervals_ = true;
+        }
         sampling_interval_ = interval;
+        sampling_interval_configured_ = true;
     }
 
     bool MarkEligible() noexcept {
@@ -248,6 +257,7 @@ public:
         LatencyHistogramSnapshot out;
         out.sampling_interval = sampling_interval_;
         out.per_shard_sampling = true;
+        out.mixed_sampling_intervals = mixed_sampling_intervals_;
         {
             std::lock_guard<std::mutex> lock(shards_mu_);
             for (const auto& owned : shards_) {
@@ -295,6 +305,16 @@ public:
     }
 
 private:
+    // 仅在 SetSamplingInterval 的控制边界调用；此时按接口约定没有并发写者。
+    bool HasEligibleCalls() const noexcept {
+        if (fallback_eligible_count_.load(std::memory_order_relaxed) != 0) return true;
+        std::lock_guard<std::mutex> lock(shards_mu_);
+        for (const auto& owned : shards_) {
+            if (owned->eligible_count.load(std::memory_order_relaxed) != 0) return true;
+        }
+        return false;
+    }
+
     Shard* GetShard() const noexcept {
         const uint32_t slot = metrics_detail::CurrentMetricThreadShardSlot();
         auto& slot_ptr = shard_slots_[slot];
@@ -313,7 +333,10 @@ private:
         }
     }
 
-    uint32_t sampling_interval_ = 0;
+    // 独立使用时保持历史默认 1/64；DB 构造期会按 Options 显式覆盖。
+    uint32_t sampling_interval_ = 64;
+    bool sampling_interval_configured_ = false;
+    bool mixed_sampling_intervals_ = false;
     mutable std::mutex shards_mu_;
     mutable std::vector<std::unique_ptr<Shard>> shards_;
     mutable std::array<std::atomic<Shard*>, metrics_detail::kMetricShardSlotCount> shard_slots_{};
@@ -369,9 +392,19 @@ struct DurationSnapshot {
             static_cast<double>(calls) / static_cast<double>(eligible_calls);
     }
 
+    // 只有原始样本完整、采样已启用、分母非零且配置一致时，才允许外推阶段总耗时。
+    // interval=0 表示只计数不计时；不能因 eligible/calls 饱和而伪造一个 UINT64_MAX 耗时。
+    bool EstimatedTotalNsAvailable() const noexcept {
+        return sampling_interval != 0 && calls != 0 && eligible_calls != 0 &&
+            !total_ns_overflow && !calls_overflow && !eligible_calls_overflow &&
+            !mixed_sampling_intervals;
+    }
+
+    // 仅表示原始样本耗时饱和，或一个本来可用的外推估算触及 uint64_t 上限。
+    // 调用方应先检查 EstimatedTotalNsAvailable()；不可用不等于估算溢出。
     bool EstimatedTotalNsOverflowed() const noexcept {
-        if (total_ns_overflow || calls_overflow || eligible_calls_overflow) return true;
-        if (sampling_interval == 0 || calls == 0 || eligible_calls == 0) return false;
+        if (total_ns_overflow) return true;
+        if (!EstimatedTotalNsAvailable()) return false;
         const long double estimate = static_cast<long double>(total_ns) *
             static_cast<long double>(eligible_calls) / static_cast<long double>(calls);
         return estimate >= static_cast<long double>(
@@ -379,9 +412,9 @@ struct DurationSnapshot {
     }
 
     uint64_t EstimatedTotalNs() const noexcept {
-        if (EstimatedTotalNsOverflowed())
+        if (total_ns_overflow || EstimatedTotalNsOverflowed())
             return (std::numeric_limits<uint64_t>::max)();
-        if (sampling_interval == 0 || calls == 0 || eligible_calls == 0) return 0;
+        if (!EstimatedTotalNsAvailable()) return 0;
         const long double estimate = static_cast<long double>(total_ns) *
             static_cast<long double>(eligible_calls) / static_cast<long double>(calls);
         return static_cast<uint64_t>(estimate);
