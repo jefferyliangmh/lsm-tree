@@ -444,6 +444,37 @@ public:
         return out;
     }
 
+    // 重置累计窗口。调用方必须先停止并 join 所有 Record/MarkEligible 生产者，
+    // 并确保没有并发 Snapshot；采样间隔与已分配分片保留，采样序号从零重新开始。
+    void Reset() noexcept {
+        if (Directory* directory = directory_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(directory->mutex);
+            for (const auto& owned : directory->owned) {
+                Shard& shard = *owned;
+                for (auto& bucket : shard.buckets) bucket.store(0, std::memory_order_relaxed);
+                shard.count.store(0, std::memory_order_relaxed);
+                shard.total_ns.store(0, std::memory_order_relaxed);
+                shard.max_ns.store(0, std::memory_order_relaxed);
+                shard.eligible_count.store(0, std::memory_order_relaxed);
+                shard.count_overflow.store(false, std::memory_order_relaxed);
+                shard.total_ns_overflow.store(false, std::memory_order_relaxed);
+                shard.eligible_count_overflow.store(false, std::memory_order_relaxed);
+                shard.buckets_overflow.store(false, std::memory_order_relaxed);
+            }
+        }
+        for (auto& bucket : fallback_buckets_) bucket.store(0, std::memory_order_relaxed);
+        fallback_count_.store(0, std::memory_order_relaxed);
+        fallback_total_ns_.store(0, std::memory_order_relaxed);
+        fallback_max_ns_.store(0, std::memory_order_relaxed);
+        fallback_eligible_count_.store(0, std::memory_order_relaxed);
+        fallback_count_overflow_.store(false, std::memory_order_relaxed);
+        fallback_total_overflow_.store(false, std::memory_order_relaxed);
+        fallback_eligible_count_overflow_.store(false, std::memory_order_relaxed);
+        fallback_buckets_overflow_.store(false, std::memory_order_relaxed);
+        fallback_shared_sampling_slot_.store(false, std::memory_order_relaxed);
+        mixed_sampling_intervals_ = false;
+    }
+
 private:
     bool HasEligibleCalls() const noexcept {
         if (fallback_eligible_count_.load(std::memory_order_relaxed) != 0) return true;
@@ -755,6 +786,33 @@ public:
         }
         if (other.shared_sampling_slot)
             fallback_shared_sampling_slot_.store(true, std::memory_order_relaxed);
+    }
+
+    // 重置累计窗口。调用方必须先停止并 join 所有 Record/MarkEligible 生产者，
+    // 并确保没有并发 Snapshot；采样间隔与已分配分片保留，采样序号从零重新开始。
+    void Reset() noexcept {
+        if (Directory* directory = directory_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(directory->mutex);
+            for (const auto& owned : directory->owned) {
+                Shard& shard = *owned;
+                shard.total_ns.store(0, std::memory_order_relaxed);
+                shard.calls.store(0, std::memory_order_relaxed);
+                shard.max_ns.store(0, std::memory_order_relaxed);
+                shard.eligible_calls.store(0, std::memory_order_relaxed);
+                shard.total_overflow.store(false, std::memory_order_relaxed);
+                shard.calls_overflow.store(false, std::memory_order_relaxed);
+                shard.eligible_overflow.store(false, std::memory_order_relaxed);
+            }
+        }
+        fallback_total_ns_.store(0, std::memory_order_relaxed);
+        fallback_calls_.store(0, std::memory_order_relaxed);
+        fallback_max_ns_.store(0, std::memory_order_relaxed);
+        fallback_eligible_calls_.store(0, std::memory_order_relaxed);
+        fallback_shared_sampling_slot_.store(false, std::memory_order_relaxed);
+        fallback_total_overflow_.store(false, std::memory_order_relaxed);
+        fallback_calls_overflow_.store(false, std::memory_order_relaxed);
+        fallback_eligible_overflow_.store(false, std::memory_order_relaxed);
+        mixed_intervals_.store(false, std::memory_order_relaxed);
     }
 
 private:

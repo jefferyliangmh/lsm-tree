@@ -95,6 +95,32 @@ int main() {
         REQUIRE_METRIC(!count_ahead.PercentileBounds(50).available);
     }
     {
+        // Reset 只在生产者静止的窗口边界使用：清空样本/分母/溢出状态，保留 interval。
+        AtomicLatencyHistogram histogram;
+        histogram.SetSamplingInterval(2);
+        for (int i = 0; i < 4; ++i) {
+            ScopedLatencyTimer timer(histogram, true);
+        }
+        auto before = histogram.Snapshot();
+        REQUIRE_METRIC(before.eligible_count == 4 && before.count == 2);
+        histogram.Record((std::numeric_limits<uint64_t>::max)());
+        histogram.Record(1);
+        REQUIRE_METRIC(histogram.Snapshot().total_ns_overflow);
+        histogram.Reset();
+        auto reset = histogram.Snapshot();
+        REQUIRE_METRIC(reset.eligible_count == 0 && reset.count == 0);
+        REQUIRE_METRIC(reset.total_ns == 0 && reset.max_ns == 0);
+        REQUIRE_METRIC(reset.sampling_interval == 2);
+        REQUIRE_METRIC(!reset.total_ns_overflow && !reset.count_overflow);
+        REQUIRE_METRIC(!reset.eligible_count_overflow && !reset.buckets_overflow);
+        for (int i = 0; i < 2; ++i) {
+            ScopedLatencyTimer timer(histogram, true);
+        }
+        const auto after = histogram.Snapshot();
+        REQUIRE_METRIC(after.eligible_count == 2 && after.count == 1);
+        REQUIRE_METRIC(after.sampling_interval == 2);
+    }
+    {
         // 独立使用直方图时仍保持历史默认 1/64，不依赖 DB 显式配置。
         AtomicLatencyHistogram default_histogram;
         for (int i = 0; i < 64; ++i) {
@@ -302,6 +328,32 @@ int main() {
         REQUIRE_METRIC(merged_snapshot.total_ns_overflow);
         REQUIRE_METRIC(merged_snapshot.EstimatedTotalNsOverflowed());
         REQUIRE_METRIC(merged_snapshot.calls == 3);
+    }
+    {
+        // Duration Reset 与直方图采用相同的静止窗口边界语义，并清除混合 interval 标记。
+        AtomicDurationCounter duration;
+        duration.SetSamplingInterval(2);
+        for (uint64_t i = 0; i < 4; ++i)
+            if (duration.MarkEligible()) duration.Record(10 + i);
+        REQUIRE_METRIC(duration.Snapshot().calls == 2);
+        duration.Record((std::numeric_limits<uint64_t>::max)());
+        duration.Record(1);
+        REQUIRE_METRIC(duration.Snapshot().total_ns_overflow);
+        duration.SetSamplingInterval(4);
+        REQUIRE_METRIC(duration.Snapshot().mixed_sampling_intervals);
+        duration.Reset();
+        const auto reset = duration.Snapshot();
+        REQUIRE_METRIC(reset.eligible_calls == 0 && reset.calls == 0);
+        REQUIRE_METRIC(reset.total_ns == 0 && reset.max_ns == 0);
+        REQUIRE_METRIC(reset.sampling_interval == 4);
+        REQUIRE_METRIC(!reset.total_ns_overflow && !reset.calls_overflow);
+        REQUIRE_METRIC(!reset.eligible_calls_overflow && !reset.mixed_sampling_intervals);
+        for (uint64_t i = 0; i < 4; ++i)
+            if (duration.MarkEligible()) duration.Record(25);
+        const auto after = duration.Snapshot();
+        REQUIRE_METRIC(after.eligible_calls == 4 && after.calls == 1);
+        REQUIRE_METRIC(after.total_ns == 25 && after.sampling_interval == 4);
+        REQUIRE_METRIC(after.EstimatedTotalNs() == 100);
     }
     {
         // 阶段计时器独立验证 N 次 eligible 采 1 次：未采中不读取时钟，
