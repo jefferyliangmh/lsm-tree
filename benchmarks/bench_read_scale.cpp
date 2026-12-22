@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
             for (int round = 0; round < 3; ++round) {
                 std::atomic<int> ready{0};
                 std::atomic<bool> start{false};
-                std::atomic<uint64_t> hits{0}, errors{0};
+                std::vector<uint64_t> thread_errors(static_cast<size_t>(threads), 0);
                 std::vector<std::thread> workers;
                 const size_t base = keys.size() / static_cast<size_t>(threads);
                 const size_t rem = keys.size() % static_cast<size_t>(threads);
@@ -163,15 +163,16 @@ int main(int argc, char** argv) {
                     const size_t begin = static_cast<size_t>(t) * base +
                         std::min(static_cast<size_t>(t), rem);
                     const size_t count = base + (static_cast<size_t>(t) < rem ? 1u : 0u);
-                    workers.emplace_back([&, begin, count] {
+                    workers.emplace_back([&, begin, count, t] {
                         std::string got;
+                        uint64_t local_errors = 0;
                         ready.fetch_add(1, std::memory_order_release);
                         while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
                         for (size_t i = 0; i < count; ++i) {
                             const auto st = db.Get(keys[begin + i], &got);
-                            if (st.ok() && got == expected) hits.fetch_add(1, std::memory_order_relaxed);
-                            else errors.fetch_add(1, std::memory_order_relaxed);
+                            if (!st.ok() || got != expected) ++local_errors;
                         }
+                        thread_errors[static_cast<size_t>(t)] = local_errors;
                     });
                 }
                 while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
@@ -181,10 +182,14 @@ int main(int argc, char** argv) {
                 for (auto& worker : workers) worker.join();
                 const double seconds = Seconds(t0);
                 const auto after = db.GetStats(true);
+                uint64_t errors = 0;
+                for (uint64_t thread_error_count : thread_errors)
+                    errors += thread_error_count;
+                const uint64_t hits = static_cast<uint64_t>(total) - errors;
                 const size_t after_l0_files =
                     after.level_files.empty() ? 0 : after.level_files[0];
-                if (seconds <= 0.0 || errors.load() != 0 ||
-                    hits.load() != static_cast<uint64_t>(total) ||
+                if (seconds <= 0.0 || errors != 0 ||
+                    hits != static_cast<uint64_t>(total) ||
                     after.gets < before.gets ||
                     after.gets - before.gets != static_cast<uint64_t>(total) ||
                     after.block_reads < before.block_reads ||
@@ -199,6 +204,10 @@ int main(int argc, char** argv) {
                     before.flush_tasks_inflight != 0 || after.flush_tasks_inflight != 0 ||
                     before.compaction_backlog_depth != 0 || after.compaction_backlog_depth != 0 ||
                     before.compaction_tasks_inflight != 0 || after.compaction_tasks_inflight != 0 ||
+                    before.flush_tasks_submitted != before.flush_tasks_started ||
+                    after.flush_tasks_submitted != after.flush_tasks_started ||
+                    before.compaction_tasks_submitted != before.compaction_tasks_started ||
+                    after.compaction_tasks_submitted != after.compaction_tasks_started ||
                     after.flush_tasks_submitted != stable_flush_tasks_submitted ||
                     after.flush_tasks_started != stable_flush_tasks_started ||
                     after.compaction_tasks_submitted != stable_compaction_tasks_submitted ||
@@ -210,8 +219,8 @@ int main(int argc, char** argv) {
                     after.compactions != stable_compactions) {
                     std::fprintf(stderr,
                         "read scale invalid threads=%d round=%d errors=%llu hits=%llu L0=%zu/%zu pending=%llu immutable=%zu compactions=%llu/%llu\n",
-                        threads, round + 1, static_cast<unsigned long long>(errors.load()),
-                        static_cast<unsigned long long>(hits.load()), after_l0_files, stable_l0_files,
+                        threads, round + 1, static_cast<unsigned long long>(errors),
+                        static_cast<unsigned long long>(hits), after_l0_files, stable_l0_files,
                         static_cast<unsigned long long>(after.pending_compaction_bytes),
                         after.immutable_memtables,
                         static_cast<unsigned long long>(after.compactions),

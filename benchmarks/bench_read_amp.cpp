@@ -64,7 +64,7 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
     if (!out || threads < 1 || order.empty()) return false;
     std::atomic<int> ready{0};
     std::atomic<bool> start{false};
-    std::atomic<uint64_t> hits{0}, errors{0};
+    std::vector<uint64_t> thread_errors(static_cast<size_t>(threads), 0);
     std::vector<std::thread> workers;
     workers.reserve(static_cast<size_t>(threads));
     const size_t base = order.size() / static_cast<size_t>(threads);
@@ -73,15 +73,16 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
         const size_t begin = static_cast<size_t>(t) * base +
             std::min(static_cast<size_t>(t), rem);
         const size_t count = base + (static_cast<size_t>(t) < rem ? 1u : 0u);
-        workers.emplace_back([&, begin, count] {
+        workers.emplace_back([&, begin, count, t] {
             std::string value;
+            uint64_t local_errors = 0;
             ready.fetch_add(1, std::memory_order_release);
             while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
             for (size_t i = 0; i < count; ++i) {
                 const auto st = db.Get(keys[order[begin + i]], &value);
-                if (st.ok() && value == expected) hits.fetch_add(1, std::memory_order_relaxed);
-                else errors.fetch_add(1, std::memory_order_relaxed);
+                if (!st.ok() || value != expected) ++local_errors;
             }
+            thread_errors[static_cast<size_t>(t)] = local_errors;
         });
     }
     while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
@@ -91,10 +92,14 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
     for (auto& worker : workers) worker.join();
     const double seconds = Seconds(t0);
     const auto after = db.GetStats(true);
+    uint64_t errors = 0;
+    for (uint64_t thread_error_count : thread_errors)
+        errors += thread_error_count;
     const uint64_t expected_gets = static_cast<uint64_t>(order.size());
+    const uint64_t hits = expected_gets - errors;
     // ReadPass 期间必须维持同一静止 SST 布局；单个残留 L0 文件并不等于仍有
     // pending compaction，不能将“L0 必须为零”误当成静止快照条件。
-    if (seconds <= 0.0 || errors.load() != 0 || hits.load() != expected_gets ||
+    if (seconds <= 0.0 || errors != 0 || hits != expected_gets ||
         after.gets < before.gets || after.gets - before.gets != expected_gets ||
         after.block_reads < before.block_reads ||
         after.block_read_bytes < before.block_read_bytes ||
@@ -114,6 +119,10 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
         after.flush_tasks_started != before.flush_tasks_started ||
         after.compaction_tasks_submitted != before.compaction_tasks_submitted ||
         after.compaction_tasks_started != before.compaction_tasks_started ||
+        before.flush_tasks_submitted != before.flush_tasks_started ||
+        after.flush_tasks_submitted != after.flush_tasks_started ||
+        before.compaction_tasks_submitted != before.compaction_tasks_started ||
+        after.compaction_tasks_submitted != after.compaction_tasks_started ||
         before.scheduler_flush_tasks != before.flush_tasks_submitted ||
         after.scheduler_flush_tasks != after.flush_tasks_submitted ||
         before.scheduler_compaction_tasks != before.compaction_tasks_submitted ||
@@ -125,7 +134,10 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
     const uint64_t lookups = after.block_cache_lookups - before.block_cache_lookups;
     const uint64_t cache_hits = after.block_cache_hits - before.block_cache_hits;
     const uint64_t cache_misses = after.block_cache_misses - before.block_cache_misses;
-    if (lookups != cache_hits + cache_misses) return false;
+    // ReadAmp 的工作集明显大于 8MiB block cache；若一个测量轮次没有真实
+    // block read/cache miss，则它只是全热缓存吞吐，不能作为读放大观测结果。
+    if (lookups != cache_hits + cache_misses || reads == 0 || bytes == 0 ||
+        cache_misses == 0) return false;
     out->ops_s = expected_gets / seconds;
     out->block_reads_get = static_cast<double>(reads) / expected_gets;
     out->block_bytes_get = static_cast<double>(bytes) / expected_gets;
@@ -204,13 +216,16 @@ int main(int argc, char** argv) {
         opt.sync_wal = false;
         opt.wal_cas = cas != 0;
         opt.memtable_entries = 400000;
+        // 读工作集约 80MiB 以上；8MiB block cache 保证读测量能观察到缓存未命中，
+        // 否则全热缓存下 block_reads/get=0，无法评价 L0 布局对读放大的影响。
+        opt.block_cache_capacity = 8ull << 20;
         // 保留多个 L0 文件直到 before-compact 读测量结束。Flush 会立即通知后台循环；
         // 本输入上限下最大输出远小于 512，因此用固定高阈值彻底隔离自动 Compaction。
         opt.level0_trigger = 512;
         opt.bg_interval_ms = 3600000;
         auto db = std::make_unique<lsm::DB>(opt);
-        std::printf("[options] total=%d readers=%d wal_cas=%d sync_wal=0 memtable_entries=%zu\n",
-            total, readers, cas, opt.memtable_entries);
+        std::printf("[options] total=%d readers=%d wal_cas=%d sync_wal=0 memtable_entries=%zu block_cache_bytes=%zu\n",
+            total, readers, cas, opt.memtable_entries, opt.block_cache_capacity);
         for (int i = 0; i < total; ++i) {
             if (!db->Put(keys[static_cast<size_t>(i)], value).ok()) {
                 std::fprintf(stderr, "prefill Put failed at %d\n", i);
@@ -225,7 +240,13 @@ int main(int argc, char** argv) {
             const size_t l0_files = st.level_files.empty() ? 0 : st.level_files[0];
             if (st.compactions != 0 || st.pending_compaction_bytes != 0 ||
                 st.immutable_memtables != 0 || l0_files < 2 ||
-                l0_files >= static_cast<size_t>(opt.level0_trigger)) {
+                l0_files >= static_cast<size_t>(opt.level0_trigger) ||
+                st.flush_backlog_depth != 0 || st.flush_tasks_inflight != 0 ||
+                st.compaction_backlog_depth != 0 || st.compaction_tasks_inflight != 0 ||
+                st.flush_tasks_submitted != st.flush_tasks_started ||
+                st.scheduler_flush_tasks != st.flush_tasks_submitted ||
+                st.compaction_tasks_submitted != st.compaction_tasks_started ||
+                st.scheduler_compaction_tasks != st.compaction_tasks_submitted) {
                 std::fprintf(stderr,
                     "before-compact state invalid: L0=%zu trigger=%d pending=%llu immutable=%zu compactions=%llu\n",
                     l0_files, opt.level0_trigger,
@@ -258,7 +279,15 @@ int main(int argc, char** argv) {
             if (before_compact_l0 < static_cast<size_t>(opt.level0_trigger) ||
                 before_compact.pending_compaction_bytes != 0 ||
                 before_compact.immutable_memtables != 0 ||
-                before_compact.compactions != 0) {
+                before_compact.compactions != 0 ||
+                before_compact.flush_backlog_depth != 0 ||
+                before_compact.flush_tasks_inflight != 0 ||
+                before_compact.compaction_backlog_depth != 0 ||
+                before_compact.compaction_tasks_inflight != 0 ||
+                before_compact.flush_tasks_submitted != before_compact.flush_tasks_started ||
+                before_compact.scheduler_flush_tasks != before_compact.flush_tasks_submitted ||
+                before_compact.compaction_tasks_submitted != before_compact.compaction_tasks_started ||
+                before_compact.scheduler_compaction_tasks != before_compact.compaction_tasks_submitted) {
                 std::fprintf(stderr,
                     "reopened pre-compact layout invalid: L0=%zu trigger=%d pending=%llu immutable=%zu compactions=%llu\n",
                     before_compact_l0, opt.level0_trigger,
@@ -281,7 +310,13 @@ int main(int argc, char** argv) {
                     if (l0_files >= before_compact_l0 ||
                         compacted.compactions <= before_compact.compactions ||
                         compacted.pending_compaction_bytes != 0 ||
-                        compacted.immutable_memtables != 0) {
+                        compacted.immutable_memtables != 0 ||
+                        compacted.flush_backlog_depth != 0 || compacted.flush_tasks_inflight != 0 ||
+                        compacted.compaction_backlog_depth != 0 || compacted.compaction_tasks_inflight != 0 ||
+                        compacted.flush_tasks_submitted != compacted.flush_tasks_started ||
+                        compacted.scheduler_flush_tasks != compacted.flush_tasks_submitted ||
+                        compacted.compaction_tasks_submitted != compacted.compaction_tasks_started ||
+                        compacted.scheduler_compaction_tasks != compacted.compaction_tasks_submitted)
                         std::fprintf(stderr,
                             "post-compact layout invalid: L0=%zu before=%zu pending=%llu immutable=%zu compactions=%llu before_compactions=%llu\n",
                             l0_files, before_compact_l0,

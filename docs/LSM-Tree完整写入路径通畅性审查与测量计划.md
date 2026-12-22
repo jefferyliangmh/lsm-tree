@@ -1003,3 +1003,66 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - #1550：GCC build、CTest、quick tune、Soak smoke、TSan 均通过；measurement smoke 在 ReadScale 初始布局因 10 个已完成的 no-op Compaction worker 被错误要求为零而失败。ReadAmp、MT mixed sampling、amplification smoke 尚未执行（ReadScale 首个基准失败即终止序列）。
 - 本节修正尚待后续 Linux GCC/CTest/TSan/完整 measurement-smoke 验证。
+
+
+## 42. 2026-12-22 ReadAmp 调度任务起止计数闭合
+
+### 审查发现
+
+- Stats 中 `scheduler_flush_tasks` / `scheduler_compaction_tasks` 是完成任务数；`*_tasks_submitted` 是成功提交队列的任务数，`*_tasks_started` 是 worker 开始执行的任务数。队列/backlog 和 inflight 是瞬时状态，三个累计计数用于证明每个已提交 worker 是否已启动并完成。
+- ReadScale 最新提交（#1551 基线）已正确要求 `submitted == started == completed`，并保留 backlog/inflight=0；实际 compaction 计数仍单独检查。
+- ReadAmp 原有 ReadPass 检查了 submitted/started 计数的窗口不变、completed==submitted 与 backlog/inflight=0，但未明确检查 `submitted==started`。此外 before-compact、reopen 后 pre-compact 和 post-compact 三个边界也应显式证明没有尚未启动或尚未完成的 scheduler worker。
+
+### 修正
+
+- ReadAmp 的每个 ReadPass 前后分别要求 Flush 与 Compaction 的 `submitted == started == completed`；同时要求 backlog/inflight=0，计数窗口增量为零，层级文件列表、Flush 和实际 Compaction 计数不变。
+- before-compact 多 L0 布局、reopen 后显式 Compact 前、Compact 完成后三个检查点也统一验证三个累计计数闭合及 backlog/inflight=0。实际 Compact 仍必须证明实际 compaction 计数增加和 L0 文件数减少；no-op scheduler 完成数不能代替实际工作证明。
+- 不要求调度任务累计值为零，因为已经完成的历史 no-op 策略探测不代表读窗口仍有维护活动；只要求所有任务闭合且测试窗口内不发生新的调度活动。
+
+### 验证状态
+
+- #1550：GCC 全目标构建、CTest 29/29、quick tune、Soak profile、TSan 通过；measurement smoke 因 ReadScale 对历史 no-op scheduler 任务的零计数要求失败。
+- #1551 基线的 ReadScale 计数修复已通过完整 workflow；本节 ReadAmp 补强仍待本轮最终提交及 Linux 验证。
+
+## 43. 2026-12-22 读并发基准移除成功路径共享原子计数
+
+### 审查发现
+
+- `bench_read_scale` 和 `bench_read_amp::ReadPass` 的 worker 在每次成功 Get 后都执行同一个全局 `hits.fetch_add(1, relaxed)`。这会让所有读线程在同一缓存行上进行 RMW 竞争；被测吞吐因此混入验证计数器争用，线程数越多，测量偏差越严重。
+- 该计数器只用于每轮结束后验证命中数，完全没有必要放在每次 Get 的成功热路径上。读取错误本身较少，但原实现也将错误计数放在共享 atomic 中。
+- 同时发现 RocksDB A/B benchmark 的采样函数名为 `UsSince`，但实际返回 `duration_cast<nanoseconds>`；输出标签是 ns、数值本身正确，函数名容易诱发后续单位误用。
+
+### 修正
+
+- ReadScale 和 ReadAmp 改为每线程在栈上累计本地错误数，仅在线程结束时写入各自独占的 `thread_errors[t]` 槽位；join 后由主线程汇总。成功数由预期 Get 次数减去错误数计算，不再对每次成功 Get 执行共享原子 RMW。
+- 启动屏障的 `ready` 仍使用 atomic，但它位于计时开始之前；错误计数仅在失败路径更新。计时窗口不再包含共享成功计数器的缓存行竞争。
+- RocksDB A/B 的 `UsSince` 改名为 `NsSince`，实现继续使用纳秒计时，输出单位不变。
+- ReadAmp 的读窗口及各阶段边界同时要求 Flush/Compaction `submitted == started == completed`，backlog/inflight 为零；实际 Compact 仍以真实 compaction 次数增量和 L0 文件减少作证。
+
+### 验证状态
+
+- 本补丁在 #1551 运行期间准备，待 #1551 结束后再与 ReadAmp task-counter 补强、ReadScale 既有 no-op worker 修复一起提交，避免中断当前 Linux CI。
+- 静态复核确认 ReadScale/ReadAmp 的新成功路径不再包含 `hits.fetch_add`；需经新的 GCC/CTest/TSan/measurement-smoke 验证后方可验收。
+
+
+## 44. 2026-12-22 ReadAmp 热缓存误读与读线程原子争用修正
+
+### CI #1551 日志审查发现
+
+- #1551 的 GCC Release 全目标构建、CTest、quick tune、Soak profile、measurement smoke 和 Linux TSan 均通过。
+- ReadScale：`L0_files=11`、`trigger=512`、`pending_bytes=0`、`compactions=0`，完成多线程读伸缩 smoke。
+- ReadAmp：before-compact 与 after-compact 两组各 3 轮都成功，但日志显示两组均为 `cache_hit=100%`、`logical_block_reads/get=0`、`logical_block_bytes/get=0`。这意味着当前默认 block cache 将整个热工作集留在缓存中；该基准虽报告读吞吐，却没有观测到 SST block miss，不能用来比较读放大。
+- ReadScale/ReadAmp 的 worker 还在每次成功 Get 后执行全局 `hits.fetch_add(1)`。这是所有读线程共享的 RMW 热点，会把缓存行争用混入 Get 并发曲线。
+
+### 修正
+
+- ReadAmp 显式将 `block_cache_capacity` 限制为 8MiB；最小输入至少 800001 个 100B value，工作集显著大于缓存，避免整个工作集全热驻留。
+- ReadPass 每轮要求至少存在逻辑 block read、block bytes 和 block cache miss；若仍出现全热缓存（零 block read 或 miss），基准直接失败，不再把无效 RA 数值静默报告为 0。仍检查 `cache_lookups == cache_hits + cache_misses`。
+- ReadScale 和 ReadAmp 将每次成功 Get 的共享 atomic hit 计数改为每线程本地错误计数；线程 join 后由主线程汇总，成功数按预期 Get 数减错误数计算。启动屏障 atomic 位于计时起点之前，错误计数只在失败路径更新。
+- RocksDB A/B 的 `UsSince` 实际返回纳秒，已重命名为 `NsSince`，保持数值与输出单位不变。
+- ReadAmp 的读窗口边界统一要求 Flush/Compaction `submitted == started == completed`，backlog/inflight 为零；实际 Compact 仍以真实 compaction 次数增量和 L0 文件减少作证。
+
+### 历史数据边界与验证
+
+- #1551 的 ReadAmp 0 block reads/Get 和 100% cache hit 数据仅能说明当前配置下的热缓存吞吐，不能作为读放大对比结论；历史值保留作诊断，不与新 8MiB 缓存结果直接比较。
+- 当前修正已完成静态准备，尚待提交和 Linux GCC/CTest/TSan/measurement-smoke 验证。ReadAmp 新 cache miss 断言如未被实际配置满足，会有意使 smoke 失败，届时需按真实 cache/block 口径复核，不得删除断言来恢复绿灯。

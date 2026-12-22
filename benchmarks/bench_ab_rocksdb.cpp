@@ -129,7 +129,7 @@ static double SecsSince(Clock::time_point t0) {
     return std::chrono::duration<double>(Clock::now() - t0).count();
 }
 
-static uint64_t UsSince(Clock::time_point t0) {
+static uint64_t NsSince(Clock::time_point t0) {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         Clock::now() - t0).count());
 }
@@ -255,7 +255,7 @@ static PhaseResult RunParallel(int threads, int n, Fn&& fn,
                     : ((i & (kSampleInterval - 1)) == 0);
                 const auto t0 = sample ? Clock::now() : Clock::time_point{};
                 const bool ok = fn(t, i);
-                if (sample) mine.push_back(UsSince(t0));
+                if (sample) mine.push_back(NsSince(t0));
                 if (!ok) errors.fetch_add(1, std::memory_order_relaxed);
             }
         });
