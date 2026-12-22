@@ -178,7 +178,7 @@ namespace {
     // 一次周期采样的全部观测值。纯值类型。
     struct Sample {
         double   elapsed_s = 0;         // 距负载开始（秒）
-        uint64_t puts = 0, gets = 0;    // 引擎累计写入/读次数
+        uint64_t write_entries = 0, gets = 0; // 已应用写入条目数/读取次数
         uint64_t write_calls = 0, write_successes = 0, write_failures = 0;
         uint64_t write_error_not_found = 0, write_error_corruption = 0;
         uint64_t write_error_io = 0, write_error_invalid_argument = 0, write_error_busy = 0;
@@ -735,7 +735,7 @@ int main(int argc, char** argv) {
 
     // ---------------- 周期采样（主线程） ----------------
     std::vector<Sample> samples;
-    SoakLog(report, "[soak] time_s puts gets flushes compactions imm/peak fq/cq rss_MiB handles\n");
+    SoakLog(report, "[soak] time_s write_entries gets flushes compactions imm/peak fq/cq rss_MiB handles\n");
     int sample_round = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::seconds(cfg.sample_secs));
@@ -745,7 +745,7 @@ int main(int argc, char** argv) {
         lsm::Stats st = db->GetStats();
         Sample s;
         s.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
-        s.puts = st.puts; s.gets = st.gets;
+        s.write_entries = st.puts; s.gets = st.gets; // Stats::puts 按已应用 batch entries 计数，包含 Put/Merge/Delete
         s.write_calls = st.write_calls; s.write_successes = st.write_successes;
         s.write_failures = st.write_failures;
         s.write_error_not_found = st.write_error_not_found;
@@ -791,7 +791,7 @@ int main(int argc, char** argv) {
         samples.push_back(s);
         SoakLog(report, "[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
             s.elapsed_s,
-            static_cast<unsigned long long>(s.puts), static_cast<unsigned long long>(s.gets),
+            static_cast<unsigned long long>(s.write_entries), static_cast<unsigned long long>(s.gets),
             static_cast<unsigned long long>(s.flushes), static_cast<unsigned long long>(s.compactions),
             s.imm, s.imm_peak, s.flush_q, s.compact_q,
             static_cast<double>(s.rss_bytes) / (1024.0 * 1024.0),
@@ -830,19 +830,19 @@ int main(int argc, char** argv) {
             const uint64_t write_calls_delta = delta(s.write_calls, prev.write_calls);
             const uint64_t write_successes_delta = delta(s.write_successes, prev.write_successes);
             const uint64_t write_failures_delta = delta(s.write_failures, prev.write_failures);
-            const uint64_t puts_delta = delta(s.puts, prev.puts);
+            const uint64_t write_entries_delta = delta(s.write_entries, prev.write_entries);
             SoakLog(report,
                 "[write_outcomes] metrics_enabled=%d window_s=%.3f calls_delta=%llu success_delta=%llu "
-                "failure_delta=%llu puts_delta=%llu calls_per_s=%.2f success_requests_per_s=%.2f "
-                "put_ops_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
+                "failure_delta=%llu applied_write_entries_delta=%llu calls_per_s=%.2f success_requests_per_s=%.2f "
+                "applied_write_entries_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
                 "invalid_argument_errors_delta=%llu busy_errors_delta=%llu not_found_errors_delta=%llu\n",
                 cfg.measure_write_path ? 1 : 0, window_s,
                 static_cast<unsigned long long>(write_calls_delta),
                 static_cast<unsigned long long>(write_successes_delta),
                 static_cast<unsigned long long>(write_failures_delta),
-                static_cast<unsigned long long>(puts_delta),
+                static_cast<unsigned long long>(write_entries_delta),
                 write_calls_delta / window_s, write_successes_delta / window_s,
-                puts_delta / window_s,
+                write_entries_delta / window_s,
                 static_cast<unsigned long long>(delta(s.write_error_io, prev.write_error_io)),
                 static_cast<unsigned long long>(delta(s.write_error_corruption, prev.write_error_corruption)),
                 static_cast<unsigned long long>(delta(s.write_error_invalid_argument, prev.write_error_invalid_argument)),

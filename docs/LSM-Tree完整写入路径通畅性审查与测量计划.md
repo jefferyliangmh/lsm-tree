@@ -1308,3 +1308,23 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - Soak 实测：`write_outcomes` 窗口 `calls_delta=22288`、`success_delta=22284`、`failure_delta=0`、`puts_delta=22288`，对应 `calls_per_s=22268.21`、`success_requests_per_s=22264.22`、`put_ops_per_s=22268.21`。这些是该 smoke 窗口的观测值，不作为正式性能结论。
 - Soak 后台覆盖：Flush `completed=699`（门槛 2）；Compaction `completed=327`、输出 `299352646` bytes、merge eligible `327`、output-build eligible `36021`；`flush_coverage=PASS`、`compaction_coverage=PASS`，最终 `errors=0 live_bad=0 reopen_bad=0`、`RESULT: PASS`。
 - 日志已确认 `*_sampled_avg_us`、`success_requests_per_s`、`put_ops_per_s` 均有输出；无样本阶段显示 `unavailable`，普通弱一致快照的 estimated total 仍保持 unavailable。上述验证证明输出语义和 smoke 覆盖有效，不等同于长时间稳定性或正式性能 A/B 结论。
+
+
+## 55. 2026-12-22 修正 Soak 写入吞吐指标的真实分母
+
+### 审查发现
+
+- 复核 `src/db.cpp` 的计数更新后发现，历史 `Stats::puts` 并非 Put 类型操作数：批次成功应用后按 `entries.size()` 增加，条目类型可能是 Put、Merge 或 Delete。
+- 因而 Section 54 引入的 `put_ops_per_s` 命名不准确，不能解释为成功 Put-only 吞吐。将其作为 Put 吞吐发布会误导测量结论。
+- `write_calls` / `write_successes` 统计 API 写请求及成功请求；`Stats::puts` 统计已应用写入条目，二者的分母不同。当前没有独立的按 Put 类型拆分的成功条目计数器。
+
+### 集中修正
+
+- Soak 报告将 `puts` 改名为 `write_entries`，窗口字段改为 `applied_write_entries_delta` 与 `applied_write_entries_per_s`；该指标包含成功应用的 Put/Merge/Delete 条目，不再声称是 Put-only 吞吐。
+- 保留 `calls_per_s` 与 `success_requests_per_s`，分别表示 API 写请求速率和成功 API 写请求速率。
+- CI Soak profile smoke 增加输出契约检查：必须出现成功请求速率、已应用写入条目速率和采样平均耗时；禁止旧的 `put_ops_per_s` 字段回归。
+- 不为获取 Put-only 数字而增加热路径原子计数。若未来确有 Put 类型吞吐诊断需求，应单独设计低开销、语义明确的按类型计数器，并纳入测量开销校准。
+
+### 验证状态
+
+- 本节代码和 CI 契约随本次集中提交验证；以该提交 SHA 对应的 Linux GCC、CTest、Soak profile smoke、Measurement Smoke 和 Linux TSan 结果为准。Smoke 数值用于验证输出和分母语义，不作为正式性能结论。
