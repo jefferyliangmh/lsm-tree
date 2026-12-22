@@ -363,7 +363,7 @@ namespace lsm {
         if (target_level >= levels.size()) levels.resize(target_level + 1);
 
         FileMeta m{ f.file_number, f.smallest_ikey, f.largest_ikey, f.file_size,
-                   std::move(reader), f.last_sequence };
+                   std::move(reader), f.last_sequence, false, {}, {} };
         // Meta block 快路径: 从 reader 的 meta_off_ 推断 has_meta
         if (m.reader) m.has_meta = m.reader->HasMeta();
         // Q5 数据/元数据范围分离：meta 区覆盖范围单独记录，供 Overlapping 并集。

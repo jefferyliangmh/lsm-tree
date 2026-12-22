@@ -67,13 +67,13 @@ public:
     void AddFile(int level, uint64_t file_number,
                  const std::string& smallest, const std::string& largest,
                  uint64_t file_size) {
-        added_files_.push_back({level, file_number, smallest, largest, file_size});
+        added_files_.push_back({level, file_number, smallest, largest, file_size, 0, false, {}, {}});
     }
     // C3: 携带每文件末序号的登记（编码追加 tag6）。
     void AddFile(int level, uint64_t file_number,
                  const std::string& smallest, const std::string& largest,
                  uint64_t file_size, uint64_t last_sequence) {
-        FileMeta f{level, file_number, smallest, largest, file_size};
+        FileMeta f{level, file_number, smallest, largest, file_size, 0, false, {}, {}};
         f.last_sequence = last_sequence;
         f.has_last_sequence = true;
         added_files_.push_back(std::move(f));
@@ -84,7 +84,7 @@ public:
                  uint64_t file_size, uint64_t last_sequence,
                  const std::string& meta_smallest_user,
                  const std::string& meta_largest_user) {
-        FileMeta f{level, file_number, smallest, largest, file_size};
+        FileMeta f{level, file_number, smallest, largest, file_size, 0, false, {}, {}};
         f.last_sequence = last_sequence;
         f.has_last_sequence = true;
         f.meta_smallest_user = meta_smallest_user;
