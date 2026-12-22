@@ -1041,8 +1041,8 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 ### 验证状态
 
-- 本补丁在 #1551 运行期间准备，待 #1551 结束后再与 ReadAmp task-counter 补强、ReadScale 既有 no-op worker 修复一起提交，避免中断当前 Linux CI。
-- 静态复核确认 ReadScale/ReadAmp 的新成功路径不再包含 `hits.fetch_add`；需经新的 GCC/CTest/TSan/measurement-smoke 验证后方可验收。
+- 该改动随 #1552 的提交进入分支；#1552 暴露了 ReadAmp post-compact 条件分支缺少左花括号，GCC 在此之前未能完成全目标编译。
+- 修复语法后，#1553 的 GCC 全目标构建、CTest 29/29、TSan 和完整 measurement-smoke 均通过；ReadScale/ReadAmp 的本地错误计数路径通过实际运行验证。
 
 
 ## 44. 2026-12-22 ReadAmp 热缓存误读与读线程原子争用修正
@@ -1065,7 +1065,7 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 ### 历史数据边界与验证
 
 - #1551 的 ReadAmp 0 block reads/Get 和 100% cache hit 数据仅能说明当前配置下的热缓存吞吐，不能作为读放大对比结论；历史值保留作诊断，不与新 8MiB 缓存结果直接比较。
-- 当前修正已完成静态准备，尚待提交和 Linux GCC/CTest/TSan/measurement-smoke 验证。ReadAmp 新 cache miss 断言如未被实际配置满足，会有意使 smoke 失败，届时需按真实 cache/block 口径复核，不得删除断言来恢复绿灯。
+- 该修正随 #1552 提交；#1553 的完整 measurement-smoke 已通过 ReadAmp 的 8MiB cache-miss 断言。before/after 两阶段均观测到非零 block reads、block bytes 和 cache misses；具体数值归档于 Section 46。断言保留，不因历史全热缓存 smoke 通过而删除。
 
 
 ## 45. 2026-12-22 ReadAmp post-compact 分支编译修复
@@ -1073,4 +1073,41 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - CI #1552：Linux TSan 目标构建与并发/快照/WAL/DB 数据完整性 smoke 通过；Linux GCC 全目标构建在 `bench_read_amp.cpp` 失败。
 - 根因是给 post-compact 多条件 `if` 增加 backlog/inflight/task-counter 检查时，条件末尾误删左花括号。编译器在后续 `else` 报 expected `}`，其余变量未声明错误均为该括号缺失引起的级联诊断。
 - 已恢复 `if (...) {`，保持原有失败分支日志与 `ok=false` 在大括号内、成功分支 `else` 与之配对；不改变 Compact 成功条件、计数口径、缓存容量、读延迟或生产代码。
-- 本次修正尚待新的 Linux GCC 全目标构建、CTest、TSan 和完整 measurement-smoke 验证；#1552 不记为全绿。
+- #1552 保持标记为失败（GCC 编译未通过），不能追认成通过。花括号修复后的提交 `532cb64582c8c1283975d7eebaed09c27e705b2d` 已由 #1553 完整验证：GCC 全目标构建、CTest 29/29、TSan 和 measurement-smoke 全部成功。详见 Section 46。
+
+
+## 46. 2026-12-22 #1553 ReadAmp 实际 cache-miss smoke 验收
+
+### CI 状态
+
+- 固定提交：532cb64582c8c1283975d7eebaed09c27e705b2d。
+- GitHub Actions #1553（run ID 51052309382）：Linux GCC 全目标构建 PASS；CTest 29/29 PASS；lsm_tune quick smoke PASS；Soak write-path profile smoke PASS；Linux TSan build + 并发/快照/WAL/DB 数据完整性 smoke PASS；完整 measurement benchmark smoke PASS。
+- Windows MSVC 按开发期策略 skipped；所有长性能 A/B、调优矩阵和持续 Soak skipped。本轮没有正式性能 A/B。
+- #1552 因 ReadAmp post-compact if 缺少左花括号导致 GCC 编译失败；该失败已单独保留为历史记录，修复后由 #1553 重新验证。
+
+### ReadScale：缓存驻留读伸缩 smoke
+
+- 输入 10,000 keys / MemTable entry threshold 1,000；初始布局 L0=12、trigger=512、Flush=12、pending=0、Compaction=0，所有读窗口维护任务检查通过。
+- 1/2/4/8/16 线程各 3 轮，吞吐中位数分别为 2,016,486 / 2,365,319 / 3,250,580 / 2,883,216 / 2,949,272 Get/s；MAD 分别为 7,790 / 1,339 / 15,115 / 17,844 / 169,359。
+- logical block reads/get 和 bytes/get 为 0.0000/0.0，属于预热后缓存驻留工作集；这组数据只用于检查缓存命中路径和并发测量程序，不代表冷读/设备 I/O 伸缩。
+
+### ReadAmp：8MiB block cache 下的真实 miss 观测
+
+- 输入 800,001 keys、2 readers、MemTable=400,000、block cache=8MiB；before-compact 布局 L0=3、trigger=512、pending=0、Compaction=0。
+- before-compact 三轮读测中位数 545,938 Get/s（MAD=543，CV=0.26%），logical block reads/get=0.9436、logical block bytes/get=3,961.9、cache hit=8.122358%。block reads、bytes 和 cache misses 均非零，缓存 miss 断言通过。
+- 重开第二阶段后，trigger=3；前台 Compact 成功耗时 0.322s，L0 从 3 减至 0、pending=0。after-compact 三轮读测中位数 520,681 Get/s（MAD=339，CV=0.16%），logical block reads/get=0.9437、logical block bytes/get=3,962.4、cache hit=8.106585%，同样有真实 block reads/cache misses。
+- before/after 的吞吐差异不是性能提升/退化的因果结论：两阶段布局不同，缓存处于稳态但输入/读放大状态也不同；本结果用于验证读放大观测口径、缓存 miss 约束和实际 Compact 路径。
+
+### 其它 measurement smoke
+
+- MT mixed：1,028 operations（Put=516、Get=512、errors=0）；合并延迟样本 20，其中 Put=12、Get=8。合并 P50=2,530ns、P99=21,028ns；Put P50=3,752ns、P99=21,028ns；Get P50=1,454ns、P99=15,192ns。证明两类操作都进入样本分布。
+- Amplification：四种配置均成功；每行 Put/Get 延迟各有 125 个样本，interval=32，P99 以 ns 报告，Flush 单独计时约 0.001s。各配置 smoke 吞吐/P99 仅作输出与口径验证：leveled Put=985,320 op/s、P99=613ns；size-tiered=997,536 op/s、P99=686ns；hybrid=978,166 op/s、P99=493,837ns；leveled+simd=684,138 op/s、P99=478,786ns。
+- Soak profile smoke：load_flushes=6，errors=0、live_bad=0、reopen_bad=0、flush_coverage=PASS、RSS/handles=OK。
+- dual-sync、WriteBatch、L1、MPSC、MemTable、I/O accounting、metrics overhead 依照 measurement-smoke 脚本顺序执行成功；shell 使用 set -euo pipefail，最终 PASS 代表该脚本序列内所有命令均成功退出。
+
+### 结论与边界
+
+- ReadAmp 从“全热 cache、零 block read”改为明确观测实际 block reads/bytes/cache misses；若以后配置使 cache 工作集重新完全命中，基准将 fail-closed，而不是输出一个貌似有效的零读放大值。
+- ReadScale/ReadAmp 的成功路径共享 atomic RMW 已移除，改为每线程本地错误计数；RocksDB A/B 纳秒采样函数改名，避免单位误用。
+- ReadScale/ReadAmp 读窗口期间仍要求维护队列/inflight 为空、提交/启动/完成计数保持闭合和基线不变；实际 Compact 仍以实际 compactions 增量与 L0 减少作证。
+- 所有数据均为本轮 smoke 记录，不作为正式吞吐基线；尚未运行固定 SHA、同 runner、单变量的长性能 A/B。Windows 完整验证留待合并主分支前执行，PR #22 保持 Draft、未合并。
