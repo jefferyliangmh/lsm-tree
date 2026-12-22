@@ -684,14 +684,14 @@ namespace lsm {
                 : lk(m, std::defer_lock), hold_counter(hold), wait_counter(wait),
                   wait_histogram(wait_hist), hold_histogram(hold_hist), collect(collect_stats) {
                 if (collect) {
+                    wait_started = std::chrono::steady_clock::now();
                     wait_sampled = wait_histogram.MarkEligible();
-                    if (wait_sampled) wait_started = std::chrono::steady_clock::now();
                 }
                 lk.lock();
                 if (collect) {
                     const auto now = std::chrono::steady_clock::now();
-                    const auto elapsed = wait_sampled
-                        ? std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_started).count() : 0;
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        now - wait_started).count();
                     wait_counter.fetch_add(elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0,
                         std::memory_order_relaxed);
                     if (wait_sampled) wait_histogram.Record(elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0);
@@ -721,8 +721,8 @@ namespace lsm {
 
             void RelockAfterParallelRun() {
                 if (collect) {
+                    wait_started = std::chrono::steady_clock::now();
                     wait_sampled = wait_histogram.MarkEligible();
-                    if (wait_sampled) wait_started = std::chrono::steady_clock::now();
                 }
                 lk.lock();
                 if (collect) {

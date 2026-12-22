@@ -153,13 +153,13 @@ namespace lsm {
                 : lk(m, std::defer_lock), hold_counter(hold),
                   wait_histogram(wait_hist), hold_histogram(hold_hist), collect(collect_stats) {
                 if (collect) {
+                    wait_started = std::chrono::steady_clock::now();
                     wait_sampled = wait_histogram.MarkEligible();
-                    if (wait_sampled) wait_started = std::chrono::steady_clock::now();
                 }
                 lk.lock();
                 if (collect) {
                     const auto now = std::chrono::steady_clock::now();
-                    const auto elapsed = wait_sampled ? ElapsedNanos(wait_started) : 0;
+                    const auto elapsed = ElapsedNanos(wait_started);
                     wait.fetch_add(elapsed, std::memory_order_relaxed);
                     if (wait_sampled) wait_histogram.Record(elapsed);
                     hold_sampled = hold_histogram.MarkEligible();
