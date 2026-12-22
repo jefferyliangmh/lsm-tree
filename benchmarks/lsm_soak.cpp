@@ -189,12 +189,15 @@ namespace {
         const lsm::LatencyHistogramSnapshot& after) {
         lsm::LatencyHistogramSnapshot window;
         window.sampling_interval = after.sampling_interval;
-        window.count = after.count >= before.count ? after.count - before.count : 0;
-        window.eligible_count = after.eligible_count >= before.eligible_count
-            ? after.eligible_count - before.eligible_count : 0;
+        if (after.count < before.count || after.eligible_count < before.eligible_count)
+            return "status=unavailable reason=counter_regression";
         for (size_t i = 0; i < window.buckets.size(); ++i)
-            window.buckets[i] = after.buckets[i] >= before.buckets[i]
-                ? after.buckets[i] - before.buckets[i] : 0;
+            if (after.buckets[i] < before.buckets[i])
+                return "status=unavailable reason=bucket_counter_regression";
+        window.count = after.count - before.count;
+        window.eligible_count = after.eligible_count - before.eligible_count;
+        for (size_t i = 0; i < window.buckets.size(); ++i)
+            window.buckets[i] = after.buckets[i] - before.buckets[i];
         if (after.count_overflow || before.count_overflow ||
             after.eligible_count_overflow || before.eligible_count_overflow ||
             after.buckets_overflow || before.buckets_overflow)
@@ -742,9 +745,24 @@ int main(int argc, char** argv) {
         if (cfg.profile) {
             const Sample empty{};
             const Sample& prev = samples.size() > 1 ? samples[samples.size() - 2] : empty;
-            const double window_s = std::max(1.0e-9, s.elapsed_s - prev.elapsed_s);
-            auto delta = [](uint64_t now, uint64_t before) -> uint64_t {
-                return now >= before ? now - before : 0;
+            const double elapsed_delta = s.elapsed_s - prev.elapsed_s;
+            if (elapsed_delta <= 0.0) {
+                SoakLog(report, "[measurement_error] non-positive sample window: now=%.9f previous=%.9f\\n",
+                    s.elapsed_s, prev.elapsed_s);
+                errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            const double window_s = std::max(1.0e-9, elapsed_delta);
+            bool counter_regression_seen = false;
+            auto delta = [&](uint64_t now, uint64_t before) -> uint64_t {
+                if (now < before) {
+                    if (!counter_regression_seen) {
+                        SoakLog(report, "[measurement_error] cumulative counter regressed\\n");
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                        counter_regression_seen = true;
+                    }
+                    return 0;
+                }
+                return now - before;
             };
             const uint64_t write_calls_delta = delta(s.write_calls, prev.write_calls);
             const uint64_t write_successes_delta = delta(s.write_successes, prev.write_successes);

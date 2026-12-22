@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "lsm/db.h"
@@ -86,27 +88,29 @@ struct RunResult {
 double Median(std::vector<double> values) {
     if (values.empty()) return 0.0;
     std::sort(values.begin(), values.end());
-    const size_t middle = values.size() / 2;
-    return values.size() % 2 == 0
-        ? (values[middle - 1] + values[middle]) / 2.0
-        : values[middle];
+    const size_t n = values.size();
+    return n % 2 == 0 ? (values[n / 2 - 1] + values[n / 2]) / 2.0 : values[n / 2];
 }
-
-std::string FreshPath(const std::string& suffix) {
-    std::filesystem::path root;
-#ifdef _WIN32
-    char temp[MAX_PATH] = {};
-    if (::GetTempPathA(MAX_PATH, temp) == 0)
-        root = std::filesystem::temp_directory_path();
-    else
-        root = temp;
-#else
-    root = std::filesystem::temp_directory_path();
-#endif
-    const auto path = root / ("lsm_write_contention_" + suffix);
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    return path.string();
+double MedianAbsoluteDeviation(const std::vector<double>& values) {
+    if (values.empty()) return 0.0;
+    const double median = Median(values);
+    std::vector<double> deviations;
+    for (double value : values) deviations.push_back(std::abs(value - median));
+    return Median(std::move(deviations));
+}
+double CoefficientOfVariationPct(const std::vector<double>& values) {
+    if (values.size() < 2) return 0.0;
+    double mean = 0.0;
+    for (double value : values) mean += value;
+    mean /= static_cast<double>(values.size());
+    if (mean == 0.0) return 0.0;
+    double variance = 0.0;
+    for (double value : values) {
+        const double delta = value - mean;
+        variance += delta * delta;
+    }
+    return std::sqrt(variance / static_cast<double>(values.size())) /
+        std::abs(mean) * 100.0;
 }
 
 void PrintPercentile(const char* name,
@@ -361,12 +365,28 @@ void RunMatrix(bool sync, uint64_t ops_per_thread, int repeats) {
         for (int mode = 0; mode < 2; ++mode) {
             const bool collect_stats = mode == 1;
             const auto& values = throughput[mode];
-            std::printf("[write_median] sync=%d collect_stats=%d threads=%d repeats=%d "
-                "median_ops_per_sec=%.0f min_ops_per_sec=%.0f max_ops_per_sec=%.0f\n",
-                sync ? 1 : 0, collect_stats ? 1 : 0, threads, repeats, Median(values),
+            std::printf("[write_summary] sync=%d collect_stats=%d threads=%d n=%zu "
+                "median_ops_per_sec=%.0f MAD=%.0f CV=%.2f%% min_ops_per_sec=%.0f "
+                "max_ops_per_sec=%.0f\n",
+                sync ? 1 : 0, collect_stats ? 1 : 0, threads, values.size(),
+                Median(values), MedianAbsoluteDeviation(values),
+                CoefficientOfVariationPct(values),
                 *std::min_element(values.begin(), values.end()),
                 *std::max_element(values.begin(), values.end()));
         }
+        std::vector<double> paired_overhead_pct;
+        paired_overhead_pct.reserve(static_cast<size_t>(repeats));
+        for (int repeat = 0; repeat < repeats; ++repeat) {
+            const double baseline = throughput[0][static_cast<size_t>(repeat)];
+            const double measured = throughput[1][static_cast<size_t>(repeat)];
+            if (baseline <= 0.0) std::exit(1);
+            paired_overhead_pct.push_back((baseline - measured) / baseline * 100.0);
+        }
+        std::printf("[paired_metrics_overhead] sync=%d threads=%d pairs=%zu "
+            "median_overhead_pct=%.2f MAD_pct=%.2f "
+            "(positive means instrumentation reduced throughput)\n",
+            sync ? 1 : 0, threads, paired_overhead_pct.size(),
+            Median(paired_overhead_pct), MedianAbsoluteDeviation(paired_overhead_pct));
     }
 }
 

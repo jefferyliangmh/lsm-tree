@@ -15,6 +15,8 @@
 #include "lsm/db.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -37,18 +39,29 @@ double MsSince(std::chrono::steady_clock::time_point t0) {
 }
 
 void Report(const char* name, std::vector<double> samples) {
-    if (samples.empty()) {
-        std::printf("%s n=0\n", name);
-        return;
-    }
+    if (samples.empty()) { std::printf("%s n=0\n", name); return; }
     std::sort(samples.begin(), samples.end());
-    double sum = 0;
-    for (double v : samples) sum += v;
     const size_t n = samples.size();
-    const double p50 = samples[n / 2];
-    const double p99 = samples[std::min(n - 1, (n * 99) / 100)];
-    std::printf("%s n=%zu p50=%.3fms p99=%.3fms mean=%.3fms\n",
-        name, n, p50, p99, sum / static_cast<double>(n));
+    const auto nearest_rank = [&samples](double p) {
+        const size_t rank = std::max<size_t>(1,
+            static_cast<size_t>(std::ceil(p * static_cast<double>(samples.size()))));
+        return samples[std::min(samples.size() - 1, rank - 1)];
+    };
+    double sum = 0.0;
+    for (double x : samples) sum += x;
+    const double mean = sum / static_cast<double>(n);
+    std::vector<double> deviations;
+    for (double x : samples) deviations.push_back(std::abs(x - mean));
+    std::sort(deviations.begin(), deviations.end());
+    const size_t dn = deviations.size();
+    const double mad = dn % 2 ? deviations[dn / 2] :
+        (deviations[dn / 2 - 1] + deviations[dn / 2]) / 2.0;
+    double variance = 0.0;
+    for (double x : samples) variance += (x - mean) * (x - mean);
+    const double cv = mean == 0.0 ? 0.0 :
+        std::sqrt(variance / static_cast<double>(n)) / std::abs(mean) * 100.0;
+    std::printf("%s n=%zu p50=%.3fms p99=%.3fms mean=%.3fms MAD=%.3fms CV=%.2f%%\n",
+        name, n, nearest_rank(0.50), nearest_rank(0.99), mean, mad, cv);
 }
 
 lsm::Options MakeOpt(const fs::path& dir, bool global_sync) {
@@ -71,20 +84,34 @@ std::vector<double> MeasurePuts(const fs::path& dir, bool per_batch_sync, int n)
     wo.sync = per_batch_sync;
     const std::string value(64, 'v');
     for (int i = 0; i < 16; ++i) {
-        if (!db.Put("warm-" + std::to_string(i), value, wo).ok())
+        if (!db.Put("warm-" + std::to_string(i), value, wo).ok()) {
             std::fprintf(stderr, "warmup put failed\n");
+            return {};
+        }
     }
+    std::vector<std::string> keys;
+    keys.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) keys.push_back("k" + std::to_string(i));
+    const auto stats_before = db.GetStats();
     std::vector<double> samples;
     samples.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
-        auto st = db.Put("k" + std::to_string(i), value, wo);
+        auto st = db.Put(keys[static_cast<size_t>(i)], value, wo);
         const double ms = MsSince(t0);
         if (!st.ok()) {
             std::fprintf(stderr, "put failed: %s\n", st.ToString().c_str());
             break;
         }
         samples.push_back(ms);
+    }
+    const auto stats_after = db.GetStats();
+    if (stats_after.puts < stats_before.puts ||
+        stats_after.puts - stats_before.puts != static_cast<uint64_t>(n) ||
+        samples.size() != static_cast<size_t>(n)) {
+        std::fprintf(stderr, "Put sample count mismatch: expected=%d actual=%zu\\n",
+            n, samples.size());
+        return {};
     }
     return samples;
 }
@@ -102,14 +129,31 @@ std::vector<double> MeasureRawFsync(const fs::path& path, int n) {
     samples.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
         const auto t0 = std::chrono::steady_clock::now();
-        if (::pwrite(fd, payload.data(), payload.size(),
-                static_cast<off_t>(i) * 128) < 0 || ::fsync(fd) != 0) {
-            std::perror("pwrite/fsync");
-            break;
+        size_t offset = 0;
+        while (offset < payload.size()) {
+            const ssize_t written = ::pwrite(fd, payload.data() + offset,
+                payload.size() - offset, static_cast<off_t>(i) * 128 +
+                    static_cast<off_t>(offset));
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) {
+                std::perror("pwrite");
+                ::close(fd);
+                return {};
+            }
+            offset += static_cast<size_t>(written);
+        }
+        if (::fsync(fd) != 0) {
+            std::perror("fsync");
+            ::close(fd);
+            return {};
         }
         samples.push_back(MsSince(t0));
     }
-    ::close(fd);
+    if (::close(fd) != 0) {
+        std::perror("close raw fsync file");
+        return {};
+    }
+    if (samples.size() != static_cast<size_t>(n)) return {};
     return samples;
 }
 #endif
@@ -119,17 +163,23 @@ std::vector<double> MeasureRawFsync(const fs::path& path, int n) {
 int main(int argc, char** argv) {
     const int n = argc > 1 ? std::atoi(argv[1]) : 100;
     const fs::path root = argc > 2 ? fs::path(argv[2]) : fs::temp_directory_path() / "lsm_dual_sync";
-    if (n <= 0) {
+    if (n < 10 || n > 1000000) {
         std::fprintf(stderr, "usage: %s [n] [dir]\n", argv[0]);
         return 2;
     }
     std::printf("dual-sync probe n=%d root=%s\n", n, root.generic_string().c_str());
     std::printf("note: sync=true is WAL fsync + MANIFEST durable boundary; "
                 "raw fsync is a filesystem floor, not an engine WAL-only mode\n");
-    Report("sync=true ", MeasurePuts(root / "synced", true, n));
-    Report("sync=false", MeasurePuts(root / "async", false, n));
+    const auto synced = MeasurePuts(root / "synced", true, n);
+    const auto async = MeasurePuts(root / "async", false, n);
+    if (synced.size() != static_cast<size_t>(n) || async.size() != static_cast<size_t>(n))
+        return 1;
+    Report("sync=true ", synced);
+    Report("sync=false", async);
 #ifndef _WIN32
-    Report("raw-fsync", MeasureRawFsync(root / "raw.bin", n));
+    const auto raw = MeasureRawFsync(root / "raw.bin", n);
+    if (raw.size() != static_cast<size_t>(n)) return 1;
+    Report("raw-fsync", raw);
 #else
     std::printf("raw-fsync skipped (Windows FlushFileBuffers probe is bench_manifest_sync_probe)\n");
 #endif

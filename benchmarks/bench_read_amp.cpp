@@ -1,84 +1,220 @@
 // ============================================================================
 // 文件: benchmarks/bench_read_amp.cpp
-// 模块: L0 堆积读放大验证（lsm_bench_read_amp）
-// 职责: 小程序测试——写快导致 L0 堆积时读吞吐下降多少，手动 Compact 下沉后
-//   读恢复多少。为「读性能优化」提供量化依据。
-// 用法: lsm_bench_read_amp [条数=2100000] [读线程=8] [cas=1]
+// 模块: L0 布局对只读查询放大的影响
+//
+// 先将写入数据显式 Flush 到 SST，再对未 Compact 与 Compact 后的布局进行
+// 相同随机键序列、相同并发度的预热和三轮测量。每轮以 DB 统计增量核验
+// Get 数、逻辑 block read/bytes、cache lookup/hit/miss 的分母与计数一致性。
+// block_reads 是引擎逻辑 SST block 读取，不代表物理设备 I/O。
 // ============================================================================
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <numeric>
+#include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
-
 #include "lsm/db.h"
 #include "lsm/options.h"
 
 using Clock = std::chrono::steady_clock;
-static double Secs(Clock::time_point t) {
+namespace fs = std::filesystem;
+
+static double Seconds(Clock::time_point t) {
     return std::chrono::duration<double>(Clock::now() - t).count();
 }
-
+static double Median(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0;
+}
+static double Mad(const std::vector<double>& v) {
+    if (v.empty()) return 0.0;
+    const double m = Median(v);
+    std::vector<double> d;
+    for (double x : v) d.push_back(std::abs(x - m));
+    return Median(std::move(d));
+}
+static double CvPct(const std::vector<double>& v) {
+    if (v.size() < 2) return 0.0;
+    const double mean = std::accumulate(v.begin(), v.end(), 0.0) / v.size();
+    if (mean == 0.0) return 0.0;
+    double variance = 0.0;
+    for (double x : v) variance += (x - mean) * (x - mean);
+    return std::sqrt(variance / v.size()) / std::abs(mean) * 100.0;
+}
+struct Result {
+    double ops_s = 0.0, block_reads_get = 0.0, block_bytes_get = 0.0;
+    double cache_hit_pct = -1.0;
+    size_t l0_files = 0;
+    uint64_t pending_bytes = 0;
+};
+static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
+    const std::vector<size_t>& order, const std::string& expected, int threads,
+    Result* out) {
+    if (!out || threads < 1 || order.empty()) return false;
+    std::atomic<int> ready{0};
+    std::atomic<bool> start{false};
+    std::atomic<uint64_t> hits{0}, errors{0};
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(threads));
+    const size_t base = order.size() / static_cast<size_t>(threads);
+    const size_t rem = order.size() % static_cast<size_t>(threads);
+    for (int t = 0; t < threads; ++t) {
+        const size_t begin = static_cast<size_t>(t) * base +
+            std::min(static_cast<size_t>(t), rem);
+        const size_t count = base + (static_cast<size_t>(t) < rem ? 1u : 0u);
+        workers.emplace_back([&, begin, count] {
+            std::string value;
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (size_t i = 0; i < count; ++i) {
+                const auto st = db.Get(keys[order[begin + i]], &value);
+                if (st.ok() && value == expected) hits.fetch_add(1, std::memory_order_relaxed);
+                else errors.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
+    const auto before = db.GetStats();
+    const auto t0 = Clock::now();
+    start.store(true, std::memory_order_release);
+    for (auto& worker : workers) worker.join();
+    const double seconds = Seconds(t0);
+    const auto after = db.GetStats();
+    const uint64_t expected_gets = static_cast<uint64_t>(order.size());
+    if (seconds <= 0.0 || errors.load() != 0 || hits.load() != expected_gets ||
+        after.gets < before.gets || after.gets - before.gets != expected_gets ||
+        after.block_reads < before.block_reads ||
+        after.block_read_bytes < before.block_read_bytes ||
+        after.block_cache_lookups < before.block_cache_lookups ||
+        after.block_cache_hits < before.block_cache_hits ||
+        after.block_cache_misses < before.block_cache_misses)
+        return false;
+    const uint64_t reads = after.block_reads - before.block_reads;
+    const uint64_t bytes = after.block_read_bytes - before.block_read_bytes;
+    const uint64_t lookups = after.block_cache_lookups - before.block_cache_lookups;
+    const uint64_t cache_hits = after.block_cache_hits - before.block_cache_hits;
+    const uint64_t cache_misses = after.block_cache_misses - before.block_cache_misses;
+    if (lookups != cache_hits + cache_misses) return false;
+    out->ops_s = expected_gets / seconds;
+    out->block_reads_get = static_cast<double>(reads) / expected_gets;
+    out->block_bytes_get = static_cast<double>(bytes) / expected_gets;
+    out->cache_hit_pct = lookups == 0 ? -1.0 :
+        static_cast<double>(cache_hits) / lookups * 100.0;
+    out->l0_files = after.level_files.empty() ? 0 : after.level_files[0];
+    out->pending_bytes = after.pending_compaction_bytes;
+    return true;
+}
+static bool MeasureState(lsm::DB& db, const char* label,
+    const std::vector<std::string>& keys, const std::vector<size_t>& order,
+    const std::string& value, int threads) {
+    Result warm;
+    if (!ReadPass(db, keys, order, value, threads, &warm)) {
+        std::fprintf(stderr, "%s warmup invalid\n", label);
+        return false;
+    }
+    std::vector<double> ops, reads, bytes, cache;
+    for (int i = 0; i < 3; ++i) {
+        Result r;
+        if (!ReadPass(db, keys, order, value, threads, &r)) {
+            std::fprintf(stderr, "%s round=%d invalid\n", label, i + 1);
+            return false;
+        }
+        ops.push_back(r.ops_s);
+        reads.push_back(r.block_reads_get);
+        bytes.push_back(r.block_bytes_get);
+        if (r.cache_hit_pct >= 0.0) cache.push_back(r.cache_hit_pct);
+        std::printf("[%s-round] round=%d ops/s=%.0f logical_block_reads/get=%.4f "
+            "logical_block_bytes/get=%.1f cache_hit=%s L0_files=%zu pending_bytes=%llu\n",
+            label, i + 1, r.ops_s, r.block_reads_get, r.block_bytes_get,
+            r.cache_hit_pct >= 0.0 ? std::to_string(r.cache_hit_pct).c_str() : "unavailable",
+            r.l0_files, static_cast<unsigned long long>(r.pending_bytes));
+    }
+    const auto st = db.GetStats();
+    std::printf("[%s-summary] rounds=3 ops/s median=%.0f MAD=%.0f CV=%.2f%% "
+        "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f "
+        "cache_hit_pct median=%s L0_files=%zu pending_bytes=%llu\n",
+        label, Median(ops), Mad(ops), CvPct(ops), Median(reads), Median(bytes),
+        cache.empty() ? "unavailable" : std::to_string(Median(cache)).c_str(),
+        st.level_files.empty() ? 0 : st.level_files[0],
+        static_cast<unsigned long long>(st.pending_compaction_bytes));
+    return true;
+}
 int main(int argc, char** argv) {
     const int total = argc > 1 ? std::atoi(argv[1]) : 2100000;
-    const int rthreads = argc > 2 ? std::atoi(argv[2]) : 8;
-    const int cas = argc > 3 ? std::atoi(argv[3]) : 1;
-    namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / "lsm_read_amp_bench";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-
-    lsm::Options opt;
-    opt.db_path = dir.string();
-    opt.wal_cas = cas != 0;
-    opt.memtable_entries = 400000;
-
-    lsm::DB db(opt);
-    std::string val(25, 'x');
-
-    // 写。
-    auto t0 = Clock::now();
-    for (int i = 0; i < total; ++i) {
-        char key[32];
-        std::snprintf(key, sizeof(key), "key%08d", i);
-        db.Put(key, val);
+    const int readers = argc > 2 ? std::atoi(argv[2]) : 8;
+    const int cas = argc > 3 ? std::atoi(argv[3]) : 0;
+    if (total < 100 || total > 10000000 || readers < 1 || readers > 256 ||
+        (cas != 0 && cas != 1)) {
+        std::fprintf(stderr, "usage: %s [total:100..10000000] [readers:1..256] [cas:0|1]\n", argv[0]);
+        return 2;
     }
-    double ws = Secs(t0);
-    std::printf("写 %d 条: %.2fs (%.0f ops/s)\n", total, ws, total / ws);
-
-    auto read_all = [&](const char* tag) {
-        std::atomic<uint64_t> hits{ 0 };
-        auto t1 = Clock::now();
-        std::vector<std::thread> ts;
-        const int per = total / rthreads;
-        for (int t = 0; t < rthreads; ++t) {
-            ts.emplace_back([&, t] {
-                for (int i = 0; i < per; ++i) {
-                    char key[32];
-                    std::snprintf(key, sizeof(key), "key%08d", t * per + i);
-                    std::string got;
-                    if (db.Get(key, &got).ok()) hits.fetch_add(1, std::memory_order_relaxed);
-                }
-            });
+    const fs::path dir = fs::temp_directory_path() / "lsm_read_amp";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    if (ec) return 1;
+    fs::create_directories(dir, ec);
+    if (ec) return 1;
+    bool ok = true;
+    {
+        const std::string value(100, 'v');
+        std::vector<std::string> keys(static_cast<size_t>(total));
+        std::vector<size_t> order(static_cast<size_t>(total));
+        for (int i = 0; i < total; ++i) {
+            char key[32];
+            std::snprintf(key, sizeof(key), "key%08d", i);
+            keys[static_cast<size_t>(i)] = key;
+            order[static_cast<size_t>(i)] = static_cast<size_t>(i);
         }
-        for (auto& th : ts) th.join();
-        double rs = Secs(t1);
-        lsm::Stats st = db.GetStats();
-        std::printf("%s: %.2fs => %.0f ops/s (hits=%llu flushes=%llu compactions=%llu slowdowns=%llu stops=%llu)\n",
-            tag, rs, (per * rthreads) / rs, (unsigned long long)hits.load(),
-            (unsigned long long)st.flushes, (unsigned long long)st.compactions,
-            (unsigned long long)st.write_slowdowns, (unsigned long long)st.write_stops);
-    };
-
-    read_all("读(Compact前)");
-    auto tc = Clock::now();
-    db.Compact();
-    std::printf("Compact: %.2fs\n", Secs(tc));
-    read_all("读(Compact后)");
-
-    fs::remove_all(dir);
-    return 0;
+        std::mt19937 rng(0x5eed);
+        std::shuffle(order.begin(), order.end(), rng);
+        lsm::Options opt;
+        opt.db_path = dir.string();
+        opt.sync_wal = false;
+        opt.wal_cas = cas != 0;
+        opt.memtable_entries = 400000;
+        lsm::DB db(opt);
+        std::printf("[options] total=%d readers=%d wal_cas=%d sync_wal=0 memtable_entries=%zu\n",
+            total, readers, cas, opt.memtable_entries);
+        for (int i = 0; i < total; ++i) {
+            if (!db.Put(keys[static_cast<size_t>(i)], value).ok()) {
+                std::fprintf(stderr, "prefill Put failed at %d\n", i);
+                ok = false;
+                break;
+            }
+        }
+        if (ok && db.GetStats().puts != static_cast<uint64_t>(total)) ok = false;
+        if (ok && !db.Flush().ok()) ok = false;
+        if (ok) {
+            const auto st = db.GetStats();
+            std::printf("[before-compact-state] L0_files=%zu immutable_current=%zu "
+                "immutable_peak=%zu pending_bytes=%llu flushes=%llu\n",
+                st.level_files.empty() ? 0 : st.level_files[0],
+                st.immutable_memtables, st.immutable_memtables_peak,
+                static_cast<unsigned long long>(st.pending_compaction_bytes),
+                static_cast<unsigned long long>(st.flushes));
+            ok = MeasureState(db, "before-compact-warm", keys, order, value, readers);
+        }
+        if (ok) {
+            const auto t0 = Clock::now();
+            const auto st = db.Compact();
+            const double elapsed = Seconds(t0);
+            if (!st.ok()) ok = false;
+            else {
+                std::printf("[compact] seconds=%.3f\n", elapsed);
+                ok = MeasureState(db, "after-compact-warm", keys, order, value, readers);
+            }
+        }
+    }
+    fs::remove_all(dir, ec);
+    return ok && !ec ? 0 : 1;
 }

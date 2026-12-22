@@ -183,14 +183,23 @@ namespace {
         out.ns_per_op = elapsed_ns / static_cast<double>(operations);
         out.ops_per_sec = static_cast<double>(operations) * 1.0e9 / elapsed_ns;
         const auto stats = db.GetStats();
-        if (enabled && (stats.write_calls - stats_before.write_calls != operations ||
-            stats.write_successes - stats_before.write_successes != operations ||
-            stats.write_failures - stats_before.write_failures != 0)) {
+        if (stats.write_calls < stats_before.write_calls ||
+            stats.write_successes < stats_before.write_successes ||
+            stats.write_failures < stats_before.write_failures ||
+            (enabled && (stats.write_calls - stats_before.write_calls != operations ||
+                stats.write_successes - stats_before.write_successes != operations ||
+                stats.write_failures - stats_before.write_failures != 0))) {
             std::fprintf(stderr,
                 "mode=%s repeat=%d write request accounting mismatch calls=%llu success=%llu fail=%llu\\n",
                 mode, repeat, static_cast<unsigned long long>(stats.write_calls - stats_before.write_calls),
                 static_cast<unsigned long long>(stats.write_successes - stats_before.write_successes),
                 static_cast<unsigned long long>(stats.write_failures - stats_before.write_failures));
+            std::exit(1);
+        }
+        if (stats.write_path.write_latency.eligible_count <
+                stats_before.write_path.write_latency.eligible_count ||
+            stats.write_path.write_latency.count < stats_before.write_path.write_latency.count) {
+            std::fprintf(stderr, "write latency measurement counters regressed\\n");
             std::exit(1);
         }
         out.eligible = stats.write_path.write_latency.eligible_count -

@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -175,8 +176,9 @@ static bool ParseInt(const std::string& s, int* out) {
 static uint64_t Percentile(std::vector<uint64_t> v, double p) {
     if (v.empty()) return 0;
     std::sort(v.begin(), v.end());
-    const size_t idx = static_cast<size_t>(p * static_cast<double>(v.size() - 1));
-    return v[idx];
+    const size_t rank = std::max<size_t>(1, static_cast<size_t>(
+        std::ceil(p * static_cast<double>(v.size()))));
+    return v[std::min(v.size() - 1, rank - 1)];
 }
 
 static double Median(std::vector<double> v) {

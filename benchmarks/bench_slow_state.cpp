@@ -1,104 +1,166 @@
 // ============================================================================
 // 文件: benchmarks/bench_slow_state.cpp
-// 模块: 慢态根因探测基准（设备双态 vs 软件缺陷）
-// 职责: 绕开引擎，连续大容量持久写观察 SSD 缓存耗尽/吞吐衰减曲线——
-//   每写满 chunk_mib（默认 64MiB）做一次 FlushFileBuffers，记录该窗口
-//   的吞吐与本次 Sync 耗时。消费级 SSD 的 SLC 缓存耗尽/垃圾回收会让
-//   持续写吞吐从数百 MB/s 跌到几十 MB/s（"慢态"）；若曲线出现明显
-//   台阶/抖动且与库基准的快慢双态对应，则慢态属设备特性而非软件缺陷。
-// 输出: 逐窗口 [序号 累计MiB 窗口MB/s Sync_ms]，末尾给前后半程均值对比。
-// 用法: lsm_bench_slow_state [总MiB=2048] [窗口MiB=64] [块KiB=1024]
-// 口径: 系统临时目录（与库基准同盘），结束即删。平台 API 仅在本基准。
+// 模块: 连续持久写设备慢态探针
+//
+// 每个窗口写入精确目标字节并执行一次持久化；短写、EINTR、Sync、Close、
+// 清理错误均判失败。总量不能被窗口整除时，最后一窗按剩余字节计吞吐。
+// 输出窗口 MiB/s 和 Sync 延迟；前后半程比较仅是设备行为线索，不作因果证明。
 // ============================================================================
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <vector>
-
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <fcntl.h>
 #include <unistd.h>
 #endif
-
 using Clock = std::chrono::steady_clock;
+namespace fs = std::filesystem;
 static double Ms(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
-
+struct OutputFile {
+#ifdef _WIN32
+    HANDLE h = INVALID_HANDLE_VALUE;
+    bool Open(const fs::path& p) {
+        h = ::CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        return h != INVALID_HANDLE_VALUE;
+    }
+    bool Write(const char* data, size_t bytes) {
+        size_t off = 0;
+        while (off < bytes) {
+            const DWORD ask = static_cast<DWORD>(std::min<size_t>(
+                bytes - off, (std::numeric_limits<DWORD>::max)()));
+            DWORD done = 0;
+            if (!::WriteFile(h, data + off, ask, &done, nullptr) || done == 0) return false;
+            off += done;
+        }
+        return true;
+    }
+    bool Sync() { return ::FlushFileBuffers(h) != 0; }
+    bool Close() {
+        if (h == INVALID_HANDLE_VALUE) return true;
+        const bool ok = ::CloseHandle(h) != 0; h = INVALID_HANDLE_VALUE; return ok;
+    }
+#else
+    int fd = -1;
+    bool Open(const fs::path& p) {
+        fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); return fd >= 0;
+    }
+    bool Write(const char* data, size_t bytes) {
+        size_t off = 0;
+        while (off < bytes) {
+            const ssize_t n = ::write(fd, data + off, bytes - off);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            off += static_cast<size_t>(n);
+        }
+        return true;
+    }
+    bool Sync() { return ::fdatasync(fd) == 0; }
+    bool Close() {
+        if (fd < 0) return true;
+        const bool ok = ::close(fd) == 0; fd = -1; return ok;
+    }
+#endif
+};
+static bool Remove(const fs::path& p) {
+    std::error_code ec; fs::remove(p, ec); return !ec;
+}
 int main(int argc, char** argv) {
-    const size_t total_mib = argc > 1 ? std::strtoul(argv[1], nullptr, 10) : 2048;
-    const size_t chunk_mib = argc > 2 ? std::strtoul(argv[2], nullptr, 10) : 64;
-    const size_t block_kib = argc > 3 ? std::strtoul(argv[3], nullptr, 10) : 1024;
-    if (total_mib == 0 || chunk_mib == 0 || block_kib == 0) return 2;
-    namespace fs = std::filesystem;
+    const uint64_t total_mib = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 2048;
+    const uint64_t chunk_mib = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 64;
+    const uint64_t block_kib = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 1024;
+    if (total_mib < 1 || total_mib > 65536 || chunk_mib < 1 || chunk_mib > 4096 ||
+        block_kib < 1 || block_kib > 1024) {
+        std::fprintf(stderr, "usage: %s [total_MiB:1..65536] [window_MiB:1..4096] "
+            "[block_KiB:1..1024]\n", argv[0]);
+        return 2;
+    }
+    constexpr uint64_t kMiB = 1024ull * 1024ull;
+    constexpr uint64_t kKiB = 1024ull;
+    const uint64_t total_bytes = total_mib * kMiB;
+    const uint64_t window_bytes = chunk_mib * kMiB;
+    const size_t block_bytes = static_cast<size_t>(block_kib * kKiB);
     const fs::path root = fs::temp_directory_path() / "lsm_slow_state";
     std::error_code ec;
-    fs::remove_all(root, ec);
-    fs::create_directories(root, ec);
-    const std::string path = (root / "sustained.bin").string();
-
-#ifdef _WIN32
-    HANDLE h = ::CreateFileA(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return 1;
-#else
-    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return 1;
-#endif
-    const std::string block(block_kib * 1024, 's');
-    const size_t blocks_per_chunk = chunk_mib * 1024 / block_kib;
-    const size_t n_chunks = total_mib / chunk_mib;
-    std::vector<double> win_mbps, sync_ms;
-    std::printf("=== slow-state probe: total=%zuMiB chunk=%zuMiB block=%zuKiB (persist every chunk) ===\n",
-        total_mib, chunk_mib, block_kib);
-    for (size_t c = 0; c < n_chunks; ++c) {
-        const auto t0 = Clock::now();
-        for (size_t b = 0; b < blocks_per_chunk; ++b) {
-#ifdef _WIN32
-            DWORD done = 0;
-            if (!::WriteFile(h, block.data(), static_cast<DWORD>(block.size()), &done, nullptr)
-                || done != block.size()) return 1;
-#else
-            if (::write(fd, block.data(), block.size()) != static_cast<ssize_t>(block.size())) return 1;
-#endif
+    fs::remove_all(root, ec); if (ec) return 1;
+    fs::create_directories(root, ec); if (ec) return 1;
+    const fs::path path = root / "sustained.bin";
+    OutputFile file;
+    if (!file.Open(path)) return 1;
+    std::vector<char> block(block_bytes, 's');
+    std::vector<double> throughput, sync_ms;
+    uint64_t written_total = 0;
+    size_t chunk_index = 0;
+    std::printf("[slow-state] total_MiB=%llu window_MiB=%llu block_KiB=%llu "
+        "sync_per_window=1 units=MiB(1024^2)\n",
+        static_cast<unsigned long long>(total_mib),
+        static_cast<unsigned long long>(chunk_mib),
+        static_cast<unsigned long long>(block_kib));
+    while (written_total < total_bytes) {
+        const uint64_t target = std::min(window_bytes, total_bytes - written_total);
+        uint64_t written = 0;
+        const auto write_begin = Clock::now();
+        while (written < target) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(
+                block.size(), target - written));
+            if (!file.Write(block.data(), n)) {
+                std::fprintf(stderr, "write failed at window=%zu bytes=%llu\n",
+                    chunk_index, static_cast<unsigned long long>(written_total + written));
+                file.Close(); Remove(path); fs::remove_all(root, ec); return 1;
+            }
+            written += n;
         }
-        const double write_ms = Ms(t0);
-        const auto t1 = Clock::now();
-#ifdef _WIN32
-        if (!::FlushFileBuffers(h)) return 1;
-#else
-        if (::fdatasync(fd) != 0) return 1;
-#endif
-        const double s_ms = Ms(t1);
-        const double mbps = chunk_mib / ((write_ms + s_ms) / 1000.0);
-        win_mbps.push_back(mbps);
-        sync_ms.push_back(s_ms);
-        std::printf("  [%3zu] cum=%5zuMiB win=%7.1fMB/s sync=%8.2fms\n",
-            c, (c + 1) * chunk_mib, mbps, s_ms);
-        std::fflush(stdout);
+        const double write_ms = Ms(write_begin);
+        const auto sync_begin = Clock::now();
+        if (!file.Sync()) {
+            std::fprintf(stderr, "sync failed at window=%zu\n", chunk_index);
+            file.Close(); Remove(path); fs::remove_all(root, ec); return 1;
+        }
+        const double sync_elapsed_ms = Ms(sync_begin);
+        const double window_mib = static_cast<double>(target) / kMiB;
+        const double rate = window_mib / ((write_ms + sync_elapsed_ms) / 1000.0);
+        throughput.push_back(rate);
+        sync_ms.push_back(sync_elapsed_ms);
+        written_total += written;
+        std::printf("[window] index=%zu bytes=%llu cumulative_MiB=%.1f "
+            "write_ms=%.2f sync_ms=%.2f MiB/s=%.1f\n",
+            chunk_index, static_cast<unsigned long long>(written),
+            static_cast<double>(written_total) / kMiB, write_ms, sync_elapsed_ms, rate);
+        ++chunk_index;
     }
-#ifdef _WIN32
-    ::CloseHandle(h);
-#else
-    ::close(fd);
-#endif
-    // 前后半程对比：衰减比 <0.7 提示缓存耗尽/设备慢态。
-    const size_t half = win_mbps.size() / 2;
-    double first = 0, second = 0, smax = 0;
-    for (size_t i = 0; i < half; ++i) first += win_mbps[i];
-    for (size_t i = half; i < win_mbps.size(); ++i) second += win_mbps[i];
-    for (double s : sync_ms) smax = std::max(smax, s);
-    first /= half > 0 ? half : 1;
-    second /= (win_mbps.size() - half) > 0 ? (win_mbps.size() - half) : 1;
-    std::printf("[summary] first_half=%.1fMB/s second_half=%.1fMB/s ratio=%.2f max_sync=%.1fms\n",
-        first, second, second / (first > 0 ? first : 1), smax);
-    std::printf("[verdict] %s\n", second < first * 0.7
-        ? "SUSTAINED-WRITE DECAY: device cache exhaustion / GC likely (hardware slow state)"
-        : "no major decay in this window");
+    bool ok = file.Close() && Remove(path);
     fs::remove_all(root, ec);
+    if (!ok || ec) return 1;
+    if (throughput.size() < 2) {
+        std::printf("[summary] windows=%zu; insufficient windows for early/late decay comparison\n",
+            throughput.size());
+        return 0;
+    }
+    const size_t half = throughput.size() / 2;
+    double first = 0.0, second = 0.0, max_sync = 0.0;
+    for (size_t i = 0; i < half; ++i) first += throughput[i];
+    for (size_t i = half; i < throughput.size(); ++i) second += throughput[i];
+    for (double x : sync_ms) max_sync = std::max(max_sync, x);
+    first /= static_cast<double>(half);
+    second /= static_cast<double>(throughput.size() - half);
+    const double ratio = first > 0.0 ? second / first : 0.0;
+    std::printf("[summary] windows=%zu first_half_MiB/s=%.1f second_half_MiB/s=%.1f "
+        "late_early_ratio=%.3f max_sync_ms=%.2f\n",
+        throughput.size(), first, second, ratio, max_sync);
+    std::printf("[hint] %s\n", ratio < 0.7
+        ? "sustained-write decay observed; device cache/GC is one possible cause"
+        : "no >30% early-to-late throughput decay observed in this sample");
     return 0;
 }

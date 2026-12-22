@@ -1,68 +1,138 @@
 // ============================================================================
 // 文件: benchmarks/bench_read_scale.cpp
-// 模块: 读路径伸缩性验证（lsm_bench_read_scale）
-// 职责: 量化「读与写制衡」的两个点：
-//   ① GetReadView 的全局 mu_ 锁竞争（读线程数增加时吞吐伸缩性）；
-//   ② immutable 堆积（写快 flush 慢时读要查多个 memtable）对读的影响。
-// 用法: lsm_bench_read_scale [总条数=2000000] [memtable_entries=400000]
+// 模块: 稳定 SST 布局下 Get 并发伸缩性
+//
+// 数据写入后显式 Flush；全键先统一预热，线程创建和启动屏障在计时外。
+// 各线程分片覆盖全量 key（含余数），核验 value、Get 计数和逻辑 block 统计。
+// 本基准不声称测量 immutable memtable 堆积；该场景需独立受控负载。
 // ============================================================================
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
-
 #include "lsm/db.h"
 #include "lsm/options.h"
 
 using Clock = std::chrono::steady_clock;
-static double Secs(Clock::time_point t) {
+namespace fs = std::filesystem;
+static double Seconds(Clock::time_point t) {
     return std::chrono::duration<double>(Clock::now() - t).count();
 }
-
+static double Median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0;
+}
+static double Mad(const std::vector<double>& v) {
+    const double m = Median(v);
+    std::vector<double> d;
+    for (double x : v) d.push_back(std::abs(x - m));
+    return Median(std::move(d));
+}
 int main(int argc, char** argv) {
     const int total = argc > 1 ? std::atoi(argv[1]) : 2000000;
     const int mt_entries = argc > 2 ? std::atoi(argv[2]) : 400000;
-    namespace fs = std::filesystem;
+    if (total < 100 || total > 10000000 || mt_entries < 100 || mt_entries > total * 2) {
+        std::fprintf(stderr, "usage: %s [total:100..10000000] [memtable_entries:100..2*total]\n", argv[0]);
+        return 2;
+    }
     const fs::path dir = fs::temp_directory_path() / "lsm_read_scale";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-
-    lsm::Options opt;
-    opt.db_path = dir.string();
-    opt.memtable_entries = mt_entries;
-
-    lsm::DB db(opt);
-    std::string val(25, 'x');
-    for (int i = 0; i < total; ++i) {
-        char key[32];
-        std::snprintf(key, sizeof(key), "key%08d", i);
-        db.Put(key, val);
-    }
-
-    for (int threads : { 1, 2, 4, 8, 16 }) {
-        const int per = total / threads;
-        std::atomic<uint64_t> hits{ 0 };
-        std::vector<std::thread> ts;
-        auto t0 = Clock::now();
-        for (int t = 0; t < threads; ++t) {
-            ts.emplace_back([&, t] {
-                for (int i = 0; i < per; ++i) {
-                    char key[32];
-                    std::snprintf(key, sizeof(key), "key%08d", t * per + i);
-                    std::string got;
-                    if (db.Get(key, &got).ok()) hits.fetch_add(1, std::memory_order_relaxed);
-                }
-            });
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    if (ec) return 1;
+    fs::create_directories(dir, ec);
+    if (ec) return 1;
+    bool ok = true;
+    {
+        lsm::Options opt;
+        opt.db_path = dir.string();
+        opt.memtable_entries = static_cast<size_t>(mt_entries);
+        lsm::DB db(opt);
+        const std::string expected(25, 'x');
+        std::vector<std::string> keys(static_cast<size_t>(total));
+        for (int i = 0; i < total; ++i) {
+            char key[32];
+            std::snprintf(key, sizeof(key), "key%08d", i);
+            keys[static_cast<size_t>(i)] = key;
+            if (!db.Put(keys[static_cast<size_t>(i)], expected).ok()) {
+                std::fprintf(stderr, "Put failed at %d\n", i);
+                ok = false;
+                break;
+            }
         }
-        for (auto& th : ts) th.join();
-        double s = Secs(t0);
-        std::printf("读线程=%2d: %.3fs => %.0f ops/s (hits=%llu)\n",
-            threads, s, (per * threads) / s, (unsigned long long)hits.load());
+        if (ok && !db.Flush().ok()) ok = false;
+        // Warm the full key set before comparing concurrency levels.
+        std::string value;
+        if (ok) {
+            for (const auto& key : keys) {
+                const auto st = db.Get(key, &value);
+                if (!st.ok() || value != expected) { ok = false; break; }
+            }
+        }
+        for (int threads : {1, 2, 4, 8, 16}) {
+            if (!ok) break;
+            std::vector<double> ops_s, block_reads_get, block_bytes_get;
+            for (int round = 0; round < 3; ++round) {
+                std::atomic<int> ready{0};
+                std::atomic<bool> start{false};
+                std::atomic<uint64_t> hits{0}, errors{0};
+                std::vector<std::thread> workers;
+                const size_t base = keys.size() / static_cast<size_t>(threads);
+                const size_t rem = keys.size() % static_cast<size_t>(threads);
+                for (int t = 0; t < threads; ++t) {
+                    const size_t begin = static_cast<size_t>(t) * base +
+                        std::min(static_cast<size_t>(t), rem);
+                    const size_t count = base + (static_cast<size_t>(t) < rem ? 1u : 0u);
+                    workers.emplace_back([&, begin, count] {
+                        std::string got;
+                        ready.fetch_add(1, std::memory_order_release);
+                        while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                        for (size_t i = 0; i < count; ++i) {
+                            const auto st = db.Get(keys[begin + i], &got);
+                            if (st.ok() && got == expected) hits.fetch_add(1, std::memory_order_relaxed);
+                            else errors.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    });
+                }
+                while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
+                const auto before = db.GetStats();
+                const auto t0 = Clock::now();
+                start.store(true, std::memory_order_release);
+                for (auto& worker : workers) worker.join();
+                const double seconds = Seconds(t0);
+                const auto after = db.GetStats();
+                if (seconds <= 0.0 || errors.load() != 0 ||
+                    hits.load() != static_cast<uint64_t>(total) ||
+                    after.gets < before.gets ||
+                    after.gets - before.gets != static_cast<uint64_t>(total) ||
+                    after.block_reads < before.block_reads ||
+                    after.block_read_bytes < before.block_read_bytes) {
+                    std::fprintf(stderr, "read scale invalid threads=%d round=%d errors=%llu hits=%llu\n",
+                        threads, round + 1, static_cast<unsigned long long>(errors.load()),
+                        static_cast<unsigned long long>(hits.load()));
+                    ok = false;
+                    break;
+                }
+                ops_s.push_back(static_cast<double>(total) / seconds);
+                block_reads_get.push_back(static_cast<double>(
+                    after.block_reads - before.block_reads) / total);
+                block_bytes_get.push_back(static_cast<double>(
+                    after.block_read_bytes - before.block_read_bytes) / total);
+            }
+            if (ok) std::printf("[read-scale] threads=%d rounds=%zu ops/s median=%.0f MAD=%.0f "
+                "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f\n",
+                threads, ops_s.size(), Median(ops_s), Mad(ops_s),
+                Median(block_reads_get), Median(block_bytes_get));
+        }
     }
-    fs::remove_all(dir);
-    return 0;
+    fs::remove_all(dir, ec);
+    return ok && !ec ? 0 : 1;
 }

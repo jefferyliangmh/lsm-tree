@@ -1,63 +1,120 @@
-// 临时：验证「MANIFEST 组提交」的 fsync 摊薄——n 次小 Append+Flush vs 1 次 Append+Flush。
-// 当前 LogAndApply 每 Edit 一次 Append+Sync；flush 批收尾提交 n 张表 = n 次 fsync。
-// 组提交 = n 个 Edit 一次 Append + 一次 Sync。
+// ============================================================================
+// 文件: benchmarks/bench_manifest_sync_probe.cpp
+// 模块: Windows MANIFEST Append+FlushFileBuffers 批处理代理基准
+// A: n 条 100B 记录分别 Write+Flush；B: 合并为一次 Write+Flush。
+// 每个样本独立文件，A/B 五轮交错，计时包含 Create/Write/Flush/Close/Delete。
+// 检查短写与所有 I/O 错误；统计 nearest-rank p95/p99、median/MAD/CV。
+// 这是文件系统代理，不直接代表 VersionSet::LogAndApply 的内部开销。
+// ============================================================================
 #ifdef _WIN32
 #include <windows.h>
-#include <cstdio>
-#include <string>
-#include <vector>
 #include <algorithm>
 #include <chrono>
-
-static double NowMs() {
-    static auto t0 = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-}
-
-static HANDLE OpenFresh(const char* path) {
-    return CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
-}
-static void Append100(HANDLE h, char c) {
-    std::string rec(100, c);
-    DWORD w = 0;
-    SetFilePointer(h, 0, nullptr, FILE_END);
-    WriteFile(h, rec.data(), 100, &w, nullptr);
-}
-
-int main(int argc, char** argv) {
-    const int rounds = argc > 1 ? atoi(argv[1]) : 20;
-    const char* path = "C:\\Users\\Home\\AppData\\Local\\Temp\\manifest_sync_probe.bin";
-    // n 档：4/8/16 个 Edit。
-    for (int n : {4, 8, 16}) {
-        std::vector<double> a, b;
-        for (int r = 0; r < rounds; ++r) {
-            // A：n 次 Append+Flush。
-            double a0 = NowMs();
-            HANDLE h = OpenFresh(path);
-            for (int i = 0; i < n; ++i) { Append100(h, (char)('a' + i)); FlushFileBuffers(h); }
-            CloseHandle(h);
-            a.push_back(NowMs() - a0);
-            // B：1 次 Append（n×100B）+ 1 次 Flush。
-            double b0 = NowMs();
-            h = OpenFresh(path);
-            std::string all;
-            for (int i = 0; i < n; ++i) all += std::string(100, (char)('a' + i));
-            DWORD w = 0;
-            WriteFile(h, all.data(), (DWORD)all.size(), &w, nullptr);
-            FlushFileBuffers(h);
-            CloseHandle(h);
-            b.push_back(NowMs() - b0);
-        }
-        std::sort(a.begin(), a.end());
-        std::sort(b.begin(), b.end());
-        const double amed = a[a.size() / 2], bmed = b[b.size() / 2];
-        std::printf("n=%d  A(逐条 append+flush)中位=%.2fms  B(组提交)中位=%.2fms  摊薄=%.2fx  绝对节省=%.2fms/批\n",
-            n, amed, bmed, amed / bmed, amed - bmed);
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+using Clock = std::chrono::steady_clock;
+namespace fs = std::filesystem;
+static bool WriteAll(HANDLE h, const char* data, size_t size) {
+    size_t offset = 0;
+    while (offset < size) {
+        const DWORD request = static_cast<DWORD>(std::min<size_t>(
+            size - offset, (std::numeric_limits<DWORD>::max)()));
+        DWORD written = 0;
+        if (!::WriteFile(h, data + offset, request, &written, nullptr) || written == 0)
+            return false;
+        offset += written;
     }
-    DeleteFileA(path);
-    return 0;
+    return true;
+}
+static bool Remove(const fs::path& p) {
+    std::error_code ec; fs::remove(p, ec); return !ec;
+}
+static bool Measure(const fs::path& path, int records, bool batched, double* ms) {
+    const auto begin = Clock::now();
+    HANDLE h = ::CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    if (batched) {
+        std::string all(static_cast<size_t>(records) * 100, 'B');
+        ok = WriteAll(h, all.data(), all.size()) && ::FlushFileBuffers(h) != 0;
+    } else {
+        const std::string record(100, 'A');
+        for (int i = 0; i < records; ++i) {
+            if (!WriteAll(h, record.data(), record.size()) || !::FlushFileBuffers(h)) {
+                ok = false; break;
+            }
+        }
+    }
+    if (!::CloseHandle(h)) ok = false;
+    *ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+    if (!Remove(path)) ok = false;
+    return ok && *ms > 0.0;
+}
+static double Median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0;
+}
+static double Mad(const std::vector<double>& v) {
+    const double m = Median(v); std::vector<double> d;
+    for (double x : v) d.push_back(std::abs(x - m));
+    return Median(std::move(d));
+}
+static double CvPct(const std::vector<double>& v) {
+    if (v.size() < 2) return 0.0;
+    double mean = 0.0; for (double x : v) mean += x;
+    mean /= static_cast<double>(v.size());
+    double variance = 0.0; for (double x : v) variance += (x - mean) * (x - mean);
+    return mean == 0.0 ? 0.0 :
+        std::sqrt(variance / static_cast<double>(v.size())) / std::abs(mean) * 100.0;
+}
+static double NearestRank(const std::vector<double>& sorted, double p) {
+    const size_t rank = std::max<size_t>(1,
+        static_cast<size_t>(std::ceil(p * static_cast<double>(sorted.size()))));
+    return sorted[std::min(sorted.size() - 1, rank - 1)];
+}
+static void Report(const char* label, const std::vector<double>& values) {
+    std::vector<double> sorted = values; std::sort(sorted.begin(), sorted.end());
+    std::printf("[%s] n=%zu median=%.3fms MAD=%.3fms CV=%.2f%% p95=%.3fms p99=%.3fms "
+        "max=%.3fms percentile=nearest_rank\n", label, sorted.size(), Median(sorted),
+        Mad(sorted), CvPct(sorted), NearestRank(sorted, 0.95), NearestRank(sorted, 0.99),
+        sorted.back());
+}
+int main(int argc, char** argv) {
+    const int rounds = argc > 1 ? std::atoi(argv[1]) : 20;
+    if (rounds < 5 || rounds > 1000) {
+        std::fprintf(stderr, "usage: %s [rounds:5..1000]\n", argv[0]); return 2;
+    }
+    const fs::path root = fs::temp_directory_path() / "lsm_manifest_sync_probe";
+    std::error_code ec; fs::create_directories(root, ec); if (ec) return 1;
+    for (int n : {4, 8, 16}) {
+        std::vector<double> a, b, paired;
+        for (int r = 0; r < rounds; ++r) {
+            double ams = 0.0, bms = 0.0;
+            const fs::path ap = root / ("A-n" + std::to_string(n) + "-r" + std::to_string(r));
+            const fs::path bp = root / ("B-n" + std::to_string(n) + "-r" + std::to_string(r));
+            const bool ok = (r & 1) == 0
+                ? (Measure(ap, n, false, &ams) && Measure(bp, n, true, &bms))
+                : (Measure(bp, n, true, &bms) && Measure(ap, n, false, &ams));
+            if (!ok) { std::fprintf(stderr, "n=%d round=%d I/O failed\n", n, r + 1); return 1; }
+            a.push_back(ams); b.push_back(bms); paired.push_back(ams - bms);
+        }
+        std::printf("\n=== records=%d bytes=%d rounds=%d order=alternating ===\n", n, n * 100, rounds);
+        Report("A append+sync each", a);
+        Report("B batch append+sync", b);
+        std::printf("[paired] median_saving_ms=%.3f MAD_saving_ms=%.3f\n",
+            Median(paired), Mad(paired));
+    }
+    fs::remove_all(root, ec); return ec ? 1 : 0;
 }
 #else
 #include <cstdio>
-int main() { std::printf("Windows only probe\n"); return 0; }
+int main() { std::printf("Windows-only MANIFEST proxy probe; skipped on this platform\n"); return 0; }
 #endif

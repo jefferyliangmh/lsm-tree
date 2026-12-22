@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -78,9 +79,11 @@ static void PrintLatency(const char* phase, std::vector<uint64_t> samples) {
         return;
     }
     std::sort(samples.begin(), samples.end());
-    // 分位取整下标：p*(n-1) 向下取整；min=front、max=back。
+    // nearest-rank 分位：rank=ceil(p*N)，index=rank-1，避免低估尾延迟。
     const auto at = [&samples](double percentile) {
-        return samples[static_cast<size_t>(percentile * (samples.size() - 1))];
+        const size_t rank = std::max<size_t>(1, static_cast<size_t>(
+            std::ceil(percentile * static_cast<double>(samples.size()))));
+        return samples[std::min(samples.size() - 1, rank - 1)];
     };
     std::printf("[%s-LAT] sampled=%zu min=%llu us p50=%llu us p95=%llu us "
         "p99=%llu us max=%llu us\n", phase, samples.size(),

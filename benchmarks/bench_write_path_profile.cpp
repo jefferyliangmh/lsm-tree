@@ -752,8 +752,8 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        // 在统计快照前显式排空本轮触发的维护工作：基准窗口包含用户写入、
-        // 尾部 Flush 和 Compaction 收敛，因此后台阶段样本不会被未完成任务截断。
+        // Put 计时已经结束；此处在计时窗口外显式排空本轮维护工作。
+        // 前台吞吐只覆盖 Put；写路径阶段快照则覆盖 Put + 尾部 Flush + Compact。
         const auto flush_status = db.Flush();
         if (!flush_status.ok()) {
             std::fprintf(stderr, "final Flush failed: %s\n", flush_status.ToString().c_str());
@@ -765,6 +765,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         const auto after_stats = db.GetStats();
+        if (after_stats.puts != total_ops) {
+            std::fprintf(stderr, "Put accounting mismatch: actual=%llu expected=%llu\\n",
+                static_cast<unsigned long long>(after_stats.puts),
+                static_cast<unsigned long long>(total_ops));
+            return 1;
+        }
         if (cfg.measure && (after_stats.write_calls != total_ops ||
             after_stats.write_successes != total_ops || after_stats.write_failures != 0)) {
             std::fprintf(stderr,
@@ -779,7 +785,7 @@ int main(int argc, char** argv) {
 
         std::printf("[PROFILE-LOAD] writes=%llu failures=0 write_elapsed_s=%.3f write_ops_s=%.0f "
             "write_calls=%llu write_successes=%llu write_failures=%llu "
-            "profile_window=write+Flush+Compact puts=%llu flushes=%llu compactions=%llu "
+            "throughput_window=Put_only stage_profile_window=Put+Flush+Compact puts=%llu flushes=%llu compactions=%llu "
             "imm_peak=%zu stops=%llu slowdowns=%llu "
             "flush_tasks(submitted/started/completed)=%llu/%llu/%llu "
             "compaction_tasks(submitted/started/completed)=%llu/%llu/%llu "

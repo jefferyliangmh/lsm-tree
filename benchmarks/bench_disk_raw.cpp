@@ -1,32 +1,26 @@
 // ============================================================================
 // 文件: benchmarks/bench_disk_raw.cpp
-// 模块: 本机磁盘物理写入性能基准（lsm_bench_disk_raw）
-// 职责: 绕开 LSM 引擎，直接用平台文件 API 测量 SSD 的物理写入能力，
-//   为「库写吞吐逼近磁盘物理上限」提供参照基准。
+// 模块: 本机文件系统写入/持久化基准（工具层，不代表 LSM 内部 I/O）
 //
-// 测量项:
-//   1. 顺序追加吞吐（缓冲写，不逐次 fsync）: 块大小 4K/64K/1M/4M ×
-//      用户态聚合 0/64K，写 256MiB 计 MB/s（页缓存吸收，代表内存+盘综合上限）。
-//   2. 持久顺序写吞吐（每 1MiB 一次 FlushFileBuffers/fdatasync）:
-//      代表「真实落盘」的顺序写上限——WAL 预算刷盘模式的物理参照。
-//   3. fsync 延迟分布: 每次写 4K 后 fsync，采样 p50/p95/p99/max（µs），
-//      代表严格每批落盘的物理延迟下限。
-//   4. 多线程并发持久写: N 线程各自独立文件，每 1MiB fsync，合计 MB/s。
-//
-// 口径: 测试文件建在系统临时目录（与库基准同盘），结束即删；每项独立文件。
-//   平台分支仅在本基准（工具层），库本体不受影响。
-// 用法: lsm_bench_disk_raw [总MiB=256] [并发线程=4]
+// 所有写入均处理短写/EINTR，校验 Sync/Close/删除结果；精确写入请求字节数，
+// 多线程吞吐以总完成字节/真实并发 wall time 计算，不累加各线程平均吞吐。
+// 延迟分位数使用 nearest-rank。计时边界：顺序写含 Write+Sync，不含 Open/Close；
+// fsync latency 含 4KiB Write+Sync；并发 wall time 含各线程写入和最终 Sync。
 // ============================================================================
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
-
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -35,148 +29,231 @@
 #endif
 
 using Clock = std::chrono::steady_clock;
-static double Secs(Clock::time_point t) {
+namespace fs = std::filesystem;
+static double Seconds(Clock::time_point t) {
     return std::chrono::duration<double>(Clock::now() - t).count();
 }
-
-// 平台文件写句柄封装（仅本基准用）。
 struct RawFile {
 #ifdef _WIN32
     HANDLE h = INVALID_HANDLE_VALUE;
-    bool Open(const std::string& p) {
-        h = ::CreateFileA(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+    bool Open(const fs::path& p) {
+        h = ::CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         return h != INVALID_HANDLE_VALUE;
     }
-    bool Write(const char* d, size_t n) {
-        DWORD done = 0;
-        return ::WriteFile(h, d, static_cast<DWORD>(n), &done, nullptr) && done == n;
+    bool Write(const char* data, size_t size) {
+        size_t offset = 0;
+        while (offset < size) {
+            const DWORD request = static_cast<DWORD>(std::min<size_t>(
+                size - offset, (std::numeric_limits<DWORD>::max)()));
+            DWORD written = 0;
+            if (!::WriteFile(h, data + offset, request, &written, nullptr) || written == 0)
+                return false;
+            offset += written;
+        }
+        return true;
     }
     bool Sync() { return ::FlushFileBuffers(h) != 0; }
-    void Close() { if (h != INVALID_HANDLE_VALUE) ::CloseHandle(h); h = INVALID_HANDLE_VALUE; }
+    bool Close() {
+        if (h == INVALID_HANDLE_VALUE) return true;
+        const bool ok = ::CloseHandle(h) != 0;
+        h = INVALID_HANDLE_VALUE;
+        return ok;
+    }
 #else
     int fd = -1;
-    bool Open(const std::string& p) { fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644); return fd >= 0; }
-    bool Write(const char* d, size_t n) { return ::write(fd, d, n) == static_cast<ssize_t>(n); }
+    bool Open(const fs::path& p) {
+        fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        return fd >= 0;
+    }
+    bool Write(const char* data, size_t size) {
+        size_t offset = 0;
+        while (offset < size) {
+            const ssize_t n = ::write(fd, data + offset, size - offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            offset += static_cast<size_t>(n);
+        }
+        return true;
+    }
     bool Sync() { return ::fdatasync(fd) == 0; }
-    void Close() { if (fd >= 0) ::close(fd); fd = -1; }
+    bool Close() {
+        if (fd < 0) return true;
+        const bool ok = ::close(fd) == 0;
+        fd = -1;
+        return ok;
+    }
 #endif
 };
-
-static void Latency(const char* tag, std::vector<uint64_t> s) {
-    if (s.empty()) { std::printf("  [%s] no samples\n", tag); return; }
-    std::sort(s.begin(), s.end());
-    auto at = [&](double p) { return s[static_cast<size_t>(p * (s.size() - 1))]; };
-    std::printf("  [%s] n=%zu p50=%llu p95=%llu p99=%llu max=%llu us\n", tag,
-        s.size(), (unsigned long long)at(0.5), (unsigned long long)at(0.95),
-        (unsigned long long)at(0.99), (unsigned long long)s.back());
+static bool Remove(const fs::path& p) {
+    std::error_code ec;
+    fs::remove(p, ec);
+    return !ec;
 }
-
+static uint64_t NearestRank(const std::vector<uint64_t>& sorted, double p) {
+    const size_t rank = std::max<size_t>(1,
+        static_cast<size_t>(std::ceil(p * static_cast<double>(sorted.size()))));
+    return sorted[std::min(sorted.size() - 1, rank - 1)];
+}
+static void Latency(const char* label, std::vector<uint64_t> samples) {
+    if (samples.empty()) {
+        std::printf("[%s] unavailable (zero samples)\n", label);
+        return;
+    }
+    std::sort(samples.begin(), samples.end());
+    std::printf("[%s] n=%zu p50=%llu p95=%llu p99=%llu max=%llu us method=nearest_rank\n",
+        label, samples.size(),
+        static_cast<unsigned long long>(NearestRank(samples, 0.50)),
+        static_cast<unsigned long long>(NearestRank(samples, 0.95)),
+        static_cast<unsigned long long>(NearestRank(samples, 0.99)),
+        static_cast<unsigned long long>(samples.back()));
+}
+static bool Sequential(const fs::path& path, uint64_t total, size_t block,
+    bool durable, double* elapsed) {
+    RawFile file;
+    if (!file.Open(path)) return false;
+    std::vector<char> buffer(block, 'x');
+    const auto start = Clock::now();
+    uint64_t written = 0, since_sync = 0;
+    bool ok = true;
+    while (written < total) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(block, total - written));
+        if (!file.Write(buffer.data(), chunk)) { ok = false; break; }
+        written += chunk;
+        since_sync += chunk;
+        if (durable && since_sync >= 1024 * 1024) {
+            if (!file.Sync()) { ok = false; break; }
+            since_sync = 0;
+        }
+    }
+    if (ok && (!durable || since_sync != 0) && !file.Sync()) ok = false;
+    *elapsed = Seconds(start);
+    if (!file.Close()) ok = false;
+    if (!Remove(path)) ok = false;
+    return ok && written == total && *elapsed > 0.0;
+}
 int main(int argc, char** argv) {
-    const size_t total_mib = argc > 1 ? std::strtoul(argv[1], nullptr, 10) : 256;
+    const uint64_t total_mib = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 256;
     const int threads = argc > 2 ? std::atoi(argv[2]) : 4;
-    namespace fs = std::filesystem;
+    if (total_mib < 1 || total_mib > 65536 || threads < 1 || threads > 256 ||
+        total_mib > std::numeric_limits<uint64_t>::max() / (1024 * 1024)) {
+        std::fprintf(stderr, "usage: %s [total_MiB:1..65536] [threads:1..256]\n", argv[0]);
+        return 2;
+    }
+    const uint64_t total = total_mib * 1024 * 1024;
     const fs::path root = fs::temp_directory_path() / "lsm_disk_raw_bench";
-    fs::remove_all(root);
-    fs::create_directories(root);
-    const size_t total = total_mib * 1024 * 1024;
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    if (ec) return 1;
+    fs::create_directories(root, ec);
+    if (ec) return 1;
+    std::printf("[disk-raw] total_bytes=%llu threads=%d units=MiB(1024^2)\n",
+        static_cast<unsigned long long>(total), threads);
 
-    std::printf("=== Raw disk write benchmark (total=%zu MiB, threads=%d) ===\n",
-        total_mib, threads);
-    std::printf("  dir: %s\n", root.string().c_str());
-
-    // 1. 缓冲顺序追加吞吐（不逐次 fsync，末尾一次 Sync）。
-    std::printf("\n[1] Buffered sequential append (no per-write fsync):\n");
-    for (size_t bs : {4096u, 65536u, 1048576u, 4194304u}) {
-        std::string buf(bs, 'x');
-        RawFile f;
-        const std::string path = (root / "buf.tmp").string();
-        if (!f.Open(path)) { std::printf("  open failed\n"); continue; }
-        auto t0 = Clock::now();
-        size_t written = 0;
-        while (written < total) { f.Write(buf.data(), bs); written += bs; }
-        f.Sync();
-        double s = Secs(t0);
-        f.Close();
-        fs::remove(path);
-        std::printf("  block=%7zu B : %8.1f MB/s  (%.3fs)\n", bs, total / s / 1e6, s);
-    }
-
-    // 2. 持久顺序写（每 1MiB fsync）——真实落盘顺序写上限。
-    std::printf("\n[2] Durable sequential (fsync every 1 MiB):\n");
-    for (size_t bs : {65536u, 1048576u}) {
-        std::string buf(bs, 'y');
-        RawFile f;
-        const std::string path = (root / "durable.tmp").string();
-        if (!f.Open(path)) continue;
-        auto t0 = Clock::now();
-        size_t written = 0, since_sync = 0;
-        while (written < total) {
-            f.Write(buf.data(), bs); written += bs; since_sync += bs;
-            if (since_sync >= 1048576) { f.Sync(); since_sync = 0; }
+    for (size_t block : {4096u, 65536u, 1048576u, 4194304u}) {
+        double elapsed = 0.0;
+        if (!Sequential(root / "buffered.tmp", total, block, false, &elapsed)) {
+            std::fprintf(stderr, "buffered sequential failed block=%zu\n", block);
+            return 1;
         }
-        f.Sync();
-        double s = Secs(t0);
-        f.Close();
-        fs::remove(path);
-        std::printf("  block=%7zu B : %8.1f MB/s  (%.3fs)\n", bs, total / s / 1e6, s);
+        std::printf("[buffered] block=%zu bytes=%.3f MiB seconds=%.3f MiB/s=%.1f\n",
+            block, static_cast<double>(total) / (1024.0 * 1024.0), elapsed,
+            static_cast<double>(total) / (1024.0 * 1024.0) / elapsed);
+    }
+    for (size_t block : {65536u, 1048576u}) {
+        double elapsed = 0.0;
+        if (!Sequential(root / "durable.tmp", total, block, true, &elapsed)) {
+            std::fprintf(stderr, "durable sequential failed block=%zu\n", block);
+            return 1;
+        }
+        std::printf("[durable] block=%zu bytes=%.3f MiB seconds=%.3f MiB/s=%.1f "
+            "sync_interval=1MiB\n", block,
+            static_cast<double>(total) / (1024.0 * 1024.0), elapsed,
+            static_cast<double>(total) / (1024.0 * 1024.0) / elapsed);
     }
 
-    // 3. fsync 延迟分布（4K 写 + fsync，采样 2000 次）。
-    std::printf("\n[3] fsync latency (4K write + fsync, 2000 samples):\n");
     {
-        std::string buf(4096, 'z');
-        RawFile f;
-        const std::string path = (root / "lat.tmp").string();
-        if (f.Open(path)) {
-            std::vector<uint64_t> lat;
-            lat.reserve(2000);
-            for (int i = 0; i < 2000; ++i) {
-                f.Write(buf.data(), buf.size());
-                auto t0 = Clock::now();
-                f.Sync();
-                lat.push_back(static_cast<uint64_t>(
-                    std::chrono::duration_cast<std::chrono::microseconds>(
-                        Clock::now() - t0).count()));
+        RawFile file;
+        const fs::path path = root / "latency.tmp";
+        if (!file.Open(path)) return 1;
+        std::vector<char> payload(4096, 'z');
+        std::vector<uint64_t> samples;
+        samples.reserve(2000);
+        for (int i = 0; i < 2000; ++i) {
+            const auto start = Clock::now();
+            if (!file.Write(payload.data(), payload.size()) || !file.Sync()) {
+                std::fprintf(stderr, "latency write/sync failed at %d\n", i);
+                return 1;
             }
-            Latency("fsync-4K", std::move(lat));
-            f.Close();
-            fs::remove(path);
+            samples.push_back(static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()));
         }
+        if (!file.Close() || !Remove(path)) return 1;
+        Latency("write4K+sync", std::move(samples));
     }
 
-    // 4. 多线程并发持久写（各自文件，每 1MiB fsync）。
-    std::printf("\n[4] Concurrent durable write (%d threads, fsync/1MiB each):\n", threads);
     {
-        std::vector<double> per(threads, 0.0);
-        std::vector<std::thread> ts;
-        const size_t per_thread = total / threads;
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        std::vector<std::thread> workers;
+        std::vector<int> ok(static_cast<size_t>(threads), 1);
+        std::vector<uint64_t> assigned(static_cast<size_t>(threads), 0);
+        std::atomic<int> finished{0};
+        const uint64_t base = total / static_cast<uint64_t>(threads);
+        const uint64_t rem = total % static_cast<uint64_t>(threads);
         for (int t = 0; t < threads; ++t) {
-            ts.emplace_back([&, t] {
-                std::string buf(65536, 'w');
-                RawFile f;
-                const std::string path = (root / ("mt" + std::to_string(t) + ".tmp")).string();
-                if (!f.Open(path)) return;
-                auto t0 = Clock::now();
-                size_t written = 0, since = 0;
-                while (written < per_thread) {
-                    f.Write(buf.data(), buf.size()); written += buf.size(); since += buf.size();
-                    if (since >= 1048576) { f.Sync(); since = 0; }
+            assigned[static_cast<size_t>(t)] = base + (static_cast<uint64_t>(t) < rem ? 1u : 0u);
+            workers.emplace_back([&, t] {
+                RawFile file;
+                const fs::path path = root / ("mt" + std::to_string(t) + ".tmp");
+                if (!file.Open(path)) ok[static_cast<size_t>(t)] = false;
+                std::vector<char> buffer(65536, 'w');
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                uint64_t written = 0, since_sync = 0;
+                while (ok[static_cast<size_t>(t)] && written < assigned[static_cast<size_t>(t)]) {
+                    const size_t chunk = static_cast<size_t>(std::min<uint64_t>(
+                        buffer.size(), assigned[static_cast<size_t>(t)] - written));
+                    if (!file.Write(buffer.data(), chunk)) {
+                        ok[static_cast<size_t>(t)] = false;
+                        break;
+                    }
+                    written += chunk;
+                    since_sync += chunk;
+                    if (since_sync >= 1024 * 1024) {
+                        if (!file.Sync()) ok[static_cast<size_t>(t)] = false;
+                        since_sync = 0;
+                    }
                 }
-                f.Sync();
-                per[t] = Secs(t0);
-                f.Close();
-                fs::remove(path);
+                if (ok[static_cast<size_t>(t)] && since_sync != 0 && !file.Sync())
+                    ok[static_cast<size_t>(t)] = false;
+                if (written != assigned[static_cast<size_t>(t)]) ok[static_cast<size_t>(t)] = false;
+                finished.fetch_add(1, std::memory_order_release);
+                if (!file.Close()) ok[static_cast<size_t>(t)] = false;
+                if (!Remove(path)) ok[static_cast<size_t>(t)] = false;
             });
         }
-        for (auto& th : ts) th.join();
-        double max_s = *std::max_element(per.begin(), per.end());
-        double sum_mb = 0;
-        for (int t = 0; t < threads; ++t) sum_mb += per_thread / (per[t] > 0 ? per[t] : 1) / 1e6;
-        std::printf("  aggregate=%8.1f MB/s  (wall=%.3fs, per-thread sum)\n", sum_mb, max_s);
+        while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
+        const auto begin = Clock::now();
+        start.store(true, std::memory_order_release);
+        while (finished.load(std::memory_order_acquire) != threads) std::this_thread::yield();
+        const double wall = Seconds(begin);
+        for (auto& worker : workers) worker.join();
+        uint64_t completed = 0;
+        bool all_ok = true;
+        for (int t = 0; t < threads; ++t) {
+            completed += assigned[static_cast<size_t>(t)];
+            all_ok = all_ok && ok[static_cast<size_t>(t)];
+        }
+        if (!all_ok || completed != total || wall <= 0.0) {
+            std::fprintf(stderr, "concurrent durable write failed\n");
+            return 1;
+        }
+        std::printf("[concurrent-durable] threads=%d bytes=%llu wall_seconds=%.3f "
+            "aggregate_MiB/s=%.1f sync_interval=1MiB\n",
+            threads, static_cast<unsigned long long>(completed), wall,
+            static_cast<double>(completed) / (1024.0 * 1024.0) / wall);
     }
-
-    fs::remove_all(root);
-    std::printf("\nDone.\n");
-    return 0;
+    fs::remove_all(root, ec);
+    return ec ? 1 : 0;
 }

@@ -19,10 +19,11 @@
 //   - 每行配置独立目录 + EngineCounters::Reset()，行际计数互不污染。
 // 性能相关: sync_wal=false、pipelined_compaction_io=true（读下一块与写
 //           上一块重叠）；hybrid_write_heavy_ratio=2.0 让写密集负载走 tiered。
-// 注意事项: 延迟采样 1/32（(i&31)==0）；行数固定 4，新增组合在 rows[] 加行。
+// 注意事项: 延迟采样在每 32 次操作的窗口末尾取 1 个（((i+1)&31)==0）；行数固定 4。
 // ============================================================================
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -41,21 +42,31 @@ static double Secs(std::chrono::steady_clock::time_point t0) {
 static uint64_t Percentile(std::vector<uint64_t> samples, double p) {
     if (samples.empty()) return 0;
     std::sort(samples.begin(), samples.end());
-    size_t idx = static_cast<size_t>(p * (samples.size() - 1));
-    return samples[idx];
+    // 最近秩定义：rank=ceil(p*N)，下标 rank-1；避免 floor(p*(N-1)) 系统性偏低。
+    const size_t rank = std::max<size_t>(1,
+        static_cast<size_t>(std::ceil(p * static_cast<double>(samples.size()))));
+    return samples[std::min(samples.size() - 1, rank - 1)];
 }
 
 // 功能: 递归统计目录下所有常规文件字节数（空间放大 SA 的分子）。
 // 注意: 含 WAL/MANIFEST/CURRENT 等全部文件，口径是"磁盘占用"而非纯 SST。
-static uint64_t DirectoryBytes(const std::filesystem::path& path) {
+static bool DirectoryBytes(const std::filesystem::path& path, uint64_t* result) {
+    if (!result) return false;
     uint64_t total = 0;
     std::error_code ec;
-    // 循环: 递归遍历目录；出错即停（ec 非空），已统计部分作为近似值。
     for (auto it = std::filesystem::recursive_directory_iterator(path, ec);
         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (it->is_regular_file()) total += it->file_size(ec);
+        if (ec) return false;
+        if (it->is_regular_file(ec)) {
+            if (ec) return false;
+            const uint64_t size = it->file_size(ec);
+            if (ec || size > UINT64_MAX - total) return false;
+            total += size;
+        }
     }
-    return total;
+    if (ec) return false;
+    *result = total;
+    return true;
 }
 
 // 一行配置 = 一种 (compaction 策略, memtable 实现, filter 类型) 组合。
@@ -96,18 +107,19 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
 
     std::vector<uint64_t> write_us;
     std::vector<uint64_t> read_us;
-    write_us.reserve(static_cast<size_t>(keys / 32 + 1));
-    read_us.reserve(static_cast<size_t>(reads / 32 + 1));
+    write_us.reserve(static_cast<size_t>(keys / 32));
+    read_us.reserve(static_cast<size_t>(reads / 32));
 
     double write_sec = 0;
     double read_sec = 0;
     lsm::Stats st;
     uint64_t read_stage_block_reads = 0;
-    uint64_t block_reads_before_gets = 0;
+    uint64_t read_filter_false_positives = 0, read_filter_rejects = 0;
+    uint64_t block_reads_before_gets = 0, gets_before_gets = 0;
     {
         lsm::DB db(opt);
         auto t0 = std::chrono::steady_clock::now();
-        // 循环: 顺序写 keys 个键；每 32 次采 1 个延迟样本（(i&31)==0）。
+        // 循环: 顺序写 keys 个键；每 32 次采 1 个延迟样本（((i+1)&31)==0）。
         for (int i = 0; i < keys; ++i) {
             auto op = std::chrono::steady_clock::now();
             std::string key = "k" + std::to_string(i);
@@ -116,7 +128,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
                 std::fprintf(stderr, "put failed at %d\n", i);
                 return false;
             }
-            if ((i & 31) == 0) {
+            if (((i + 1) & 31) == 0) {
                 write_us.push_back(static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - op).count()));
@@ -130,9 +142,12 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         write_sec = Secs(t0);
 
         t0 = std::chrono::steady_clock::now();
-        block_reads_before_gets = db.GetStats().block_reads;
+        const lsm::Stats read_before = db.GetStats();
+        block_reads_before_gets = read_before.block_reads;
+        gets_before_gets = read_before.gets;
         std::string value;
         int missing = 0;
+        const lsm::Stats filter_before = read_before;
         // 循环: reads 次点查；每 10 次掺 1 次必然未命中的查询（10% miss），
         // 给 Bloom 拦截路径施压以统计 FPR；命中查询按 i%keys 轮转覆盖全键。
         for (int i = 0; i < reads; ++i) {
@@ -145,7 +160,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             // 违例计入 missing 并在行尾告警（不中断，保证矩阵跑完）。
             if (want_miss) {
                 if (!status.IsNotFound()) ++missing;
-            } else if (!status.ok()) {
+            } else if (!status.ok() || value != ("value-" + std::to_string(i % keys))) {
                 ++missing;
             }
             if ((i & 31) == 0) {
@@ -156,9 +171,20 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         }
         read_sec = Secs(t0);
         // 在 Compact 前捕获读阶段快照，避免把归并迭代器读取混入 RA 分子。
-        const uint64_t block_reads_after_gets = db.GetStats().block_reads;
-        read_stage_block_reads = block_reads_after_gets >= block_reads_before_gets
-            ? block_reads_after_gets - block_reads_before_gets : 0;
+        const lsm::Stats filter_after = db.GetStats();
+        if (block_reads_after_gets < block_reads_before_gets ||
+            filter_after.gets < gets_before_gets ||
+            filter_after.gets - gets_before_gets != static_cast<uint64_t>(reads) ||
+            filter_after.block_read_bytes < filter_before.block_read_bytes ||
+            filter_after.filter_false_positives < filter_before.filter_false_positives ||
+            filter_after.filter_rejects < filter_before.filter_rejects) {
+            std::fprintf(stderr, "read-stage statistics counter regressed\\n");
+            return false;
+        }
+        read_stage_block_reads = block_reads_after_gets - block_reads_before_gets;
+        read_filter_false_positives = filter_after.filter_false_positives -
+            filter_before.filter_false_positives;
+        read_filter_rejects = filter_after.filter_rejects - filter_before.filter_rejects;
         if (missing) {
             std::fprintf(stderr, "unexpected read mismatches: %d\n", missing);
             return false;
@@ -172,7 +198,11 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     }
 
     // 放大系数计算（分母防 0：无写入/无读时按 1 处理）。
-    const uint64_t space = DirectoryBytes(path);
+    uint64_t space = 0;
+    if (!DirectoryBytes(path, &space)) {
+        std::fprintf(stderr, "directory byte accounting failed\\n");
+        return false;
+    }
     const double user = static_cast<double>(st.user_write_bytes == 0 ? 1 : st.user_write_bytes);
     // WA: 引擎实际写盘字节（flush + compaction 输出）/ 用户字节。
     const double write_amp = static_cast<double>(st.flush_bytes + st.compaction_output_bytes) / user;
@@ -182,23 +212,25 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     const double read_amp = static_cast<double>(read_stage_block_reads) /
         static_cast<double>(reads == 0 ? 1 : reads);
     // FPR: 假阳性 / (假阳性 + 正确拒绝)——只在"键不存在"的 filter 查询中统计。
-    const double fpr_den = static_cast<double>(st.filter_false_positives + st.filter_rejects);
-    const double fpr = fpr_den == 0 ? 0 : static_cast<double>(st.filter_false_positives) / fpr_den;
+    const uint64_t fpr_den = read_filter_false_positives + read_filter_rejects;
+    const double fpr = fpr_den == 0 ? 0.0 :
+        static_cast<double>(read_filter_false_positives) / static_cast<double>(fpr_den);
 
     std::printf("%-14s %-18s %-16s write=%7.0f op/s p99=%6llu us  "
-        "read=%7.0f op/s p99=%6llu us  WA=%.2f RA=%.3f SA=%.2f FPR=%.4f "
+        "read=%7.0f op/s p99=%6llu us  WA=%.2f RA=%.3f SA=%.2f FPR=%s "
         "flush=%llu compact_out=%llu prefetch=%llu\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
         keys / (write_sec == 0 ? 1 : write_sec),
         static_cast<unsigned long long>(Percentile(write_us, 0.99)),
         reads / (read_sec == 0 ? 1 : read_sec),
         static_cast<unsigned long long>(Percentile(read_us, 0.99)),
-        write_amp, read_amp, space_amp, fpr,
+        write_amp, read_amp, space_amp,
+        fpr_den == 0 ? "unavailable" : std::to_string(fpr).c_str(),
         static_cast<unsigned long long>(st.flush_bytes),
         static_cast<unsigned long long>(st.compaction_output_bytes),
         static_cast<unsigned long long>(st.prefetch_blocks));
     std::filesystem::remove_all(path, ec);
-    return true;
+    return !ec;
 }
 
 // 功能: 入口。依次跑 4 行配置组合并输出放大系数矩阵。

@@ -30,6 +30,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -69,7 +70,7 @@ static bool ParseInteger(const char* text, int minimum, int maximum, int* value)
 }
 
 // 功能: 打印一个阶段合并后的延迟分位（µs）。样本按值传入（调用处 move），
-//       排序后按 p*(n-1) 向下取整取分位，不插值。
+//       排序后按 nearest-rank（ceil(p*n)-1）取分位，不插值。
 static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
     // 无样本时仅提示，避免越界。
     if (samples.empty()) {
@@ -78,7 +79,9 @@ static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
     }
     std::sort(samples.begin(), samples.end());
     const auto at = [&samples](double percentile) {
-        return samples[static_cast<size_t>(percentile * (samples.size() - 1))];
+        const size_t rank = std::max<size_t>(1, static_cast<size_t>(
+            std::ceil(percentile * static_cast<double>(samples.size()))));
+        return samples[std::min(samples.size() - 1, rank - 1)];
     };
     std::printf("[%s-LAT] sampled=%zu min=%llu us p50=%llu us p95=%llu us "
         "p99=%llu us max=%llu us\n", label, samples.size(),
@@ -87,9 +90,14 @@ static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
         (unsigned long long)samples.back());
 }
 
-// 功能: 累计计数器求差；防御回绕（after<before 时按 0 处理）。
+// 功能: 累计计数器求差；after<before 属于测量不变量破坏，必须失败而非伪装为 0。
 static uint64_t Delta(uint64_t before, uint64_t after) {
-    return after >= before ? after - before : 0;
+    if (after < before) {
+        std::fprintf(stderr, "measurement counter regressed: before=%llu after=%llu\\n",
+            static_cast<unsigned long long>(before), static_cast<unsigned long long>(after));
+        std::exit(1);
+    }
+    return after - before;
 }
 
 // 计算两个静止窗口快照间的采样估算总耗时。
@@ -483,17 +491,21 @@ int main(int argc, char** argv) {
         // 每线程独立采样容器：无共享写，测量路径零额外争用。
         std::vector<std::vector<uint64_t>> latency_by_thread(num_threads);
         std::atomic<uint64_t> concurrent_write_errors{ 0 };
+        std::atomic<int> write_ready{ 0 };
+        std::atomic<bool> write_start{ false };
         std::vector<std::thread> writers;
         writers.reserve(num_threads);
         // 诊断快照：阶段前后差值才是本阶段的分段耗时。
-        const auto write_path_before = db.GetStats().write_path;
-        auto concurrent_write_start = Clock::now();
+        const auto write_before_stats = db.GetStats();
+        const auto write_path_before = write_before_stats.write_path;
         // 循环: 启动 num_threads 个写线程；键空间按线程号隔离（mt_<t>_<i>），
         // 无跨线程同键覆盖，重启校验可逐键断言精确值。
         for (int thread = 0; thread < num_threads; ++thread) {
             writers.emplace_back([&, thread] {
                 auto& samples = latency_by_thread[thread];
                 samples.reserve(static_cast<size_t>(ops_per_thread / 64 + 1));
+                write_ready.fetch_add(1, std::memory_order_release);
+                while (!write_start.load(std::memory_order_acquire)) std::this_thread::yield();
                 // 循环: 本线程写 ops_per_thread 个独占键；1/64 延迟抽样。
                 for (int i = 0; i < ops_per_thread; ++i) {
                     const auto operation_start = (i % 64 == 0)
@@ -514,9 +526,20 @@ int main(int argc, char** argv) {
                 }
             });
         }
-        // 等全部写线程结束再停表：吞吐口径含最慢线程的收尾。
+        while (write_ready.load(std::memory_order_acquire) != num_threads)
+            std::this_thread::yield();
+        const auto concurrent_write_start = Clock::now();
+        write_start.store(true, std::memory_order_release);
+        // 吞吐口径含最慢 worker 的最后一个 Put，但不含线程创建/初始化。
         for (auto& writer : writers) writer.join();
         const double concurrent_write_secs = SecsSince(concurrent_write_start);
+        const auto write_after_stats = db.GetStats();
+        if (write_after_stats.puts < write_before_stats.puts ||
+            write_after_stats.puts - write_before_stats.puts !=
+                static_cast<uint64_t>(num_threads) * static_cast<uint64_t>(ops_per_thread)) {
+            std::fprintf(stderr, "concurrent write Put accounting mismatch\\n");
+            return 1;
+        }
         // 任一写失败即整体失败：吞吐数字必须建立在完整写入之上。
         if (concurrent_write_errors.load(std::memory_order_relaxed) != 0) {
             std::fprintf(stderr, "concurrent write failures: %llu\n",
@@ -607,11 +630,11 @@ int main(int argc, char** argv) {
         // 测读路径的横向扩展能力；任何 miss/wrong 都判失败。
         // ====================================================================
         std::printf("--- Multi-thread read phase (%d threads) ---\n", num_threads);
-        auto t0 = Clock::now();
         // 线程本地计数、结束时一次性 fetch_add 汇总，避免热路径原子争用。
         std::atomic<uint64_t> total_hits{ 0 };
         std::atomic<uint64_t> total_miss{ 0 };
         std::atomic<uint64_t> total_wrong{ 0 };
+        const auto read_before_stats = db.GetStats();
         std::vector<std::vector<uint64_t>> read_latency_by_thread(num_threads);
         std::vector<std::thread> ts;
         ts.reserve(num_threads);
@@ -625,6 +648,8 @@ int main(int argc, char** argv) {
                 std::mt19937_64 rng(t * 123456789ULL + 42);
                 std::string v;
                 uint64_t hits = 0, miss = 0, wrong = 0;
+                read_ready.fetch_add(1, std::memory_order_release);
+                while (!read_start.load(std::memory_order_acquire)) std::this_thread::yield();
                 // 循环: 随机读 kOpsPerThread 次基线键；三分类计数 + 1/64 抽样。
                 for (int i = 0; i < kOpsPerThread; ++i) {
                     const auto operation_start = (i % 64 == 0)
@@ -645,14 +670,23 @@ int main(int argc, char** argv) {
                 total_wrong.fetch_add(wrong, std::memory_order_relaxed);
                 });
         }
-        // 等全部读线程结束再停表与汇总。
+        while (read_ready.load(std::memory_order_acquire) != num_threads)
+            std::this_thread::yield();
+        const auto read_start_time = Clock::now();
+        read_start.store(true, std::memory_order_release);
         for (auto& th : ts) th.join();
-
-        double dt = SecsSince(t0);
+        double dt = std::chrono::duration<double>(Clock::now() - read_start_time).count();
         double total_ops = static_cast<double>(num_threads) * kOpsPerThread;
         uint64_t hits = total_hits.load();
         uint64_t miss = total_miss.load();
         uint64_t wrong = total_wrong.load();
+        const auto read_after_stats = db.GetStats();
+        if (read_after_stats.gets < read_before_stats.gets ||
+            read_after_stats.gets - read_before_stats.gets !=
+                static_cast<uint64_t>(num_threads) * static_cast<uint64_t>(kOpsPerThread)) {
+            std::fprintf(stderr, "concurrent read Get accounting mismatch\\n");
+            return 1;
+        }
         std::printf("[MT-READ] %d threads × %d ops in %.3fs  =>  %.0f ops/s  "
             "(hits=%llu miss=%llu wrong=%llu hit_rate=%.2f%%)\n",
             num_threads, kOpsPerThread, dt, total_ops / dt,
@@ -677,8 +711,10 @@ int main(int argc, char** argv) {
         std::atomic<uint64_t> mixed_errors{ 0 };
         ts.clear();
         ts.reserve(num_threads);
-        const auto mixed_write_path_before = db.GetStats().write_path;
-        auto mixed_start = Clock::now();
+        const auto mixed_before_stats = db.GetStats();
+        const auto mixed_write_path_before = mixed_before_stats.write_path;
+        std::atomic<int> mixed_ready{ 0 };
+        std::atomic<bool> mixed_start_gate{ false };
         // 循环: 启动混合线程；RNG 只用于读键选择（分流由下标奇偶决定）。
         for (int t = 0; t < num_threads; ++t) {
             ts.emplace_back([&, t] {
@@ -686,6 +722,8 @@ int main(int argc, char** argv) {
                 latency.reserve(static_cast<size_t>(kOpsPerThread / 64 + 1));
                 std::mt19937_64 rng(static_cast<uint64_t>(t) * 987654321ULL + 17);
                 std::string value;
+                mixed_ready.fetch_add(1, std::memory_order_release);
+                while (!mixed_start_gate.load(std::memory_order_acquire)) std::this_thread::yield();
                 // 循环: 每线程 kOpsPerThread 次操作，1/64 延迟抽样。
                 for (int i = 0; i < kOpsPerThread; ++i) {
                     const auto operation_start = (i % 64 == 0)
@@ -713,11 +751,22 @@ int main(int argc, char** argv) {
                 }
             });
         }
-        // 等全部混合线程结束再停表。
+        while (mixed_ready.load(std::memory_order_acquire) != num_threads)
+            std::this_thread::yield();
+        const auto mixed_start = Clock::now();
+        mixed_start_gate.store(true, std::memory_order_release);
         for (auto& th : ts) th.join();
-        const double mixed_secs = SecsSince(mixed_start);
+        const double mixed_secs = std::chrono::duration<double>(Clock::now() - mixed_start).count();
+        const auto mixed_after_stats = db.GetStats();
         const uint64_t mixed_total_ops = static_cast<uint64_t>(num_threads) *
             static_cast<uint64_t>(kOpsPerThread);
+        if (mixed_after_stats.puts < mixed_before_stats.puts ||
+            mixed_after_stats.gets < mixed_before_stats.gets ||
+            mixed_after_stats.puts - mixed_before_stats.puts != mixed_puts_expected ||
+            mixed_after_stats.gets - mixed_before_stats.gets != mixed_total_ops - mixed_puts_expected) {
+            std::fprintf(stderr, "mixed phase Put/Get accounting mismatch\\n");
+            return 1;
+        }
         std::printf("[MT-MIXED] %llu ops in %.3fs => %.0f ops/s (puts=%llu gets=%llu errors=%llu)\n",
             (unsigned long long)mixed_total_ops, mixed_secs, mixed_total_ops / mixed_secs,
             (unsigned long long)mixed_puts_expected,

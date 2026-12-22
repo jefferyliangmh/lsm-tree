@@ -1,10 +1,13 @@
 // ============================================================================
 // 文件: benchmarks/bench_wb.cpp
-// 模块: WriteBatch 大批量写吞吐基准（lsm_bench_wb）
-// 职责: 验证 WriteBatch 大批量（batch=N）+ 落盘模式下的吞吐与落盘带宽，
-//   对比单条 Put，评估「攒批逼近磁盘顺序写带宽」的上限。
-// 用法: lsm_bench_wb [线程=8] [batch=1000] [总条数=4000000] [sync_wal=1] [cas=1]
+// 模块: WriteBatch 大批量写吞吐基准
+//
+// 每条记录只计入一次成功的 DB::Write；线程启动在计时外，所有 worker 精确
+// 分配 total 条（含余数）。输出吞吐以实际成功记录数核验，payload bytes
+// 使用固定 9B key + 25B value，不把估算字节误称为设备落盘字节。
 // ============================================================================
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12,59 +15,103 @@
 #include <string>
 #include <thread>
 #include <vector>
-
 #include "lsm/db.h"
 #include "lsm/options.h"
 #include "lsm/write_batch.h"
-
 int main(int argc, char** argv) {
     const int threads = argc > 1 ? std::atoi(argv[1]) : 8;
     const int batch_size = argc > 2 ? std::atoi(argv[2]) : 1000;
-    const int total = argc > 3 ? std::atoi(argv[3]) : 4000000;
+    const uint64_t total = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 4000000;
     const int sync_wal = argc > 4 ? std::atoi(argv[4]) : 1;
     const int cas = argc > 5 ? std::atoi(argv[5]) : 1;
+    if (threads < 1 || threads > 256 || batch_size < 1 || batch_size > 1000000 ||
+        total < 100 || total > 100000000 || (sync_wal != 0 && sync_wal != 1) ||
+        (cas != 0 && cas != 1)) {
+        std::fprintf(stderr, "usage: %s [threads:1..256] [batch:1..1000000] "
+            "[total:100..100000000] [sync_wal:0|1] [cas:0|1]\n", argv[0]);
+        return 2;
+    }
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "lsm_wb_bench";
-    fs::remove_all(dir);
-    fs::create_directories(dir);
-
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    if (ec) return 1;
+    fs::create_directories(dir, ec);
+    if (ec) return 1;
     lsm::Options opt;
     opt.db_path = dir.string();
     opt.sync_wal = sync_wal != 0;
     opt.wal_cas = cas != 0;
-    opt.wal_bytes_per_sync = 1048576;   // 1MB 一次 fsync
+    opt.wal_bytes_per_sync = 1048576;
     opt.wal_sync_interval_us = 10000;
-    opt.memtable_entries = 20000000;    // 大表，减少 rotate 干扰
-
-    lsm::DB db(opt);
-    std::string val(25, 'x');
-
-    auto t0 = std::chrono::steady_clock::now();
-    std::vector<std::thread> ts;
-    for (int t = 0; t < threads; ++t) {
-        ts.emplace_back([&, t] {
-            lsm::WriteBatch wb;
-            for (uint64_t i = 0; i < (uint64_t)total / threads; ++i) {
-                char key[32];
-                std::snprintf(key, sizeof(key), "k%08llu",
-                    (unsigned long long)((uint64_t)t * 100000000 + i));
-                wb.Put(key, val);
-                if (wb.Count() >= (size_t)batch_size) {
-                    db.Write(wb);
-                    wb.Clear();
+    opt.memtable_entries = 20000000;
+    bool ok = true;
+    {
+        lsm::DB db(opt);
+        const std::string value(25, 'x');
+        std::atomic<int> ready{0};
+        std::atomic<bool> start{false};
+        std::atomic<uint64_t> errors{0};
+        std::vector<std::thread> workers;
+        const uint64_t base = total / static_cast<uint64_t>(threads);
+        const uint64_t rem = total % static_cast<uint64_t>(threads);
+        for (int t = 0; t < threads; ++t) {
+            const uint64_t begin = static_cast<uint64_t>(t) * base +
+                std::min(static_cast<uint64_t>(t), rem);
+            const uint64_t count = base + (static_cast<uint64_t>(t) < rem ? 1u : 0u);
+            workers.emplace_back([&, begin, count] {
+                lsm::WriteBatch batch;
+                bool worker_failed = false;
+                ready.fetch_add(1, std::memory_order_release);
+                while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+                for (uint64_t i = 0; i < count; ++i) {
+                    char key[32];
+                    std::snprintf(key, sizeof(key), "k%08llu",
+                        static_cast<unsigned long long>(begin + i));
+                    batch.Put(key, value);
+                    if (batch.Count() >= static_cast<size_t>(batch_size)) {
+                        const auto st = db.Write(batch);
+                        if (!st.ok()) {
+                            errors.fetch_add(1, std::memory_order_relaxed);
+                            worker_failed = true;
+                            break;
+                        }
+                        batch.Clear();
+                    }
                 }
-            }
-            if (!wb.Empty()) db.Write(wb);
-        });
+                if (!worker_failed && !batch.Empty()) {
+                    const auto st = db.Write(batch);
+                    if (!st.ok()) errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
+        const auto before = db.GetStats();
+        const auto t0 = std::chrono::steady_clock::now();
+        start.store(true, std::memory_order_release);
+        for (auto& worker : workers) worker.join();
+        const double seconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - t0).count();
+        const auto after = db.GetStats();
+        if (errors.load() != 0 || after.puts < before.puts ||
+            after.puts - before.puts != total || seconds <= 0.0) {
+            std::fprintf(stderr, "WriteBatch invalid errors=%llu puts_delta=%llu expected=%llu\n",
+                static_cast<unsigned long long>(errors.load()),
+                static_cast<unsigned long long>(after.puts >= before.puts ?
+                    after.puts - before.puts : 0),
+                static_cast<unsigned long long>(total));
+            ok = false;
+        } else {
+            const double payload_mib = static_cast<double>(total * 34ull) / (1024.0 * 1024.0);
+            std::printf("[write-batch] threads=%d batch=%d records=%llu sync_wal=%d cas=%d "
+                "seconds=%.3f records/s=%.0f user_payload_MiB=%.2f payload_MiB/s=%.1f "
+                "puts_delta=%llu errors=0\n",
+                threads, batch_size, static_cast<unsigned long long>(total), sync_wal, cas,
+                seconds, static_cast<double>(total) / seconds, payload_mib,
+                payload_mib / seconds,
+                static_cast<unsigned long long>(after.puts - before.puts));
+        }
     }
-    for (auto& th : ts) th.join();
-    double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-    std::printf("WriteBatch: %d threads, batch=%d, total=%d, sync_wal=%d, cas=%d\n",
-        threads, batch_size, total, sync_wal, cas);
-    std::printf("  %.3fs => %.0f ops/s (%.1f MB/s 落盘带宽)\n",
-        s, total / s, total * 25.0 / s / 1e6);
-
-    fs::remove_all(dir);
-    return 0;
+    fs::remove_all(dir, ec);
+    return ok && !ec ? 0 : 1;
 }

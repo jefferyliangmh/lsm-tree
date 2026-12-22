@@ -12,9 +12,11 @@
 // ============================================================================
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -34,9 +36,25 @@ struct Acc {
     void Report(const char* name) {
         if (v.empty()) return;
         std::sort(v.begin(), v.end());
-        double sum = 0; for (double x : v) sum += x;
-        std::printf("  %-22s avg=%8.2fms p50=%8.2fms max=%8.2fms\n",
-            name, sum / v.size(), v[v.size() / 2], v.back());
+        const size_t n = v.size();
+        double sum = 0.0;
+        for (double x : v) sum += x;
+        const double median = n % 2 ? v[n / 2] :
+            (v[n / 2 - 1] + v[n / 2]) / 2.0;
+        std::vector<double> deviations;
+        deviations.reserve(n);
+        for (double x : v) deviations.push_back(std::abs(x - median));
+        std::sort(deviations.begin(), deviations.end());
+        const size_t dn = deviations.size();
+        const double mad = dn % 2 ? deviations[dn / 2] :
+            (deviations[dn / 2 - 1] + deviations[dn / 2]) / 2.0;
+        const double mean = sum / static_cast<double>(n);
+        double variance = 0.0;
+        for (double x : v) variance += (x - mean) * (x - mean);
+        const double cv = mean == 0.0 ? 0.0 :
+            std::sqrt(variance / static_cast<double>(n)) / std::abs(mean) * 100.0;
+        std::printf("  %-22s n=%zu mean=%8.2fms median=%8.2fms MAD=%8.2fms CV=%6.2f%% max=%8.2fms\n",
+            name, n, mean, median, mad, cv, v.back());
     }
 };
 
@@ -44,6 +62,11 @@ int main(int argc, char** argv) {
     const int rounds = argc > 1 ? std::atoi(argv[1]) : 20;
     const int entries = argc > 2 ? std::atoi(argv[2]) : 100000;
     const int vbytes = argc > 3 ? std::atoi(argv[3]) : 100;
+    if (rounds < 1 || rounds > 1000 || entries < 100 || entries > 1000000 ||
+        vbytes < 1 || vbytes > 1024 * 1024) {
+        std::fprintf(stderr, "usage: %s [rounds:1..1000] [entries:100..1000000] [value_bytes:1..1048576]\\n", argv[0]);
+        return 2;
+    }
     namespace fs = std::filesystem;
     const fs::path root = fs::temp_directory_path() / "lsm_flush_breakdown";
     std::error_code ec;

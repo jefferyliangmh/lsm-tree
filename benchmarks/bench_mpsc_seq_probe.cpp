@@ -1,66 +1,83 @@
-// 验证「带序号 tail」128 位原子的平台特化：
-// port::Atomic128（x86-64 lock cmpxchg16b 特化 / 回退 mutex）吞吐与正确性。
+// ============================================================================
+// 文件: benchmarks/bench_mpsc_seq_probe.cpp
+// 模块: Atomic128 带序号 tail CAS 吞吐与序号完整性探针
+//
+// Node 在计时前一次性分配；线程创建在计时前，ready/start gate 对齐起跑。
+// 因而计时主要覆盖 PushAtomic128 CAS 路径，不把 new/delete 与线程启动成本
+// 混入原子操作吞吐。结束后验证序号恰好覆盖 [1,total] 且无重复。
+// ============================================================================
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <thread>
 #include <vector>
-
 #include "port/atomic128.h"
-
 using Clock = std::chrono::steady_clock;
 using lsm::port::Atomic128;
 using lsm::port::Uint128;
-
-struct Node { std::atomic<Node*> next{ nullptr }; };
-
-// 模拟带序号 tail 的 PushReserve CAS 循环（Atomic128 版本）。
+struct Node { std::atomic<Node*> next{nullptr}; };
 struct SeqTail {
-    Atomic128 tail{ Uint128{} };
-
-    uint64_t PushAtomic128(Node* n) {
-        n->next.store(nullptr, std::memory_order_relaxed);
+    Atomic128 tail{Uint128{}};
+    uint64_t PushAtomic128(Node* node) {
+        node->next.store(nullptr, std::memory_order_relaxed);
         Uint128 old = tail.Load(std::memory_order_relaxed);
-        Uint128 neu = old;
-        neu.lo = reinterpret_cast<uintptr_t>(n);
-        neu.hi = old.hi + 1;
-        int spins = 0;
-        while (!tail.CompareExchangeWeak(old, neu, std::memory_order_acq_rel)) {
-            neu.hi = old.hi + 1;
-            if (++spins > 8) lsm::port::SpinRelax();
+        Uint128 desired = old;
+        desired.lo = reinterpret_cast<uintptr_t>(node);
+        desired.hi = old.hi + 1;
+        while (!tail.CompareExchangeWeak(old, desired, std::memory_order_acq_rel)) {
+            desired.lo = reinterpret_cast<uintptr_t>(node);
+            desired.hi = old.hi + 1;
+            lsm::port::SpinRelax();
         }
-        return neu.hi;
+        return desired.hi;
     }
 };
-
 int main() {
-    const int kThreads = 16;
-    const int kPer = 200000;
-    const uint64_t total = (uint64_t)kThreads * kPer;
-
-    std::printf("HasCx16=%d\n", (int)lsm::port::HasCx16());
-
-    SeqTail st;
-    std::vector<uint64_t> seqs(total, 0);
-    auto t0 = Clock::now();
-    std::vector<std::thread> ts;
-    for (int t = 0; t < kThreads; ++t)
-        ts.emplace_back([&, t] {
-            for (int i = 0; i < kPer; ++i) {
-                auto* n = new Node();
-                seqs[(size_t)t * kPer + i] = st.PushAtomic128(n);
-            }
+    constexpr int kThreads = 16;
+    constexpr int kPerThread = 200000;
+    constexpr uint64_t total = static_cast<uint64_t>(kThreads) * kPerThread;
+    std::printf("[atomic128] has_cx16=%d threads=%d ops_per_thread=%d total=%llu\n",
+        static_cast<int>(lsm::port::HasCx16()), kThreads, kPerThread,
+        static_cast<unsigned long long>(total));
+    auto nodes = std::make_unique<Node[]>(static_cast<size_t>(total));
+    std::vector<uint64_t> sequences(static_cast<size_t>(total), 0);
+    SeqTail tail;
+    std::atomic<int> ready{0};
+    std::atomic<bool> start{false};
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t] {
+            const size_t base = static_cast<size_t>(t) * kPerThread;
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int i = 0; i < kPerThread; ++i)
+                sequences[base + static_cast<size_t>(i)] =
+                    tail.PushAtomic128(&nodes[base + static_cast<size_t>(i)]);
         });
-    for (auto& th : ts) th.join();
-    double dt = std::chrono::duration<double>(Clock::now() - t0).count();
-    std::vector<int> seen(total + 1, 0);
-    bool ok = true;
-    for (auto s : seqs) {
-        if (s == 0 || s > total) { ok = false; break; }
-        seen[s]++;
     }
-    for (uint64_t i = 1; i <= total; ++i)
-        if (seen[i] != 1) { ok = false; break; }
-    std::printf("[Atomic128] %.3fs = %.1f M push/s  seq 连续: %s\n",
-        dt, total / dt / 1e6, ok ? "PASS" : "FAIL");
+    while (ready.load(std::memory_order_acquire) != kThreads) std::this_thread::yield();
+    const auto begin = Clock::now();
+    start.store(true, std::memory_order_release);
+    for (auto& worker : workers) worker.join();
+    const double seconds = std::chrono::duration<double>(Clock::now() - begin).count();
+    std::vector<uint8_t> seen(static_cast<size_t>(total) + 1, 0);
+    bool ok = seconds > 0.0;
+    uint64_t duplicates = 0, out_of_range = 0;
+    for (uint64_t seq : sequences) {
+        if (seq == 0 || seq > total) { ++out_of_range; continue; }
+        if (++seen[static_cast<size_t>(seq)] != 1) ++duplicates;
+    }
+    for (uint64_t seq = 1; seq <= total; ++seq)
+        if (seen[static_cast<size_t>(seq)] != 1) ++duplicates;
+    ok = ok && duplicates == 0 && out_of_range == 0;
+    std::printf("[atomic128-result] seconds=%.3f push_ops_per_sec=%.0f "
+        "sequence_range=1..%llu duplicates_or_gaps=%llu out_of_range=%llu result=%s\n",
+        seconds, static_cast<double>(total) / seconds,
+        static_cast<unsigned long long>(total),
+        static_cast<unsigned long long>(duplicates),
+        static_cast<unsigned long long>(out_of_range), ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

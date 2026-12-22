@@ -630,5 +630,56 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 - 对比 84546f9 与 57661d7 两份已有归档时发现 runner 硬件发生变化：前者 Intel Xeon Platinum 8370C，后者 AMD EPYC 7763。即使 CPU 数量、Ubuntu 和内核相同，也不能把跨微架构的 ns/op 差值归因于 TLS 分片缓存。
 - 因此这两份历史数据只保留为各自运行的诊断记录，不作为优化收益/回退判据。
 - 首次同 runner A/B（CI #1523）虽运行成功，但事后核对提交差异发现其比较对象是 57661d7 与仅修改 CI/文档的 0b4b112；两端生产代码相同。该次运行只验证了 A/B 工作流能构建、执行和归档，不构成 TLS 缓存优化的性能证据。
-- 正确比较对象为优化前 84546f9 与优化后 57661d7。后续 CI 在同一 Linux job 中构建 HEAD^^（优化前）基线版，与 HEAD^（TLS 缓存优化版）使用相同编译器、机器、参数和负载；五轮交错运行，每个版本每轮内部执行 5 次测量。
+- 正确比较对象固定为优化前 `84546f9c246b92ab6af0cab05bb793314c18f9b3` 与优化后 `57661d7dd048d15c34ec9d896efe73fc4b8634e6`。CI 获取完整历史并按固定 SHA 构建，不再使用会随新增提交漂移的 `HEAD^` 相对引用；五轮交错运行，每个版本每轮内部执行 5 次测量。
 - 每轮轮换先后顺序，记录 baseline/head SHA 与完整日志。按同轮配对中位数、MAD 和各模式相对 disabled 的增量判定；不以单次绝对吞吐或跨 runner 历史数据决策。
+
+
+## 29. 全量测量口径审计与纠错（2026-12-22）
+
+### 审计范围与总原则
+
+本轮对写入、读放大、MemTable、WAL、WriteBatch、并发、持久化代理、I/O 核算、Soak、写路径阶段剖析及跨引擎对比的测量程序进行逐项源代码审查。修正目标不是让输出更好看，而是防止错误的计时边界、分母、采样数、分位数或失败处理改变结论。
+
+统一要求：
+
+1. 计时使用 \`steady_clock\`；线程创建、键和值构造、预热、数据库初始化、显式 Flush/Compact 必须明确标注在计时窗口内或外。
+2. 任何测量窗口都核验实际操作数、成功数和统计计数增量；计数器回退不能饱和成 0 后继续当作有效样本。
+3. p50/p95/p99 使用 nearest-rank（\`ceil(p*N)-1\`），不能用 \`floor(p*(N-1))\` 系统性低估尾部。
+4. 采样间隔、采样相位、实际样本数、eligible 分母必须对应同一语义；未采样或分母为零时输出 unavailable，不伪报 0%。
+5. 引擎逻辑 block reads、引擎逻辑写字节、进程 I/O 计数和物理设备写入必须分开命名；不可把代理探针等同真实 LSM 路径。
+
+### 已实施的测量修正
+
+- \`bench.cpp\`、\`bench_ab_rocksdb.cpp\`、\`bench_external_compare.cpp\`、\`bench_mt.cpp\`、\`bench_dual_sync.cpp\`、\`bench_disk_raw.cpp\`、\`bench_manifest_sync_probe.cpp\`、\`bench_amplification.cpp\` 的分位数统一为 nearest-rank。
+- \`bench_read_amp.cpp\`：预填充后显式 Flush；固定随机键序列；预热；线程创建在计时外并通过 ready/start gate 同步；精确分配所有 key（含余数）；逐 Get 校验值；核验 Get、block-read、block-read-bytes 和 cache lookup/hit/miss 增量；报告逻辑 block reads/bytes per Get，明确不等同物理 I/O；before/after Compact 使用相同查询工作集。
+- \`bench_read_scale.cpp\`：明确测量稳定 SST 布局下的 Get 并发伸缩，不再暗示测量 immutable memtable 堆积；统一预热；3 轮；线程创建在计时外；精确覆盖全部 key；核验值与 Get 计数。
+- \`bench_range_rt_read.cpp\`：命中集只包含删除区间外的存活键，miss 集使用预生成不存在键；修正删除百分比的整数区间计算；Get 前预热；3 轮；校验命中值/NotFound/Get 计数；Flush、Compact、键构造和目录清理在计时外；DB 先析构再删除目录。
+- \`bench_memtable.cpp\`：重复键的期望值和期望 sequence 均按最后一次写入构建；不再把“seq 在合法范围内”误判为版本正确。
+- \`bench_amplification.cpp\`：1/32 采样改为每 32 次操作窗口末尾采样；样本容量与实际样本数一致；p99 nearest-rank；核验 Get 数、block-read bytes 和 filter 计数单调性；FPR 只使用 read 阶段计数增量；目录字节统计出错时整轮失败。
+- \`bench_write_contention.cpp\`：补充偶数样本正确中位数、MAD、CV 和同 repeat 配对的 instrumentation overhead；采样/错误统计不再只输出单次中位数。
+- \`bench_metrics_overhead.cpp\`：累计计数器先验证单调再求差；Put calls/successes/failures 和采样 eligible/sample 增量必须一致。
+- \`bench_write_path_profile.cpp\`：修正吞吐计时窗口标签。Put wall time 不包含尾部 Flush/Compact；阶段剖析快照覆盖 Put + Flush + Compact。增加 Put 总数核验。
+- \`bench_io_account.cpp\`：写线程创建在计时外；用 ready/start gate 定义纯 Put 写窗口；OS 写字节窗口从 DB 初始化完成后开始；检查 OS 计数单调和 Put 计数；引擎逻辑写总量不再称作 disk_total；Windows 与 Linux 进程 I/O 指标分别命名；Windows 276.4 MiB/s 参考值不再套用到 Linux；无 compaction conflict candidates 时比例输出 unavailable。
+- \`bench_wb.cpp\`：每线程精确分配总记录数（含余数）；DB::Write 失败使测量失败且不重试失败批；核验 puts 增量；payload 吞吐按固定 9B key + 25B value 计算。
+- \`bench_wal_probe.cpp\`：key 预构造、线程创建在计时外、精确成功数核验、验证 WAL sequence 唯一且连续、WAL 析构后再删除目录，并限制总记录数防止验证数组过量分配。
+- \`bench_mpsc_seq_probe.cpp\`：Node 计时前预分配，避免每次 CAS 伴随 new；线程启动在计时外；核验序号完整性，修复原探针的节点泄漏/分配成本混入问题。
+- \`bench_write_l1.cpp\`：key 预构造、同步起跑、核验 DB puts 增量和错误数；限制总负载规模。
+- \`bench_slow_state.cpp\`：短写循环、EINTR、每窗精确字节数、最终不足整窗处理、Sync/Close/删除错误检查；吞吐以每窗实际字节/(Write+Sync wall time) 计算；样本不足两窗时不输出早晚衰减结论。
+- \`bench_fsync_batch_probe.cpp\`、\`bench_manifest_sync_probe.cpp\`：短写和 I/O 错误检查；A/B 顺序交错；多轮统计 median/MAD/CV；MANIFEST 代理 p95/p99 使用 nearest-rank；明确标注为文件系统代理，不等同引擎内部路径。
+- \`bench_flush_breakdown.cpp\)：增加有效参数范围检查，报告 mean/median/MAD/CV，避免偶数样本使用上中位数冒充中位数。
+- \`lsm_soak.cpp\`：Histogram 累计桶/计数器回退显式 unavailable；采样窗口非正数和累计计数器回退记录 measurement_error 并使 Soak 失败，不再将回退静默折算成零增量。
+
+### 明确保留的口径边界
+
+- \`bench_disk_raw\`、\`bench_fsync_batch_probe\`、\`bench_manifest_sync_probe\` 是操作系统/文件系统代理探针，不等同真实 LSM 的 WAL、SST、MANIFEST 或 compaction 代码路径。
+- \`block_reads\` / \`block_read_bytes\` 是引擎逻辑 block 读取统计，不可直接称为物理磁盘读取。
+- \`bench_io_account\` 的 WAL 逻辑字节按 WAL v2 的 8B 外层头 + 19B payload 头 + key + value 推算；引擎逻辑写总量与 OS 进程 I/O 计数不是同一口径。
+- \`bench.cpp\`、\`bench_mt.cpp\`、\`bench_wb.cpp\`、\`bench_l1\` 等单轮诊断结果不能替代多轮同机 A/B；只有明确报告 repeats、样本数和离散度的结果才可作为性能验收证据。
+- Soak 的阶段计时组件可能重叠，必须按 \`overlapping_components_not_additive\` 解释，禁止把阶段时间简单相加。
+
+### 验证状态
+
+- 本节记录的是源代码修正与静态口径审查，不代表 CI 或性能结果已通过。
+- 本轮合并后必须执行 Linux GCC Release 全量构建/CTest、Linux TSan、bench smoke 与 artifact 核查。
+- Windows 专属探针和 Windows 编译仍按开发阶段约定暂跳过；合并主分支前必须补齐 Windows MSVC 整体测试。
+- 固定 SHA 的同 runner TLS-cache A/B 必须确认日志中 baseline 为 \`84546f9c246b92ab6af0cab05bb793314c18f9b3\`、cached 为 \`57661d7dd048d15c34ec9d896efe73fc4b8634e6\`。任何 SHA 不符、构建失败、样本数不符或计数校验失败均不得发布性能结论。

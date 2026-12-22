@@ -23,6 +23,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -57,12 +58,14 @@ static double Seconds(Clock::time_point start) {
 	return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-// 功能: 打印延迟分位（µs）；样本按值传入，排序后最近下标取分位。
+// 功能: 打印延迟分位（µs）；样本按值传入，排序后按 nearest-rank 取分位。
 // 注意: 本文件调用点保证样本非空（各阶段操作数 >= 1）。
 static void PrintLatency(const char* label, std::vector<uint64_t> samples) {
 	std::sort(samples.begin(), samples.end());
 	const auto at = [&samples](double p) {
-		return samples[static_cast<size_t>(p * (samples.size() - 1))];
+		const size_t rank = std::max<size_t>(1, static_cast<size_t>(
+			std::ceil(p * static_cast<double>(samples.size()))));
+		return samples[std::min(samples.size() - 1, rank - 1)];
 	};
 	std::printf("  [%s-LAT] n=%zu p50=%llu us p95=%llu us p99=%llu us max=%llu us\n",
 		label, samples.size(), static_cast<unsigned long long>(at(0.50)),
