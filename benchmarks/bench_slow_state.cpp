@@ -77,12 +77,39 @@ struct OutputFile {
 static bool Remove(const fs::path& p) {
     std::error_code ec; fs::remove(p, ec); return !ec;
 }
+static bool ParseBoundedU64(const char* text, uint64_t minimum,
+    uint64_t maximum, uint64_t* value) {
+    if (!text || !*text || !value) return false;
+    for (const char* p = text; *p; ++p)
+        if (*p < '0' || *p > '9') return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(text, &end, 10);
+    if (errno == ERANGE || end == text || *end != '\0' ||
+        parsed < minimum || parsed > maximum) return false;
+    *value = static_cast<uint64_t>(parsed);
+    return true;
+}
+struct TempDirectoryGuard {
+    fs::path path;
+    bool Cleanup() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+        return !ec;
+    }
+    ~TempDirectoryGuard() {
+        std::error_code ec;
+        fs::remove_all(path, ec);
+    }
+};
 int main(int argc, char** argv) {
-    const uint64_t total_mib = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 2048;
-    const uint64_t chunk_mib = argc > 2 ? std::strtoull(argv[2], nullptr, 10) : 64;
-    const uint64_t block_kib = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 1024;
-    if (total_mib < 1 || total_mib > 65536 || chunk_mib < 1 || chunk_mib > 4096 ||
-        block_kib < 1 || block_kib > 1024) {
+    uint64_t total_mib = 2048;
+    uint64_t chunk_mib = 64;
+    uint64_t block_kib = 1024;
+    if (argc > 4 ||
+        (argc > 1 && !ParseBoundedU64(argv[1], 1, 65536, &total_mib)) ||
+        (argc > 2 && !ParseBoundedU64(argv[2], 1, 4096, &chunk_mib)) ||
+        (argc > 3 && !ParseBoundedU64(argv[3], 1, 1024, &block_kib))) {
         std::fprintf(stderr, "usage: %s [total_MiB:1..65536] [window_MiB:1..4096] "
             "[block_KiB:1..1024]\n", argv[0]);
         return 2;
@@ -92,10 +119,15 @@ int main(int argc, char** argv) {
     const uint64_t total_bytes = total_mib * kMiB;
     const uint64_t window_bytes = chunk_mib * kMiB;
     const size_t block_bytes = static_cast<size_t>(block_kib * kKiB);
-    const fs::path root = fs::temp_directory_path() / "lsm_slow_state";
+    const fs::path root = fs::temp_directory_path() / ("lsm_slow_state-" +
+        std::to_string(Clock::now().time_since_epoch().count()));
     std::error_code ec;
-    fs::remove_all(root, ec); if (ec) return 1;
-    fs::create_directories(root, ec); if (ec) return 1;
+    if (!fs::create_directory(root, ec) || ec) {
+        std::fprintf(stderr, "cannot exclusively create slow-state directory: %s\n",
+            ec.message().c_str());
+        return 1;
+    }
+    TempDirectoryGuard temp_directory{root};
     const fs::path path = root / "sustained.bin";
     OutputFile file;
     if (!file.Open(path)) return 1;
@@ -118,7 +150,7 @@ int main(int argc, char** argv) {
             if (!file.Write(block.data(), n)) {
                 std::fprintf(stderr, "write failed at window=%zu bytes=%llu\n",
                     chunk_index, static_cast<unsigned long long>(written_total + written));
-                file.Close(); Remove(path); fs::remove_all(root, ec); return 1;
+                file.Close(); return 1;
             }
             written += n;
         }
@@ -126,7 +158,7 @@ int main(int argc, char** argv) {
         const auto sync_begin = Clock::now();
         if (!file.Sync()) {
             std::fprintf(stderr, "sync failed at window=%zu\n", chunk_index);
-            file.Close(); Remove(path); fs::remove_all(root, ec); return 1;
+            file.Close(); return 1;
         }
         const double sync_elapsed_ms = Ms(sync_begin);
         const double window_mib = static_cast<double>(target) / kMiB;
@@ -141,8 +173,7 @@ int main(int argc, char** argv) {
         ++chunk_index;
     }
     bool ok = file.Close() && Remove(path);
-    fs::remove_all(root, ec);
-    if (!ok || ec) return 1;
+    if (!ok || !temp_directory.Cleanup()) return 1;
     if (throughput.size() < 2) {
         std::printf("[summary] windows=%zu; insufficient windows for early/late decay comparison\n",
             throughput.size());

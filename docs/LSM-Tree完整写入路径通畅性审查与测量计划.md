@@ -1186,3 +1186,25 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - 本节最终代码和 smoke 参数待提交/验证；需以提交 SHA 的 Linux GCC/CTest/TSan/measurement-smoke 全通过后才能验收。
 - 原 RangeTombstone 历史 miss 数据并非被删除区间查询，不能用于 tombstone lookup 影响结论；历史值只保留作普通 absent-key 对照诊断。
 - 本轮不改变 RangeDelete、WAL、MemTable、Flush 或 Compaction 生产实现，不宣称性能收益；仅修正测量对象、静止性、热路径扰动和目录隔离。
+
+
+## 50. 2026-12-22 RangeTombstone 访问顺序与 SlowState 工具隔离
+
+### 审查发现
+
+- RangeTombstone 点查基准使用同一查询集合比较删除前后的 live-hit/miss，但集合按 key 排序顺序扫描，易产生顺序局部性，不能充分代表点查询的随机访问模式。
+- \`bench_slow_state\` 使用固定 \`temp/lsm_slow_state\` 目录，启动时递归删除；多个慢态探针并行运行会互相覆盖/删除。CLI 使用 \`strtoull(..., nullptr, 10)\`，无法拒绝尾随垃圾字符或可靠诊断数值溢出；打开失败等早退路径也可能留下空目录。
+- \`bench_slow_state\` 已有 CMake 目标 \`lsm_bench_slow_state\`，但之前未有小型 CI smoke 验证临时目录和分块同步生命周期。
+
+### 修正
+
+- RangeTombstone 的 survivor、range-key 和 absent-control 三个查询向量使用固定种子 \`0x5eed\` 确定性 shuffle；同一批已打乱的 vector 在 DeleteRange 前后原样复用，确保访问顺序可复现且 A/B 工作负载严格相同。
+- \`bench_slow_state\` 改用严格十进制整数解析（拒绝空值、非数字尾缀、符号和溢出），临时目录改为 steady-clock nonce 并通过 \`create_directory\` 独占创建。
+- 用 RAII 临时目录守卫覆盖文件打开失败、写入/Sync 失败和正常完成路径；只清理本次唯一子目录，不删除固定共享目录。
+- 将 \`lsm_bench_slow_state 4 2 64\` 加入既有 Linux measurement-smoke：总量 4MiB、每窗 2MiB、64KiB block；只验证两窗写入/Sync/Close/cleanup，不运行默认 2GiB 长时间设备慢态实验。
+
+### 验证状态
+
+- #1559 对 \`589cb39\`：Linux GCC 全目标构建与 CTest 成功，Linux TSan 构建和 smoke 成功；\`lsm_tune quick smoke\` 被取消，Soak 和 measurement-smoke 未执行。因此 #1559 不是完整 CI 通过，也不能验收其 WAL/Range 目录加固。
+- 本节 random-order、SlowState RAII/CLI 和 4MiB smoke 尚待提交；需要后续同一 SHA 的 Linux GCC/CTest/TSan/measurement-smoke 全通过后才能验收。
+- Windows 长测仍保留到合并前；本轮没有运行长性能 A/B，也不据此宣称性能收益。

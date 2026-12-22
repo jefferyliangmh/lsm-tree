@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -269,6 +270,17 @@ int main(int argc, char** argv) {
         std::vector<std::string> absent_keys;
         absent_keys.reserve(static_cast<size_t>(reads));
         for (int i = 0; i < reads; ++i) absent_keys.push_back(Key(i, "zzz"));
+
+        // Point reads use a reproducible shuffled access order rather than a
+        // sequential key scan. The same shuffled vectors are reused both before
+        // and after DeleteRange, preserving an identical query sequence.
+        constexpr uint64_t kQuerySeed = 0x5eedULL;
+        std::mt19937_64 query_rng(kQuerySeed);
+        std::shuffle(survivors.begin(), survivors.end(), query_rng);
+        std::shuffle(range_keys.begin(), range_keys.end(), query_rng);
+        std::shuffle(absent_keys.begin(), absent_keys.end(), query_rng);
+        std::printf("[query-order] mode=deterministic-shuffle seed=%llu\n",
+            static_cast<unsigned long long>(kQuerySeed));
 
         const auto write_begin = Clock::now();
         for (const auto& key : all) {
