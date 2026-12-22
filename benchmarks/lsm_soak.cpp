@@ -830,15 +830,19 @@ int main(int argc, char** argv) {
             const uint64_t write_calls_delta = delta(s.write_calls, prev.write_calls);
             const uint64_t write_successes_delta = delta(s.write_successes, prev.write_successes);
             const uint64_t write_failures_delta = delta(s.write_failures, prev.write_failures);
+            const uint64_t puts_delta = delta(s.puts, prev.puts);
             SoakLog(report,
                 "[write_outcomes] metrics_enabled=%d window_s=%.3f calls_delta=%llu success_delta=%llu "
-                "failure_delta=%llu calls_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
+                "failure_delta=%llu puts_delta=%llu calls_per_s=%.2f success_requests_per_s=%.2f "
+                "put_ops_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
                 "invalid_argument_errors_delta=%llu busy_errors_delta=%llu not_found_errors_delta=%llu\n",
                 cfg.measure_write_path ? 1 : 0, window_s,
                 static_cast<unsigned long long>(write_calls_delta),
                 static_cast<unsigned long long>(write_successes_delta),
                 static_cast<unsigned long long>(write_failures_delta),
-                write_calls_delta / window_s,
+                static_cast<unsigned long long>(puts_delta),
+                write_calls_delta / window_s, write_successes_delta / window_s,
+                puts_delta / window_s,
                 static_cast<unsigned long long>(delta(s.write_error_io, prev.write_error_io)),
                 static_cast<unsigned long long>(delta(s.write_error_corruption, prev.write_error_corruption)),
                 static_cast<unsigned long long>(delta(s.write_error_invalid_argument, prev.write_error_invalid_argument)),
@@ -1001,6 +1005,13 @@ int main(int argc, char** argv) {
                 *line += "_sampled_ms_delta=" + (total_ns_overflow
                     ? std::string("unavailable")
                     : std::to_string(static_cast<double>(sampled_ns) / 1.0e6));
+                *line += " ";
+                *line += name;
+                *line += "_sampled_avg_us=" +
+                    ((!calls_overflow && !total_ns_overflow && sampled_calls != 0)
+                        ? std::to_string(static_cast<double>(sampled_ns) /
+                            static_cast<double>(sampled_calls) / 1.0e3)
+                        : std::string("unavailable"));
                 *line += " ";
                 *line += name;
                 *line += "_total_ns_overflow=" + std::to_string(total_ns_overflow ? 1 : 0);

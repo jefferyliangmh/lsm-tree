@@ -1234,9 +1234,9 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 ### 验证边界
 
-- 本轮代码修改尚未在新提交 SHA 上构建或运行；不能将静止等待、目录生命周期修复或新 smoke 标记为 PASS。
-- 需要最新提交的 Linux GCC 全目标构建、CTest、Tune/Soak/measurement-smoke、Linux TSan 全部通过后，才能验收本轮。
-- Windows MSVC 按开发阶段策略跳过；长性能 A/B、CAS 调优矩阵和持续 Soak 不在默认 Push CI 中，本轮没有运行这些实验，也不据此宣称性能收益。
+- 最新提交 `e629b869e5f366c9af07396aef614431eba5b3c6` 的 CI #1564（Run ID `51068002457`）已通过 Linux GCC 全目标构建、29 项 CTest、Tune Quick Smoke、Soak Write-path Smoke、Measurement Smoke 与 Linux TSan；Windows MSVC 按开发期策略跳过。
+- ReadScale/ReadAmp 静止等待、benchmark 独占临时目录、SlowState/RangeTombstone smoke、Soak/Tune 目录所有权和参数解析，均包含在该 SHA 的验证范围内。
+- 未运行长性能 A/B、CAS 调优矩阵和持续 Soak；这些不属于本轮功能/测量可运行性验收，也不据此宣称性能收益。
 
 
 ## 52. 2026-12-22 Soak/Tune 目录所有权与参数解析补审
@@ -1259,7 +1259,7 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 ### 验证边界
 
-- 本节修改尚待同一 SHA 的 Linux GCC 全目标构建、CTest、Tune/Soak/measurement-smoke 与 Linux TSan 验证。
+- 已由 CI #1564 / SHA `e629b869e5f366c9af07396aef614431eba5b3c6` 验证：Soak Write-path Smoke、Tune Quick Smoke、Measurement Smoke、Linux GCC 全目标构建、29 项 CTest 和 Linux TSan 均 PASS。
 - 显式 Soak `--dir` 的安全语义收紧为“路径必须不存在”；已有目录即使为空也拒绝，避免把目录所有权和清理责任混淆。用户需要选择一个新的 DB 路径。
 - `--keep` 保留本次运行目录；普通模式只清理本次成功创建的目录。没有修改库的 WAL、Flush、Compaction 或持久化行为，也没有运行长性能 A/B。
 
@@ -1282,6 +1282,27 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 ### 验证边界
 
-- 本节代码和 CI 配置待本次提交 SHA 的 Linux GCC 全目标构建、CTest、Soak profile smoke、measurement-smoke 与 Linux TSan 验证。
-- 预期 smoke 覆盖真实 Compaction；只有报告中 `compaction_coverage=PASS` 且输出字节增量非零，才确认覆盖成立。若触发条件不足，应调整 smoke 工作负载/阈值，而不是放宽门禁。
+- CI #1564 / SHA `e629b869e5f366c9af07396aef614431eba5b3c6` 已通过 Linux GCC 全目标构建、29 项 CTest、Tune Quick Smoke、Soak profile smoke、Measurement Smoke 和 Linux TSan。
+- Soak profile 的实测门禁输出：`compactions=315`、`compaction_output_bytes=271614945`、`merge_eligible=315`、`output_build_eligible=34390`、`compaction_coverage=PASS`；Soak 汇总 `errors=0 live_bad=0 reopen_bad=0`、`flush_coverage=PASS`，总结果 PASS。
 - 不运行长性能 A/B，不更改 WAL/Flush/Compaction 生产策略，不修改 Windows 工作流入口；Windows 开发期继续跳过。
+
+
+## 54. 2026-12-22 实时采样可读性与吞吐分母明确化
+
+### 审查发现
+
+- Soak 的周期采样使用普通 `GetStats()`，属于弱一致快照。阶段耗时的 `sampled_ms_delta` 与 `calls_delta` 是实际观测值，但按 eligible/sample 外推的窗口总耗时必须保持 unavailable；不能为追求“有数字”而将弱一致快照伪装成 quiescent。
+- 原输出有 sampled duration 与 sampled calls，用户需要手工相除才能得到采样事件平均耗时；缺少直接可读的采样平均值。
+- `write_outcomes` 原先只输出 API calls/s，未同时展示成功请求/s 与成功 Put/s。Write API 请求数、成功请求数和成功写入条数是不同分母，不能混称写吞吐。
+
+### 集中修正
+
+- 为每个阶段窗口增加 `*_sampled_avg_us`：仅当样本数非零且样本计数/原始累计耗时未溢出时，以真实采样累计耗时除以真实采样数；它只代表 sampled-event average，不外推未采样事件。
+- 保留 `*_ms_delta=unavailable` 的弱一致快照语义；`*_estimate_available=0` 不代表没有观测数据，需结合 sampled_ms、sampled_calls 和新增 sampled_avg_us 解读。
+- `write_outcomes` 同时输出 calls/s、成功 API 请求/s、成功 Put ops/s，并列出 calls/success/failure/puts 的窗口增量；不在弱一致窗口中强行断言这些独立计数瞬时守恒。
+- 不增加新的库端计时点、不改变采样策略、不增加锁或原子开销；仅改进 Soak 报告可读性。
+
+### 验证状态
+
+- 本节代码随下一次集中提交验证；验收以 Linux GCC 全目标构建、CTest、Soak profile smoke、Measurement Smoke 和 Linux TSan 为准。
+- 检查 smoke 日志中 `sampled_avg_us`、`success_requests_per_s` 和 `put_ops_per_s` 均有合理输出；没有样本或计数溢出时必须输出 unavailable/零计数语义，不得伪造耗时。
