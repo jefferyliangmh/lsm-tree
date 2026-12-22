@@ -395,7 +395,9 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     }
     const double user = static_cast<double>(st.user_write_bytes);
     // SST_WA: SST flush + compaction 输出 / 用户字节；不包含 WAL。
-    const double sst_write_amp = static_cast<double>(st.flush_bytes + st.compaction_output_bytes) / user;
+    const double sst_write_bytes = static_cast<double>(st.flush_bytes) +
+        static_cast<double>(st.compaction_output_bytes);
+    const double sst_write_amp = sst_write_bytes / user;
     // SA: 目录占用 / 用户字节（含 WAL/MANIFEST 与多版本冗余）。
     const double space_amp = static_cast<double>(space) / user;
     // RA: 读阶段同步 SST 逻辑块读取数 / Get 次数；不包含 Compact 的读取。
@@ -417,6 +419,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             static_cast<unsigned long long>(read_filter_false_positives));
         return false;
     }
+
     const double fpr =
         static_cast<double>(read_filter_false_positives) / static_cast<double>(fpr_den);
 
@@ -425,7 +428,9 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         "flush=%6.3f s post_flush_maintenance_drain=%6.3f s measured_flushes=%llu measured_compactions=%llu measured_compact_out=%llu "
         "read_get_validate=%7.0f op/s p99=%8llu ns samples=%zu interval=32 "
         "RA_cache_lookups=%llu RA_cache_hits=%llu RA_cache_misses=%llu "
-        "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s FPR_probes=%llu flush_bytes=%llu compact_out=%llu prefetch=%llu\n",
+        "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s FPR_probes=%llu "
+        "filter_fp=%llu filter_rejects=%llu user_bytes=%llu flush_bytes=%llu "
+        "compact_out=%llu space_bytes=%llu read_block_reads=%llu get_ops=%d prefetch=%llu\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
         keys / (write_put_sec == 0 ? 1 : write_put_sec),
         static_cast<unsigned long long>(Percentile(write_latency_ns, 0.99)),
@@ -442,14 +447,19 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         sst_write_amp, read_amp, space_amp,
         std::to_string(fpr).c_str(),
         static_cast<unsigned long long>(fpr_den),
+        static_cast<unsigned long long>(read_filter_false_positives),
+        static_cast<unsigned long long>(read_filter_rejects),
+        static_cast<unsigned long long>(st.user_write_bytes),
         static_cast<unsigned long long>(st.flush_bytes),
         static_cast<unsigned long long>(st.compaction_output_bytes),
+        static_cast<unsigned long long>(space),
+        static_cast<unsigned long long>(read_stage_block_reads), reads,
         static_cast<unsigned long long>(st.prefetch_blocks));
     std::filesystem::remove_all(path, ec);
     return !ec;
 }
 
-// 功能: 入口。依次跑 4 行配置组合并输出放大系数矩阵。
+// 功能: 入口。依次跑 5 行配置组合并输出放大系数矩阵。
 // 参数: argv[1]=键数(默认 4000) argv[2]=读次数(默认 4000)，范围 keys:400..1000000, reads:100..1000000。
 // 返回: 任一配置行失败时非零退出。
 int main(int argc, char** argv) {

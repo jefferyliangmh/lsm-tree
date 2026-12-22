@@ -32,6 +32,8 @@
 
 `lsm_bench_amp 8000 4000`。p99 按每 32 次操作采样，样本少，尾延迟只作同一次运行里的相对值。四种配置的空间放大都是 1.63，写放大都在 3.24–3.25：数据量还没把 tiered 和 leveled 的合并形状拉开。
 
+> 以上是当时四行矩阵的历史测量。当前基准已增加 `hybrid-standard`，用于在相同 Hybrid Compaction 下与 `hybrid-adaptive` 隔离比较 Filter；本表不含新增行，不能将历史结果当作当前五行矩阵的测量。
+
 | 配置 | 写 op/s | 读 op/s | WA | RA | FPR |
 | --- | --- | --- | --- | --- | --- |
 | leveled + skiplist + 固定 Bloom | 5.54e5 | 6.44e5 | 3.25 | 0.006 | 0.0050 |
