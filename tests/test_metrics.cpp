@@ -56,7 +56,7 @@ int main() {
         REQUIRE_METRIC(p100.lower_bound_ns == (uint64_t{1} << 63));
         REQUIRE_METRIC(p100.upper_bound_ns == std::numeric_limits<uint64_t>::max());
         REQUIRE_METRIC(s.PercentileNs(100) == std::numeric_limits<uint64_t>::max());
-        REQUIRE_METRIC(s.weakly_consistent);
+        REQUIRE_METRIC(!s.weakly_consistent && s.quiescent_snapshot);
         const auto p50 = s.PercentileBounds(50);
         REQUIRE_METRIC(p50.available);
         REQUIRE_METRIC(p50.rank == 3);
