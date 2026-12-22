@@ -83,18 +83,12 @@ int main(int argc, char** argv) {
             }
         }
         if (ok && !db.Flush().ok()) ok = false;
-        if (ok) {
-            const auto compact_status = db.Compact();
-            if (!compact_status.ok()) {
-                std::fprintf(stderr, "pre-read Compact failed: %s\n",
-                    compact_status.ToString().c_str());
-                ok = false;
-            }
-        }
+        // 本基准刻意将 level0_trigger 设为高于本次 Flush 文件数，以保留
+        // 多 L0 SST 的稳定读布局；不调用 Compact（该阈值下 Compact 本来就是 no-op）。
         if (ok) {
             const auto layout = db.GetStats(true);
             const size_t l0_files = layout.level_files.empty() ? 0 : layout.level_files[0];
-            std::printf("[read-scale-layout] L0_files=%zu pending_bytes=%llu "
+            std::printf("[read-scale-layout] mode=flushed-multi-L0-SST L0_files=%zu pending_bytes=%llu "
                 "flushes=%llu compactions=%llu\n",
                 l0_files,
                 static_cast<unsigned long long>(layout.pending_compaction_bytes),

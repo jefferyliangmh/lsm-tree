@@ -17,11 +17,12 @@
 #include <filesystem>
 #include <numeric>
 #include <random>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
-#include "lsm/db.h"
+#include "lsm/db->h"
 #include "lsm/options.h"
 
 using Clock = std::chrono::steady_clock;
@@ -77,19 +78,19 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
             ready.fetch_add(1, std::memory_order_release);
             while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
             for (size_t i = 0; i < count; ++i) {
-                const auto st = db.Get(keys[order[begin + i]], &value);
+                const auto st = db->Get(keys[order[begin + i]], &value);
                 if (st.ok() && value == expected) hits.fetch_add(1, std::memory_order_relaxed);
                 else errors.fetch_add(1, std::memory_order_relaxed);
             }
         });
     }
     while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
-    const auto before = db.GetStats(true);
+    const auto before = db->GetStats(true);
     const auto t0 = Clock::now();
     start.store(true, std::memory_order_release);
     for (auto& worker : workers) worker.join();
     const double seconds = Seconds(t0);
-    const auto after = db.GetStats(true);
+    const auto after = db->GetStats(true);
     const uint64_t expected_gets = static_cast<uint64_t>(order.size());
     // ReadPass 期间必须维持同一静止 SST 布局；单个残留 L0 文件并不等于仍有
     // pending compaction，不能将“L0 必须为零”误当成静止快照条件。
@@ -147,7 +148,7 @@ static bool MeasureState(lsm::DB& db, const char* label,
             r.cache_hit_pct >= 0.0 ? std::to_string(r.cache_hit_pct).c_str() : "unavailable",
             r.l0_files, static_cast<unsigned long long>(r.pending_bytes));
     }
-    const auto st = db.GetStats(true);
+    const auto st = db->GetStats(true);
     std::printf("[%s-summary] rounds=3 ops/s median=%.0f MAD=%.0f CV=%.2f%% "
         "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f "
         "cache_hit_pct median=%s L0_files=%zu pending_bytes=%llu\n",
@@ -196,20 +197,20 @@ int main(int argc, char** argv) {
         opt.level0_trigger = std::max(4, (total + static_cast<int>(opt.memtable_entries) - 1) /
             static_cast<int>(opt.memtable_entries) + 1);
         opt.bg_interval_ms = 3600000;
-        lsm::DB db(opt);
+        auto db = std::make_unique<lsm::DB>(opt);
         std::printf("[options] total=%d readers=%d wal_cas=%d sync_wal=0 memtable_entries=%zu\n",
             total, readers, cas, opt.memtable_entries);
         for (int i = 0; i < total; ++i) {
-            if (!db.Put(keys[static_cast<size_t>(i)], value).ok()) {
+            if (!db->Put(keys[static_cast<size_t>(i)], value).ok()) {
                 std::fprintf(stderr, "prefill Put failed at %d\n", i);
                 ok = false;
                 break;
             }
         }
-        if (ok && db.GetStats(true).puts != static_cast<uint64_t>(total)) ok = false;
-        if (ok && !db.Flush().ok()) ok = false;
+        if (ok && db->GetStats(true).puts != static_cast<uint64_t>(total)) ok = false;
+        if (ok && !db->Flush().ok()) ok = false;
         if (ok) {
-            const auto st = db.GetStats(true);
+            const auto st = db->GetStats(true);
             const size_t l0_files = st.level_files.empty() ? 0 : st.level_files[0];
             if (st.compactions != 0 || st.pending_compaction_bytes != 0 ||
                 st.immutable_memtables != 0 || l0_files < 2) {
@@ -226,39 +227,61 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(st.flushes),
                 static_cast<unsigned long long>(st.compactions));
             if (ok)
-                ok = MeasureState(db, "before-compact-warm", keys, order, value, readers);
+                ok = MeasureState(*db, "before-compact-warm", keys, order, value, readers);
         }
+        // 关闭第一阶段 DB 后重新打开相同 SST。第一阶段阈值故意高于文件数，
+        // 保证多 L0 对照读测量期间不会自动 Compact；第二阶段把阈值调整到当前
+        // L0 文件数，前台 Compact 才会真实选中任务。后台巡检仍延后，避免竞态。
+        db.reset();
         if (ok) {
-            const auto before_compact = db.GetStats(true);
+            opt.level0_trigger = std::max(2,
+                (total + static_cast<int>(opt.memtable_entries) - 1) /
+                    static_cast<int>(opt.memtable_entries));
+            db = std::make_unique<lsm::DB>(opt);
+            const auto before_compact = db->GetStats(true);
             const size_t before_compact_l0 =
                 before_compact.level_files.empty() ? 0 : before_compact.level_files[0];
-            const auto t0 = Clock::now();
-            const auto compact_status = db.Compact();
-            const double elapsed = Seconds(t0);
-            if (!compact_status.ok()) ok = false;
-            else {
-                const auto compacted = db.GetStats(true);
-                const size_t l0_files = compacted.level_files.empty() ? 0 :
-                    compacted.level_files[0];
-                // Leveled compaction may legitimately leave one unmergeable L0 file.
-                // Require progress (fewer L0 files), no pending work, and stable read rounds.
-                if (l0_files >= before_compact_l0 ||
-                    compacted.compactions <= before_compact.compactions ||
-                    compacted.pending_compaction_bytes != 0 ||
-                    compacted.immutable_memtables != 0) {
-                    std::fprintf(stderr,
-                        "post-compact layout invalid: L0=%zu before=%zu pending=%llu immutable=%zu compactions=%llu before_compactions=%llu\n",
-                        l0_files, before_compact_l0,
-                        static_cast<unsigned long long>(compacted.pending_compaction_bytes),
-                        compacted.immutable_memtables,
-                        static_cast<unsigned long long>(compacted.compactions),
-                        static_cast<unsigned long long>(before_compact.compactions));
-                    ok = false;
-                } else {
-                    std::printf("[compact] seconds=%.3f L0_files=%zu before_L0_files=%zu pending_bytes=%llu\n",
-                        elapsed, l0_files, before_compact_l0,
-                        static_cast<unsigned long long>(compacted.pending_compaction_bytes));
-                    ok = MeasureState(db, "after-compact-warm", keys, order, value, readers);
+            if (before_compact_l0 < static_cast<size_t>(opt.level0_trigger) ||
+                before_compact.pending_compaction_bytes != 0 ||
+                before_compact.immutable_memtables != 0 ||
+                before_compact.compactions != 0) {
+                std::fprintf(stderr,
+                    "reopened pre-compact layout invalid: L0=%zu trigger=%d pending=%llu immutable=%zu compactions=%llu\n",
+                    before_compact_l0, opt.level0_trigger,
+                    static_cast<unsigned long long>(before_compact.pending_compaction_bytes),
+                    before_compact.immutable_memtables,
+                    static_cast<unsigned long long>(before_compact.compactions));
+                ok = false;
+            }
+            if (ok) {
+                const auto t0 = Clock::now();
+                const auto compact_status = db->Compact();
+                const double elapsed = Seconds(t0);
+                if (!compact_status.ok()) ok = false;
+                else {
+                    const auto compacted = db->GetStats(true);
+                    const size_t l0_files = compacted.level_files.empty() ? 0 :
+                        compacted.level_files[0];
+                    // Leveled compaction may legitimately leave one unmergeable L0 file.
+                    // Require progress (fewer L0 files), actual compaction and no pending work.
+                    if (l0_files >= before_compact_l0 ||
+                        compacted.compactions <= before_compact.compactions ||
+                        compacted.pending_compaction_bytes != 0 ||
+                        compacted.immutable_memtables != 0) {
+                        std::fprintf(stderr,
+                            "post-compact layout invalid: L0=%zu before=%zu pending=%llu immutable=%zu compactions=%llu before_compactions=%llu\n",
+                            l0_files, before_compact_l0,
+                            static_cast<unsigned long long>(compacted.pending_compaction_bytes),
+                            compacted.immutable_memtables,
+                            static_cast<unsigned long long>(compacted.compactions),
+                            static_cast<unsigned long long>(before_compact.compactions));
+                        ok = false;
+                    } else {
+                        std::printf("[compact] seconds=%.3f L0_files=%zu before_L0_files=%zu trigger=%d pending_bytes=%llu\n",
+                            elapsed, l0_files, before_compact_l0, opt.level0_trigger,
+                            static_cast<unsigned long long>(compacted.pending_compaction_bytes));
+                        ok = MeasureState(*db, "after-compact-warm", keys, order, value, readers);
+                    }
                 }
             }
         }

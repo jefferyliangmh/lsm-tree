@@ -888,3 +888,23 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - CI #1544：Linux GCC 全目标构建成功、CTest 成功、quick tune 和 Soak profile smoke 成功，Linux TSan 成功；measurement smoke 中 dual-sync/WriteBatch/L1/MPSC/MemTable 通过，ReadScale 因“L0 必须为 0”的过严条件失败（实际 L0=1、pending=0）。本节修正的是该失败条件和剩余采样/导出缺陷；修正后的 CI 仍须完整通过后才能标记验收。
 - Windows MSVC 开发期继续按既有约定跳过；合并主分支前补完整 Windows 测试。长性能矩阵保持 opt-in，不在本轮默认 smoke 中运行。
+
+
+## 35. 2026-12-22 ReadAmp/ReadScale Compact 窗口复核
+
+### CI #1545 失败定位
+
+- Linux GCC 全目标构建、CTest、quick tune、Soak profile smoke 均通过；Linux TSan smoke 通过。新的 `measurement-smoke` 在 `bench_read_amp` 的 Compact 阶段失败，日志显示重开前 L0=3、`level0_trigger=4`，pending bytes=0，Compaction count=0。
+- 根因不是 compaction 后遗留一个稳定 L0 文件，而是该输入根本低于当前自动/手动策略的 L0 触发线：`DB::Compact()` 被成功调用但未选中任何任务。此前新增的“必须证明 Compact 进展”断言正确识别了这个 no-op，不应将它弱化成允许虚假的 before/after 比较。
+
+### 修正
+
+- `bench_read_amp` 的 before-compact 阶段保留原阈值（高于这次实际 Flush 数），确保多 L0 文件不在测量前自动 Compaction；完成 before-compact 三轮读测后，显式关闭该 DB，再以相同 SST/WAL 目录重新打开，将 `level0_trigger` 调整为本轮预期 Flush 文件数（至少 2）。
+- 新实例的 `bg_interval_ms` 仍为 3600000ms；打开后无写入、无 Flush 任务，手工调用 `DB::Compact()` 触发确定性前台 compaction，不与后台维护竞态。复核重开前 L0 数达到阈值、pending=0、immutable=0、compactions=0；Compact 后要求 L0 数减少、compactions 增加、pending/immutable 清零，之后 ReadPass 仍核对每轮完整层级文件列表/Flush/Compaction 状态不变。
+- `bench_read_scale` 的目标是比较已经 Flush、稳定的多 L0 SST 布局下 Get 的并发伸缩，而非测量 L0→L1 compaction。其阈值故意高于 Flush 文件数，原先随后调用的 `Compact()` 是确定性的 no-op；现已删除该误导调用，并将输出明确标记为 `mode=flushed-multi-L0-SST`。读窗口继续要求完整层级布局、Flush/Compaction 计数、pending 与 immutable 不变。
+- 两个基准都不再把“Compact 方法返回 OK”误读成“本轮确实执行了 Compaction”；只有 compaction 计数推进及布局变化能证明实际工作发生。
+
+### 验证状态
+
+- #1545：GCC build、CTest、quick tune、Soak profile 和 TSan 均通过；measurement smoke 因 ReadAmp 低于 L0 trigger 而失败。ReadScale 新稳定布局检查已通过。上述新修正尚待后续 Linux GCC/CTest/TSan/measurement-smoke 再验证。
+- 本次不改生产 Compaction policy、自动触发阈值算法或公共 API；仅调整基准的阶段配置/实例边界和输出语义。Windows 仍在开发期跳过，长性能矩阵不运行。
