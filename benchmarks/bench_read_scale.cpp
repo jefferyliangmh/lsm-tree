@@ -105,22 +105,29 @@ int main(int argc, char** argv) {
                 layout.pending_compaction_bytes != 0 || layout.immutable_memtables != 0 ||
                 layout.flush_backlog_depth != 0 || layout.flush_tasks_inflight != 0 ||
                 layout.compaction_backlog_depth != 0 || layout.compaction_tasks_inflight != 0 ||
-                layout.compactions != 0 || layout.compaction_tasks_submitted != 0 ||
-                layout.compaction_tasks_started != 0 ||
+                layout.compactions != 0 ||
+                layout.flush_tasks_started != layout.flush_tasks_submitted ||
+                layout.compaction_tasks_started != layout.compaction_tasks_submitted ||
                 layout.scheduler_flush_tasks != layout.flush_tasks_submitted ||
                 layout.scheduler_compaction_tasks != layout.compaction_tasks_submitted) {
                 std::fprintf(stderr,
                     "read-scale layout is not quiescent: L0=%zu trigger=%d pending=%llu immutable=%zu "
                     "flush_backlog=%zu flush_inflight=%zu compaction_backlog=%zu compaction_inflight=%zu "
-                    "compactions=%llu flush_tasks_completed/submitted=%llu/%llu "
+                    "compactions=%llu flush_tasks_started/submitted=%llu/%llu "
+                    "flush_tasks_completed/submitted=%llu/%llu "
+                    "compaction_tasks_started/submitted=%llu/%llu "
                     "compaction_tasks_completed/submitted=%llu/%llu\n",
                     l0_files, opt.level0_trigger,
                     static_cast<unsigned long long>(layout.pending_compaction_bytes),
                     layout.immutable_memtables, layout.flush_backlog_depth, layout.flush_tasks_inflight,
                     layout.compaction_backlog_depth, layout.compaction_tasks_inflight,
                     static_cast<unsigned long long>(layout.compactions),
+                    static_cast<unsigned long long>(layout.flush_tasks_started),
+                    static_cast<unsigned long long>(layout.flush_tasks_submitted),
                     static_cast<unsigned long long>(layout.scheduler_flush_tasks),
                     static_cast<unsigned long long>(layout.flush_tasks_submitted),
+                    static_cast<unsigned long long>(layout.compaction_tasks_started),
+                    static_cast<unsigned long long>(layout.compaction_tasks_submitted),
                     static_cast<unsigned long long>(layout.scheduler_compaction_tasks),
                     static_cast<unsigned long long>(layout.compaction_tasks_submitted));
                 ok = false;

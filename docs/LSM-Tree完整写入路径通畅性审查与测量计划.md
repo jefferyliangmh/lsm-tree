@@ -982,3 +982,24 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - #1549：GCC build、CTest、quick smoke、Soak smoke、TSan 全部通过；measurement smoke 因 L0=12 恰好达到 trigger=12 而按预期拒绝读测，不能记为通过。
 - 固定 512 阈值与后台任务隔离检查已准备，尚待提交和完整 Linux CI 验证；ReadAmp、MT、放大 smoke 尚未在 #1549 中执行。
+
+
+## 41. 2026-12-22 区分后台 Compaction no-op 调度与真实压缩
+
+### CI #1550 失败定位
+
+- Linux GCC 全目标构建、CTest、quick tune、Soak profile smoke 和 Linux TSan 均通过；measurement smoke 在 ReadScale 初始稳定布局检查失败。
+- 日志实际布局：L0=10、trigger=512、pending=0、immutable=0、Flush backlog/inflight=0、Compaction backlog/inflight=0、已完成 Compaction=0；Flush worker completed/submitted=10/10，Compaction scheduler completed/submitted=10/10。
+- 根因是后台每次 Flush 通知唤醒后会执行 Compaction 策略探测，并可能投递一个 worker；当 L0 未达触发线时，worker 调用 `CompactLocked` 后无实际任务，完成计数仍会增加。ReadScale 初始条件把 `compaction_tasks_submitted/started` 必须为 0，错误地将“历史 no-op 探测 worker 已完成”视为实际 Compaction。
+
+### 修正
+
+- 保留严格的实际工作条件：`compactions==0`、pending bytes=0、immutable=0、队列 backlog=0、inflight=0、L0 低于触发阈值。
+- 对历史 worker 计数改为要求 `started==submitted` 且 scheduler completed==submitted，证明所有已投递任务都已运行完成；不再要求计数必须为零。已完成的 no-op 策略探测不会触碰 SST 文件，不应被当作实际压缩。
+- 读窗口期间仍要求 submitted/started/scheduler completed 计数保持在初始基线，且 before/after 的 queue/inflight 都为零，因此任何在计时期间新投递、开始或执行中的维护任务仍会使本轮数据作废。
+- ReadAmp 的 `ReadPass` 已按相同原则检查 before/after task counter 增量与 backlog/inflight；本修正只调整 ReadScale 的初始历史计数门禁。
+
+### 验证状态
+
+- #1550：GCC build、CTest、quick tune、Soak smoke、TSan 均通过；measurement smoke 在 ReadScale 初始布局因 10 个已完成的 no-op Compaction worker 被错误要求为零而失败。ReadAmp、MT mixed sampling、amplification smoke 尚未执行（ReadScale 首个基准失败即终止序列）。
+- 本节修正尚待后续 Linux GCC/CTest/TSan/完整 measurement-smoke 验证。
