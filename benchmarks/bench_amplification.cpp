@@ -155,8 +155,10 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     // 小阈值组（远小于库默认）：每行至少产生 4 代 MemTable/SST，
     // 使 leveled/tiered/hybrid 的 level0_trigger/tiered_fanout=4 真正选中归并任务。
     // 256KiB SST、1MiB L1 保留小工作集放大观察能力；具体 entry threshold 见下方。
+    // 将阈值设为 keys/4 + 1：前三个阈值触发自动 Flush，最后一批由显式 Flush 固化，
+    // 避免恰好整除时最后一次 Put 与显式 Flush 的轮转竞态造成 4/5 张 SST 不一致。
     opt.memtable_entries = std::max<size_t>(100,
-        (static_cast<size_t>(keys) + 3) / 4);
+        static_cast<size_t>(keys) / 4 + 1);
     opt.memtable_bytes = 1ull << 20;         // 1MiB（默认 4MiB）
     opt.max_file_size = 256 * 1024;          // 256KiB（默认 2MiB）
     opt.level0_trigger = 4;                  // 同默认
@@ -243,8 +245,9 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         }
         maintenance_drain_sec = Secs(maintenance_started);
         measured_flushes = maintenance_stats.flushes - maintenance_baseline.flushes;
-        if (measured_flushes < 4) {
-            std::fprintf(stderr, "amplification workload produced fewer than four flush SSTs: %llu\n",
+        if (measured_flushes != 4) {
+            std::fprintf(stderr,
+                "amplification workload flush count mismatch: expected=4 actual=%llu\n",
                 static_cast<unsigned long long>(measured_flushes));
             return false;
         }
