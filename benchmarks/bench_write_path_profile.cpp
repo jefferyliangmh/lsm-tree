@@ -198,6 +198,16 @@ void AddGauge(std::vector<ProfileRow>* rows, const char* key,
         method, details, 0 });
 }
 
+void AddSnapshotGauge(std::vector<ProfileRow>* rows, const char* key,
+    const char* node, const char* metric, uint64_t value,
+    const char* unit, const char* method, const char* note = "") {
+    std::string details = std::string(unit) +
+        "; instantaneous gauge sampled after workload; not a peak";
+    if (note && *note) details += std::string("; ") + note;
+    rows->push_back({ key, node, metric, static_cast<double>(value), true,
+        method, details, 0 });
+}
+
 void AddDerivedRatio(std::vector<ProfileRow>* rows, const char* key,
     const char* node, const char* metric, uint64_t numerator, uint64_t denominator,
     const char* unit, const char* method, const char* note = "") {
@@ -429,6 +439,7 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     // WAL 各阶段：所有 wait/IO 项独立展示，不把 overlap 作为可加总墙钟时间。
     d("wal_append","WAL","wal_append_inclusive",b.wal_append,a.wal_append,"按子阶段最大项重构","inclusive 父项");
     d("wal_encode","WAL","record_encode_crc",b.wal_encode,a.wal_encode,"减少 CRC/编码拷贝和临时缓冲扩容","Append/AppendBatch");
+    d("wal_metadata_commit","WAL","durable_boundary_manifest_metadata",b.wal_metadata_commit,a.wal_metadata_commit,"核对 durable boundary 与 segment 发布提交成本","MANIFEST metadata commit");
     d("wal_group_commit_wait","WAL","legacy_group_commit_wait",b.wal_group_commit_wait,a.wal_group_commit_wait,"匹配批聚合收益与等待成本","leader 等待；与 follower wait 重叠");
     d("wal_cas_batch_wait","WAL-CAS","CAS_leader_batch_wait",b.wal_cas_batch_wait,a.wal_cas_batch_wait,"按批大小调整主动聚批窗口","cas_batch_us>0 才触发");
     d("wal_cas_hole_wait","WAL-CAS","CAS_sequence_hole_wait",b.wal_cas_hole_wait,a.wal_cas_hole_wait,"定位预留/链接时序造成的序号洞，再优化唤醒","2ms wait_for；可能有 spurious wakeup");
@@ -462,6 +473,7 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     c("wal_cas_hole_wait_wakeups","WAL-CAS","sequence_hole_wait_non_timeout_wakeups",b.wal_cas_hole_wait_wakeups,a.wal_cas_hole_wait_wakeups,"wakeup","减少无效 notify/惊群","包括 spurious wakeups");
 
     // MemTable：区分算法搜索、锁、节点构造/复制、Arena 和统计镜像。
+    d("memtable_lock_wait","MemTable","memtable_mutex_wait",b.memtable_lock_wait,a.memtable_lock_wait,"降低写入与 MemTable 维护间的锁等待","真实 lock wait，不含持有时间");
     d("memtable_add","MemTable","memtable_add_inclusive",b.memtable_add,a.memtable_add,"针对最大子项重构","包含 MemTable 子阶段");
     d("memtable_key_encode","MemTable","hash_internal_key_encode",b.memtable_key_encode,a.memtable_key_encode,"降低重复 hash/编码和长 key 临时内存","SkipList");
     d("memtable_shard_lock_wait","MemTable","shard_mutex_wait",b.memtable_shard_lock_wait,a.memtable_shard_lock_wait,"优化 shard 分布/锁粒度","等待");
@@ -546,6 +558,32 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     c("compaction_tasks_completed","后台 Compaction","compaction_tasks_completed",before_stats.scheduler_compaction_tasks,after_stats.scheduler_compaction_tasks,"task","减少无效任务并提高单位任务有效合并量","仅 scheduler 后台任务完成数");
     AddRawNanos(&rows,"compaction_queue_wait_ns","后台 Compaction","compaction_queue_wait",before_stats.compaction_queue_wait_ns,after_stats.compaction_queue_wait_ns,operations,"减少 Compaction 排队延迟","累计任务排队时间；并行时可超过墙钟");
     AddRawNanos(&rows,"compaction_task_run_ns","后台 Compaction","compaction_task_run",before_stats.compaction_task_run_ns,after_stats.compaction_task_run_ns,operations,"降低归并单位输出字节的执行成本","累计 worker run time；并行任务可重叠");
+
+    // 当前队列/在途年龄是 workload 结束时的瞬时快照，不是运行期峰值。
+    // 它们与 submitted/started/completed 和累计 queue_wait/run_ns 联合解释，
+    // 不能把结束时的零值误读为运行期间没有发生排队。
+    if (config.measure) {
+        AddSnapshotGauge(&rows,"flush_queued_tasks","后台 Flush","flush_queue_depth",
+            after_stats.flush_queued_tasks,"task","确认 Flush 排队是否已排空","结束时瞬时值");
+        AddSnapshotGauge(&rows,"flush_tasks_inflight","后台 Flush","flush_tasks_inflight",
+            after_stats.flush_tasks_inflight,"task","确认 Flush 在途任务","结束时瞬时值");
+        AddSnapshotGauge(&rows,"flush_backlog_depth","后台 Flush","flush_backlog",
+            after_stats.flush_backlog_depth,"task","确认 Flush 总 backlog","queued + running");
+        AddSnapshotGauge(&rows,"flush_queue_oldest_age_ns","后台 Flush","oldest_queued_task_age",
+            after_stats.flush_queue_oldest_age_ns,"ns","识别 Flush 队列中最老任务","结束时瞬时值；队列为空时为 0");
+        AddSnapshotGauge(&rows,"flush_inflight_oldest_age_ns","后台 Flush","oldest_inflight_task_age",
+            after_stats.flush_inflight_oldest_age_ns,"ns","识别最长在途 Flush 任务","结束时瞬时值；无在途任务时为 0");
+        AddSnapshotGauge(&rows,"compaction_queued_tasks","后台 Compaction","compaction_queue_depth",
+            after_stats.compaction_queued_tasks,"task","确认 Compaction 排队是否已排空","结束时瞬时值");
+        AddSnapshotGauge(&rows,"compaction_tasks_inflight","后台 Compaction","compaction_tasks_inflight",
+            after_stats.compaction_tasks_inflight,"task","确认 Compaction 在途任务","结束时瞬时值");
+        AddSnapshotGauge(&rows,"compaction_backlog_depth","后台 Compaction","compaction_backlog",
+            after_stats.compaction_backlog_depth,"task","确认 Compaction 总 backlog","queued + running");
+        AddSnapshotGauge(&rows,"compaction_queue_oldest_age_ns","后台 Compaction","oldest_queued_task_age",
+            after_stats.compaction_queue_oldest_age_ns,"ns","识别 Compaction 队列中最老任务","结束时瞬时值；队列为空时为 0");
+        AddSnapshotGauge(&rows,"compaction_inflight_oldest_age_ns","后台 Compaction","oldest_inflight_task_age",
+            after_stats.compaction_inflight_oldest_age_ns,"ns","识别最长在途 Compaction 任务","结束时瞬时值；无在途任务时为 0");
+    }
 
     c("completion_out_of_order_ranges","序列完成","out_of_order_completion_ranges",b.completion_out_of_order_ranges,a.completion_out_of_order_ranges,"range","降低并发写完成顺序的乱序程度","本窗口新增乱序区间数/写");
     AddGauge(&rows,"completion_max_pending_ranges","序列完成","max_pending_completion_ranges",a.completion_max_pending_ranges,"range","减少连续水位前方的积压区间","单次新 DB 运行内的绝对峰值");
