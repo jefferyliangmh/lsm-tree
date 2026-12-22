@@ -915,3 +915,10 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - CI #1546 在 Linux GCC 全目标编译到 `bench_read_amp.cpp` 时，发现 include 被机械替换为 `#include "lsm/db->h"`。这是把栈对象改为 `unique_ptr` 时全文件替换 `db.` 产生的编辑错误，与 C++ API/Compact 运行逻辑无关。
 - 已恢复为 `#include "lsm/db.h"`，并检查所有 include 行没有 `->` 或异常路径；DB 生命周期仍由两个 `std::make_unique<lsm::DB>` 实例和 `db.reset()` 明确隔离，成员调用均使用 `db->`，before/after 读测分别使用对应实例。
 - CI #1546：Linux TSan build + smoke 成功；Linux GCC 因上述 include 错误在约 57% 全目标编译时失败，尚未运行 CTest/measurement-smoke。该提交修复后必须重新完整执行 Linux GCC/CTest/measurement-smoke；不能将 #1546 记为通过。
+
+
+## 37. 2026-12-22 ReadAmp helper 引用语义修正
+
+- CI #1547 在恢复 include 后继续编译，进一步指出 ReadAmp 的两个 helper（`ReadPass(lsm::DB&)`、`MeasureState(lsm::DB&)`）仍使用对象引用，但此前机械替换把这四处成员访问改成了 `db->`。主流程 `unique_ptr` 使用箭头正确，helper 的引用参数必须使用点运算符。
+- 已按函数作用域恢复 helper 内的四处 `db.` 访问；主流程保留七处 `db->`；再次扫描没有不正确的 include 路径。没有改变 ReadAmp 阶段逻辑、阈值或窗口。
+- #1547：Linux TSan build + smoke 成功；GCC 全目标构建因上述四处引用/指针运算符错配失败，未执行 CTest/measurement-smoke。修正后必须重新完整验证，不能将 #1547 记为通过。

@@ -78,19 +78,19 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
             ready.fetch_add(1, std::memory_order_release);
             while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
             for (size_t i = 0; i < count; ++i) {
-                const auto st = db->Get(keys[order[begin + i]], &value);
+                const auto st = db.Get(keys[order[begin + i]], &value);
                 if (st.ok() && value == expected) hits.fetch_add(1, std::memory_order_relaxed);
                 else errors.fetch_add(1, std::memory_order_relaxed);
             }
         });
     }
     while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
-    const auto before = db->GetStats(true);
+    const auto before = db.GetStats(true);
     const auto t0 = Clock::now();
     start.store(true, std::memory_order_release);
     for (auto& worker : workers) worker.join();
     const double seconds = Seconds(t0);
-    const auto after = db->GetStats(true);
+    const auto after = db.GetStats(true);
     const uint64_t expected_gets = static_cast<uint64_t>(order.size());
     // ReadPass 期间必须维持同一静止 SST 布局；单个残留 L0 文件并不等于仍有
     // pending compaction，不能将“L0 必须为零”误当成静止快照条件。
@@ -148,7 +148,7 @@ static bool MeasureState(lsm::DB& db, const char* label,
             r.cache_hit_pct >= 0.0 ? std::to_string(r.cache_hit_pct).c_str() : "unavailable",
             r.l0_files, static_cast<unsigned long long>(r.pending_bytes));
     }
-    const auto st = db->GetStats(true);
+    const auto st = db.GetStats(true);
     std::printf("[%s-summary] rounds=3 ops/s median=%.0f MAD=%.0f CV=%.2f%% "
         "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f "
         "cache_hit_pct median=%s L0_files=%zu pending_bytes=%llu\n",
