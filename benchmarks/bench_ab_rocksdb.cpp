@@ -56,6 +56,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <utility>
 
 #include <rocksdb/cache.h>
 #include <rocksdb/db.h>

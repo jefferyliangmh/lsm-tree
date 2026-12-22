@@ -141,6 +141,18 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         }
         write_sec = Secs(t0);
 
+        // 预生成查询 key 和期望值，避免把字符串格式化/分配计入 Get 吞吐与延迟。
+        std::vector<std::string> read_keys;
+        std::vector<std::string> expected_read_values;
+        read_keys.reserve(static_cast<size_t>(reads));
+        expected_read_values.reserve(static_cast<size_t>(reads));
+        for (int i = 0; i < reads; ++i) {
+            const bool want_miss = (i % 10) == 0;
+            read_keys.push_back(want_miss ? ("miss-" + std::to_string(i))
+                : ("k" + std::to_string(i % keys)));
+            expected_read_values.push_back(want_miss ? std::string{} :
+                ("value-" + std::to_string(i % keys)));
+        }
         t0 = std::chrono::steady_clock::now();
         const lsm::Stats read_before = db.GetStats();
         block_reads_before_gets = read_before.block_reads;
@@ -148,22 +160,19 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         std::string value;
         int missing = 0;
         const lsm::Stats filter_before = read_before;
-        // 循环: reads 次点查；每 10 次掺 1 次必然未命中的查询（10% miss），
-        // 给 Bloom 拦截路径施压以统计 FPR；命中查询按 i%keys 轮转覆盖全键。
+        // 单次流式读窗口不做预热；10% 不存在键用于观察 Bloom reject/FPR。
         for (int i = 0; i < reads; ++i) {
             auto op = std::chrono::steady_clock::now();
             const bool want_miss = (i % 10) == 0;
-            std::string key = want_miss ? ("miss-" + std::to_string(i))
-                                        : ("k" + std::to_string(i % keys));
-            auto status = db.Get(key, &value);
+            auto status = db.Get(read_keys[static_cast<size_t>(i)], &value);
             // 校验分支: miss 查询必须 NotFound；命中查询必须 OK。
             // 违例计入 missing 并在行尾告警（不中断，保证矩阵跑完）。
             if (want_miss) {
                 if (!status.IsNotFound()) ++missing;
-            } else if (!status.ok() || value != ("value-" + std::to_string(i % keys))) {
+            } else if (!status.ok() || value != expected_read_values[static_cast<size_t>(i)]) {
                 ++missing;
             }
-            if ((i & 31) == 0) {
+            if (((i + 1) & 31) == 0) {
                 read_us.push_back(static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - op).count()));
@@ -172,7 +181,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         read_sec = Secs(t0);
         // 在 Compact 前捕获读阶段快照，避免把归并迭代器读取混入 RA 分子。
         const lsm::Stats filter_after = db.GetStats();
-        if (block_reads_after_gets < block_reads_before_gets ||
+        if (filter_after.block_reads < block_reads_before_gets ||
             filter_after.gets < gets_before_gets ||
             filter_after.gets - gets_before_gets != static_cast<uint64_t>(reads) ||
             filter_after.block_read_bytes < filter_before.block_read_bytes ||
@@ -181,7 +190,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             std::fprintf(stderr, "read-stage statistics counter regressed\\n");
             return false;
         }
-        read_stage_block_reads = block_reads_after_gets - block_reads_before_gets;
+        read_stage_block_reads = filter_after.block_reads - block_reads_before_gets;
         read_filter_false_positives = filter_after.filter_false_positives -
             filter_before.filter_false_positives;
         read_filter_rejects = filter_after.filter_rejects - filter_before.filter_rejects;
@@ -203,9 +212,13 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         std::fprintf(stderr, "directory byte accounting failed\\n");
         return false;
     }
-    const double user = static_cast<double>(st.user_write_bytes == 0 ? 1 : st.user_write_bytes);
-    // WA: 引擎实际写盘字节（flush + compaction 输出）/ 用户字节。
-    const double write_amp = static_cast<double>(st.flush_bytes + st.compaction_output_bytes) / user;
+    if (st.user_write_bytes == 0) {
+        std::fprintf(stderr, "user_write_bytes is zero; amplification denominator unavailable\\n");
+        return false;
+    }
+    const double user = static_cast<double>(st.user_write_bytes);
+    // SST_WA: SST flush + compaction 输出 / 用户字节；不包含 WAL。
+    const double sst_write_amp = static_cast<double>(st.flush_bytes + st.compaction_output_bytes) / user;
     // SA: 目录占用 / 用户字节（含 WAL/MANIFEST 与多版本冗余）。
     const double space_amp = static_cast<double>(space) / user;
     // RA: 读阶段同步 SST 逻辑块读取数 / Get 次数；不包含 Compact 的读取。
@@ -217,14 +230,14 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         static_cast<double>(read_filter_false_positives) / static_cast<double>(fpr_den);
 
     std::printf("%-14s %-18s %-16s write=%7.0f op/s p99=%6llu us  "
-        "read=%7.0f op/s p99=%6llu us  WA=%.2f RA=%.3f SA=%.2f FPR=%s "
+        "read=%7.0f op/s p99=%6llu us  SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s "
         "flush=%llu compact_out=%llu prefetch=%llu\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
         keys / (write_sec == 0 ? 1 : write_sec),
         static_cast<unsigned long long>(Percentile(write_us, 0.99)),
         reads / (read_sec == 0 ? 1 : read_sec),
         static_cast<unsigned long long>(Percentile(read_us, 0.99)),
-        write_amp, read_amp, space_amp,
+        sst_write_amp, read_amp, space_amp,
         fpr_den == 0 ? "unavailable" : std::to_string(fpr).c_str(),
         static_cast<unsigned long long>(st.flush_bytes),
         static_cast<unsigned long long>(st.compaction_output_bytes),

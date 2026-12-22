@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
             if (!raw->Sync().ok()) return 1;
             devsync.Add(MsSince(t));
             raw.reset();
-            fs_default->DeleteFile(raw_path);
+            if (!fs_default->DeleteFile(raw_path).ok()) return 1;
         }
         // ③ SyncDir
         t = Clock::now();
@@ -141,7 +141,7 @@ int main(int argc, char** argv) {
         manifest.Add(MsSince(t));
         reader.reset();
         builder.reset();
-        fs_default->DeleteFile(path);
+        if (!fs_default->DeleteFile(path).ok()) return 1;
     }
     std::printf("=== flush component proxy (NOT DB flush breakdown): rounds=%d entries=%d value=%dB ===\n",
         rounds, entries, vbytes);

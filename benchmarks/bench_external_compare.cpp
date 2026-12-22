@@ -35,6 +35,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <utility>
 
 // 编译期引擎分派：三选一，互斥。基准主体代码完全共享，保证负载一致。
 #if defined(COMPARE_LEVELDB)
