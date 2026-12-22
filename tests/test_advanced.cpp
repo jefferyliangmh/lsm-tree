@@ -1143,7 +1143,7 @@ static void TestC3TrivialMove() {
 static void TestC4PrivatePrefetch() {
     auto run_case = [](const std::string& name, lsm::CompressionType compression,
         bool use_mmap, size_t budget, bool expect_complete_prefetch) {
-        auto opt = BaseOptions(name);
+        auto opt = BaseOptions(name.c_str());
         opt.memtable_entries = 100000;
         opt.block_cache_capacity = 8ull << 20;
         opt.block_size = 1024;
@@ -1191,7 +1191,7 @@ static void TestC4PrivatePrefetch() {
                 auto it = reader->NewIterator();
                 int count = 0;
                 while (it.Valid()) {
-                    CHECK(it.value().ToString() == value);
+                    CHECK(it.Value().ToString() == value);
                     ++count;
                     it.Next();
                 }
