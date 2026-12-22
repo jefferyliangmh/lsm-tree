@@ -11,9 +11,11 @@
 //     RA = 读阶段同步 SST 逻辑块读取数 / Get 次数；
 //     SA = 数据库目录总字节 / 用户写入字节；
 //     FPR = filter 假阳性 / (假阳性 + 正确拒绝)。
-//   - 小阈值放大观察: memtable 2000 条/1MiB、SST 256KiB、L1 1MiB——
-//     故意让 4000 键的小工作集也触发多次 flush/compaction，
-//     使放大系数在秒级测试内可测（生产阈值下需更大数据量）。
+//   - 小阈值放大观察: 每行 MemTable entries 动态设为约 keys/4（至少 100）/1MiB，
+//     SST 256KiB、L1 1MiB。每行至少产生 4 代 MemTable，使 L0 trigger/fanout=4
+//     能执行真实归并；读阶段前等待维护工单排空，避免 compaction I/O 污染 RA。
+//   - RA 同时报告读阶段 block-cache lookup/hit/miss 增量；零 block reads 与全热缓存
+//     不等于测量失败，但不能只按吞吐数值推断冷读或存储读放大。
 //   - 读负载 10% 未命中（i%10==0 查 miss- 键）：给 Bloom 拦截路径施压，
 //     FPR 才有统计意义。
 //   - 每行配置独立目录 + EngineCounters::Reset()，行际计数互不污染。
@@ -30,6 +32,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 #include "lsm/db.h"
 #include "lsm/metrics.h"
@@ -60,6 +63,41 @@ static uint64_t Percentile(std::vector<uint64_t> samples, double p) {
     const size_t rank = std::max<size_t>(1,
         static_cast<size_t>(std::ceil(p * static_cast<double>(samples.size()))));
     return samples[std::min(samples.size() - 1, rank - 1)];
+}
+
+// 功能: 等待后台 Flush/Compaction 工单全部排空，且至少执行过真实 Compaction。
+// 口径: submitted == started == completed，队列/在途/immutable/pending 均归零；
+//       另要求实际 compaction 次数与输出字节相对基线增长，避免把 no-op 任务当作归并。
+static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
+    lsm::Stats* snapshot, int timeout_ms = 30000) {
+    if (!snapshot || timeout_ms <= 0) return false;
+    const auto deadline = std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const lsm::Stats current = db.GetStats(true);
+        const bool flush_tasks_closed =
+            current.flush_tasks_submitted == current.flush_tasks_started &&
+            current.scheduler_flush_tasks == current.flush_tasks_submitted;
+        const bool compaction_tasks_closed =
+            current.compaction_tasks_submitted == current.compaction_tasks_started &&
+            current.scheduler_compaction_tasks == current.compaction_tasks_submitted;
+        const bool maintenance_idle =
+            current.immutable_memtables == 0 &&
+            current.flush_backlog_depth == 0 && current.flush_tasks_inflight == 0 &&
+            current.compaction_backlog_depth == 0 && current.compaction_tasks_inflight == 0 &&
+            current.pending_compaction_bytes == 0 &&
+            flush_tasks_closed && compaction_tasks_closed;
+        const bool actual_compaction =
+            current.compactions > baseline.compactions &&
+            current.compaction_output_bytes > baseline.compaction_output_bytes;
+        if (maintenance_idle && actual_compaction) {
+            *snapshot = current;
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    *snapshot = db.GetStats(true);
+    return false;
 }
 
 // 功能: 递归统计目录下所有常规文件字节数（空间放大 SA 的分子）。
@@ -110,9 +148,11 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     opt.compaction_style = row.compaction;
     opt.memtable_type = row.memtable;
     opt.filter_kind = row.filter;
-    // 小阈值组（远小于库默认）：让 4000 键也产生多层/多文件布局，
-    // 放大系数才可测。4000/2000=2 次 flush 起步，256KiB SST 促发归并。
-    opt.memtable_entries = 2000;             // 默认 100000
+    // 小阈值组（远小于库默认）：每行至少产生 4 代 MemTable/SST，
+    // 使 leveled/tiered/hybrid 的 level0_trigger/tiered_fanout=4 真正选中归并任务。
+    // 256KiB SST、1MiB L1 保留小工作集放大观察能力；具体 entry threshold 见下方。
+    opt.memtable_entries = std::max<size_t>(100,
+        (static_cast<size_t>(keys) + 3) / 4);
     opt.memtable_bytes = 1ull << 20;         // 1MiB（默认 4MiB）
     opt.max_file_size = 256 * 1024;          // 256KiB（默认 2MiB）
     opt.level0_trigger = 4;                  // 同默认
@@ -131,13 +171,18 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
 
     double write_put_sec = 0;
     double flush_sec = 0;
+    double maintenance_drain_sec = 0;
     double read_sec = 0;
+    uint64_t measured_compactions = 0;
+    uint64_t measured_compaction_output_bytes = 0;
     lsm::Stats st;
     uint64_t read_stage_block_reads = 0;
     uint64_t read_filter_false_positives = 0, read_filter_rejects = 0;
     uint64_t block_reads_before_gets = 0, gets_before_gets = 0;
+    uint64_t read_stage_cache_lookups = 0, read_stage_cache_hits = 0, read_stage_cache_misses = 0;
     {
         lsm::DB db(opt);
+        const lsm::Stats maintenance_baseline = db.GetStats(true);
         const auto write_started = std::chrono::steady_clock::now();
         // 吞吐与样本都覆盖 Put 循环，采样终点在 Put 返回后立即取得。
         // 本基准有意将 key/value 格式化成本包含在两个指标中；尾部 Flush 单独计时。
@@ -163,6 +208,34 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             return false;
         }
         flush_sec = Secs(flush_started);
+
+        // Flush 到至少四个 L0 SST 后，等待触发阈值对应的真实后台归并完成。
+        // 此等待窗口单独报告，不混入 Put 吞吐、Put P99 或 Get RA。
+        const auto maintenance_started = std::chrono::steady_clock::now();
+        lsm::Stats maintenance_stats;
+        if (!WaitForCompactionQuiescence(db, maintenance_baseline, &maintenance_stats)) {
+            std::fprintf(stderr,
+                "real compaction did not quiesce: flush=%llu/%llu/%llu compaction=%llu/%llu/%llu "
+                "backlog=%zu/%zu inflight=%zu/%zu pending=%llu immutable=%zu compact_out=%llu\n",
+                static_cast<unsigned long long>(maintenance_stats.scheduler_flush_tasks),
+                static_cast<unsigned long long>(maintenance_stats.flush_tasks_started),
+                static_cast<unsigned long long>(maintenance_stats.flush_tasks_submitted),
+                static_cast<unsigned long long>(maintenance_stats.scheduler_compaction_tasks),
+                static_cast<unsigned long long>(maintenance_stats.compaction_tasks_started),
+                static_cast<unsigned long long>(maintenance_stats.compaction_tasks_submitted),
+                maintenance_stats.flush_backlog_depth,
+                maintenance_stats.compaction_backlog_depth,
+                maintenance_stats.flush_tasks_inflight,
+                maintenance_stats.compaction_tasks_inflight,
+                static_cast<unsigned long long>(maintenance_stats.pending_compaction_bytes),
+                maintenance_stats.immutable_memtables,
+                static_cast<unsigned long long>(maintenance_stats.compaction_output_bytes));
+            return false;
+        }
+        maintenance_drain_sec = Secs(maintenance_started);
+        measured_compactions = maintenance_stats.compactions - maintenance_baseline.compactions;
+        measured_compaction_output_bytes =
+            maintenance_stats.compaction_output_bytes - maintenance_baseline.compaction_output_bytes;
 
         // 预生成查询 key 和期望值，避免把字符串格式化/分配计入 Get 吞吐与延迟。
         std::vector<std::string> read_keys;
@@ -209,12 +282,38 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             filter_after.gets < gets_before_gets ||
             filter_after.gets - gets_before_gets != static_cast<uint64_t>(reads) ||
             filter_after.block_read_bytes < filter_before.block_read_bytes ||
+            filter_after.block_cache_lookups < filter_before.block_cache_lookups ||
+            filter_after.block_cache_hits < filter_before.block_cache_hits ||
+            filter_after.block_cache_misses < filter_before.block_cache_misses ||
             filter_after.filter_false_positives < filter_before.filter_false_positives ||
-            filter_after.filter_rejects < filter_before.filter_rejects) {
+            filter_after.filter_rejects < filter_before.filter_rejects ||
+            filter_after.level_files != filter_before.level_files ||
+            filter_after.flushes != filter_before.flushes ||
+            filter_after.compactions != filter_before.compactions ||
+            filter_after.pending_compaction_bytes != 0 ||
+            filter_after.immutable_memtables != 0 ||
+            filter_after.flush_backlog_depth != 0 || filter_after.flush_tasks_inflight != 0 ||
+            filter_after.compaction_backlog_depth != 0 || filter_after.compaction_tasks_inflight != 0 ||
+            filter_after.flush_tasks_submitted != filter_before.flush_tasks_submitted ||
+            filter_after.flush_tasks_started != filter_before.flush_tasks_started ||
+            filter_after.scheduler_flush_tasks != filter_before.scheduler_flush_tasks ||
+            filter_after.compaction_tasks_submitted != filter_before.compaction_tasks_submitted ||
+            filter_after.compaction_tasks_started != filter_before.compaction_tasks_started ||
+            filter_after.scheduler_compaction_tasks != filter_before.scheduler_compaction_tasks) {
             std::fprintf(stderr, "read-stage statistics counter regressed\n");
             return false;
         }
         read_stage_block_reads = filter_after.block_reads - block_reads_before_gets;
+        read_stage_cache_lookups =
+            filter_after.block_cache_lookups - filter_before.block_cache_lookups;
+        read_stage_cache_hits =
+            filter_after.block_cache_hits - filter_before.block_cache_hits;
+        read_stage_cache_misses =
+            filter_after.block_cache_misses - filter_before.block_cache_misses;
+        if (read_stage_cache_lookups != read_stage_cache_hits + read_stage_cache_misses) {
+            std::fprintf(stderr, "read-stage cache lookup accounting mismatch\n");
+            return false;
+        }
         read_filter_false_positives = filter_after.filter_false_positives -
             filter_before.filter_false_positives;
         read_filter_rejects = filter_after.filter_rejects - filter_before.filter_rejects;
@@ -228,6 +327,20 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             return false;
         }
         st = db.GetStats(true);
+        if (st.compactions < maintenance_baseline.compactions + measured_compactions ||
+            st.compaction_output_bytes < maintenance_baseline.compaction_output_bytes +
+                measured_compaction_output_bytes ||
+            st.immutable_memtables != 0 ||
+            st.flush_backlog_depth != 0 || st.flush_tasks_inflight != 0 ||
+            st.compaction_backlog_depth != 0 || st.compaction_tasks_inflight != 0 ||
+            st.pending_compaction_bytes != 0 ||
+            st.flush_tasks_submitted != st.flush_tasks_started ||
+            st.scheduler_flush_tasks != st.flush_tasks_submitted ||
+            st.compaction_tasks_submitted != st.compaction_tasks_started ||
+            st.scheduler_compaction_tasks != st.compaction_tasks_submitted) {
+            std::fprintf(stderr, "final compaction counters/layout not quiescent\n");
+            return false;
+        }
     }
 
     // 放大系数计算（分母防 0：无写入/无读时按 1 处理）。
@@ -255,15 +368,22 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
 
     std::printf("%-14s %-18s %-16s write_put=%7.0f op/s p99=%8llu ns "
         "samples=%zu interval=32 window=Put_loop_including_key_value_construction "
-        "flush=%6.3f s read_get_validate=%7.0f op/s p99=%8llu ns samples=%zu interval=32 "
+        "flush=%6.3f s post_flush_maintenance_drain=%6.3f s measured_compactions=%llu measured_compact_out=%llu "
+        "read_get_validate=%7.0f op/s p99=%8llu ns samples=%zu interval=32 "
+        "RA_cache_lookups=%llu RA_cache_hits=%llu RA_cache_misses=%llu "
         "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s flush_bytes=%llu compact_out=%llu prefetch=%llu\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
         keys / (write_put_sec == 0 ? 1 : write_put_sec),
         static_cast<unsigned long long>(Percentile(write_latency_ns, 0.99)),
-        write_latency_ns.size(), flush_sec,
+        write_latency_ns.size(), flush_sec, maintenance_drain_sec,
+        static_cast<unsigned long long>(measured_compactions),
+        static_cast<unsigned long long>(measured_compaction_output_bytes),
         reads / (read_sec == 0 ? 1 : read_sec),
         static_cast<unsigned long long>(Percentile(read_latency_ns, 0.99)),
         read_latency_ns.size(),
+        static_cast<unsigned long long>(read_stage_cache_lookups),
+        static_cast<unsigned long long>(read_stage_cache_hits),
+        static_cast<unsigned long long>(read_stage_cache_misses),
         sst_write_amp, read_amp, space_amp,
         fpr_den == 0 ? "unavailable" : std::to_string(fpr).c_str(),
         static_cast<unsigned long long>(st.flush_bytes),
@@ -274,15 +394,15 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
 }
 
 // 功能: 入口。依次跑 4 行配置组合并输出放大系数矩阵。
-// 参数: argv[1]=键数(默认 4000) argv[2]=读次数(默认 4000)，范围 100..1000000。
+// 参数: argv[1]=键数(默认 4000) argv[2]=读次数(默认 4000)，范围 keys:400..1000000, reads:100..1000000。
 // 返回: 任一配置行失败时非零退出。
 int main(int argc, char** argv) {
     int keys = 4000;
     int reads = 4000;
-    if (argc > 3 || (argc > 1 && !ParseBoundedInt(argv[1], 100, 1000000, &keys)) ||
+    if (argc > 3 || (argc > 1 && !ParseBoundedInt(argv[1], 400, 1000000, &keys)) ||
         (argc > 2 && !ParseBoundedInt(argv[2], 100, 1000000, &reads))) {
         std::fprintf(stderr,
-            "usage: %s [keys:100..1000000] [reads:100..1000000]\n", argv[0]);
+            "usage: %s [keys:400..1000000] [reads:100..1000000]\n", argv[0]);
         return 2;
     }
 

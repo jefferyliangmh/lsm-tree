@@ -1111,3 +1111,26 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - ReadScale/ReadAmp 的成功路径共享 atomic RMW 已移除，改为每线程本地错误计数；RocksDB A/B 纳秒采样函数改名，避免单位误用。
 - ReadScale/ReadAmp 读窗口期间仍要求维护队列/inflight 为空、提交/启动/完成计数保持闭合和基线不变；实际 Compact 仍以实际 compactions 增量与 L0 减少作证。
 - 所有数据均为本轮 smoke 记录，不作为正式吞吐基线；尚未运行固定 SHA、同 runner、单变量的长性能 A/B。Windows 完整验证留待合并主分支前执行，PR #22 保持 Draft、未合并。
+
+
+## 47. 2026-12-22 放大基准确保真实 Compaction 路径被测量
+
+### #1551 / #1553 结果复核
+
+- #1551 的 `bench_amplification 4000 4000` 四个配置均成功退出，但日志四行全部为 `compact_out=0`。
+- 根因：每行 `memtable_entries=2000`，4,000 次 Put 只产生两个 Flush 输出；Leveled 的 `level0_trigger=4`、Tiered 的 L0 trigger=`min(tiered_fanout=4, level0_trigger=4)=4`，Hybrid L0 同样要求 4 个文件。因此测试最后的 `DB::Compact()` 虽返回 OK，却没有选中真实归并工作。旧报告的 WA 公式虽然写了 `flush_bytes + compaction_output_bytes`，实际却只观测 Flush，不代表 compaction write amplification。
+- #1553 完成的 ReadAmp smoke 验证了 8MiB block cache miss 观测：before/after 三轮分别有 logical block reads/get 0.9436/0.9437、logical block bytes/get 3961.9/3962.4、cache hit 8.12%/8.11%，真实 block reads 与 cache misses 非零。ReadScale 的 0 block reads 是预热后缓存驻留伸缩用例，不作冷读/设备 I/O 结论。
+
+### 修正
+
+- `bench_amplification` 每行将 `memtable_entries` 动态设为 `max(100, ceil(keys/4))`，CLI 的 keys 下限调整为 400，使最小输入能产生至少四代 MemTable；仍保留 1MiB memtable byte threshold、256KiB SST、L0 trigger/fanout=4 和每行独立目录。更大的工作集可以产生更多代，允许多轮归并。
+- 写入前记录维护计数基线；完成 Put 和显式 Flush 后，使用有界 30s quiescence wait，要求 Flush/Compaction 队列、inflight、pending bytes 和 immutable 全清零，且 `submitted == started == scheduler_completed`。同时要求真实 compaction 次数与 compaction output bytes 均超过写入前基线。若策略只返回成功但实际无工作，基准 fail-closed，不再输出伪有效 WA。
+- maintenance drain 单独计时并输出，明确不是 Put 吞吐、Put P99 或 Get RA；另输出实际测得 compaction 次数和读前 compaction 输出字节。最终 `SST_WA` 仍使用最终静止 Stats 的 `(flush_bytes + compaction_output_bytes)/user_write_bytes`。
+- Get 读窗口在维护完全排空后开始，窗口前后检查层级文件、Flush/Compaction 完成计数、pending、backlog/inflight 和 scheduler task counts 不变，避免 compaction I/O 混入 RA。新增 cache lookup/hit/miss 增量和 `lookups == hits + misses` 守恒核对，RA 分子仍只使用读阶段同步逻辑块读取数。
+- 手工最终 `DB::Compact()` 返回后再次核对 compaction counters 不回退，布局和所有维护任务保持 quiescent。
+
+### 验证边界
+
+- 上述修改已完成源代码准备，尚待提交和 Linux GCC/CTest/TSan/measurement-smoke 完整验证。默认 smoke `lsm_bench_amp 4000 4000` 将首次要求四行均实际执行归并并报告非零的 compaction 次数/输出字节；若任何策略没有真实工作，测试将明确失败。
+- #1553：GCC 全目标构建、CTest 29/29、quick tune、Soak profile、Linux TSan 和完整 measurement smoke 均通过；该轮旧放大基准的 `compact_out=0` 数值只用于识别本节缺陷，不作 compaction WA 结论。
+- 不改变生产 Compaction policy、L0 trigger、MemTable 默认值、WAL 持久化顺序或公共 API；仅修正 benchmark 的负载规模、维护排空和统计窗口。没有运行长性能 A/B，不能据此宣称性能收益。Windows 完整验证留待合并主分支前执行，PR #22 保持 Draft。
