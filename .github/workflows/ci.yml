@@ -28,6 +28,11 @@ on:
         type: boolean
         required: false
         default: false
+      run_metrics_overhead:
+        description: 'Run only the repeated metrics instrumentation overhead calibration'
+        type: boolean
+        required: false
+        default: false
       run_performance:
         description: 'Run extended write-path performance measurements and A/B experiments'
         type: boolean
@@ -102,13 +107,13 @@ jobs:
           mkdir -p out/ci
           ./build-linux/lsm_write_path_profile 4 5000 128 0 1 64 out/ci/write-path-profile-baseline.tsv | tee out/ci/write-path-profile.log
       - name: Metrics overhead calibration (repeated A/B)
-        if: inputs.run_performance == true
+        if: inputs.run_performance == true || inputs.run_metrics_overhead == true
         run: |
           set -o pipefail
           mkdir -p out/ci
           ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
       - name: Same-runner pre-cache vs TLS-cache metrics overhead A/B
-        if: inputs.run_performance == true && startsWith(github.ref, 'refs/heads/correctness/')
+        if: (inputs.run_performance == true || inputs.run_metrics_overhead == true) && startsWith(github.ref, 'refs/heads/correctness/')
         run: |
           set -euo pipefail
           mkdir -p out/ci

@@ -1543,3 +1543,16 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 两个字段分别执行单调性检查；若快照计数回退，输出 `unavailable`，不再静默输出 0。Compaction 的 `compaction_completed_delta` 仍表示实际完成 Compaction 数，调度器生命周期仍由最终 quiescence 行单独报告。
 
 验收：必须核对新字段同时出现、数值与 Stats 差分一致，且 Soak 最终 backlog/inflight=0；不得将发布数量和调度工单数量合并成单一“Flush 完成数”。
+
+
+## 62. 将测量开销校准从完整性能矩阵中独立触发
+
+当前 CI 的重复测量开销校准为 `20,000 operations × 5 repeats`，本身不依赖 CAS、Flush builder 或多线程端到端 A/B。此前它与整套扩展性能矩阵共用 `run_performance` 开关，导致只想验证插桩开销也必须启动全部昂贵实验。
+
+本轮为 `workflow_dispatch` 增加独立布尔输入 `run_metrics_overhead`：
+
+- 设为 true、`run_performance` 保持 false：仅运行测量开销重复 A/B，以及 correctness 分支上的同 runner pre-cache/TLS-cache 对照。
+- `run_performance=true`：保留原有完整扩展性能矩阵行为，包含测量开销步骤。
+- 普通 push/PR 不启用该输入，不增加常规 CI 成本。
+
+定向校准入口：GitHub Actions → ci → Run workflow，选择当前 correctness 分支，仅勾选 `run_metrics_overhead`。必须保存每个线程数/模式的 5 次原始值、median、MAD、CV 和配对开销范围；若 runner 噪声过大，先报告不可判定，不据单轮结果调默认采样率。
