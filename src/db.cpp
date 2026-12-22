@@ -6386,7 +6386,7 @@ namespace lsm {
                     !duration.total_ns_overflow && !duration.calls_overflow;
                 append_kv((std::string(prefix) + "_sampled_avg_available").c_str(),
                     sampled_avg_available ? 1 : 0);
-                std::snprintf(buf, sizeof(buf), "%s_sampled_avg_ns=%.3f\\n",
+                std::snprintf(buf, sizeof(buf), "%s_sampled_avg_ns=%.3f\n",
                     prefix, sampled_avg_available
                         ? static_cast<double>(duration.total_ns) /
                             static_cast<double>(duration.calls)

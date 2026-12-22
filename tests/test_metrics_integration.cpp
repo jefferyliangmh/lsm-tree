@@ -406,9 +406,9 @@ int main(int argc, char** argv) {
                 std::string(prefix) + "_sampled_avg_available=";
             const std::string eligible_key = std::string(prefix) + "_eligible_calls=";
             const std::string interval_key = std::string(prefix) + "_sampling_interval=";
-            const std::string weak_key = std::string(prefix) + "_weakly_consistent=1\\n";
+            const std::string weak_key = std::string(prefix) + "_weakly_consistent=1\n";
             const std::string estimate_available_key =
-                std::string(prefix) + "_estimated_total_ns_available=0\\n";
+                std::string(prefix) + "_estimated_total_ns_available=0\n";
             REQUIRE_METRIC(write_path_property.find(calls_key) != std::string::npos);
             REQUIRE_METRIC(write_path_property.find(sampled_calls_key) != std::string::npos);
             REQUIRE_METRIC(write_path_property.find(sampled_total_key) != std::string::npos);
