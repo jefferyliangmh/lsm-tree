@@ -251,6 +251,11 @@ namespace lsm {
         uint64_t compaction_mutex_wait_ns = 0;
         // 活跃写者未超过硬件并发数（或显式 sync 请求）时跳过自适应聚批窗口。
         uint64_t wal_cas_batch_adaptive_skips = 0;
+        // Flush/Compaction 全局串行锁的等待与持有分布。
+        LatencyHistogramSnapshot flush_mutex_wait_latency;
+        LatencyHistogramSnapshot flush_mutex_hold_latency;
+        LatencyHistogramSnapshot compaction_mutex_wait_latency;
+        LatencyHistogramSnapshot compaction_mutex_hold_latency;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；
@@ -330,6 +335,18 @@ namespace lsm {
         // 新增观测字段追加在末尾，保持旧版 Stats 聚合初始化顺序。
         uint64_t iterator_direct_read_calls = 0; // Iterator 直接文件读取请求数（次，进程级）
         uint64_t iterator_direct_read_bytes = 0; // Iterator 直接读取返回字节（字节，含预读窗口，进程级）
+        // DB 构造期恢复时间线；只在完整打开成功后标记 available。
+        bool recovery_metrics_available = false;
+        uint64_t recovery_total_ns = 0;
+        uint64_t recovery_manifest_ns = 0;
+        uint64_t recovery_wal_scan_ns = 0;
+        uint64_t recovery_wal_replay_ns = 0;
+        uint64_t recovery_wal_files = 0;
+        uint64_t recovery_wal_bytes = 0;
+        uint64_t recovery_wal_records_scanned = 0;
+        uint64_t recovery_wal_records_applied = 0;
+        uint64_t recovery_sst_files = 0;
+        uint64_t recovery_sst_bytes = 0;
     };
 
     // 执行期完整性检查的范围。可按位组合。kFull 只表示下面三种检查都跑完，
@@ -653,23 +670,33 @@ namespace lsm {
             std::atomic<uint64_t>& hold_counter;
             std::atomic<uint64_t>& wait_counter;
             std::chrono::steady_clock::time_point hold_started{};
+            std::chrono::steady_clock::time_point wait_started{};
+            AtomicLatencyHistogram& wait_histogram;
+            AtomicLatencyHistogram& hold_histogram;
             bool collect = false;
             bool holding = false;
+            bool hold_sampled = false;
+            bool wait_sampled = false;
 
             TimedCompactionLock(std::mutex& m, std::atomic<uint64_t>& hold,
-                std::atomic<uint64_t>& wait, bool collect_stats)
+                std::atomic<uint64_t>& wait, AtomicLatencyHistogram& wait_hist,
+                AtomicLatencyHistogram& hold_hist, bool collect_stats)
                 : lk(m, std::defer_lock), hold_counter(hold), wait_counter(wait),
-                  collect(collect_stats) {
-                const auto wait_started = collect
-                    ? std::chrono::steady_clock::now()
-                    : std::chrono::steady_clock::time_point{};
+                  wait_histogram(wait_hist), hold_histogram(hold_hist), collect(collect_stats) {
+                if (collect) {
+                    wait_sampled = wait_histogram.MarkEligible();
+                    if (wait_sampled) wait_started = std::chrono::steady_clock::now();
+                }
                 lk.lock();
                 if (collect) {
-                    wait_counter.fetch_add(static_cast<uint64_t>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - wait_started).count()),
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto elapsed = wait_sampled
+                        ? std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_started).count() : 0;
+                    wait_counter.fetch_add(elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0,
                         std::memory_order_relaxed);
-                    hold_started = std::chrono::steady_clock::now();
+                    if (wait_sampled) wait_histogram.Record(elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0);
+                    hold_sampled = hold_histogram.MarkEligible();
+                    hold_started = now;
                     holding = true;
                 }
             }
@@ -678,8 +705,10 @@ namespace lsm {
                 if (!collect || !holding) return;
                 const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now() - hold_started).count();
-                hold_counter.fetch_add(ns > 0 ? static_cast<uint64_t>(ns) : 0,
-                    std::memory_order_relaxed);
+                const uint64_t elapsed = ns > 0 ? static_cast<uint64_t>(ns) : 0;
+                hold_counter.fetch_add(elapsed, std::memory_order_relaxed);
+                if (hold_sampled) hold_histogram.Record(elapsed);
+                hold_sampled = false;
                 holding = false;
             }
 
@@ -691,16 +720,20 @@ namespace lsm {
             }
 
             void RelockAfterParallelRun() {
-                const auto wait_started = collect
-                    ? std::chrono::steady_clock::now()
-                    : std::chrono::steady_clock::time_point{};
+                if (collect) {
+                    wait_sampled = wait_histogram.MarkEligible();
+                    if (wait_sampled) wait_started = std::chrono::steady_clock::now();
+                }
                 lk.lock();
                 if (collect) {
-                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - wait_started).count();
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto ns = wait_sampled
+                        ? std::chrono::duration_cast<std::chrono::nanoseconds>(now - wait_started).count() : 0;
                     wait_counter.fetch_add(ns > 0 ? static_cast<uint64_t>(ns) : 0,
                         std::memory_order_relaxed);
-                    hold_started = std::chrono::steady_clock::now();
+                    if (wait_sampled) wait_histogram.Record(ns > 0 ? static_cast<uint64_t>(ns) : 0);
+                    hold_sampled = hold_histogram.MarkEligible();
+                    hold_started = now;
                     holding = true;
                 }
             }
@@ -1128,6 +1161,22 @@ namespace lsm {
             std::atomic<uint64_t> compaction_output_by_level[kLevelStatSlots]{};
             std::atomic<uint64_t> compaction_tasks_by_level[kLevelStatSlots]{};
             std::atomic<uint64_t> overlap_events{ 0 };        // flush/compaction 重叠事件（次）
+            AtomicLatencyHistogram flush_mutex_wait_latency;
+            AtomicLatencyHistogram flush_mutex_hold_latency;
+            AtomicLatencyHistogram compaction_mutex_wait_latency;
+            AtomicLatencyHistogram compaction_mutex_hold_latency;
+            // 仅构造期单线程写入，DB 构造成功后只读。
+            bool recovery_metrics_available = false;
+            uint64_t recovery_total_ns = 0;
+            uint64_t recovery_manifest_ns = 0;
+            uint64_t recovery_wal_scan_ns = 0;
+            uint64_t recovery_wal_replay_ns = 0;
+            uint64_t recovery_wal_files = 0;
+            uint64_t recovery_wal_bytes = 0;
+            uint64_t recovery_wal_records_scanned = 0;
+            uint64_t recovery_wal_records_applied = 0;
+            uint64_t recovery_sst_files = 0;
+            uint64_t recovery_sst_bytes = 0;
         };
 
     };

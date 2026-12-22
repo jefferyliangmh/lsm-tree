@@ -372,6 +372,10 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     AddLatencyPercentiles(&rows, "flush_latency", "Flush", b.flush_latency, a.flush_latency);
     AddLatencyPercentiles(&rows, "flush_build_latency", "Flush 构建", b.flush_build_latency, a.flush_build_latency);
     AddLatencyPercentiles(&rows, "compaction_latency", "前台 Compaction", b.compaction_latency, a.compaction_latency);
+    AddLatencyPercentiles(&rows, "flush_mutex_wait_latency", "Flush 锁等待", b.flush_mutex_wait_latency, a.flush_mutex_wait_latency);
+    AddLatencyPercentiles(&rows, "flush_mutex_hold_latency", "Flush 锁持有", b.flush_mutex_hold_latency, a.flush_mutex_hold_latency);
+    AddLatencyPercentiles(&rows, "compaction_mutex_wait_latency", "Compaction 锁等待", b.compaction_mutex_wait_latency, a.compaction_mutex_wait_latency);
+    AddLatencyPercentiles(&rows, "compaction_mutex_hold_latency", "Compaction 锁持有", b.compaction_mutex_hold_latency, a.compaction_mutex_hold_latency);
     auto d = [&](const char* key, const char* node, const char* metric,
         const lsm::DurationSnapshot& x, const lsm::DurationSnapshot& y,
         const char* method, const char* note = "") {
@@ -619,7 +623,7 @@ int main(int argc, char** argv) {
     opt.level0_trigger = 2;
 
     const std::string signature =
-        "profile_schema=2;measure=" + std::to_string(cfg.measure ? 1 : 0) +
+        "profile_schema=3;measure=" + std::to_string(cfg.measure ? 1 : 0) +
         ";threads=" + std::to_string(cfg.threads) +
         ";ops_per_thread=" + std::to_string(cfg.ops_per_thread) +
         ";value_bytes=" + std::to_string(cfg.value_bytes) +
@@ -635,6 +639,7 @@ int main(int argc, char** argv) {
         ";lock_free_bp=" + std::to_string(opt.lock_free_backpressure ? 1 : 0) +
         ";async_rotation=" + std::to_string(opt.async_rotation_io ? 1 : 0);
 
+    std::printf("[PROFILE-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\\n");
     std::printf("[PROFILE-ENV] commit=%s compiler=%s compiler_version=%s build_type=%s "
         "os=%s arch=%s hardware_threads=%u\n",
         LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,

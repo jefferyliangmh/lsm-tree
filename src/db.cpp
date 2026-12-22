@@ -140,25 +140,38 @@ namespace lsm {
             std::unique_lock<std::mutex> lk;
             std::atomic<uint64_t>& hold_counter;
             std::chrono::steady_clock::time_point hold_started{};
+            std::chrono::steady_clock::time_point wait_started{};
+            AtomicLatencyHistogram& wait_histogram;
+            AtomicLatencyHistogram& hold_histogram;
             bool collect = false;
+            bool wait_sampled = false;
+            bool hold_sampled = false;
 
             TimedFlushLock(std::mutex& m, std::atomic<uint64_t>& wait,
-                std::atomic<uint64_t>& hold, bool collect_stats)
-                : lk(m, std::defer_lock), hold_counter(hold), collect(collect_stats) {
-                const auto wait_started = collect
-                    ? std::chrono::steady_clock::now()
-                    : std::chrono::steady_clock::time_point{};
+                std::atomic<uint64_t>& hold, AtomicLatencyHistogram& wait_hist,
+                AtomicLatencyHistogram& hold_hist, bool collect_stats)
+                : lk(m, std::defer_lock), hold_counter(hold),
+                  wait_histogram(wait_hist), hold_histogram(hold_hist), collect(collect_stats) {
+                if (collect) {
+                    wait_sampled = wait_histogram.MarkEligible();
+                    if (wait_sampled) wait_started = std::chrono::steady_clock::now();
+                }
                 lk.lock();
                 if (collect) {
-                    wait.fetch_add(ElapsedNanos(wait_started), std::memory_order_relaxed);
-                    hold_started = std::chrono::steady_clock::now();
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto elapsed = wait_sampled ? ElapsedNanos(wait_started) : 0;
+                    wait.fetch_add(elapsed, std::memory_order_relaxed);
+                    if (wait_sampled) wait_histogram.Record(elapsed);
+                    hold_sampled = hold_histogram.MarkEligible();
+                    hold_started = now;
                 }
             }
 
             ~TimedFlushLock() {
-                if (collect)
-                    hold_counter.fetch_add(ElapsedNanos(hold_started),
-                        std::memory_order_relaxed);
+                if (!collect) return;
+                const uint64_t elapsed = ElapsedNanos(hold_started);
+                hold_counter.fetch_add(elapsed, std::memory_order_relaxed);
+                if (hold_sampled) hold_histogram.Record(elapsed);
             }
         };
 
@@ -582,6 +595,11 @@ namespace lsm {
         impl_->stats_.flush_latency.SetSamplingInterval(1);
         impl_->stats_.flush_build_latency.SetSamplingInterval(1);
         impl_->stats_.compaction_latency.SetSamplingInterval(1);
+        for (AtomicLatencyHistogram* histogram : {
+            &impl_->stats_.flush_mutex_wait_latency, &impl_->stats_.flush_mutex_hold_latency,
+            &impl_->stats_.compaction_mutex_wait_latency,
+            &impl_->stats_.compaction_mutex_hold_latency })
+            histogram->SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_mutex_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
         impl_->stats_.capacity_recheck_lock_wait.SetSamplingInterval(impl_->opt_.write_path_stats_sample_every);
@@ -1313,6 +1331,8 @@ namespace lsm {
             TimedCompactionLock lk(impl_->compaction_mu_,
                 impl_->stats_.compaction_lock_hold_ns,
                 impl_->stats_.compaction_mutex_wait_ns,
+                impl_->stats_.compaction_mutex_wait_latency,
+                impl_->stats_.compaction_mutex_hold_latency,
                 impl_->opt_.collect_write_path_stats);
             Status compact_status = CompactLocked(&lk);
             if (!compact_status.ok())
@@ -4135,6 +4155,7 @@ namespace lsm {
         // C2: impl_->flush_mu_ 获取等待计时（collect 关闭时零开销）。
         TimedFlushLock flush_lock(impl_->flush_mu_,
             impl_->stats_.flush_mutex_wait_ns, impl_->stats_.flush_mutex_hold_ns,
+            impl_->stats_.flush_mutex_wait_latency, impl_->stats_.flush_mutex_hold_latency,
             impl_->opt_.collect_write_path_stats);
         bool has_immutable = false;
         {
@@ -4296,6 +4317,8 @@ namespace lsm {
         TimedCompactionLock lk(impl_->compaction_mu_,
             impl_->stats_.compaction_lock_hold_ns,
             impl_->stats_.compaction_mutex_wait_ns,
+            impl_->stats_.compaction_mutex_wait_latency,
+            impl_->stats_.compaction_mutex_hold_latency,
             impl_->opt_.collect_write_path_stats);
         if (impl_->shutdown_.load(std::memory_order_acquire) ||
             impl_->superversion_publish_failed_.load(std::memory_order_acquire)) return;
@@ -4371,6 +4394,8 @@ namespace lsm {
             TimedCompactionLock lk(impl_->compaction_mu_,
                 impl_->stats_.compaction_lock_hold_ns,
                 impl_->stats_.compaction_mutex_wait_ns,
+                impl_->stats_.compaction_mutex_wait_latency,
+                impl_->stats_.compaction_mutex_hold_latency,
                 impl_->opt_.collect_write_path_stats);
             while (impl_->compaction_inflight_.load(std::memory_order_acquire)) {
                 lk.UnlockForParallelRun();
@@ -4884,6 +4909,7 @@ namespace lsm {
             // C2: impl_->flush_mu_ 获取等待计时（与后台工单同一计数器）。
             TimedFlushLock flush_lock(impl_->flush_mu_,
                 impl_->stats_.flush_mutex_wait_ns, impl_->stats_.flush_mutex_hold_ns,
+                impl_->stats_.flush_mutex_wait_latency, impl_->stats_.flush_mutex_hold_latency,
                 impl_->opt_.collect_write_path_stats);
             while (true) {
                 {
@@ -5114,9 +5140,12 @@ namespace lsm {
         TimedCompactionLock comp_lk(impl_->compaction_mu_,
             impl_->stats_.compaction_lock_hold_ns,
             impl_->stats_.compaction_mutex_wait_ns,
+            impl_->stats_.compaction_mutex_wait_latency,
+            impl_->stats_.compaction_mutex_hold_latency,
             impl_->opt_.collect_write_path_stats);
         TimedFlushLock flush_lk(impl_->flush_mu_,
             impl_->stats_.flush_mutex_wait_ns, impl_->stats_.flush_mutex_hold_ns,
+            impl_->stats_.flush_mutex_wait_latency, impl_->stats_.flush_mutex_hold_latency,
             impl_->opt_.collect_write_path_stats);
 
         std::vector<uint64_t> live;
@@ -6603,6 +6632,10 @@ namespace lsm {
         s.write_path.flush_latency = snapshot_metrics(impl_->stats_.flush_latency);
         s.write_path.flush_build_latency = snapshot_metrics(impl_->stats_.flush_build_latency);
         s.write_path.compaction_latency = snapshot_metrics(impl_->stats_.compaction_latency);
+        s.write_path.flush_mutex_wait_latency = snapshot_metrics(impl_->stats_.flush_mutex_wait_latency);
+        s.write_path.flush_mutex_hold_latency = snapshot_metrics(impl_->stats_.flush_mutex_hold_latency);
+        s.write_path.compaction_mutex_wait_latency = snapshot_metrics(impl_->stats_.compaction_mutex_wait_latency);
+        s.write_path.compaction_mutex_hold_latency = snapshot_metrics(impl_->stats_.compaction_mutex_hold_latency);
         s.write_path.wal_encode = snapshot_metrics(impl_->stats_.wal_encode);
         s.write_path.wal_metadata_commit = snapshot_metrics(impl_->stats_.wal_metadata_commit);
         s.write_path.flush_builder_open = snapshot_metrics(impl_->stats_.flush_builder_open);
