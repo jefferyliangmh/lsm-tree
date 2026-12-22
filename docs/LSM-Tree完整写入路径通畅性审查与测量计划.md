@@ -1328,3 +1328,23 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 ### 验证状态
 
 - 本节代码和 CI 契约随本次集中提交验证；以该提交 SHA 对应的 Linux GCC、CTest、Soak profile smoke、Measurement Smoke 和 Linux TSan 结果为准。Smoke 数值用于验证输出和分母语义，不作为正式性能结论。
+
+
+## 56. 2026-12-23 修正 Compaction 静止等待中的快照语义
+
+### 审查发现
+
+- benchmarks/bench_amplification.cpp 的 WaitForCompactionQuiescence 原先在等待循环中调用 GetStats(true)。等待期间后台 Flush/Compaction 工单可能仍在运行，调用方尚未满足 quiescent snapshot 的前置条件。
+- 该循环只需要读取队列、inflight、immutable、pending 与累计 Compaction 计数来判断是否静止，并不需要阶段耗时外推；使用 quiescent 快照既无必要，也会错误地把活动窗口标记为静止。
+- 超时路径同样可能在后台工单仍运行时调用 GetStats(true)，存在相同问题。
+
+### 集中修正
+
+- 等待循环与超时路径统一改用普通 GetStats() 弱一致快照。队列/在途状态只作为轮询条件，不对活动中的阶段计时器作精确性声明。
+- 保留原有静止条件：Flush/Compaction submitted、started、completed 闭合，队列和 inflight 归零，immutable/pending 归零，L0 低于触发阈值，并且实际 Compaction 次数与输出字节相对基线增长。
+- 返回的快照保持弱一致语义；调用方若需要耗时外推，必须另行取得满足生产者静止前提的快照。本次不改变生产策略、后台调度、热路径计数或性能基准负载。
+
+### 验证边界
+
+- 本次修正需由新提交对应的 Linux GCC 构建、CTest、Soak/Measurement Smoke 与 Linux TSan 验证；在 CI 完成前不宣称已验证。
+- 本轮仅修正一个确认存在的快照契约误用，不把普通弱一致快照升级为 quiescent，也不将 Smoke 结果解释为正式性能结论。

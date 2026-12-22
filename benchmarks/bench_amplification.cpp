@@ -75,7 +75,8 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(timeout_ms);
     while (std::chrono::steady_clock::now() < deadline) {
-        const lsm::Stats current = db.GetStats(true);
+        // 轮询期间后台生产者仍可能运行；这里只读取队列/计数状态，必须使用弱一致快照。
+        const lsm::Stats current = db.GetStats();
         const bool flush_tasks_closed =
             current.flush_tasks_submitted == current.flush_tasks_started &&
             current.scheduler_flush_tasks == current.flush_tasks_submitted;
@@ -99,7 +100,7 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    *snapshot = db.GetStats(true);
+    *snapshot = db.GetStats();
     return false;
 }
 
