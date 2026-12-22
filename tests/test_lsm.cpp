@@ -401,9 +401,13 @@ static void TestWritePathDiagnostics() {
         CHECK(stats.puts == 3);
         CHECK(stats.write_path.wal_records == 3);
         CHECK(stats.write_path.wal_batches > 0);
-        CHECK(stats.write_path.wal_append_ns > 0);
+        // 在线 GetStats() 是弱一致快照，不应要求其外推总耗时可用；
+        // 直接验证实际采集到的原始样本，估算总耗时只在静止快照中开放。
+        CHECK(stats.write_path.wal_append.calls > 0);
+        CHECK(stats.write_path.wal_append.total_ns > 0);
         CHECK(stats.write_path.wal_append_io_ns > 0);
-        CHECK(stats.write_path.memtable_add_ns > 0);
+        CHECK(stats.write_path.memtable_add.calls > 0);
+        CHECK(stats.write_path.memtable_add.total_ns > 0);
 
         // 属性接口必须完整披露 WAL DurationSnapshot 的样本量和采样口径，
         // 不能只暴露实际样本耗时和而遗漏 eligible 分母/估算总量。
