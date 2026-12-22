@@ -2,11 +2,21 @@
 
 本文说明 `collect_write_path_stats`、`DB::GetStats()`、`lsm_soak --profile` 和测量开销基准的统计口径。所有统计均为观测数据，不参与序列号分配、WAL 持久化、MANIFEST 提交、版本发布或事务正确性判断。
 
-## 1. 快照一致性
+## 1. 测量扰动与可复现性
+
+测量会消耗 CPU、缓存带宽、内存、原子操作和调度时间，因此不以“零扰动”为验收目标。可接受的测量系统必须将扰动作为实验条件的一部分：在声明的负载、硬件、构建和采样配置下，扰动应可量化、可重复、可校准，并在预定容差范围内稳定。
+
+- 每次对比固定测量开关、采样间隔、采样分片规则、负载、线程数、测量起止边界和维护阶段。
+- 使用同一构建与环境的 disabled / counters-only / low-sampling / full-sampling 对照；采用交错或配对顺序，报告中位数、MAD、CV 和配对差值，不能只报告单次开销百分比。
+- 除吞吐外，同时核验写入成功/失败、WAL 批次数与聚合度、Flush/Compaction 任务数、队列积压和延迟分布，识别观测开关是否改变工作负载形态或瓶颈排序。
+- 扰动不是通用常数。校准结论仅对其报告的 CPU、内核、编译器、构建类型、文件系统、线程数和负载配置有效；环境变化后应重新校准。
+- 稳定的固定偏差仍可能改变系统行为，因此报告同时给出观测开销和行为影响检查。不得以“低扰动”或“扰动稳定”替代对数据正确性、计数完整性和实验重复性的验证。
+
+## 2. 快照一致性
 
 `DB::GetStats()` 中多个 relaxed 原子字段、线程池计数、当前 WAL 指针和层级状态不是通过一个全局锁同时读取的。因此 `Stats::weakly_consistent=true`：它是弱一致观测快照，不是线性化快照，不得用于事务正确性、崩溃持久性或数据一致性判定。短窗口中，submitted/started/completed 等字段可能暂时不满足精确相等关系。
 
-相邻快照做窗口差分时使用非负差值。快照读取之间发生并发时，窗口值存在轻微时间边界误差；应与窗口长度、当前 backlog 和 oldest age 一起判读。
+相邻快照做窗口差分时，只有 after>=before 才有定义。若 after<before，表示 Reset、代际切换或累计值异常；调用方必须标记 unavailable，不能把差值强制成 0。快照读取之间发生并发时，窗口值存在轻微时间边界误差；应与窗口长度、当前 backlog 和 oldest age 一起判读。
 
 ## 2. 延迟直方图
 
@@ -14,8 +24,8 @@
 
 - `eligible_count`：进入计时点的调用数。
 - `count`：真正计时并写入直方图的样本数。
-- `sampling_interval`：1 表示全采样，N 表示每 N 个该直方图 eligible 调用采一个；0 表示关闭桶采样。观测开启且 interval=0 时仍计入 eligible_count，但不读取时钟、不写桶，count 保持 0。
-- `ObservedSamplingRatio()`：实际 `count / eligible_count`，报告时同时保留 configured interval 和 observed ratio。
+- `sampling_interval`：1 表示全采样，N 表示每个 producer slot 自己的 eligible 序号每 N 次采一个；0 表示关闭桶采样。它不是跨所有线程的全局精确每 N 次，线程退出后 slot 可被新线程复用，因此采样相位属于 slot 而不是线程身份。观测开启且 interval=0 时仍计入 eligible_count，但不读取时钟、不写桶，count 保持 0。
+- `ObservedSamplingRatio()`：实际 `count / eligible_count`。只有分母非零、两个计数未饱和且 count<=eligible_count 时才可用于比率判断；eligible=0 表示没有观测机会，应报告 unavailable，不代表 0%。共享 overflow slot 或分配失败后备路径必须另行披露，实际覆盖率不能直接等同于配置的 1/N。
 - `total_ns` 使用原子饱和加法；累计值达到 `UINT64_MAX` 后保持上限，并通过 `total_ns_overflow` 明确标记，不允许无声回绕。
 - 当区间起点或终点的 `total_ns_overflow=1` 时，无法再从累计值恢复真实窗口差分；报告必须将该窗口耗时标为 unavailable，不能把饱和值解释为精确延迟。
 - P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩或输入百分位为 NaN，标记为 unavailable。`lsm_write_path_profile` 对 write/Flush/Flush-build/前台 Compact 直方图先逐桶做窗口差分，再计算 P50/P95/P99；输出桶区间、rank、sampled、eligible 和采样间隔。`total_ns` 饱和不影响独立的桶计数百分位，但会使总耗时差分不可用。
@@ -24,7 +34,7 @@
 
 ## 3. 阶段时间与重叠
 
-所有 `DurationSnapshot` 提供 calls、total_ns、max_ns 和 `total_ns_overflow`。累计耗时饱和后 `EstimatedTotalNs()` 只返回上限作为饱和标记；调用方必须同时检查溢出位。soak 的 `*_delta` 是相邻观测窗口累计值的差分，`*_total` 是截至当前采样点的累计值；任一端已溢出时窗口差分标为 unavailable，累计值标为 saturated。
+所有 `DurationSnapshot` 提供 calls、total_ns、max_ns、eligible_calls 及各自的溢出位，并携带采样 interval、producer slot 范围和 mixed interval 状态。估算总耗时只有在采样开启、分子/分母非零且 calls<=eligible、计数未饱和、采样策略未混用、外推值未二次饱和时才可用。累计耗时饱和后 `EstimatedTotalNs()` 只返回上限作为饱和标记；调用方必须同时检查溢出位。soak 的 `*_delta` 是相邻观测窗口累计值的差分，`*_total` 是截至当前采样点的累计值；任一端已溢出时窗口差分标为 unavailable，累计值标为 saturated。
 
 阶段时间不构成可加总的时间分解：
 - 父阶段与子阶段采用 inclusive 计时，子阶段包含在父阶段中。

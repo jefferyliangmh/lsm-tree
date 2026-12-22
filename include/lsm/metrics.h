@@ -161,6 +161,35 @@ inline uint64_t SingleWriterSaturatingIncrement(std::atomic<uint64_t>& value,
     return next;
 }
 
+// 直方图先更新 bucket，再以 release 发布 count。Snapshot 先 acquire 读取 count，
+// 再读取 bucket；若并发 Record 已写桶但尚未发布 count，桶总数会领先，分位数校验会拒绝该快照。
+inline uint64_t SingleWriterSaturatingIncrementRelease(
+    std::atomic<uint64_t>& value, std::atomic<bool>& overflow) noexcept {
+    const uint64_t current = value.load(std::memory_order_relaxed);
+    if (current == UINT64_MAX) {
+        overflow.store(true, std::memory_order_release);
+        return current;
+    }
+    const uint64_t next = current + 1;
+    value.store(next, std::memory_order_release);
+    return next;
+}
+
+inline uint64_t SaturatingIncrementRelease(
+    std::atomic<uint64_t>& value, std::atomic<bool>& overflow) noexcept {
+    uint64_t current = value.load(std::memory_order_relaxed);
+    for (;;) {
+        if (current == UINT64_MAX) {
+            overflow.store(true, std::memory_order_release);
+            return current;
+        }
+        const uint64_t next = current + 1;
+        if (value.compare_exchange_weak(current, next,
+            std::memory_order_release, std::memory_order_relaxed))
+            return next;
+    }
+}
+
 inline void SingleWriterSaturatingAdd(std::atomic<uint64_t>& target, uint64_t value,
     std::atomic<bool>& overflow) noexcept {
     if (value == 0) return;
@@ -207,6 +236,7 @@ struct LatencyHistogramSnapshot {
     bool buckets_overflow = false;
     bool per_shard_sampling = false;
     bool mixed_sampling_intervals = false;
+    bool shared_sampling_slot = false;
 
     double ObservedSamplingRatio() const noexcept {
         return eligible_count == 0 ? 0.0 :
@@ -233,9 +263,18 @@ struct LatencyHistogramSnapshot {
         }
         if (bucket_total != count) return {};
         percentile = std::clamp(percentile, 0.0, 100.0);
-        const uint64_t rank = std::max<uint64_t>(1,
-            static_cast<uint64_t>(std::ceil(static_cast<long double>(count) *
-                static_cast<long double>(percentile) / 100.0L)));
+        // MSVC 的 long double 与 double 等精度；UINT64_MAX 转成浮点后可能
+        // 舍入到 2^64，直接转 uint64_t 会越界。P100 精确取 count，其余先限幅再转换。
+        uint64_t rank = 1;
+        if (percentile >= 100.0) {
+            rank = count;
+        } else if (percentile > 0.0) {
+            const long double requested = std::ceil(
+                static_cast<long double>(count) *
+                static_cast<long double>(percentile) / 100.0L);
+            rank = requested >= static_cast<long double>(count)
+                ? count : std::max<uint64_t>(1, static_cast<uint64_t>(requested));
+        }
         uint64_t cumulative = 0;
         for (size_t i = 0; i < buckets.size(); ++i) {
             cumulative = buckets[i] > UINT64_MAX - cumulative
@@ -291,16 +330,24 @@ public:
     bool MarkEligible() noexcept {
         const uint32_t slot = metrics_detail::CurrentMetricThreadShardSlot();
         uint64_t ordinal = 0;
+        bool eligible_overflow = false;
         if (Shard* shard = GetShard(slot)) {
             ordinal = slot < metrics_detail::kMetricThreadShardSlots
                 ? metrics_detail::SingleWriterSaturatingIncrement(
                     shard->eligible_count, shard->eligible_count_overflow)
                 : metrics_detail::SaturatingIncrement(
                     shard->eligible_count, shard->eligible_count_overflow);
+            eligible_overflow =
+                shard->eligible_count_overflow.load(std::memory_order_relaxed);
         } else {
+            fallback_shared_sampling_slot_.store(true, std::memory_order_relaxed);
             ordinal = metrics_detail::SaturatingIncrement(
                 fallback_eligible_count_, fallback_eligible_count_overflow_);
+            eligible_overflow =
+                fallback_eligible_count_overflow_.load(std::memory_order_relaxed);
         }
+        // 序号饱和后不再按固定 UINT64_MAX 做模采样，防止采样相位永久冻结。
+        if (eligible_overflow) return false;
         return sampling_interval_ != 0 &&
             (sampling_interval_ == 1 || ordinal % sampling_interval_ == 0);
     }
@@ -313,7 +360,7 @@ public:
             if (slot < metrics_detail::kMetricThreadShardSlots) {
                 metrics_detail::SingleWriterSaturatingIncrement(
                     shard->buckets[bucket], shard->buckets_overflow);
-                metrics_detail::SingleWriterSaturatingIncrement(
+                metrics_detail::SingleWriterSaturatingIncrementRelease(
                     shard->count, shard->count_overflow);
                 metrics_detail::SingleWriterSaturatingAdd(
                     shard->total_ns, ns, shard->total_ns_overflow);
@@ -321,7 +368,7 @@ public:
             } else {
                 metrics_detail::SaturatingIncrement(
                     shard->buckets[bucket], shard->buckets_overflow);
-                metrics_detail::SaturatingIncrement(shard->count, shard->count_overflow);
+                metrics_detail::SaturatingIncrementRelease(shard->count, shard->count_overflow);
                 metrics_detail::SaturatingAdd(
                     shard->total_ns, ns, shard->total_ns_overflow);
                 metrics_detail::UpdateMaximum(shard->max_ns, ns);
@@ -330,7 +377,8 @@ public:
             // 分片目录或节点分配失败：共享后备路径保留 CAS，避免多线程丢计数。
             metrics_detail::SaturatingIncrement(
                 fallback_buckets_[bucket], fallback_buckets_overflow_);
-            metrics_detail::SaturatingIncrement(fallback_count_, fallback_count_overflow_);
+            metrics_detail::SaturatingIncrementRelease(
+                fallback_count_, fallback_count_overflow_);
             metrics_detail::SaturatingAdd(fallback_total_ns_, ns, fallback_total_overflow_);
             metrics_detail::UpdateMaximum(fallback_max_ns_, ns);
         }
@@ -343,15 +391,21 @@ public:
         out.mixed_sampling_intervals = mixed_sampling_intervals_;
         if (Directory* directory = directory_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(directory->mutex);
+            out.shared_sampling_slot =
+                directory->slots[metrics_detail::kMetricOverflowShardSlot].load(
+                    std::memory_order_relaxed) != nullptr;
             for (const auto& owned : directory->owned) {
                 const Shard& shard = *owned;
+                // acquire count first: it publishes the bucket increments preceding Record.
+                const uint64_t committed_count =
+                    shard.count.load(std::memory_order_acquire);
+                metrics_detail::SaturatingAdd(&out.count,
+                    committed_count, &out.count_overflow);
                 for (size_t i = 0; i < out.buckets.size(); ++i) {
                     metrics_detail::SaturatingAdd(&out.buckets[i],
                         shard.buckets[i].load(std::memory_order_relaxed),
                         &out.buckets_overflow);
                 }
-                metrics_detail::SaturatingAdd(&out.count,
-                    shard.count.load(std::memory_order_relaxed), &out.count_overflow);
                 metrics_detail::SaturatingAdd(&out.total_ns,
                     shard.total_ns.load(std::memory_order_relaxed), &out.total_ns_overflow);
                 metrics_detail::SaturatingAdd(&out.eligible_count,
@@ -366,12 +420,15 @@ public:
                 out.buckets_overflow |= shard.buckets_overflow.load(std::memory_order_relaxed);
             }
         }
+        const uint64_t fallback_count =
+            fallback_count_.load(std::memory_order_acquire);
+        metrics_detail::SaturatingAdd(&out.count, fallback_count, &out.count_overflow);
         for (size_t i = 0; i < out.buckets.size(); ++i) {
             metrics_detail::SaturatingAdd(&out.buckets[i],
                 fallback_buckets_[i].load(std::memory_order_relaxed), &out.buckets_overflow);
         }
-        metrics_detail::SaturatingAdd(&out.count,
-            fallback_count_.load(std::memory_order_relaxed), &out.count_overflow);
+        out.shared_sampling_slot |=
+            fallback_shared_sampling_slot_.load(std::memory_order_relaxed);
         metrics_detail::SaturatingAdd(&out.total_ns,
             fallback_total_ns_.load(std::memory_order_relaxed), &out.total_ns_overflow);
         metrics_detail::SaturatingAdd(&out.eligible_count,
@@ -444,6 +501,7 @@ private:
     std::atomic<uint64_t> fallback_eligible_count_{0};
     std::atomic<bool> fallback_count_overflow_{false}, fallback_total_overflow_{false};
     std::atomic<bool> fallback_eligible_count_overflow_{false}, fallback_buckets_overflow_{false};
+    std::atomic<bool> fallback_shared_sampling_slot_{false};
 };
 
 class ScopedLatencyTimer {
@@ -485,6 +543,7 @@ struct DurationSnapshot {
     bool eligible_calls_overflow = false;
     bool per_shard_sampling = false;
     bool mixed_sampling_intervals = false;
+    bool shared_sampling_slot = false;
 
     double ObservedSamplingRatio() const noexcept {
         return eligible_calls == 0 ? 0.0 :
@@ -549,6 +608,7 @@ inline void MergeDurationSnapshot(DurationSnapshot* total,
     }
     total->mixed_sampling_intervals |= active.mixed_sampling_intervals;
     total->per_shard_sampling |= active.per_shard_sampling;
+    total->shared_sampling_slot |= active.shared_sampling_slot;
     total->weakly_consistent = true;
 }
 
@@ -571,21 +631,38 @@ public:
     AtomicDurationCounter& operator=(const AtomicDurationCounter&) = delete;
 
     // 必须在工作线程启动前配置；配置完成后采样间隔只读。
-    void SetSamplingInterval(uint32_t interval) noexcept { sampling_interval_ = interval; }
+    // 配置必须在 worker 启动前完成。若已有 eligible 事件后改变 interval，
+// 当前累计窗口混用了两种采样率，不能再外推成同一口径。
+    void SetSamplingInterval(uint32_t interval) noexcept {
+        if (sampling_interval_configured_ && sampling_interval_ != interval &&
+            HasEligibleCalls()) {
+            mixed_intervals_.store(true, std::memory_order_relaxed);
+        }
+        sampling_interval_ = interval;
+        sampling_interval_configured_ = true;
+    }
 
     bool MarkEligible() noexcept {
         const uint32_t slot = metrics_detail::CurrentMetricThreadShardSlot();
         uint64_t ordinal = 0;
+        bool eligible_overflow = false;
         if (Shard* shard = GetShard(slot)) {
             ordinal = slot < metrics_detail::kMetricThreadShardSlots
                 ? metrics_detail::SingleWriterSaturatingIncrement(
                     shard->eligible_calls, shard->eligible_overflow)
                 : metrics_detail::SaturatingIncrement(
                     shard->eligible_calls, shard->eligible_overflow);
+            eligible_overflow =
+                shard->eligible_overflow.load(std::memory_order_relaxed);
         } else {
+            fallback_shared_sampling_slot_.store(true, std::memory_order_relaxed);
             ordinal = metrics_detail::SaturatingIncrement(
                 fallback_eligible_calls_, fallback_eligible_overflow_);
+            eligible_overflow =
+                fallback_eligible_overflow_.load(std::memory_order_relaxed);
         }
+        // 饱和以后 ordinal 固定为 UINT64_MAX，停止取模采样，避免采样频率失真。
+        if (eligible_overflow) return false;
         return sampling_interval_ != 0 &&
             (sampling_interval_ == 1 || ordinal % sampling_interval_ == 0);
     }
@@ -618,6 +695,9 @@ public:
         out.per_shard_sampling = true;
         if (Directory* directory = directory_.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lock(directory->mutex);
+            out.shared_sampling_slot =
+                directory->slots[metrics_detail::kMetricOverflowShardSlot].load(
+                    std::memory_order_relaxed) != nullptr;
             for (const auto& owned : directory->owned) {
                 const Shard& shard = *owned;
                 metrics_detail::SaturatingAdd(&out.total_ns,
@@ -644,6 +724,8 @@ public:
             &out.eligible_calls_overflow);
         out.max_ns = std::max(out.max_ns,
             fallback_max_ns_.load(std::memory_order_relaxed));
+        out.shared_sampling_slot |=
+            fallback_shared_sampling_slot_.load(std::memory_order_relaxed);
         out.total_ns_overflow |= fallback_total_overflow_.load(std::memory_order_relaxed);
         out.calls_overflow |= fallback_calls_overflow_.load(std::memory_order_relaxed);
         out.eligible_calls_overflow |=
@@ -671,9 +753,22 @@ public:
             (other.eligible_calls != 0 && other.sampling_interval != sampling_interval_)) {
             mixed_intervals_.store(true, std::memory_order_relaxed);
         }
+        if (other.shared_sampling_slot)
+            fallback_shared_sampling_slot_.store(true, std::memory_order_relaxed);
     }
 
 private:
+    bool HasEligibleCalls() const noexcept {
+        if (fallback_eligible_calls_.load(std::memory_order_relaxed) != 0) return true;
+        Directory* directory = directory_.load(std::memory_order_acquire);
+        if (!directory) return false;
+        std::lock_guard<std::mutex> lock(directory->mutex);
+        for (const auto& owned : directory->owned) {
+            if (owned->eligible_calls.load(std::memory_order_relaxed) != 0) return true;
+        }
+        return false;
+    }
+
     Directory* GetDirectory() const noexcept {
         Directory* existing = directory_.load(std::memory_order_acquire);
         if (existing) return existing;
@@ -710,9 +805,11 @@ private:
     }
 
     uint32_t sampling_interval_ = 1;
+    bool sampling_interval_configured_ = false;
     mutable std::atomic<Directory*> directory_{nullptr};
     std::atomic<uint64_t> fallback_total_ns_{0}, fallback_calls_{0}, fallback_max_ns_{0};
     std::atomic<uint64_t> fallback_eligible_calls_{0};
+    std::atomic<bool> fallback_shared_sampling_slot_{false};
     std::atomic<bool> fallback_total_overflow_{false}, fallback_calls_overflow_{false};
     std::atomic<bool> fallback_eligible_overflow_{false}, mixed_intervals_{false};
 };

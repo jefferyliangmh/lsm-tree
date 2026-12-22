@@ -6,6 +6,7 @@
 #include "lsm/metrics.h"
 #include "lsm/util/thread_pool.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -465,12 +466,21 @@ int main() {
         constexpr uint64_t kPerThread = 10003;
         constexpr uint32_t kThreads = 4;
         std::thread workers[kThreads];
+        std::atomic<uint32_t> ready{0};
+        std::atomic<bool> go{false};
         for (uint32_t i = 0; i < kThreads; ++i) {
             workers[i] = std::thread([&] {
+                (void)metrics_detail::CurrentMetricThreadShardSlot();
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 for (uint64_t n = 0; n < kPerThread; ++n)
                     if (sharded.MarkEligible()) sharded.Record(13);
             });
         }
+        while (ready.load(std::memory_order_acquire) != kThreads)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
         for (auto& worker : workers) worker.join();
         const auto s = sharded.Snapshot();
         const uint64_t expected = kThreads * (kPerThread / 8);
@@ -483,18 +493,41 @@ int main() {
         REQUIRE_METRIC(s.sampling_interval == 8);
     }
     {
+        AtomicDurationCounter duration;
+        duration.SetSamplingInterval(8);
+        (void)duration.MarkEligible();
+        duration.SetSamplingInterval(4);
+        for (int i = 0; i < 4; ++i) {
+            if (duration.MarkEligible()) duration.Record(9);
+        }
+        const auto mixed = duration.Snapshot();
+        REQUIRE_METRIC(mixed.eligible_calls == 5);
+        REQUIRE_METRIC(mixed.sampling_interval == 4);
+        REQUIRE_METRIC(mixed.mixed_sampling_intervals);
+        REQUIRE_METRIC(!mixed.EstimatedTotalNsAvailable());
+    }
+    {
         AtomicLatencyHistogram histogram;
         histogram.SetSamplingInterval(16);
         constexpr uint64_t kPerThread = 4096;
         constexpr uint32_t kThreads = 4;
         std::thread workers[kThreads];
+        std::atomic<uint32_t> ready{0};
+        std::atomic<bool> go{false};
         for (uint32_t i = 0; i < kThreads; ++i) {
             workers[i] = std::thread([&] {
+                (void)metrics_detail::CurrentMetricThreadShardSlot();
+                ready.fetch_add(1, std::memory_order_release);
+                while (!go.load(std::memory_order_acquire))
+                    std::this_thread::yield();
                 for (uint64_t n = 0; n < kPerThread; ++n) {
                     ScopedLatencyTimer timer(histogram, true);
                 }
             });
         }
+        while (ready.load(std::memory_order_acquire) != kThreads)
+            std::this_thread::yield();
+        go.store(true, std::memory_order_release);
         for (auto& worker : workers) worker.join();
         const auto s = histogram.Snapshot();
         uint64_t bucket_sum = 0;
@@ -611,6 +644,7 @@ int main() {
         REQUIRE_METRIC(s.total_ns == kThreads * 23);
         REQUIRE_METRIC(s.max_ns == 23);
         REQUIRE_METRIC(s.per_shard_sampling);
+        REQUIRE_METRIC(s.shared_sampling_slot);
         REQUIRE_METRIC(!s.eligible_calls_overflow && !s.calls_overflow);
     }
     return 0;
