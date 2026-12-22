@@ -269,10 +269,13 @@ private:
                 if (sampling_config_.compare_exchange_weak(current, kReady | interval,
                     std::memory_order_relaxed, std::memory_order_relaxed)) return;
             } else {
+                // 首个发布值作为快照中的代表配置，之后不再反复改写共享缓存行。
+                // 不同调用方传入不同 interval 时只置一次混合标记，避免配置在 4/8
+                // 等值之间来回 CAS，导致混合配置场景退化成高竞争写路径。
                 if (static_cast<uint32_t>(current) == interval) return;
-                mixed_intervals_.store(true, std::memory_order_relaxed);
-                if (sampling_config_.compare_exchange_weak(current, kReady | interval,
-                    std::memory_order_relaxed, std::memory_order_relaxed)) return;
+                if (!mixed_intervals_.load(std::memory_order_relaxed))
+                    mixed_intervals_.store(true, std::memory_order_relaxed);
+                return;
             }
         }
     }

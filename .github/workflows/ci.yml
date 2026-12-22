@@ -88,6 +88,7 @@ jobs:
           ./build-linux/lsm_write_path_profile 4 5000 128 0 1 64 out/ci/write-path-profile-baseline.tsv | tee out/ci/write-path-profile.log
       - name: Metrics overhead calibration (repeated A/B)
         run: |
+          set -o pipefail
           mkdir -p out/ci
           ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
       - name: Actual DB write performance matrix (repeated)
