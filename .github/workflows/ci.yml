@@ -90,7 +90,8 @@ jobs:
           ./build-linux/lsm_tune --mode quick --db-root out/ci/tune_db --out out/ci/tune_smoke.json
       - name: lsm_soak write-path profile smoke
         run: |
-          ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir "${RUNNER_TEMP}/lsm_soak_ci_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}" --profile --measure-write-path 1 --sample-every 64 --report out/ci/soak-profile.log
+          LSM_SOAK_MEMTABLE_BYTES=65536 LSM_SOAK_MEMTABLE_ENTRIES=64 LSM_SOAK_LEVEL0_TRIGGER=2 LSM_SOAK_MIN_FLUSHES=2 LSM_SOAK_MIN_COMPACTIONS=1 \
+            ./build-linux/lsm_soak --seconds 2 --keys 128 --threads 4 --read-pct 20 --sample-secs 1 --dir "${RUNNER_TEMP}/lsm_soak_ci_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}" --profile --measure-write-path 1 --sample-every 64 --report out/ci/soak-profile.log
       - name: Write-path node attribution diagnostic (no A/B)
         if: inputs.run_performance == true
         run: |

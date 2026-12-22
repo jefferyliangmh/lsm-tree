@@ -1262,3 +1262,26 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - 本节修改尚待同一 SHA 的 Linux GCC 全目标构建、CTest、Tune/Soak/measurement-smoke 与 Linux TSan 验证。
 - 显式 Soak `--dir` 的安全语义收紧为“路径必须不存在”；已有目录即使为空也拒绝，避免把目录所有权和清理责任混淆。用户需要选择一个新的 DB 路径。
 - `--keep` 保留本次运行目录；普通模式只清理本次成功创建的目录。没有修改库的 WAL、Flush、Compaction 或持久化行为，也没有运行长性能 A/B。
+
+
+## 53. 2026-12-22 Soak Profile Smoke 的真实 Compaction 覆盖门禁
+
+### 审查发现
+
+- 默认 CI 的 `lsm_soak write-path profile smoke` 仅运行 2 秒、128 个 key，使用生产默认 MemTable/Level-0 参数。短 smoke 可能只有极少 Flush，尾部 `DB::Compact()` 即使返回 OK 也可能没有选中真实归并工作。
+- 原 Soak 结果只对负载阶段自动 Flush 设置了可选最低数量门禁；没有对应的 Compaction 次数和输出字节门禁。因而 profile 报告可能呈现“PASS”，却没有覆盖 Compaction merge/output 阶段。
+- 仅检查 `Compact()` 返回状态不能证明执行了 Compaction；历史 ReadAmp 已出现过成功返回但未选中任务的 no-op，必须检查真实计数和输出字节增量。
+
+### 集中修正
+
+- 增加可选环境变量 `LSM_SOAK_MIN_COMPACTIONS`，严格复用无符号整数解析；默认 0 保持普通 Soak 的既有行为。
+- 在开库后记录本次运行起始 quiescent Stats；所有负载线程 join、尾部 Flush/Compact 返回后记录结束 quiescent Stats。
+- 当配置最低 Compaction 数时，必须同时满足本次 `compactions` 增量达到门槛、`compaction_output_bytes` 增量大于 0，以及 `compaction_merge_pipeline`、`compaction_output_build` 两个阶段的 eligible 计数均有增长；所有累计计数必须单调，否则 `compaction_coverage=FAIL` 并使 Soak 总结果失败。这里检查 eligible 而不强求 sampled calls，避免小工作集因 1/N 采样相位恰好未命中而误报无覆盖。
+- CI 的短 profile smoke 使用专用诊断配置：MemTable 64 entries / 64KiB、L0 trigger=2、负载期至少 2 次 Flush、整个运行至少 1 次真实 Compaction。该配置仅作用于 smoke 进程，不改变库默认参数。
+- 最终报告同时输出 compactions 增量、最低要求、compaction output bytes 增量和覆盖状态，避免只凭 API 返回值宣称阶段已测。
+
+### 验证边界
+
+- 本节代码和 CI 配置待本次提交 SHA 的 Linux GCC 全目标构建、CTest、Soak profile smoke、measurement-smoke 与 Linux TSan 验证。
+- 预期 smoke 覆盖真实 Compaction；只有报告中 `compaction_coverage=PASS` 且输出字节增量非零，才确认覆盖成立。若触发条件不足，应调整 smoke 工作负载/阈值，而不是放宽门禁。
+- 不运行长性能 A/B，不更改 WAL/Flush/Compaction 生产策略，不修改 Windows 工作流入口；Windows 开发期继续跳过。

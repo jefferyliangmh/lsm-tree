@@ -128,6 +128,7 @@ namespace {
         std::string dir;                // 库目录（缺省临时目录下 lsm_soak_db）
         std::string report;             // 报告输出文件（缺省只打 stdout）
         uint64_t min_flushes_during_load = 0; // 负载阶段最少完成的自动 Flush 数；0=关闭门禁
+        uint64_t min_compactions = 0; // 本次运行最少真实 Compaction 次数；0=关闭门禁
     };
 
     bool ParseStrictInt(const char* text, int* value) {
@@ -588,6 +589,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid LSM_SOAK_MIN_FLUSHES: expected unsigned integer\n");
         return 2;
     }
+    if (!ReadEnvU64("LSM_SOAK_MIN_COMPACTIONS", &cfg.min_compactions)) {
+        std::fprintf(stderr, "invalid LSM_SOAK_MIN_COMPACTIONS: expected unsigned integer\n");
+        return 2;
+    }
     // DB 目录必须由本次运行独占创建。显式 --dir 若已存在则拒绝接管，
     // 缺省目录则在系统临时目录下生成唯一子目录；不再启动时递归删除旧路径。
     std::filesystem::path soak_dir;
@@ -667,11 +672,12 @@ int main(int argc, char** argv) {
     SoakLog(report,
         "[soak_config] flush_threads=%d parallel_flush_builders=%d "
         "compaction_threads=%d max_parallel_compactions=%d memtable_bytes=%zu "
-        "memtable_entries=%zu level0_trigger=%d min_flushes_during_load=%llu\n",
+        "memtable_entries=%zu level0_trigger=%d min_flushes_during_load=%llu min_compactions=%llu\n",
         opt.flush_threads, opt.parallel_flush_builders, opt.compaction_threads,
         opt.max_parallel_compactions, opt.memtable_bytes, opt.memtable_entries,
         opt.level0_trigger,
-        static_cast<unsigned long long>(cfg.min_flushes_during_load));
+        static_cast<unsigned long long>(cfg.min_flushes_during_load),
+        static_cast<unsigned long long>(cfg.min_compactions));
     std::unique_ptr<lsm::DB> db;
     try {
         db = std::make_unique<lsm::DB>(opt);
@@ -695,6 +701,10 @@ int main(int argc, char** argv) {
         SoakLog(report, "[soak] open failed: %s\n", e.what());
         return 1;
     }
+
+    // 以开库后的 quiescent 快照作为本次运行基线；最终 Compaction 覆盖门禁
+    // 比较本次实际增量，不能把 DB 历史/恢复状态或调用成功当成归并证据。
+    const lsm::Stats run_start_stats = db->GetStats(true);
 
     // ---------------- 负载 ----------------
     // 读线程数 = 写线程数 × read_pct / (100 - read_pct)（read_pct=100 时
@@ -1237,6 +1247,46 @@ int main(int argc, char** argv) {
         SoakLog(report, "[soak] final flush/compact failed: %s / %s\n", fs.ToString().c_str(), cs.ToString().c_str());
         errors.fetch_add(1);
     }
+    // 所有写线程已 join，显式 Flush/Compact 已返回；用 quiescent snapshot
+    // 核实真实 Compaction 次数和输出字节，拒绝把 Compact() 的 OK/no-op 当覆盖。
+    const lsm::Stats run_end_stats = db->GetStats(true);
+    const uint64_t compactions_delta = run_end_stats.compactions >= run_start_stats.compactions
+        ? run_end_stats.compactions - run_start_stats.compactions : 0;
+    const uint64_t compaction_output_delta =
+        run_end_stats.compaction_output_bytes >= run_start_stats.compaction_output_bytes
+        ? run_end_stats.compaction_output_bytes - run_start_stats.compaction_output_bytes : 0;
+    const uint64_t merge_eligible_delta =
+        run_end_stats.write_path.compaction_merge_pipeline.eligible_calls >=
+            run_start_stats.write_path.compaction_merge_pipeline.eligible_calls
+        ? run_end_stats.write_path.compaction_merge_pipeline.eligible_calls -
+            run_start_stats.write_path.compaction_merge_pipeline.eligible_calls : 0;
+    const uint64_t output_build_eligible_delta =
+        run_end_stats.write_path.compaction_output_build.eligible_calls >=
+            run_start_stats.write_path.compaction_output_build.eligible_calls
+        ? run_end_stats.write_path.compaction_output_build.eligible_calls -
+            run_start_stats.write_path.compaction_output_build.eligible_calls : 0;
+    const bool compaction_counter_monotonic =
+        run_end_stats.compactions >= run_start_stats.compactions &&
+        run_end_stats.compaction_output_bytes >= run_start_stats.compaction_output_bytes &&
+        run_end_stats.write_path.compaction_merge_pipeline.eligible_calls >=
+            run_start_stats.write_path.compaction_merge_pipeline.eligible_calls &&
+        run_end_stats.write_path.compaction_output_build.eligible_calls >=
+            run_start_stats.write_path.compaction_output_build.eligible_calls;
+    const bool compaction_coverage_ok =
+        compaction_counter_monotonic &&
+        compactions_delta >= cfg.min_compactions &&
+        (cfg.min_compactions == 0 || (compaction_output_delta > 0 &&
+            merge_eligible_delta > 0 && output_build_eligible_delta > 0));
+    SoakLog(report,
+        "[soak] compaction_coverage completed=%llu minimum_required=%llu output_bytes_delta=%llu "
+        "merge_eligible_delta=%llu output_build_eligible_delta=%llu status=%s\n",
+        static_cast<unsigned long long>(compactions_delta),
+        static_cast<unsigned long long>(cfg.min_compactions),
+        static_cast<unsigned long long>(compaction_output_delta),
+        static_cast<unsigned long long>(merge_eligible_delta),
+        static_cast<unsigned long long>(output_build_eligible_delta),
+        compaction_coverage_ok ? "PASS" : "FAIL");
+    if (!compaction_coverage_ok) errors.fetch_add(1, std::memory_order_relaxed);
     uint64_t bad_live = VerifyAll(db.get(), cfg, per_thread);
     SoakLog(report, "[soak] live verify: keys=%llu bad=%llu\n",
         static_cast<unsigned long long>(cfg.keys), static_cast<unsigned long long>(bad_live));
@@ -1278,7 +1328,7 @@ int main(int argc, char** argv) {
     bool rss_ok = TrendOK(samples, true, 1.20, 64ull * 1024 * 1024, &rss_a, &rss_b);
     bool h_ok = TrendOK(samples, false, 1.20, 64, &h_a, &h_b);
     bool pass = errors.load() == 0 && bad_live == 0 && bad_reopen == 0 &&
-        rss_ok && h_ok && flush_coverage_ok;
+        rss_ok && h_ok && flush_coverage_ok && compaction_coverage_ok;
 
     SoakLog(report, "[soak] rss trend: first_half=%.1fMiB second_half=%.1fMiB -> %s\n",
         rss_a / (1024.0 * 1024.0), rss_b / (1024.0 * 1024.0), rss_ok ? "OK" : "GROWING");
@@ -1300,7 +1350,9 @@ int main(int argc, char** argv) {
             static_cast<double>(bytes_peak) / (1024.0 * 1024.0));
     }
     SoakLog(report, "[soak] RESULT: %s (errors=%llu live_bad=%llu reopen_bad=%llu "
-        "load_flushes=%llu min_flushes=%llu flush_coverage=%s rss=%s handles=%s)\n",
+        "load_flushes=%llu min_flushes=%llu flush_coverage=%s compactions=%llu "
+        "min_compactions=%llu compaction_output_bytes=%llu merge_eligible=%llu "
+        "output_build_eligible=%llu compaction_coverage=%s rss=%s handles=%s)\n",
         pass ? "PASS" : "FAIL",
         static_cast<unsigned long long>(errors.load()),
         static_cast<unsigned long long>(bad_live),
@@ -1308,6 +1360,12 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(load_flushes),
         static_cast<unsigned long long>(cfg.min_flushes_during_load),
         flush_coverage_ok ? "PASS" : "FAIL",
+        static_cast<unsigned long long>(compactions_delta),
+        static_cast<unsigned long long>(cfg.min_compactions),
+        static_cast<unsigned long long>(compaction_output_delta),
+        static_cast<unsigned long long>(merge_eligible_delta),
+        static_cast<unsigned long long>(output_build_eligible_delta),
+        compaction_coverage_ok ? "PASS" : "FAIL",
         rss_ok ? "OK" : "GROWING", h_ok ? "OK" : "LEAKING");
 
     if (report) std::fclose(report);
