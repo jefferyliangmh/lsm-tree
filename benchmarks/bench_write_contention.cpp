@@ -279,6 +279,12 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
         }
 
         const auto& wp = stats.write_path;
+        const bool write_lock_hold_estimate_available =
+            wp.write_lock_hold.EstimatedTotalNsAvailable();
+        const std::string write_lock_hold_estimate = write_lock_hold_estimate_available
+            ? std::to_string(static_cast<double>(wp.write_lock_hold.EstimatedTotalNs()) /
+                static_cast<double>(total_operations))
+            : std::string("unavailable");
         result->elapsed_ms = elapsed_seconds * 1000.0;
         result->ops_per_sec = static_cast<double>(total_operations) / elapsed_seconds;
         result->operations = total_operations;
@@ -293,7 +299,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             "ops_per_sec=%.0f puts=%llu write_calls=%llu write_successes=%llu write_failures=%llu "
             "write_error_io=%llu write_error_corruption=%llu memtable=%s sample_every=%u sampled=%llu eligible=%llu "
             "wal_batches=%llu wal_records=%llu avg_batch=%.3f "
-            "write_lock_wait_est_ns_per_op=%.1f write_lock_hold_est_ns_per_op=%.1f "
+            "write_lock_wait_est_ns_per_op=%.1f write_lock_hold_est_ns_per_op=%s "
             "memtable_add_est_ns_per_op=%.1f wal_append_est_ns_per_op=%.1f "
             "wal_append_io_ns_per_op=%.1f wal_sync_ns_per_op=%.1f adaptive_skips=%llu "
             "completion_spin_iterations=%llu completion_yields=%llu",
@@ -313,7 +319,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             static_cast<unsigned long long>(wp.wal_batches),
             static_cast<unsigned long long>(wp.wal_records), result->avg_batch,
             static_cast<double>(wp.write_lock_wait_ns) / total_operations,
-            static_cast<double>(wp.write_lock_hold.EstimatedTotalNs()) / total_operations,
+            write_lock_hold_estimate.c_str(),
             static_cast<double>(wp.memtable_add_ns) / total_operations,
             static_cast<double>(wp.wal_append_ns) / total_operations,
             static_cast<double>(wp.wal_append_io_ns) / total_operations,

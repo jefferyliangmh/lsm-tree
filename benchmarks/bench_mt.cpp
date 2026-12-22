@@ -114,6 +114,12 @@ static uint64_t EstimatedDurationDelta(const lsm::DurationSnapshot& before,
 // 打印一个阶段的采样覆盖，便于判断估算是否有足够样本支撑。
 static void PrintDurationCoverage(const char* name,
     const lsm::DurationSnapshot& before, const lsm::DurationSnapshot& after) {
+    // 弱一致端点的分子/分母可能来自不同时间点，不展示伪精确采样覆盖率。
+    if (before.weakly_consistent || after.weakly_consistent ||
+        !before.quiescent_snapshot || !after.quiescent_snapshot) {
+        std::printf(" %s=unavailable", name);
+        return;
+    }
     const uint64_t calls = Delta(before.calls, after.calls);
     const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);
     const uint32_t interval = after.sampling_interval;
@@ -313,7 +319,7 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
     std::printf("[LOCK-WAIT-HOLD] write_wait=%.0f write_hold=%.0f "
         "memtable_wait=%.0f memtable_hold=%.0f completion_wait=%.0f completion_hold=%.0f "
         "flush_wait=%.0f flush_hold=%.0f compaction_wait=%.0f compaction_hold=%.0f "
-        "est_ns/op weak_snapshot=1\n",
+        "est_ns/op estimate_available=0 weak_snapshot=1\n",
         ns_per_op(Delta(before.write_lock_wait_ns, after.write_lock_wait_ns)),
         ns_per_op(duration_delta(before.write_lock_hold, after.write_lock_hold)),
         ns_per_op(Delta(before.memtable_lock_wait_ns, after.memtable_lock_wait_ns)),
