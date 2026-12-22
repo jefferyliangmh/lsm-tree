@@ -1123,14 +1123,14 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 ### 修正
 
-- `bench_amplification` 每行将 `memtable_entries` 动态设为 `max(100, ceil(keys/4))`，CLI 的 keys 下限调整为 400，使最小输入能产生至少四代 MemTable；仍保留 1MiB memtable byte threshold、256KiB SST、L0 trigger/fanout=4 和每行独立目录。更大的工作集可以产生更多代，允许多轮归并。
+- `bench_amplification` 每行将 `memtable_entries` 动态设为 `max(100, ceil(keys/4))`，CLI 的 keys 下限调整为 400，使最小输入能产生至少四代 MemTable；仍保留 1MiB memtable byte threshold、256KiB SST、L0 trigger/fanout=4 和每行独立目录。更大的工作集可以产生更多代，允许多轮归并。运行时还检查 `measured_flushes >= 4`，避免只依靠配置推测文件数量。
 - 写入前记录维护计数基线；完成 Put 和显式 Flush 后，使用有界 30s quiescence wait，要求 Flush/Compaction 队列、inflight、pending bytes 和 immutable 全清零，且 `submitted == started == scheduler_completed`。同时要求真实 compaction 次数与 compaction output bytes 均超过写入前基线。若策略只返回成功但实际无工作，基准 fail-closed，不再输出伪有效 WA。
-- maintenance drain 单独计时并输出，明确不是 Put 吞吐、Put P99 或 Get RA；另输出实际测得 compaction 次数和读前 compaction 输出字节。最终 `SST_WA` 仍使用最终静止 Stats 的 `(flush_bytes + compaction_output_bytes)/user_write_bytes`。
+- maintenance drain 单独计时并输出，明确不是 Put 吞吐、Put P99 或 Get RA；另输出 `measured_flushes`、实际测得 compaction 次数和读前 compaction 输出字节。最终 `SST_WA` 仍使用最终静止 Stats 的 `(flush_bytes + compaction_output_bytes)/user_write_bytes`。
 - Get 读窗口在维护完全排空后开始，窗口前后检查层级文件、Flush/Compaction 完成计数、pending、backlog/inflight 和 scheduler task counts 不变，避免 compaction I/O 混入 RA。新增 cache lookup/hit/miss 增量和 `lookups == hits + misses` 守恒核对，RA 分子仍只使用读阶段同步逻辑块读取数。
 - 手工最终 `DB::Compact()` 返回后再次核对 compaction counters 不回退，布局和所有维护任务保持 quiescent。
 
 ### 验证边界
 
-- 上述修改已完成源代码准备，尚待提交和 Linux GCC/CTest/TSan/measurement-smoke 完整验证。默认 smoke `lsm_bench_amp 4000 4000` 将首次要求四行均实际执行归并并报告非零的 compaction 次数/输出字节；若任何策略没有真实工作，测试将明确失败。
+- 本轮源代码修正集中在 `benchmarks/bench_amplification.cpp`；当前分支上的修正提交后，将由默认 Linux GCC/CTest/TSan/measurement-smoke 重新验证。默认 smoke `lsm_bench_amp 4000 4000` 要求四行均有至少四次 Flush、真实 compaction 次数和非零归并输出字节；若任何策略没有真实工作，测试将明确失败。
 - #1553：GCC 全目标构建、CTest 29/29、quick tune、Soak profile、Linux TSan 和完整 measurement smoke 均通过；该轮旧放大基准的 `compact_out=0` 数值只用于识别本节缺陷，不作 compaction WA 结论。
 - 不改变生产 Compaction policy、L0 trigger、MemTable 默认值、WAL 持久化顺序或公共 API；仅修正 benchmark 的负载规模、维护排空和统计窗口。没有运行长性能 A/B，不能据此宣称性能收益。Windows 完整验证留待合并主分支前执行，PR #22 保持 Draft。

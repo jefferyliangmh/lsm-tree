@@ -173,6 +173,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
     double flush_sec = 0;
     double maintenance_drain_sec = 0;
     double read_sec = 0;
+    uint64_t measured_flushes = 0;
     uint64_t measured_compactions = 0;
     uint64_t measured_compaction_output_bytes = 0;
     lsm::Stats st;
@@ -233,6 +234,12 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             return false;
         }
         maintenance_drain_sec = Secs(maintenance_started);
+        measured_flushes = maintenance_stats.flushes - maintenance_baseline.flushes;
+        if (measured_flushes < 4) {
+            std::fprintf(stderr, "amplification workload produced fewer than four flush SSTs: %llu\n",
+                static_cast<unsigned long long>(measured_flushes));
+            return false;
+        }
         measured_compactions = maintenance_stats.compactions - maintenance_baseline.compactions;
         measured_compaction_output_bytes =
             maintenance_stats.compaction_output_bytes - maintenance_baseline.compaction_output_bytes;
@@ -368,7 +375,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
 
     std::printf("%-14s %-18s %-16s write_put=%7.0f op/s p99=%8llu ns "
         "samples=%zu interval=32 window=Put_loop_including_key_value_construction "
-        "flush=%6.3f s post_flush_maintenance_drain=%6.3f s measured_compactions=%llu measured_compact_out=%llu "
+        "flush=%6.3f s post_flush_maintenance_drain=%6.3f s measured_flushes=%llu measured_compactions=%llu measured_compact_out=%llu "
         "read_get_validate=%7.0f op/s p99=%8llu ns samples=%zu interval=32 "
         "RA_cache_lookups=%llu RA_cache_hits=%llu RA_cache_misses=%llu "
         "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s flush_bytes=%llu compact_out=%llu prefetch=%llu\n",
@@ -376,6 +383,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         keys / (write_put_sec == 0 ? 1 : write_put_sec),
         static_cast<unsigned long long>(Percentile(write_latency_ns, 0.99)),
         write_latency_ns.size(), flush_sec, maintenance_drain_sec,
+        static_cast<unsigned long long>(measured_flushes),
         static_cast<unsigned long long>(measured_compactions),
         static_cast<unsigned long long>(measured_compaction_output_bytes),
         reads / (read_sec == 0 ? 1 : read_sec),
