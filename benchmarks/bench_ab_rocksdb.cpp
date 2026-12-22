@@ -43,6 +43,7 @@
 // 不要和上游 db_bench 比；只看本进程里两个引擎的比值。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -889,6 +890,16 @@ int main(int argc, char** argv) {
     }
     if (p.compaction_threads == 0) p.compaction_threads = -1;
     if (p.root_dir.empty()) p.root_dir = (std::filesystem::temp_directory_path() / "lsm_bench_ab").string();
+    // 每次运行在用户指定父目录下独占创建子目录；后续清理只可能触及本次运行数据。
+    std::filesystem::path run_root;
+    std::error_code run_root_error;
+    if (!bench::CreateUniqueDirectory(p.root_dir, "run", &run_root, &run_root_error)) {
+        std::fprintf(stderr, "cannot exclusively create A/B run root: %s\\n",
+            run_root_error.message().c_str());
+        return 2;
+    }
+    bench::ScopedDirectoryCleanup run_root_cleanup(run_root);
+    p.root_dir = run_root.string();
 
     const unsigned long long payload = static_cast<unsigned long long>(p.threads) *
         static_cast<unsigned long long>(p.keys_per_thread) *

@@ -7,6 +7,7 @@
 // ============================================================================
 #ifdef _WIN32
 #include <windows.h>
+#include "bench_temp_dir.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -117,8 +118,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     const std::vector<char> payload(static_cast<size_t>(mib) * 1024 * 1024, 'x');
-    const fs::path root = fs::temp_directory_path() / ("lsm_fsync_batch_probe-" +
-        std::to_string(Clock::now().time_since_epoch().count()));
+    fs::path root;
+    std::error_code root_error;
+    if (!bench::CreateUniqueTempDirectory("lsm_fsync_batch_probe", &root, &root_error)) {
+        std::fprintf(stderr, "cannot create exclusive fsync probe directory: %s\n",
+            root_error.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup root_cleanup(root);
     std::vector<double> a, b, paired;
     for (int r = 0; r < 5; ++r) {
         double ams = 0.0, bms = 0.0;

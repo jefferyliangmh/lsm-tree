@@ -12,6 +12,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -125,10 +126,10 @@ std::string FreshPath(const std::string& suffix) {
 #else
     root = std::filesystem::temp_directory_path();
 #endif
-    const auto path = root / ("lsm_write_contention_" + suffix);
+    std::filesystem::path path;
     std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-    if (ec) throw std::runtime_error("cannot clear benchmark directory: " + ec.message());
+    if (!bench::CreateUniqueDirectory(root, "lsm_write_contention_" + suffix, &path, &ec))
+        throw std::runtime_error("cannot exclusively create benchmark directory: " + ec.message());
     return path.string();
 }
 
@@ -154,6 +155,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
 
     lsm::Options opt;
     opt.db_path = FreshPath(suffix);
+    bench::ScopedDirectoryCleanup temp_cleanup(opt.db_path);
     opt.sync_wal = sync;
     opt.wal_bytes_per_sync = 1ull * 1024 * 1024;
     opt.wal_sync_interval_us = 10000;

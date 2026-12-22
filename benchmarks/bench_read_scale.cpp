@@ -7,6 +7,7 @@
 // 本基准不声称测量 immutable memtable 堆积；该场景需独立受控负载。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -37,6 +38,42 @@ static double Mad(const std::vector<double>& v) {
     for (double x : v) d.push_back(std::abs(x - m));
     return Median(std::move(d));
 }
+static bool WaitForMaintenanceIdle(lsm::DB& db, const char* label,
+    std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
+    const auto deadline = Clock::now() + timeout;
+    lsm::Stats stats;
+    do {
+        // Poll with a weak snapshot: the quiescent form is reserved for the
+        // final snapshot after all producers and maintenance tasks have stopped.
+        stats = db.GetStats();
+        const bool idle = stats.pending_compaction_bytes == 0 &&
+            stats.immutable_memtables == 0 &&
+            stats.flush_backlog_depth == 0 && stats.flush_tasks_inflight == 0 &&
+            stats.compaction_backlog_depth == 0 && stats.compaction_tasks_inflight == 0 &&
+            stats.flush_tasks_submitted == stats.flush_tasks_started &&
+            stats.scheduler_flush_tasks == stats.flush_tasks_submitted &&
+            stats.compaction_tasks_submitted == stats.compaction_tasks_started &&
+            stats.scheduler_compaction_tasks == stats.compaction_tasks_submitted;
+        if (idle) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (Clock::now() < deadline);
+    std::fprintf(stderr,
+        "%s maintenance did not quiesce within %lldms: pending=%llu immutable=%zu "
+        "flush_backlog=%zu flush_inflight=%zu flush_submitted/started/completed=%llu/%llu/%llu "
+        "compaction_backlog=%zu compaction_inflight=%zu "
+        "compaction_submitted/started/completed=%llu/%llu/%llu\n",
+        label, static_cast<long long>(timeout.count()),
+        static_cast<unsigned long long>(stats.pending_compaction_bytes),
+        stats.immutable_memtables, stats.flush_backlog_depth, stats.flush_tasks_inflight,
+        static_cast<unsigned long long>(stats.flush_tasks_submitted),
+        static_cast<unsigned long long>(stats.flush_tasks_started),
+        static_cast<unsigned long long>(stats.scheduler_flush_tasks),
+        stats.compaction_backlog_depth, stats.compaction_tasks_inflight,
+        static_cast<unsigned long long>(stats.compaction_tasks_submitted),
+        static_cast<unsigned long long>(stats.compaction_tasks_started),
+        static_cast<unsigned long long>(stats.scheduler_compaction_tasks));
+    return false;
+}
 int main(int argc, char** argv) {
     const int total = argc > 1 ? std::atoi(argv[1]) : 2000000;
     const int mt_entries = argc > 2 ? std::atoi(argv[2]) : 400000;
@@ -50,13 +87,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "estimated flush count exceeds 256; increase memtable_entries\n");
         return 2;
     }
-    const fs::path dir = fs::temp_directory_path() / ("lsm_read_scale-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path dir;
     std::error_code ec;
-    fs::remove_all(dir, ec);
-    if (ec) return 1;
-    fs::create_directories(dir, ec);
-    if (ec) return 1;
+    if (!bench::CreateUniqueTempDirectory("lsm_read_scale", &dir, &ec)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark directory: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup temp_cleanup(dir);
     bool ok = true;
     size_t stable_l0_files = 0;
     std::vector<size_t> stable_level_files;
@@ -87,6 +124,8 @@ int main(int argc, char** argv) {
             }
         }
         if (ok && !db.Flush().ok()) ok = false;
+        // Flush() 成功只表示请求已接受；等待 scheduler completion 发布后再固定读布局。
+        if (ok && !WaitForMaintenanceIdle(db, "read-scale pre-measurement")) ok = false;
         // 本基准刻意将 level0_trigger 设为高于 Flush 实际产出的 L0 文件数，
         // 因为 Flush 会通知后台循环立即唤醒，bg_interval_ms 不能阻止这次唤醒。
         // 此处验证阈值严格高于实际布局，而不是仅依据估算值认为没有压缩任务。

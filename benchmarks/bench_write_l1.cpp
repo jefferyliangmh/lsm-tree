@@ -8,6 +8,7 @@
 // median/MAD/CV。DB open/close 不计入 Put wall time。
 // ============================================================================
 #include "lsm/db.h"
+#include "bench_temp_dir.h"
 
 #include <algorithm>
 #include <atomic>
@@ -155,12 +156,12 @@ int main(int argc, char** argv) {
     const std::string value(64, 'v');
     const fs::path base = fs::temp_directory_path() / "wal_l1";
     std::error_code ec;
-    fs::create_directories(base, ec);
-    if (ec) return 1;
-    const fs::path run_root = base /
-        ("run-" + std::to_string(Clock::now().time_since_epoch().count()));
-    fs::create_directories(run_root, ec);
-    if (ec) return 1;
+    fs::path run_root;
+    if (!bench::CreateUniqueDirectory(base, "run", &run_root, &ec)) {
+        std::fprintf(stderr, "cannot exclusively create L1 benchmark root: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup temp_cleanup(run_root);
     RootGuard cleanup{run_root};
 
     std::printf("[L1-probe] threads=%d ops_per_thread=%d total=%llu rounds=%d "

@@ -11,6 +11,7 @@
 // 用法: lsm_bench_flush_breakdown [rounds=20] [entries=100000] [value_bytes=100]
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -68,11 +69,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / ("lsm_flush_breakdown-" +
-        std::to_string(Clock::now().time_since_epoch().count()));
+    fs::path root;
     std::error_code ec;
-    fs::remove_all(root, ec);
-    fs::create_directories(root, ec);
+    if (!bench::CreateUniqueTempDirectory("lsm_flush_breakdown", &root, &ec)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark directory: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup temp_cleanup(root);
 
     lsm::Options opt;   // 库默认（写缓冲 64KiB、bloom 10bit、块 4KiB）
     const std::string val(static_cast<size_t>(vbytes), 'x');

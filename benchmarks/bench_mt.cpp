@@ -27,6 +27,7 @@
 // 注意事项: 任一阶段出现丢失/串值立即失败退出；正确性优先于吞吐数字。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -410,28 +411,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: lsm_bench_mt [threads:1..256] [key-count] [ops-per-thread] [sync-wal: 0|1] [db-root] [diagnostics: 0|1]\n");
         return 2;
     }
-    // 时钟计数作运行 ID，目录唯一；db-root 建议指向原生文件系统（如 benchroot），
-    // WSL /mnt/c 的 9p 不落真盘，性能结论无效。
-    const auto run_id = Clock::now().time_since_epoch().count();
+    // db-root 可显式指定；只在其下独占创建本次运行目录，绝不清理碰撞路径。
     const std::filesystem::path db_root = argc > 5
         ? std::filesystem::path(argv[5])
         : std::filesystem::temp_directory_path();
     std::error_code cleanup_error;
-    std::filesystem::create_directories(db_root, cleanup_error);
-    // 根目录创建失败：直接退出（返回 2）。
-    if (cleanup_error) {
-        std::fprintf(stderr, "cannot create benchmark database root: %s\n",
-            cleanup_error.message().c_str());
-        return 2;
-    }
-    const std::filesystem::path path = db_root /
-        ("lsm_bench_mt_db_" + std::to_string(run_id));
-    cleanup_error.clear();
-    // 防御性清空同名残留，保证从空库开始。
-    std::filesystem::remove_all(path, cleanup_error);
-    // 清不掉则放弃，避免在污染目录上测量。
-    if (cleanup_error) {
-        std::fprintf(stderr, "cannot prepare benchmark directory: %s\n",
+    std::filesystem::path path;
+    if (!bench::CreateUniqueDirectory(db_root, "lsm_bench_mt_db", &path, &cleanup_error)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark directory: %s\n",
             cleanup_error.message().c_str());
         return 2;
     }

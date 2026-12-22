@@ -20,6 +20,7 @@
 // 注意事项: 每轮独立目录 run_<i>，结束即清理；任何读校验失败立即终止。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -237,14 +238,13 @@ private:
 // 返回: 全部通过 true；任何失败打印原因并返回 false（终止后续轮次）。
 static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread,
 	const std::filesystem::path& root) {
-	const auto path = root / ("run_" + std::to_string(run));
+	std::filesystem::path path;
 	std::error_code ec;
-	std::filesystem::remove_all(path, ec);
-	// 残留清不掉则本轮失败：不能在污染目录上测量。
-	if (ec) {
-		std::fprintf(stderr, "cleanup failed for %s: %s\n", path.string().c_str(), ec.message().c_str());
+	if (!bench::CreateUniqueDirectory(root, "run_" + std::to_string(run), &path, &ec)) {
+		std::fprintf(stderr, "cannot exclusively create run directory: %s\n", ec.message().c_str());
 		return false;
 	}
+	bench::ScopedDirectoryCleanup cleanup(path);
 
 	const std::string base_value(100, 'x');   // 固定 100 字节值，与自家基准同口径
 	std::vector<std::string> mixed_keys;      // 混合阶段写入的键，供重开校验
@@ -491,8 +491,6 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 		reopen_seconds, verify_seconds, keys, mixed_puts,
 		static_cast<unsigned long long>(concurrent_ops));
 	recovered.Close();
-	std::filesystem::remove_all(path, ec);
-	if (ec) std::fprintf(stderr, "warning: cannot remove %s: %s\n", path.string().c_str(), ec.message().c_str());
 	return true;
 }
 

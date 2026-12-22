@@ -42,6 +42,7 @@
 //           默认 "./lsm_db"（临时目录会被删除，不应写进推荐配置）。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -292,13 +293,13 @@ struct TempDirCleanup {
 static RunResult RunOne(const lsm::Options& base, const Config& cfg,
     const fs::path& root, uint64_t run_id, int seq) {
     RunResult result;
-    const fs::path path = root /
-        ("lsm_tune_db_" + std::to_string(run_id) + "_" + std::to_string(seq));
+    fs::path path;
     std::error_code ec;
-    // 防御性清空同名残留，保证从空库开始；清不掉则本轮作废。
-    fs::remove_all(path, ec);
-    if (ec) {
-        std::fprintf(stderr, "cannot prepare run directory: %s\n", ec.message().c_str());
+    // 在 db-root 下独占创建本轮目录；不删除时间戳碰撞或其他进程拥有的路径。
+    if (!bench::CreateUniqueDirectory(root,
+            "lsm_tune_db_" + std::to_string(run_id) + "_" + std::to_string(seq),
+            &path, &ec)) {
+        std::fprintf(stderr, "cannot exclusively create run directory: %s\n", ec.message().c_str());
         return result;
     }
     TempDirCleanup cleanup{ path };

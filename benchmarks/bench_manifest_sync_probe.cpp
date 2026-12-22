@@ -8,6 +8,7 @@
 // ============================================================================
 #ifdef _WIN32
 #include <windows.h>
+#include "bench_temp_dir.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -92,9 +93,13 @@ int main(int argc, char** argv) {
     if (rounds < 5 || rounds > 1000) {
         std::fprintf(stderr, "usage: %s [rounds:5..1000]\n", argv[0]); return 2;
     }
-    const fs::path root = fs::temp_directory_path() / ("lsm_manifest_sync_probe-" +
-        std::to_string(Clock::now().time_since_epoch().count()));
-    std::error_code ec; fs::create_directories(root, ec); if (ec) return 1;
+    fs::path root;
+    std::error_code ec;
+    if (!bench::CreateUniqueTempDirectory("lsm_manifest_sync_probe", &root, &ec)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark directory: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup temp_cleanup(root);
     for (int n : {4, 8, 16}) {
         std::vector<double> a, b, paired;
         for (int r = 0; r < rounds; ++r) {

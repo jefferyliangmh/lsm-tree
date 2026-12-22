@@ -8,6 +8,7 @@
 // fsync latency 含 4KiB Write+Sync；并发 wall time 含各线程写入和最终 Sync。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -141,13 +142,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     const uint64_t total = total_mib * 1024 * 1024;
-    const fs::path root = fs::temp_directory_path() / ("lsm_disk_raw_bench-" +
-        std::to_string(Clock::now().time_since_epoch().count()));
+    fs::path root;
     std::error_code ec;
-    fs::remove_all(root, ec);
-    if (ec) return 1;
-    fs::create_directories(root, ec);
-    if (ec) return 1;
+    if (!bench::CreateUniqueTempDirectory("lsm_disk_raw_bench", &root, &ec)) {
+        std::fprintf(stderr, "cannot create exclusive disk benchmark directory: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup cleanup(root);
     std::printf("[disk-raw] total_bytes=%llu threads=%d units=MiB(1024^2)\n",
         static_cast<unsigned long long>(total), threads);
 

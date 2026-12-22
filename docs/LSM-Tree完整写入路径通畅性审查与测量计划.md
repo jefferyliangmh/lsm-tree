@@ -1205,6 +1205,60 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 ### 验证状态
 
-- #1559 对 \`589cb39\`：Linux GCC 全目标构建与 CTest 成功，Linux TSan 构建和 smoke 成功；\`lsm_tune quick smoke\` 被取消，Soak 和 measurement-smoke 未执行。因此 #1559 不是完整 CI 通过，也不能验收其 WAL/Range 目录加固。
+- #1559 对 `589cb39`：Linux GCC 全目标构建、回归测试、`lsm_tune quick smoke`、Soak profile smoke 和 Linux TSan build + smoke 均 PASS；完整 measurement-smoke 在 ReadScale 初始布局静止性检查处 FAIL（L0=10、Flush submitted/started/completed=10/10/9、inflight=1）。因此 #1559 不是完整 CI 通过，也不能验收其 WAL/Range 目录加固。
 - 本节 random-order、SlowState RAII/CLI 和 4MiB smoke 尚待提交；需要后续同一 SHA 的 Linux GCC/CTest/TSan/measurement-smoke 全通过后才能验收。
 - Windows 长测仍保留到合并前；本轮没有运行长性能 A/B，也不据此宣称性能收益。
+
+
+## 51. 2026-12-22 全部测量工具集中审查与目录/静止性统一
+
+### 审查基线与发现
+
+- 本节基于分支提交 `65d3bd66c4401d63325124b69efe62cdbfee64a4`；该提交已包含 RangeTombstone 查询顺序确定性 shuffle、SlowState 严格参数解析/独占目录/RAII，以及 SlowState 小型 Linux measurement-smoke。上述修改保留，不在本节重复覆盖。
+- 对 benchmark 工具、profile、Soak、指标开销基准、主读写基准和 A/B 探针进行横向检查，发现多处临时目录实现仍各自拼接时间戳、先 `remove_all` 再创建，或只在正常退出时清理；用户指定父目录下也存在时间戳碰撞后接管/清理已有子目录的风险。
+- #1559 日志已确认 ReadScale 的失败是异步维护任务完成计数发布竞态，而非 Get 数据校验错误：Flush 返回时仍有 1 个 inflight task，scheduler completion 从 9/10 追到 10/10 后才形成静止布局。基准应等待有界静止状态，不能放宽静止性断言。
+
+### 集中修正
+
+- 新增 `benchmarks/bench_temp_dir.h`，统一实现规范化父路径、拒绝根目录、独占创建、碰撞重试和 RAII 清理；碰撞时绝不删除或接管已有目录。
+- 将统一目录工具用于主 benchmark、MT benchmark、RocksDB A/B、external compare、WriteBatch、WriteL1、write-contention、write-path profile、metrics-overhead、ReadScale、ReadAmp、I/O accounting、Flush breakdown、MANIFEST sync、disk-raw、amplification、dual-sync 与 fsync-batch 探针。
+- 主 benchmark/MT 的用户指定 db-root 仅作为父目录；只清理本次独占创建的子目录。write-path profile 仅在自动分配临时 DB 路径时取得清理所有权，用户显式路径仍要求为空且不会被接管。
+- ReadScale 和 ReadAmp 在 Flush 后等待后台 Flush/Compaction 队列、inflight 与 submitted/started/completed 计数闭合，最多等待 30 秒；ReadAmp 在 Compact 后同样等待静止。超时明确 FAIL 并输出各阶段计数。
+- ReadScale/ReadAmp 的静止等待在测量窗口外执行，不纳入 Get 吞吐或延迟；既有布局、Get 数、cache/block 计数守恒检查保持不变。
+- 静止轮询使用普通弱一致 `GetStats()`；只有确认维护队列与 inflight 全部静止后，调用方才使用 `GetStats(true)` 获取最终 quiescent snapshot，避免在后台生产者仍运行时错误声明静止快照。
+
+### 影响文件
+
+- 新增：`benchmarks/bench_temp_dir.h`
+- 更新：`benchmarks/bench.cpp`、`benchmarks/bench_mt.cpp`、`benchmarks/bench_ab_rocksdb.cpp`、`benchmarks/bench_amplification.cpp`、`benchmarks/bench_dual_sync.cpp`、`benchmarks/bench_disk_raw.cpp`、`benchmarks/bench_external_compare.cpp`、`benchmarks/bench_flush_breakdown.cpp`、`benchmarks/bench_fsync_batch_probe.cpp`、`benchmarks/bench_io_account.cpp`、`benchmarks/bench_manifest_sync_probe.cpp`、`benchmarks/bench_metrics_overhead.cpp`、`benchmarks/bench_read_amp.cpp`、`benchmarks/bench_read_scale.cpp`、`benchmarks/bench_wb.cpp`、`benchmarks/bench_write_contention.cpp`、`benchmarks/bench_write_l1.cpp`、`benchmarks/bench_write_path_profile.cpp`。
+
+### 验证边界
+
+- 本轮代码修改尚未在新提交 SHA 上构建或运行；不能将静止等待、目录生命周期修复或新 smoke 标记为 PASS。
+- 需要最新提交的 Linux GCC 全目标构建、CTest、Tune/Soak/measurement-smoke、Linux TSan 全部通过后，才能验收本轮。
+- Windows MSVC 按开发阶段策略跳过；长性能 A/B、CAS 调优矩阵和持续 Soak 不在默认 Push CI 中，本轮没有运行这些实验，也不据此宣称性能收益。
+
+
+## 52. 2026-12-22 Soak/Tune 目录所有权与参数解析补审
+
+### 审查发现
+
+- `lsm_soak` 默认使用固定 `/tmp/lsm_soak_db`（Windows 也使用固定名称），启动时无条件 `remove_all(cfg.dir)`；显式 `--dir` 同样会被递归删除。并行 Soak、上次取消后残留数据或用户误传路径都可能导致数据丢失。
+- Soak 的 `--seconds`、`--threads`、`--read-pct`、`--sample-secs` 使用 `atoi`，`--keys`、`--vmin`、`--vmax` 使用未检查尾随字符/溢出的 `strtoull`；`LSM_SOAK_COMPACT_THREADS` 和 `LSM_SOAK_FLUSH_THREADS` 也静默忽略非法输入。
+- `lsm_tune` 的轮次路径由 run_id/seq 拼接后先 `remove_all`，在用户指定 db-root 下仍存在极小概率碰撞误删。
+- Soak CI smoke 使用固定 `/tmp/lsm_soak_ci`，若前次 run 被取消并留下目录，后续 run 可能冲突或覆盖。
+
+### 集中修正
+
+- 扩展 `bench_temp_dir.h`：增加精确路径的独占创建函数；已有文件/目录、符号链接碰撞或根目录路径均拒绝接管；临时目录守卫增加 `Release()`，供 `--keep` 保留现场。
+- Soak 默认 DB 目录改为系统临时目录下独占创建的唯一目录；显式 `--dir` 必须是本次可独占创建的新目录，若路径已存在则 fail-closed，不再递归清理用户已有目录。
+- Soak 使用 RAII 管理目录：普通模式在所有返回路径清理本次目录；`--keep` 在创建后立即释放清理所有权，失败时也保留现场。
+- Soak 的 CLI 十进制整数和线程环境变量改为 `from_chars` 严格解析，拒绝尾随垃圾、符号不匹配、溢出和越界线程数；线程数限制为 1..256，采样间隔保留 0..1,000,000 的既有语义。
+- Tune 每轮改为在 db-root 下独占创建唯一子目录，不再预先 `remove_all` 时间戳目录。
+- Soak CI smoke 的 `--dir` 改为带 `GITHUB_RUN_ID` 与 `GITHUB_RUN_ATTEMPT` 的 runner 临时路径，避免取消残留与并发 run 互相干扰。
+
+### 验证边界
+
+- 本节修改尚待同一 SHA 的 Linux GCC 全目标构建、CTest、Tune/Soak/measurement-smoke 与 Linux TSan 验证。
+- 显式 Soak `--dir` 的安全语义收紧为“路径必须不存在”；已有目录即使为空也拒绝，避免把目录所有权和清理责任混淆。用户需要选择一个新的 DB 路径。
+- `--keep` 保留本次运行目录；普通模式只清理本次成功创建的目录。没有修改库的 WAL、Flush、Compaction 或持久化行为，也没有运行长性能 A/B。

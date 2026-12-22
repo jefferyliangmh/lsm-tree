@@ -24,6 +24,7 @@
 // 注意事项: 延迟采样在每 32 次操作的窗口末尾取 1 个（((i+1)&31)==0）；行数固定 4。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -460,15 +461,14 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const auto root = std::filesystem::temp_directory_path() / ("lsm_amp_bench-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::path root;
     std::error_code root_error;
-    std::filesystem::create_directories(root, root_error);
-    if (root_error) {
-        std::fprintf(stderr, "cannot create amplification benchmark root: %s\n",
+    if (!bench::CreateUniqueTempDirectory("lsm_amp_bench", &root, &root_error)) {
+        std::fprintf(stderr, "cannot create exclusive amplification benchmark root: %s\n",
             root_error.message().c_str());
         return 1;
     }
+    bench::ScopedDirectoryCleanup root_cleanup(root);
     std::printf("amplification bench keys=%d reads=%d\n", keys, reads);
     std::printf("WA=(flush+compaction bytes)/user bytes; RA=synchronous logical SST block reads during Get/get; "
         "SA=directory bytes/user bytes\n");

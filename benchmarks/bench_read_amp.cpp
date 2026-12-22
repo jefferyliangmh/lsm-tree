@@ -8,6 +8,7 @@
 // block_reads 是引擎逻辑 SST block 读取，不代表物理设备 I/O。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -51,6 +52,42 @@ static double CvPct(const std::vector<double>& v) {
     double variance = 0.0;
     for (double x : v) variance += (x - mean) * (x - mean);
     return std::sqrt(variance / v.size()) / std::abs(mean) * 100.0;
+}
+static bool WaitForMaintenanceIdle(lsm::DB& db, const char* label,
+    std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
+    const auto deadline = Clock::now() + timeout;
+    lsm::Stats stats;
+    do {
+        // Poll with a weak snapshot: the quiescent form is reserved for the
+        // final snapshot after all producers and maintenance tasks have stopped.
+        stats = db.GetStats();
+        const bool idle = stats.pending_compaction_bytes == 0 &&
+            stats.immutable_memtables == 0 &&
+            stats.flush_backlog_depth == 0 && stats.flush_tasks_inflight == 0 &&
+            stats.compaction_backlog_depth == 0 && stats.compaction_tasks_inflight == 0 &&
+            stats.flush_tasks_submitted == stats.flush_tasks_started &&
+            stats.scheduler_flush_tasks == stats.flush_tasks_submitted &&
+            stats.compaction_tasks_submitted == stats.compaction_tasks_started &&
+            stats.scheduler_compaction_tasks == stats.compaction_tasks_submitted;
+        if (idle) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (Clock::now() < deadline);
+    std::fprintf(stderr,
+        "%s maintenance did not quiesce within %lldms: pending=%llu immutable=%zu "
+        "flush_backlog=%zu flush_inflight=%zu flush_submitted/started/completed=%llu/%llu/%llu "
+        "compaction_backlog=%zu compaction_inflight=%zu "
+        "compaction_submitted/started/completed=%llu/%llu/%llu\n",
+        label, static_cast<long long>(timeout.count()),
+        static_cast<unsigned long long>(stats.pending_compaction_bytes),
+        stats.immutable_memtables, stats.flush_backlog_depth, stats.flush_tasks_inflight,
+        static_cast<unsigned long long>(stats.flush_tasks_submitted),
+        static_cast<unsigned long long>(stats.flush_tasks_started),
+        static_cast<unsigned long long>(stats.scheduler_flush_tasks),
+        stats.compaction_backlog_depth, stats.compaction_tasks_inflight,
+        static_cast<unsigned long long>(stats.compaction_tasks_submitted),
+        static_cast<unsigned long long>(stats.compaction_tasks_started),
+        static_cast<unsigned long long>(stats.scheduler_compaction_tasks));
+    return false;
 }
 struct Result {
     double ops_s = 0.0, block_reads_get = 0.0, block_bytes_get = 0.0;
@@ -191,13 +228,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: %s [total:800001..10000000] [readers:1..256] [cas:0|1]\n", argv[0]);
         return 2;
     }
-    const fs::path dir = fs::temp_directory_path() / ("lsm_read_amp-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path dir;
     std::error_code ec;
-    fs::remove_all(dir, ec);
-    if (ec) return 1;
-    fs::create_directories(dir, ec);
-    if (ec) return 1;
+    if (!bench::CreateUniqueTempDirectory("lsm_read_amp", &dir, &ec)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark directory: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup temp_cleanup(dir);
     bool ok = true;
     {
         const std::string value(100, 'v');
@@ -235,6 +272,8 @@ int main(int argc, char** argv) {
         }
         if (ok && db->GetStats(true).puts != static_cast<uint64_t>(total)) ok = false;
         if (ok && !db->Flush().ok()) ok = false;
+        // Flush() 成功只表示请求已接受；稳定读测量必须等待后台任务全部完成。
+        if (ok && !WaitForMaintenanceIdle(*db, "read-amp pre-measurement")) ok = false;
         if (ok) {
             const auto st = db->GetStats(true);
             const size_t l0_files = st.level_files.empty() ? 0 : st.level_files[0];
@@ -301,6 +340,7 @@ int main(int argc, char** argv) {
                 const auto compact_status = db->Compact();
                 const double elapsed = Seconds(t0);
                 if (!compact_status.ok()) ok = false;
+                else if (!WaitForMaintenanceIdle(*db, "read-amp post-compaction")) ok = false;
                 else {
                     const auto compacted = db->GetStats(true);
                     const size_t l0_files = compacted.level_files.empty() ? 0 :

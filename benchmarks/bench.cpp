@@ -22,6 +22,7 @@
 //           任何不一致立即失败退出（基准同时是正确性回归）。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -125,29 +126,14 @@ int main(int argc, char** argv) {
     // 读次数缺省与键数一致，保证各阶段工作量同量级、结果可横向比较。
     if (num_reads == 0) num_reads = num_keys;
 
-    // 用时钟计数作运行 ID，目录名唯一，多次/并行运行互不干扰。
-    const auto run_id = Clock::now().time_since_epoch().count();
-    // db-root 可显式指定（性能测量必须放原生文件系统；WSL /mnt/c 的 9p
-    // 文件系统 fsync 不落真盘，结论会失真）。
+    // db-root 可显式指定；只在其下独占创建本次运行目录，绝不清理碰撞路径。
     const std::filesystem::path db_root = argc > 4
         ? std::filesystem::path(argv[4])
         : std::filesystem::temp_directory_path();
     std::error_code cleanup_error;
-    std::filesystem::create_directories(db_root, cleanup_error);
-    // 根目录不可创建（权限/路径非法）：基准无法进行，直接失败。
-    if (cleanup_error) {
-        std::fprintf(stderr, "cannot create benchmark database root: %s\n",
-            cleanup_error.message().c_str());
-        return 2;
-    }
-    const std::filesystem::path path = db_root /
-        ("lsm_bench_db_" + std::to_string(run_id));
-    cleanup_error.clear();
-    // 防御性清空同名残留（正常情况下 run_id 唯一不会撞名），保证从空库开始。
-    std::filesystem::remove_all(path, cleanup_error);
-    // 残留清不掉（占用/权限）则放弃：不能在被污染的目录上测性能。
-    if (cleanup_error) {
-        std::fprintf(stderr, "cannot prepare benchmark directory: %s\n",
+    std::filesystem::path path;
+    if (!bench::CreateUniqueDirectory(db_root, "lsm_bench_db", &path, &cleanup_error)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark directory: %s\n",
             cleanup_error.message().c_str());
         return 2;
     }

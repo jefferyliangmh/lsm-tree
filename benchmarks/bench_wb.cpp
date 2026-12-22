@@ -7,6 +7,7 @@
 // 使用固定 9B key + 25B value，不把估算字节误称为设备落盘字节。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -42,11 +43,13 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(i));
         keys.emplace_back(key);
     }
-    const fs::path dir = fs::temp_directory_path() / ("lsm_wb_bench-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path dir;
     std::error_code ec;
-    fs::create_directories(dir, ec);
-    if (ec) return 1;
+    if (!bench::CreateUniqueTempDirectory("lsm_wb_bench", &dir, &ec)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark directory: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup temp_cleanup(dir);
     lsm::Options opt;
     opt.db_path = dir.string();
     opt.sync_wal = sync_wal != 0;

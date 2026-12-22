@@ -12,6 +12,7 @@
 // 注意: 平台 API 只在本基准出现（与 lsm_soak 同例外，库本体不受影响）。
 // ============================================================================
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -69,13 +70,13 @@ int main(int argc, char** argv) {
         vbytes < 1 || vbytes > 1024 * 1024) return 2;
 
     namespace fs = std::filesystem;
-    const fs::path root = fs::temp_directory_path() / ("lsm_io_account-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path root;
     std::error_code ec;
-    fs::remove_all(root, ec);
-    if (ec) return 1;
-    fs::create_directories(root, ec);
-    if (ec) return 1;
+    if (!bench::CreateUniqueTempDirectory("lsm_io_account", &root, &ec)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark directory: %s\n", ec.message().c_str());
+        return 1;
+    }
+    bench::ScopedDirectoryCleanup temp_cleanup(root);
 
     lsm::Options opt;
     opt.db_path = root.string();

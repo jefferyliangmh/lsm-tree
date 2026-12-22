@@ -36,6 +36,7 @@
 //   CMakeLists.txt，此处沿用 bench_write_contention.cpp 的辅助代码惯例）。
 // ============================================================================
 #include <atomic>
+#include "bench_temp_dir.h"
 #include <charconv>
 #include <limits>
 #include <chrono>
@@ -128,6 +129,26 @@ namespace {
         std::string report;             // 报告输出文件（缺省只打 stdout）
         uint64_t min_flushes_during_load = 0; // 负载阶段最少完成的自动 Flush 数；0=关闭门禁
     };
+
+    bool ParseStrictInt(const char* text, int* value) {
+        if (!text || !*text || !value) return false;
+        const char* end = text + std::strlen(text);
+        int parsed = 0;
+        const auto result = std::from_chars(text, end, parsed, 10);
+        if (result.ec != std::errc{} || result.ptr != end) return false;
+        *value = parsed;
+        return true;
+    }
+
+    bool ParseStrictU64(const char* text, uint64_t* value) {
+        if (!text || !*text || !value) return false;
+        const char* end = text + std::strlen(text);
+        uint64_t parsed = 0;
+        const auto result = std::from_chars(text, end, parsed, 10);
+        if (result.ec != std::errc{} || result.ptr != end) return false;
+        *value = parsed;
+        return true;
+    }
 
     // 从环境变量读取无符号十进制整数；非法、溢出或尾随字符均拒绝，
     // 避免实验配置被静默截断后误报成覆盖充分。
@@ -492,13 +513,35 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", name); std::exit(2); }
             return argv[++i];
         };
-        if      (a == "--seconds")     cfg.seconds = std::atoi(next("--seconds"));
-        else if (a == "--keys")        cfg.keys = std::strtoull(next("--keys"), nullptr, 10);
-        else if (a == "--threads")     cfg.threads = std::atoi(next("--threads"));
-        else if (a == "--read-pct")    cfg.read_pct = std::atoi(next("--read-pct"));
-        else if (a == "--vmin")        cfg.vmin = static_cast<size_t>(std::strtoull(next("--vmin"), nullptr, 10));
-        else if (a == "--vmax")        cfg.vmax = static_cast<size_t>(std::strtoull(next("--vmax"), nullptr, 10));
-        else if (a == "--sample-secs") cfg.sample_secs = std::atoi(next("--sample-secs"));
+        if (a == "--seconds") {
+            if (!ParseStrictInt(next("--seconds"), &cfg.seconds)) {
+                std::fprintf(stderr, "--seconds must be a strict decimal integer\n"); return 2;
+            }
+        } else if (a == "--keys") {
+            if (!ParseStrictU64(next("--keys"), &cfg.keys)) {
+                std::fprintf(stderr, "--keys must be a strict unsigned decimal integer\n"); return 2;
+            }
+        } else if (a == "--threads") {
+            if (!ParseStrictInt(next("--threads"), &cfg.threads)) {
+                std::fprintf(stderr, "--threads must be a strict decimal integer\n"); return 2;
+            }
+        } else if (a == "--read-pct") {
+            if (!ParseStrictInt(next("--read-pct"), &cfg.read_pct)) {
+                std::fprintf(stderr, "--read-pct must be a strict decimal integer\n"); return 2;
+            }
+        } else if (a == "--vmin" || a == "--vmax") {
+            uint64_t parsed = 0;
+            if (!ParseStrictU64(next(a.c_str()), &parsed) ||
+                parsed > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+                std::fprintf(stderr, "%s must be a valid size integer\n", a.c_str()); return 2;
+            }
+            if (a == "--vmin") cfg.vmin = static_cast<size_t>(parsed);
+            else cfg.vmax = static_cast<size_t>(parsed);
+        } else if (a == "--sample-secs") {
+            if (!ParseStrictInt(next("--sample-secs"), &cfg.sample_secs)) {
+                std::fprintf(stderr, "--sample-secs must be a strict decimal integer\n"); return 2;
+            }
+        }
         else if (a == "--dir")         cfg.dir = next("--dir");
         else if (a == "--report")      cfg.report = next("--report");
         else if (a == "--sync")        cfg.sync = true;
@@ -516,17 +559,16 @@ int main(int argc, char** argv) {
             cfg.measure_write_path_explicit = true;
         }
         else if (a == "--sample-every") {
-            const char* value = next("--sample-every");
-            char* end = nullptr;
-            const unsigned long long parsed = std::strtoull(value, &end, 10);
-            if (!end || end == value || *end != '\0' || parsed > 1000000ull) {
+            uint64_t parsed = 0;
+            if (!ParseStrictU64(next("--sample-every"), &parsed) || parsed > 1000000ull) {
                 std::fprintf(stderr, "--sample-every must be in [0,1000000]\n"); return 2;
             }
             cfg.stats_sample_every = static_cast<uint32_t>(parsed);
         }
         else { std::fprintf(stderr, "unknown arg: %s\n", a.c_str()); PrintUsage(); return 2; }
     }
-    if (cfg.seconds <= 0 || cfg.keys == 0 || cfg.threads <= 0 ||
+    if (cfg.seconds <= 0 || cfg.keys == 0 || cfg.keys > static_cast<uint64_t>((std::numeric_limits<size_t>::max)()) ||
+        cfg.threads <= 0 || cfg.threads > 256 ||
         cfg.read_pct < 0 || cfg.read_pct > 100 || cfg.sample_secs <= 0 ||
         cfg.vmin < 8 || cfg.vmax < cfg.vmin) {
         std::fprintf(stderr, "invalid config\n"); PrintUsage(); return 2;
@@ -546,20 +588,21 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid LSM_SOAK_MIN_FLUSHES: expected unsigned integer\n");
         return 2;
     }
-    if (cfg.dir.empty()) {
-#ifdef _WIN32
-        char tmp[MAX_PATH] = {};
-        ::GetTempPathA(MAX_PATH, tmp);
-        cfg.dir = (std::filesystem::path(tmp) / "lsm_soak_db").string();
-#else
-        cfg.dir = "/tmp/lsm_soak_db";
-#endif
+    // DB 目录必须由本次运行独占创建。显式 --dir 若已存在则拒绝接管，
+    // 缺省目录则在系统临时目录下生成唯一子目录；不再启动时递归删除旧路径。
+    std::filesystem::path soak_dir;
+    std::error_code soak_dir_error;
+    const bool created_soak_dir = cfg.dir.empty()
+        ? bench::CreateUniqueTempDirectory("lsm_soak_db", &soak_dir, &soak_dir_error)
+        : bench::CreateExclusiveDirectoryAtPath(cfg.dir, &soak_dir, &soak_dir_error);
+    if (!created_soak_dir) {
+        std::fprintf(stderr, "cannot exclusively create soak DB directory: %s\n",
+            soak_dir_error ? soak_dir_error.message().c_str() : "directory already exists");
+        return 2;
     }
-    // 从空库开始（残留目录先清掉；--keep 只影响结束后的清理）。
-    {
-        std::error_code ec;
-        std::filesystem::remove_all(cfg.dir, ec);
-    }
+    cfg.dir = soak_dir.string();
+    bench::ScopedDirectoryCleanup soak_cleanup(soak_dir);
+    if (cfg.keep) soak_cleanup.Release();
 
     // 报告双写：stdout + 可选文件。
     FILE* report = nullptr;
@@ -587,11 +630,21 @@ int main(int argc, char** argv) {
     //   LSM_SOAK_COMPACT_THREADS / LSM_SOAK_FLUSH_THREADS 注入后台线程数，
     //   用于量化大规模持续写入下 compaction 消化能力（E.2 失控归因）。
     if (const char* e = std::getenv("LSM_SOAK_COMPACT_THREADS")) {
-        int n = std::atoi(e);
+        int n = 0;
+        if (!ParseStrictInt(e, &n) || n < 0 || n > 256) {
+            SoakLog(report, "[soak] invalid LSM_SOAK_COMPACT_THREADS; expected integer in [0,256]\n");
+            if (report) std::fclose(report);
+            return 2;
+        }
         if (n >= 1) { opt.compaction_threads = n; opt.max_parallel_compactions = n; }
     }
     if (const char* e = std::getenv("LSM_SOAK_FLUSH_THREADS")) {
-        int n = std::atoi(e);
+        int n = 0;
+        if (!ParseStrictInt(e, &n) || n < 0 || n > 256) {
+            SoakLog(report, "[soak] invalid LSM_SOAK_FLUSH_THREADS; expected integer in [0,256]\n");
+            if (report) std::fclose(report);
+            return 2;
+        }
         if (n >= 1) { opt.flush_threads = n; opt.parallel_flush_builders = n; }
     }
     if (!ReadEnvSize("LSM_SOAK_MEMTABLE_BYTES", &opt.memtable_bytes) ||
@@ -1258,9 +1311,5 @@ int main(int argc, char** argv) {
         rss_ok ? "OK" : "GROWING", h_ok ? "OK" : "LEAKING");
 
     if (report) std::fclose(report);
-    if (!cfg.keep) {
-        std::error_code ec;
-        std::filesystem::remove_all(cfg.dir, ec);
-    }
     return pass ? 0 : 1;
 }

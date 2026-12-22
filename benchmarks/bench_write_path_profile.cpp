@@ -6,6 +6,7 @@
 // ============================================================================
 
 #include <algorithm>
+#include "bench_temp_dir.h"
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -697,10 +698,18 @@ int main(int argc, char** argv) {
     if (argc > 7) cfg.baseline_file = argv[7];
     if (argc > 8) cfg.db_path = argv[8];
     const bool owns_temporary_db_path = cfg.db_path.empty();
+    bench::ScopedDirectoryCleanup temporary_db_cleanup;
     if (owns_temporary_db_path) {
-        const auto id = Clock::now().time_since_epoch().count();
-        cfg.db_path = (std::filesystem::temp_directory_path() /
-            ("lsm_write_path_profile_" + std::to_string(id))).string();
+        std::filesystem::path temporary_db_path;
+        std::error_code temp_path_error;
+        if (!bench::CreateUniqueTempDirectory("lsm_write_path_profile",
+                &temporary_db_path, &temp_path_error)) {
+            std::fprintf(stderr, "cannot exclusively create temporary DB path: %s\n",
+                temp_path_error.message().c_str());
+            return 2;
+        }
+        cfg.db_path = temporary_db_path.string();
+        temporary_db_cleanup.Reset(std::move(temporary_db_path));
     }
 
     const uint64_t total_ops = static_cast<uint64_t>(cfg.threads) * cfg.ops_per_thread;
@@ -906,12 +915,5 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (owns_temporary_db_path) {
-        std::error_code remove_error;
-        std::filesystem::remove_all(cfg.db_path, remove_error);
-        if (remove_error)
-            std::fprintf(stderr, "warning: cannot remove temporary DB path: %s\n",
-                remove_error.message().c_str());
-    }
     return 0;
 }

@@ -12,6 +12,7 @@
 // sync=true/false 的 WAL sync 调用增量必须分别等于 n/0，否则测量失败。
 // ============================================================================
 #include "lsm/db.h"
+#include "bench_temp_dir.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -247,10 +248,11 @@ int main(int argc, char** argv) {
     std::error_code ec;
     fs::create_directories(root, ec);
     if (ec) return 2;
-    const fs::path run_root = root /
-        ("run-" + std::to_string(Clock::now().time_since_epoch().count()));
-    fs::create_directories(run_root, ec);
-    if (ec) return 2;
+    fs::path run_root;
+    if (!bench::CreateUniqueDirectory(root, "run", &run_root, &ec)) {
+        std::fprintf(stderr, "cannot exclusively create dual-sync run directory: %s\n", ec.message().c_str());
+        return 2;
+    }
     RootGuard cleanup{run_root};
 
     std::vector<double> sync_samples, async_samples, raw_samples;

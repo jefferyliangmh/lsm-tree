@@ -9,6 +9,7 @@
 // 用法: lsm_bench_metrics_overhead [operations=50000] [repeats=4]
 // ============================================================================
 #include "lsm/db.h"
+#include "bench_temp_dir.h"
 #include "lsm/options.h"
 
 #include <algorithm>
@@ -83,8 +84,6 @@ namespace {
             (std::string(mode) + "_t" + std::to_string(writer_threads) +
                 "_" + std::to_string(repeat));
         std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-
         Result out;
         {
         lsm::Options opt;
@@ -315,15 +314,13 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    const auto nonce = Clock::now().time_since_epoch().count();
-    const auto root = std::filesystem::temp_directory_path() /
-        ("lsm_metrics_overhead_" + std::to_string(nonce));
+    std::filesystem::path root;
     std::error_code ec;
-    std::filesystem::create_directories(root, ec);
-    if (ec) {
-        std::fprintf(stderr, "cannot create benchmark root: %s\n", ec.message().c_str());
+    if (!bench::CreateUniqueTempDirectory("lsm_metrics_overhead", &root, &ec)) {
+        std::fprintf(stderr, "cannot create exclusive benchmark root: %s\n", ec.message().c_str());
         return 2;
     }
+    bench::ScopedDirectoryCleanup temp_cleanup(root);
 
     const Mode modes[] = {
         { "disabled", false, 0 },
