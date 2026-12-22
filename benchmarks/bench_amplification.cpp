@@ -1,7 +1,7 @@
 // ============================================================================
 // 文件: benchmarks/bench_amplification.cpp
 // 模块: 放大系数对比基准（lsm_bench_amp）
-// 职责: 在 4 种配置组合（leveled / size-tiered / hybrid / leveled+simd）下
+// 职责: 在 5 种配置组合（leveled / size-tiered / hybrid-standard / hybrid-adaptive / leveled+simd）下
 //       测量写放大 WA、读放大 RA、空间放大 SA 与 Bloom 假阳性率 FPR，
 //       并输出写/读吞吐与 p99 延迟，用于 compaction 策略与 filter 选型。
 //
@@ -21,7 +21,7 @@
 //   - 每行配置独立目录 + EngineCounters::Reset()，行际计数互不污染。
 // 性能相关: sync_wal=false、pipelined_compaction_io=true（读下一块与写
 //           上一块重叠）；hybrid_write_heavy_ratio=2.0 让写密集负载走 tiered。
-// 注意事项: 延迟采样在每 32 次操作的窗口末尾取 1 个（((i+1)&31)==0）；行数固定 4。
+// 注意事项: 延迟采样在每 32 次操作的窗口末尾取 1 个（((i+1)&31)==0）；行数固定 5。
 // ============================================================================
 #include <algorithm>
 #include "bench_temp_dir.h"
@@ -474,14 +474,16 @@ int main(int argc, char** argv) {
     std::printf("WA=(flush+compaction bytes)/user bytes; RA=synchronous logical SST block reads during Get/get; "
         "SA=directory bytes/user bytes\n");
 
-    // 对比矩阵：前三行固定 skiplist 只变 compaction/filter（隔离变量），
-    // 第四行换 SIMD memtable + learned bloom（组合最优配置参照）。
+    // 对照矩阵：前三行固定 SkipList + Standard Bloom，隔离比较三种 Compaction；
+    // hybrid-standard vs hybrid-adaptive 单独隔离 Filter；最后一行是 SIMD + Learned Bloom 组合参照。
     const Row rows[] = {
         { "leveled", lsm::CompactionStyle::kLeveled, lsm::MemTableType::kSkipList,
             lsm::FilterKind::kStandardBloom },
         { "size-tiered", lsm::CompactionStyle::kSizeTiered, lsm::MemTableType::kSkipList,
             lsm::FilterKind::kStandardBloom },
-        { "hybrid", lsm::CompactionStyle::kHybrid, lsm::MemTableType::kSkipList,
+        { "hybrid-standard", lsm::CompactionStyle::kHybrid, lsm::MemTableType::kSkipList,
+            lsm::FilterKind::kStandardBloom },
+        { "hybrid-adaptive", lsm::CompactionStyle::kHybrid, lsm::MemTableType::kSkipList,
             lsm::FilterKind::kAdaptiveBloom },
         { "leveled+simd", lsm::CompactionStyle::kLeveled, lsm::MemTableType::kAppendOnlySimd,
             lsm::FilterKind::kLearnedBloom },
