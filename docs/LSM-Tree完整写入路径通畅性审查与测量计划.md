@@ -943,3 +943,42 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - #1548：GCC build、CTest、quick tune、Soak profile smoke 均通过，TSan 通过；measurement smoke 在 ReadScale 读测期间检测到 Compaction=1、L0 从 11 变为 0，按预期拒绝输出混合布局数据。ReadAmp 尚未在该轮执行（ReadScale 先失败即终止 shell）。
 - 本节修正尚待后续 Linux GCC/CTest/TSan/完整 measurement-smoke 验证。不开启长性能矩阵、不运行 Windows。
+
+
+## 39. 2026-12-22 读测窗口排除在途后台维护
+
+### 审查发现
+
+- 进一步核查 `DB::GetStats` 后确认，`Stats::compactions` 在 `DoCompaction` 成功完成/提交后才递增；它是已完成任务计数，不是正在执行任务计数。
+- 因此，仅比较 ReadScale/ReadAmp 读窗口前后的 `compactions`、层级文件列表和 pending bytes，仍不能排除一个尚未完成的 Compaction 正在执行并争用文件 I/O。类似地，仅比较 Flush 完成计数也不足以证明没有在途 Flush。
+
+### 修正
+
+- ReadScale 初始稳定布局要求 Flush/Compaction 队列 backlog 和 inflight 均为零；无 Compaction 已提交/启动；Flush 的 submitted/started 计数相等。每个 Get 窗口前后再次要求队列与 inflight 为零，并要求 Flush/Compaction submitted/started 计数保持在初始基线。
+- ReadAmp 的每次 ReadPass 在窗口两端都检查 Flush/Compaction backlog 与 inflight 为零，并比较 submitted/started 计数。这样既能发现窗口开始前已有的在途任务，也能发现窗口内提交、启动并在结束前完成的任务。
+- 原有层级布局、Get 计数、block I/O、Flush/Compaction 完成计数、pending bytes 和 immutable 条件全部保留。该修正只加强读基准的实验隔离，不更改 DB 后台调度策略或生产路径。
+
+### 验证状态
+
+- 源码修正已准备；#1549 已结束，下一次提交将与阈值边界修正合并。
+- 新增在途任务隔离条件仍须经过后续 Linux GCC/CTest/TSan/measurement-smoke 验证。
+
+
+## 40. 2026-12-22 ReadScale 阈值上界修正与 #1549 复核
+
+### CI #1549 结果
+
+- Linux GCC 全目标构建成功，CTest 成功，`lsm_tune quick smoke`、Soak write-path profile smoke 成功；Linux TSan build + smoke 成功。Windows 按开发期策略跳过。
+- Measurement smoke 再次在 ReadScale 首个布局检查处停止。实测 `bench_read_scale 10000 1000` 得到 L0=12、Flush=12、pending=0、immutable=0、completed Compaction=0，而阈值公式 `ceil(10000/1000)+2` 也为 12。由于 Compaction 触发条件是 L0 文件数 `>= level0_trigger`，该布局已经达到触发线，不能作为稳定多 L0 读测布局。该次失败发生在 ReadPass 前，ReadAmp、MT 奇数采样和放大系数 smoke 尚未执行。
+- 因此 #1549 证明 `+2` 仍不足；不能继续用估算 Flush 数推断实际 L0 文件数上限。
+
+### 修正
+
+- ReadScale CLI 已把估算 Flush 数限制为 256；ReadAmp 的总条目上限为 10,000,000、MemTable 固定 400,000。两个实验的最大实际 L0 输出都远低于 512。before-compact 阶段统一使用 `level0_trigger=512`，明确隔离自动 Compaction；ReadAmp 的第二阶段仍把阈值设为当前实际 L0 文件数，以验证真实前台 Compact。
+- 进一步确认 `Stats::compactions` 只在 Compaction 成功完成/提交后递增。读测前后仅比较该计数无法排除尚未完成的任务。ReadScale 初始布局与每个窗口、ReadAmp 每个 ReadPass 现在还检查 Flush/Compaction backlog、inflight、submitted/started 和 completed 计数；任何任务排队、在途、窗口内新提交/启动或未完成都会使该测量无效。
+- 保留层级文件列表、Get 计数、block I/O、Flush/Compaction 完成计数、pending bytes 和 immutable 条件，不放宽原有正确性断言。所有改动仅作用于基准配置与测量隔离，不改变生产 Compaction policy。
+
+### 验证状态
+
+- #1549：GCC build、CTest、quick smoke、Soak smoke、TSan 全部通过；measurement smoke 因 L0=12 恰好达到 trigger=12 而按预期拒绝读测，不能记为通过。
+- 固定 512 阈值与后台任务隔离检查已准备，尚待提交和完整 Linux CI 验证；ReadAmp、MT、放大 smoke 尚未在 #1549 中执行。

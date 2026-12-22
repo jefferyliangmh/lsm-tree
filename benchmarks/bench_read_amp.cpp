@@ -106,6 +106,18 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
         after.pending_compaction_bytes != before.pending_compaction_bytes ||
         after.immutable_memtables != before.immutable_memtables ||
         after.compactions != before.compactions ||
+        before.flush_backlog_depth != 0 || after.flush_backlog_depth != 0 ||
+        before.flush_tasks_inflight != 0 || after.flush_tasks_inflight != 0 ||
+        before.compaction_backlog_depth != 0 || after.compaction_backlog_depth != 0 ||
+        before.compaction_tasks_inflight != 0 || after.compaction_tasks_inflight != 0 ||
+        after.flush_tasks_submitted != before.flush_tasks_submitted ||
+        after.flush_tasks_started != before.flush_tasks_started ||
+        after.compaction_tasks_submitted != before.compaction_tasks_submitted ||
+        after.compaction_tasks_started != before.compaction_tasks_started ||
+        before.scheduler_flush_tasks != before.flush_tasks_submitted ||
+        after.scheduler_flush_tasks != after.flush_tasks_submitted ||
+        before.scheduler_compaction_tasks != before.compaction_tasks_submitted ||
+        after.scheduler_compaction_tasks != after.compaction_tasks_submitted ||
         after.pending_compaction_bytes != 0 || after.immutable_memtables != 0)
         return false;
     const uint64_t reads = after.block_reads - before.block_reads;
@@ -192,13 +204,9 @@ int main(int argc, char** argv) {
         opt.sync_wal = false;
         opt.wal_cas = cas != 0;
         opt.memtable_entries = 400000;
-        // 保留多个 L0 文件直到 before-compact 读测量结束。Flush 会通知后台循环
-        // 立即唤醒，bg_interval_ms 只控制超时轮询，不能阻止通知唤醒；因此
-        // 阈值须高于估算输出数及显式 Flush 可能产生的额外最终代际。
-        const int estimated_flushes =
-            (total + static_cast<int>(opt.memtable_entries) - 1) /
-                static_cast<int>(opt.memtable_entries);
-        opt.level0_trigger = std::max(4, estimated_flushes + 2);
+        // 保留多个 L0 文件直到 before-compact 读测量结束。Flush 会立即通知后台循环；
+        // 本输入上限下最大输出远小于 512，因此用固定高阈值彻底隔离自动 Compaction。
+        opt.level0_trigger = 512;
         opt.bg_interval_ms = 3600000;
         auto db = std::make_unique<lsm::DB>(opt);
         std::printf("[options] total=%d readers=%d wal_cas=%d sync_wal=0 memtable_entries=%zu\n",

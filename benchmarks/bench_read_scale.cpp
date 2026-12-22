@@ -42,12 +42,12 @@ int main(int argc, char** argv) {
     const int mt_entries = argc > 2 ? std::atoi(argv[2]) : 400000;
     if (total < 100 || total > 10000000 || mt_entries < 100 ||
         mt_entries > total * 2) {
-        std::fprintf(stderr, "usage: %s [total:100..10000000] [memtable_entries:100..2*total; max 256 flush files]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [total:100..10000000] [memtable_entries:100..2*total; estimated flushes <=256]\n", argv[0]);
         return 2;
     }
     const int estimated_flushes = (total + mt_entries - 1) / mt_entries;
     if (estimated_flushes > 256) {
-        std::fprintf(stderr, "estimated flush file count exceeds 256; increase memtable_entries\n");
+        std::fprintf(stderr, "estimated flush count exceeds 256; increase memtable_entries\n");
         return 2;
     }
     const fs::path dir = fs::temp_directory_path() / ("lsm_read_scale-" +
@@ -62,15 +62,16 @@ int main(int argc, char** argv) {
     std::vector<size_t> stable_level_files;
     uint64_t stable_flushes = 0;
     uint64_t stable_compactions = 0;
+    uint64_t stable_flush_tasks_submitted = 0, stable_flush_tasks_started = 0;
+    uint64_t stable_compaction_tasks_submitted = 0, stable_compaction_tasks_started = 0;
     {
         lsm::Options opt;
         opt.db_path = dir.string();
         opt.memtable_entries = static_cast<size_t>(mt_entries);
-        // 一个完整 MemTable 达到 entry 阈值时会自动轮转；显式 Flush 还可能
-        // 固化最后的空/残余代际，因此实际 L0 输出最多比 ceil(total/entries) 多一。
-        // 再留一个完整阈值余量，保证任何 Flush 通知唤醒后台循环时 L0 仍低于触发线。
-        const int estimated_flushes = (total + mt_entries - 1) / mt_entries;
-        opt.level0_trigger = std::max(4, estimated_flushes + 2);
+        // CLI 将估算 Flush 数限制为 256；实际输出还可能包含最终代际的额外 SST。
+        // 本基准只测量 flushed multi-L0 Get，不测量 Compaction，因此用 512 作为
+        // 明确高于最大可能 L0 文件数的触发线，而不是依赖估算值猜测余量。
+        opt.level0_trigger = 512;
         opt.bg_interval_ms = 3600000;
         lsm::DB db(opt);
         const std::string expected(25, 'x');
@@ -102,19 +103,36 @@ int main(int argc, char** argv) {
             // 避免 Flush 通知唤醒后台线程后在读测期间开始 Compaction。
             if (l0_files >= static_cast<size_t>(opt.level0_trigger) ||
                 layout.pending_compaction_bytes != 0 || layout.immutable_memtables != 0 ||
-                layout.compactions != 0) {
+                layout.flush_backlog_depth != 0 || layout.flush_tasks_inflight != 0 ||
+                layout.compaction_backlog_depth != 0 || layout.compaction_tasks_inflight != 0 ||
+                layout.compactions != 0 || layout.compaction_tasks_submitted != 0 ||
+                layout.compaction_tasks_started != 0 ||
+                layout.scheduler_flush_tasks != layout.flush_tasks_submitted ||
+                layout.scheduler_compaction_tasks != layout.compaction_tasks_submitted) {
                 std::fprintf(stderr,
-                    "read-scale layout is not below compaction trigger: L0=%zu trigger=%d pending=%llu immutable=%zu compactions=%llu\n",
+                    "read-scale layout is not quiescent: L0=%zu trigger=%d pending=%llu immutable=%zu "
+                    "flush_backlog=%zu flush_inflight=%zu compaction_backlog=%zu compaction_inflight=%zu "
+                    "compactions=%llu flush_tasks_completed/submitted=%llu/%llu "
+                    "compaction_tasks_completed/submitted=%llu/%llu\n",
                     l0_files, opt.level0_trigger,
                     static_cast<unsigned long long>(layout.pending_compaction_bytes),
-                    layout.immutable_memtables,
-                    static_cast<unsigned long long>(layout.compactions));
+                    layout.immutable_memtables, layout.flush_backlog_depth, layout.flush_tasks_inflight,
+                    layout.compaction_backlog_depth, layout.compaction_tasks_inflight,
+                    static_cast<unsigned long long>(layout.compactions),
+                    static_cast<unsigned long long>(layout.scheduler_flush_tasks),
+                    static_cast<unsigned long long>(layout.flush_tasks_submitted),
+                    static_cast<unsigned long long>(layout.scheduler_compaction_tasks),
+                    static_cast<unsigned long long>(layout.compaction_tasks_submitted));
                 ok = false;
             }
             stable_l0_files = l0_files;
             stable_level_files = layout.level_files;
             stable_flushes = layout.flushes;
             stable_compactions = layout.compactions;
+            stable_flush_tasks_submitted = layout.flush_tasks_submitted;
+            stable_flush_tasks_started = layout.flush_tasks_started;
+            stable_compaction_tasks_submitted = layout.compaction_tasks_submitted;
+            stable_compaction_tasks_started = layout.compaction_tasks_started;
         }
         // Warm the full key set before comparing concurrency levels.
         std::string value;
@@ -170,6 +188,18 @@ int main(int argc, char** argv) {
                     before.flushes != stable_flushes || after.flushes != stable_flushes ||
                     after.pending_compaction_bytes != 0 ||
                     after.immutable_memtables != 0 ||
+                    before.flush_backlog_depth != 0 || after.flush_backlog_depth != 0 ||
+                    before.flush_tasks_inflight != 0 || after.flush_tasks_inflight != 0 ||
+                    before.compaction_backlog_depth != 0 || after.compaction_backlog_depth != 0 ||
+                    before.compaction_tasks_inflight != 0 || after.compaction_tasks_inflight != 0 ||
+                    after.flush_tasks_submitted != stable_flush_tasks_submitted ||
+                    after.flush_tasks_started != stable_flush_tasks_started ||
+                    after.compaction_tasks_submitted != stable_compaction_tasks_submitted ||
+                    after.compaction_tasks_started != stable_compaction_tasks_started ||
+                    after.scheduler_flush_tasks != before.scheduler_flush_tasks ||
+                    after.scheduler_compaction_tasks != before.scheduler_compaction_tasks ||
+                    after.scheduler_flush_tasks != after.flush_tasks_submitted ||
+                    after.scheduler_compaction_tasks != after.compaction_tasks_submitted ||
                     after.compactions != stable_compactions) {
                     std::fprintf(stderr,
                         "read scale invalid threads=%d round=%d errors=%llu hits=%llu L0=%zu/%zu pending=%llu immutable=%zu compactions=%llu/%llu\n",
