@@ -1165,22 +1165,24 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 ### 审查发现
 
-- \`bench_wal_probe\` 在每次成功 \`WAL::Append\` 后执行共享 \`successes.fetch_add(1)\`。该探针目标是测 WAL Append 并发吞吐，额外的全局缓存行 RMW 会成为并发热点，污染被测吞吐；固定临时目录 \`temp/wal_probe\` 也会使并行执行的探针互相删除/覆盖数据。
-- \`bench_range_rt_read\` 原来的 miss keys 全部使用 \`zzz\` 前缀，位于被删除 \`key[lo,hi)\` 区间之外；baseline 和 range-tombstone 两阶段测到的是普通 absent-key miss，并没有真正对被 RangeDelete 删除的键做读测。该问题使“range tombstone point-read amplification”标签与测量对象不一致。
-- RangeTombstone 读测窗口此前使用弱一致 \`GetStats()\`，没有验证 Flush/Compaction 队列和 inflight 为空，也没有验证层级文件与调度器累计计数保持静止。
-- RangeTombstone 基准此前会先 \`remove_all(dir)\` 再用传入路径创建 DB；显式传入路径时可能递归清理用户指定的整个目录，目录生命周期不安全。
+- `bench_wal_probe` 在每次成功 `WAL::Append` 后执行共享 `successes.fetch_add(1)`。该探针目标是测 WAL Append 并发吞吐，额外的全局缓存行 RMW 会成为并发热点，污染被测吞吐；固定临时目录 `temp/wal_probe` 也会使并行执行的探针互相删除/覆盖数据。
+- `bench_range_rt_read` 原来的 miss keys 全部使用 `zzz` 前缀，位于被删除 `key[lo,hi)` 区间之外；baseline 和 range-tombstone 两阶段测到的是普通 absent-key miss，并没有真正对被 RangeDelete 删除的键做读测。该问题使“range tombstone point-read amplification”标签与测量对象不一致。
+- RangeTombstone 读测窗口此前使用弱一致 `GetStats()`，没有验证 Flush/Compaction 队列和 inflight 为空，也没有验证层级文件与调度器累计计数保持静止。
+- RangeTombstone 基准此前会先 `remove_all(dir)` 再用传入路径创建 DB；显式传入路径时可能递归清理用户指定的整个目录，目录生命周期不安全。默认 block cache 为 256MiB，而小规模 smoke 工作集很容易完全驻留缓存，不能观察 SST block miss。
 
 ### 修正
 
-- \`bench_wal_probe\` 改为每个 worker 只更新自己独占的本地成功/失败计数槽，线程 join 后由主线程聚合；成功 Append 热路径不再执行共享计数 atomic RMW。WAL probe 临时目录改用 steady-clock nonce 隔离并行运行，并采用严格整数参数解析。
-- \`bench_range_rt_read\` 分别预构造 survivors、待删除 range keys 和范围之外的 absent-control keys。Baseline 对同一 range keys 测 live-hit；执行 \`DeleteRange([lo,hi)) + Flush + Compact\` 后，对完全相同的 range keys 测 deleted-range NotFound；外部 absent keys 仍作为独立对照。
-- RangeTombstone 三类 Get 测量均采用 quiescent stats 快照；每轮核验 Get 增量、block/cache 计数守恒、level_files/Flush/Compaction 计数不变、backlog/inflight=0 和 \`submitted == started == scheduler_completed\`。删除阶段必须观测实际 compaction 次数及 compaction output bytes 增长，否则不报告“已压缩 tombstone”结果。
-- RangeTombstone CLI 参数采用严格解析；第五个参数明确为父目录，只在父目录下创建唯一子目录并仅清理该子目录，不删除用户传入的父目录。
-- 将 WAL Append probe 和 RangeTombstone 读基准加入已有 Linux \`measurement-smoke\` 步骤，不新增 job；保持 Windows 开发期跳过和长性能矩阵 opt-in。
+- `bench_wal_probe` 改为每个 worker 只更新自己独占的本地成功/失败计数槽，线程 join 后由主线程聚合；成功 Append 热路径不再执行共享计数 atomic RMW。WAL probe 临时目录改用 steady-clock nonce 隔离并行运行，并采用严格整数参数解析；总 Append 数限制为 1,000 万，控制序列数组、key 列表和去重 bitmap 的峰值内存。
+- `bench_range_rt_read` 分别预构造 survivors、待删除 range keys 和范围之外的 absent-control keys。Baseline 对同一 range keys 测 live-hit；执行 `DeleteRange([lo,hi)) + Flush + Compact` 后，对完全相同的 range keys 测 deleted-range NotFound；外部 absent keys 仍作为独立对照。
+- RangeTombstone 三类 Get 测量均采用 quiescent stats 快照；每轮核验 Get 增量、block/cache 计数守恒、level_files/Flush/Compaction 计数不变、backlog/inflight=0 和 `submitted == started == scheduler_completed`。删除阶段必须观测实际 compaction 次数及 compaction output bytes 增长，否则不报告“已压缩 tombstone”结果。
+- RangeTombstone 显式将 block cache 设为 4MiB；survivor-hit 控制组每轮必须产生非零逻辑 SST block reads 与 bytes，否则 fail-closed，不把全热 cache 吞吐当成有效读放大数据。CLI 要求 survivor value payload 至少 8MiB，确保工作集不会小于 cache；CI smoke 使用 300,000 个 64B value、删除 50%（survivor payload 约 9.2MiB），给 4MiB block cache 留出足够余量触发真实 block miss；输出实际 cache 容量。CLI 参数采用严格解析；第五个参数明确为父目录，只在父目录下创建唯一子目录并仅清理该子目录，不删除用户传入的父目录。
+- 将 WAL Append probe 和 RangeTombstone 读基准加入已有 Linux `measurement-smoke` 步骤，不新增 job；保持 Windows 开发期跳过和长性能矩阵 opt-in。
 
 ### 验证状态
 
-- 当前分支 HEAD \`17118e54291fff7cab3855a6938d661fc4b86aa4\` 的 #1556：Linux GCC 全目标构建、CTest、quick smoke、Soak profile、measurement smoke 和 TSan 全部通过；新增 WAL/Range smoke 尚未纳入该轮。
-- 本节源码与 smoke 命令随本提交进入下一轮 CI；需以提交 SHA 的 Linux GCC/CTest/TSan/measurement-smoke 全通过后才能验收。
+- #1557（提交 `db6ff54b15fd78c60f06af8441fe5a72aef38040`）：Linux GCC 全目标构建、CTest、quick smoke、Soak profile、measurement-smoke 和 TSan 全部通过；WAL probe 为 2,000 Append、success=2,000、errors=0、sequence_invalid=0、duplicates_or_gaps=0。
+- #1557 的 RangeTombstone 语义 smoke 已验证：删除前同一 range keys 均为 live hit，DeleteRange 后同一 keys 均为 NotFound；删除 5,000/10,000 keys，实际 compactions 由 1 增至 2，compaction output bytes=1,585,653。目录父路径隔离与 quiescent task/layout checks 均通过。
+- 但 #1557 的 Range smoke 工作集仅 10,000×64B，baseline 与删除后 survivor/range 查询均为 100% cache hit、logical block reads/get=0。该轮只能证明 tombstone 语义和计数边界，不能作为实际 SST block-read 观测。现进一步把 cache 固定为 4MiB，要求 survivor-hit 控制组必须发生 block read，并把 smoke 工作集增加到 300,000×64B；该补强尚待新 SHA 完整验证。
+- 本节最终代码和 smoke 参数待提交/验证；需以提交 SHA 的 Linux GCC/CTest/TSan/measurement-smoke 全通过后才能验收。
 - 原 RangeTombstone 历史 miss 数据并非被删除区间查询，不能用于 tombstone lookup 影响结论；历史值只保留作普通 absent-key 对照诊断。
 - 本轮不改变 RangeDelete、WAL、MemTable、Flush 或 Compaction 生产实现，不宣称性能收益；仅修正测量对象、静止性、热路径扰动和目录隔离。

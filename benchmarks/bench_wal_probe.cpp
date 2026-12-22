@@ -38,6 +38,10 @@ int main(int argc, char** argv) {
     }
     const uint64_t total = static_cast<uint64_t>(thread_count) *
         static_cast<uint64_t>(per_thread);
+    if (total > 10000000) {
+        std::fprintf(stderr, "total operations must be <= 10000000\n");
+        return 2;
+    }
     namespace fs = std::filesystem;
     const fs::path root = fs::temp_directory_path() / ("wal_probe-" +
         std::to_string(Clock::now().time_since_epoch().count()));

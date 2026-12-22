@@ -165,9 +165,18 @@ static bool Measure(lsm::DB& db, const char* tag,
     const std::string range_label = std::string(tag) +
         (range_deleted ? "-deleted-range-miss" : "-range-live-hit");
     const std::string absent_label = std::string(tag) + "-absent-control-miss";
-    return RunReadClass(db, survivor_label.c_str(), survivors, expected, false,
-               reads, &survivor_result) &&
-        RunReadClass(db, range_label.c_str(), range_keys, expected, range_deleted,
+    if (!RunReadClass(db, survivor_label.c_str(), survivors, expected, false,
+            reads, &survivor_result))
+        return false;
+    // At least the survivor control must traverse SST blocks. This detects a
+    // accidentally all-resident workload instead of reporting only hot-cache throughput.
+    if (survivor_result.block_reads_per_get.empty() ||
+        Median(survivor_result.block_reads_per_get) <= 0.0 ||
+        Median(survivor_result.block_bytes_per_get) <= 0.0) {
+        std::fprintf(stderr, "%s survivor control had no logical SST block reads\n", tag);
+        return false;
+    }
+    return RunReadClass(db, range_label.c_str(), range_keys, expected, range_deleted,
                reads, &range_result) &&
         RunReadClass(db, absent_label.c_str(), absent_keys, expected, true,
                reads, &absent_result);
@@ -181,13 +190,28 @@ int main(int argc, char** argv) {
     if (argc > 6 ||
         (argc > 1 && !ParseBoundedInt(argv[1], 100, 10000000, &total)) ||
         (argc > 2 && !ParseBoundedInt(argv[2], 1, 1048576, &value_bytes)) ||
-        (argc > 3 && !ParseBoundedInt(argv[3], 0, 100, &delete_pct)) ||
+        (argc > 3 && !ParseBoundedInt(argv[3], 1, 99, &delete_pct)) ||
         (argc > 4 && !ParseBoundedInt(argv[4], 1, 10000000, &reads))) {
         std::fprintf(stderr, "usage: %s [total:100..10000000] [value_bytes:1..1048576] "
-            "[delete_pct:0..100] [reads:1..10000000] [parent_dir]\n", argv[0]);
+            "[delete_pct:1..99] [reads:1..10000000] [parent_dir]\n", argv[0]);
         return 2;
     }
     if (argc <= 4) reads = total;
+    const uint64_t deleted_for_validation =
+        static_cast<uint64_t>(total) * static_cast<uint64_t>(delete_pct) / 100;
+    const uint64_t survivor_count_for_validation =
+        static_cast<uint64_t>(total) - deleted_for_validation;
+    const uint64_t survivor_value_bytes =
+        survivor_count_for_validation * static_cast<uint64_t>(value_bytes);
+    constexpr uint64_t kMinimumSurvivorPayloadBytes = 8ull << 20;
+    if (survivor_value_bytes < kMinimumSurvivorPayloadBytes) {
+        std::fprintf(stderr,
+            "survivor working set too small: value_payload=%llu required_min=%llu bytes "
+            "(increase total/value_bytes or lower delete_pct)\n",
+            static_cast<unsigned long long>(survivor_value_bytes),
+            static_cast<unsigned long long>(kMinimumSurvivorPayloadBytes));
+        return 2;
+    }
     const fs::path parent = argc > 5 ? fs::path(argv[5]) : fs::temp_directory_path();
     if (parent.empty() || parent == parent.root_path()) {
         std::fprintf(stderr, "unsafe range benchmark parent directory\n");
@@ -206,6 +230,9 @@ int main(int argc, char** argv) {
         lsm::Options opt;
         opt.db_path = dir.string();
         opt.sync_wal = false;
+        // Tombstone point-read working set must exceed the cache; avoid reporting
+        // only fully cached lookups as representative of SST point-read behavior.
+        opt.block_cache_capacity = 4ull << 20;
         opt.level0_trigger = 1;
         lsm::DB db(opt);
         const std::string value(static_cast<size_t>(value_bytes), 'x');
@@ -243,9 +270,9 @@ int main(int argc, char** argv) {
         if (ok) {
             const lsm::Stats baseline = db.GetStats(true);
             if (!MaintenanceIdle(baseline)) ok = false;
-            std::printf("[baseline] writes=%d write_sec=%.3f ops/s=%.0f L0=%zu "
+            std::printf("[baseline] writes=%d write_sec=%.3f ops/s=%.0f block_cache_bytes=%zu L0=%zu "
                 "flushes=%llu compactions=%llu\n",
-                total, write_sec, total / write_sec,
+                total, write_sec, total / write_sec, opt.block_cache_capacity,
                 baseline.level_files.empty() ? 0 : baseline.level_files[0],
                 static_cast<unsigned long long>(baseline.flushes),
                 static_cast<unsigned long long>(baseline.compactions));
