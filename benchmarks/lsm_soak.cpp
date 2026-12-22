@@ -196,8 +196,8 @@ namespace {
             window.buckets[i] = after.buckets[i] >= before.buckets[i]
                 ? after.buckets[i] - before.buckets[i] : 0;
         if (after.count_overflow || before.count_overflow ||
-            after.eligible_overflow || before.eligible_overflow ||
-            after.bucket_overflow || before.bucket_overflow)
+            after.eligible_count_overflow || before.eligible_count_overflow ||
+            after.buckets_overflow || before.buckets_overflow)
             return "status=unavailable reason=overflow";
         if (window.count == 0 || window.eligible_count == 0)
             return "status=unavailable reason=no_samples";
@@ -565,7 +565,7 @@ int main(int argc, char** argv) {
         if (!report) { std::fprintf(stderr, "cannot open report %s\n", cfg.report.c_str()); return 2; }
     }
 
-    SoakLog(report, "[LSM-DIAGNOSTIC-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\\n");
+    SoakLog(report, "[LSM-DIAGNOSTIC-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\n");
     SoakLog(report, "[soak] seconds=%d keys=%llu threads=%d read_pct=%d vmin=%zu vmax=%zu sync=%d "
         "profile=%d measure_write_path=%d sample_every=%u dir=%s\n",
         cfg.seconds, static_cast<unsigned long long>(cfg.keys), cfg.threads,
@@ -620,7 +620,7 @@ int main(int argc, char** argv) {
     try {
         db = std::make_unique<lsm::DB>(opt);
         const auto recovery = db->GetStats();
-        SoakLog(report, "[recovery] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu\\n",
+        SoakLog(report, "[recovery] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu\n",
             recovery.recovery_metrics_available ? 1 : 0,
             static_cast<unsigned long long>(recovery.recovery_total_ns),
             static_cast<unsigned long long>(recovery.recovery_manifest_ns),
@@ -777,16 +777,16 @@ int main(int argc, char** argv) {
                 ? static_cast<double>(bg_flush_ns_delta) /
                     static_cast<double>(bg_flush_count_delta) / 1.0e6
                 : 0.0;
-            SoakLog(report, "[lock_latency] flush_wait %s\\n",
+            SoakLog(report, "[lock_latency] flush_wait %s\n",
                 HistogramWindowSummary(prev.write_path.flush_mutex_wait_latency,
                     s.write_path.flush_mutex_wait_latency).c_str());
-            SoakLog(report, "[lock_latency] flush_hold %s\\n",
+            SoakLog(report, "[lock_latency] flush_hold %s\n",
                 HistogramWindowSummary(prev.write_path.flush_mutex_hold_latency,
                     s.write_path.flush_mutex_hold_latency).c_str());
-            SoakLog(report, "[lock_latency] compaction_wait %s\\n",
+            SoakLog(report, "[lock_latency] compaction_wait %s\n",
                 HistogramWindowSummary(prev.write_path.compaction_mutex_wait_latency,
                     s.write_path.compaction_mutex_wait_latency).c_str());
-            SoakLog(report, "[lock_latency] compaction_hold %s\\n",
+            SoakLog(report, "[lock_latency] compaction_hold %s\n",
                 HistogramWindowSummary(prev.write_path.compaction_mutex_hold_latency,
                     s.write_path.compaction_mutex_hold_latency).c_str());
             SoakLog(report,
@@ -898,7 +898,7 @@ int main(int argc, char** argv) {
                 *line += "_calls_overflow=" + std::to_string(calls_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
-                *line += "_eligible_overflow=" +
+                *line += "_eligible_count_overflow=" +
                     std::to_string(eligible_calls_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
@@ -1040,21 +1040,21 @@ int main(int argc, char** argv) {
                 "write_p95_us_approx=[%.3f,%.3f] write_p95_available=%d "
                 "write_p99_us_approx=[%.3f,%.3f] write_p99_available=%d write_max_sampled_us=%.3f "
                 "write_total_ns_overflow=%d write_count_overflow=%d write_buckets_overflow=%d "
-                "write_eligible_overflow=%d write_ratio_available=%d "
+                "write_eligible_count_overflow=%d write_ratio_available=%d "
                 "write_sampling_scope=%s write_mixed_sampling_intervals=%d "
                 "flush_eligible=%llu flush_sampled=%llu flush_ratio=%.6f flush_ratio_available=%d flush_every=%u "
                 "flush_sampling_scope=%s flush_mixed_sampling_intervals=%d "
                 "flush_p95_ms_approx=[%.3f,%.3f] flush_p95_available=%d flush_total_ns_overflow=%d "
-                "flush_count_overflow=%d flush_buckets_overflow=%d flush_eligible_overflow=%d "
+                "flush_count_overflow=%d flush_buckets_overflow=%d flush_eligible_count_overflow=%d "
                 "build_eligible=%llu build_sampled=%llu build_ratio=%.6f build_ratio_available=%d build_every=%u "
                 "build_sampling_scope=%s build_mixed_sampling_intervals=%d "
                 "build_p95_ms_approx=[%.3f,%.3f] build_p95_available=%d build_total_ns_overflow=%d "
-                "build_count_overflow=%d build_buckets_overflow=%d build_eligible_overflow=%d "
+                "build_count_overflow=%d build_buckets_overflow=%d build_eligible_count_overflow=%d "
                 "compaction_eligible=%llu compaction_sampled=%llu compaction_ratio=%.6f compaction_ratio_available=%d "
                 "compaction_every=%u compaction_sampling_scope=%s compaction_mixed_sampling_intervals=%d "
                 "compaction_p95_ms_approx=[%.3f,%.3f] compaction_p95_available=%d "
                 "compaction_total_ns_overflow=%d compaction_count_overflow=%d compaction_buckets_overflow=%d "
-                "compaction_eligible_overflow=%d\n",
+                "compaction_eligible_count_overflow=%d\n",
                 static_cast<unsigned long long>(p.write_latency.eligible_count),
                 static_cast<unsigned long long>(p.write_latency.count), p.write_latency.ObservedSamplingRatio(),
                 p.write_latency.sampling_interval,

@@ -596,17 +596,17 @@ int main(int argc, char** argv) {
     std::error_code ec;
     const bool db_path_exists = std::filesystem::exists(cfg.db_path, ec);
     if (ec) {
-        std::fprintf(stderr, "cannot inspect DB path: %s\\n", ec.message().c_str());
+        std::fprintf(stderr, "cannot inspect DB path: %s\n", ec.message().c_str());
         return 2;
     }
     if (db_path_exists) {
         if (!std::filesystem::is_directory(cfg.db_path, ec) || ec) {
-            std::fprintf(stderr, "DB path exists and is not a directory; refusing to modify it: %s\\n",
+            std::fprintf(stderr, "DB path exists and is not a directory; refusing to modify it: %s\n",
                 cfg.db_path.c_str());
             return 2;
         }
         if (!std::filesystem::is_empty(cfg.db_path, ec) || ec) {
-            std::fprintf(stderr, "DB path must be empty; refusing to delete or overwrite existing data: %s\\n",
+            std::fprintf(stderr, "DB path must be empty; refusing to delete or overwrite existing data: %s\n",
                 cfg.db_path.c_str());
             return 2;
         }
@@ -639,7 +639,7 @@ int main(int argc, char** argv) {
         ";lock_free_bp=" + std::to_string(opt.lock_free_backpressure ? 1 : 0) +
         ";async_rotation=" + std::to_string(opt.async_rotation_io ? 1 : 0);
 
-    std::printf("[LSM-DIAGNOSTIC-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\\n");
+    std::printf("[LSM-DIAGNOSTIC-META] schema=3 units=ns counters=window_delta validity=explicit unavailable=N/A timing=overlap-aware\n");
     std::printf("[PROFILE-ENV] commit=%s compiler=%s compiler_version=%s build_type=%s "
         "os=%s arch=%s hardware_threads=%u\n",
         LSM_PROFILE_GIT_COMMIT_SHA, LSM_PROFILE_COMPILER_ID,
@@ -656,7 +656,7 @@ int main(int argc, char** argv) {
     try {
         lsm::DB db(opt);
         const auto before_stats = db.GetStats();
-        std::printf("[PROFILE-RECOVERY] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu\\n",
+        std::printf("[PROFILE-RECOVERY] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu\n",
             before_stats.recovery_metrics_available ? 1 : 0,
             static_cast<unsigned long long>(before_stats.recovery_total_ns),
             static_cast<unsigned long long>(before_stats.recovery_manifest_ns),
@@ -730,7 +730,7 @@ int main(int argc, char** argv) {
         if (cfg.measure && (after_stats.write_calls != total_ops ||
             after_stats.write_successes != total_ops || after_stats.write_failures != 0)) {
             std::fprintf(stderr,
-                "write request accounting mismatch calls=%llu success=%llu failures=%llu expected=%llu\\n",
+                "write request accounting mismatch calls=%llu success=%llu failures=%llu expected=%llu\n",
                 static_cast<unsigned long long>(after_stats.write_calls),
                 static_cast<unsigned long long>(after_stats.write_successes),
                 static_cast<unsigned long long>(after_stats.write_failures),
@@ -778,7 +778,7 @@ int main(int argc, char** argv) {
         std::error_code remove_error;
         std::filesystem::remove_all(cfg.db_path, remove_error);
         if (remove_error)
-            std::fprintf(stderr, "warning: cannot remove temporary DB path: %s\\n",
+            std::fprintf(stderr, "warning: cannot remove temporary DB path: %s\n",
                 remove_error.message().c_str());
     }
     return 0;
