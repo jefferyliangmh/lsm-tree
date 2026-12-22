@@ -1365,7 +1365,7 @@ int main(int argc, char** argv) {
         SoakLog(report,
             "[profile_final] snapshot=%s immutable_enqueue_to_publish_latency_sum_ms=%s "
             "flush_published_delta=%s flush_scheduler_completed_delta=%s "
-            "compaction_completed_delta=%s compaction_output_bytes_delta=%s\\n",
+            "compaction_completed_delta=%s compaction_output_bytes_delta=%s\n",
             final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
             immutable_publish_ms.c_str(), flush_published_value.c_str(),
             flush_scheduler_completed_value.c_str(), compaction_completed_value.c_str(),
