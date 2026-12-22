@@ -211,6 +211,13 @@ namespace {
         const lsm::LatencyHistogramSnapshot& after) {
         lsm::LatencyHistogramSnapshot window;
         window.sampling_interval = after.sampling_interval;
+        // 两端都来自运行中的弱一致快照，因此不能要求它们是静止快照；
+        // 但必须确认窗口使用同一采样策略，且样本数不超过 eligible 次数。
+        if (before.mixed_sampling_intervals || after.mixed_sampling_intervals ||
+            before.sampling_interval == 0 ||
+            before.sampling_interval != after.sampling_interval ||
+            before.per_shard_sampling != after.per_shard_sampling)
+            return "status=unavailable reason=mixed_or_incompatible_sampling";
         if (after.count < before.count || after.eligible_count < before.eligible_count)
             return "status=unavailable reason=counter_regression";
         for (size_t i = 0; i < window.buckets.size(); ++i)
@@ -224,6 +231,8 @@ namespace {
             after.eligible_count_overflow || before.eligible_count_overflow ||
             after.buckets_overflow || before.buckets_overflow)
             return "status=unavailable reason=overflow";
+        if (window.count > window.eligible_count)
+            return "status=unavailable reason=sample_count_exceeds_eligible";
         if (window.count == 0 || window.eligible_count == 0)
             return "status=unavailable reason=no_samples";
         const auto p50 = window.PercentileBounds(50.0);
