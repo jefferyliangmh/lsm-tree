@@ -56,7 +56,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          # A/B compares HEAD^ with HEAD^^; fetch at least the current commit
+          # and both parents so the baseline is resolvable on a shallow runner.
+          fetch-depth: 3
       - name: Capture Linux measurement environment
         run: |
           mkdir -p out/ci
