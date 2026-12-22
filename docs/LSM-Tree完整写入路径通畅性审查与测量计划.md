@@ -623,3 +623,11 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 - 新 HEAD 必须重新通过 Linux GCC Release 全量构建/CTest、Linux TSan；metrics overhead、实际写入矩阵、Soak 均使用同一 SHA 归档。
 - 性能验收以 5 轮交错配对中位数和 MAD/CV 为准：若 1/64 或仅计数模式没有稳定下降，或任何计数、采样、overflow、TSan 测试失败，回退该缓存优化。
 - 不改变 collect_write_path_stats、采样默认值、WAL/MANIFEST 持久化和恢复语义；Windows 仍按开发阶段约定暂跳过，合并前补跑。
+
+
+## 28. 性能 A/B 必须同 runner、同硬件（2026-12-22）
+
+- 对比 84546f9 与 57661d7 两份已有归档时发现 runner 硬件发生变化：前者 Intel Xeon Platinum 8370C，后者 AMD EPYC 7763。即使 CPU 数量、Ubuntu 和内核相同，也不能把跨微架构的 ns/op 差值归因于 TLS 分片缓存。
+- 因此这两份历史数据只保留为各自运行的诊断记录，不作为优化收益/回退判据。
+- CI 新增同 runner parent-vs-HEAD A/B：在同一 Linux job 中构建 HEAD^ 基线版 benchmark，与当前 HEAD 使用相同编译器、机器、参数和负载；五轮交错运行，每个版本每轮内部执行 5 次交错模式测量。
+- 每轮轮换先后顺序，记录 baseline/head SHA 与完整日志。后续按同轮配对中位数、MAD 和各模式相对 disabled 的增量判定；不以单次绝对吞吐或跨 runner 历史数据决策。

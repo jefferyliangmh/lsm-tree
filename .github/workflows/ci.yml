@@ -94,6 +94,31 @@ jobs:
           set -o pipefail
           mkdir -p out/ci
           ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
+      - name: Same-runner parent-vs-HEAD metrics overhead A/B
+        if: startsWith(github.ref, 'refs/heads/correctness/')
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci
+          baseline_sha="$(git rev-parse HEAD^)"
+          head_sha="$(git rev-parse HEAD)"
+          echo "[same_runner_ab] baseline_sha=$baseline_sha head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
+          git worktree add --detach /tmp/lsm-metrics-baseline "$baseline_sha"
+          cmake -S /tmp/lsm-metrics-baseline -B /tmp/lsm-metrics-baseline-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/lsm-metrics-baseline-build --target lsm_bench_metrics_overhead --parallel 2
+          for round in 1 2 3 4 5; do
+            echo "[pair] round=$round" | tee -a out/ci/metrics-overhead-same-runner.log
+            if (( round % 2 == 1 )); then
+              echo "[variant] baseline" | tee -a out/ci/metrics-overhead-same-runner.log
+              /tmp/lsm-metrics-baseline-build/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
+              echo "[variant] head" | tee -a out/ci/metrics-overhead-same-runner.log
+              ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
+            else
+              echo "[variant] head" | tee -a out/ci/metrics-overhead-same-runner.log
+              ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
+              echo "[variant] baseline" | tee -a out/ci/metrics-overhead-same-runner.log
+              /tmp/lsm-metrics-baseline-build/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
+            fi
+          done
       - name: Actual DB write performance matrix (repeated)
         run: |
           ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention.log
@@ -212,6 +237,7 @@ jobs:
             out/ci/write-path-profile-baseline.tsv
             out/ci/soak-profile.log
             out/ci/metrics-overhead.log
+            out/ci/metrics-overhead-same-runner.log
             out/ci/write-contention.log
             out/ci/write-contention-cas5.log
             out/ci/write-contention-cas10.log
