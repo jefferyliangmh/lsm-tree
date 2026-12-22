@@ -58,11 +58,12 @@ namespace lsm {
         virtual Status Submit(const std::vector<Request>& reqs) = 0;
 
         // 功能: 阻塞等待本批完成，输出其 user_data 与各自 Status。
-        // 参数: n 期望收割笔数（实现以真实在飞数为准，多退少补不挂死）；
-        //   completed 输出标签数组；statuses 输出对应结果（读失败/短读在
-        //   对应元素上报）。返回: 等待操作本身的状态。
-        // 失败语义: 返回失败前同样排空全部在飞请求（WR-D2），返回后
-        //   调用方即可安全释放缓冲；本批结果不可用。
+        // 参数: n 调用方预期收割笔数；completed 输出实际完成标签；statuses
+        //   输出一一对应的结果（读失败/短读在对应元素上报）。
+        // 返回: 若 n 与实际提交数不匹配，返回 InvalidArgument，但必须先排空
+        //   整批；结果向量尽可能包含所有实际完成的请求。
+        // 失败语义: 输出分配失败、收割错误或 n 不匹配时，返回前仍须排空
+        //   全部在飞请求。返回后调用方可安全释放所有 Request 缓冲。
         // 线程安全: 同 Submit；completed/statuses 下标一一对应。
         virtual Status Wait(unsigned n,
             std::vector<uint64_t>* completed,

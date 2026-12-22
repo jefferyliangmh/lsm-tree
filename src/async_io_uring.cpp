@@ -27,8 +27,15 @@
 // ============================================================================
 
 #include "lsm/async_io.h"
+#include "lsm/util/thread_pool.h"
 
+#include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <climits>
+#include <chrono>
+#include <memory>
+#include <mutex>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -48,10 +55,11 @@ namespace lsm {
         public:
             UringAsyncIO() = default;
 
-            // 析构释放环资源（仅初始化成功时）。WR-D2：退出环之前必须
-            // 排空在飞请求——thread_local 实例随线程退出销毁，若仍有在飞
-            // I/O，内核会继续 DMA 写已释放的调用方缓冲。
+            // 析构前等待 fallback worker 完成；ring 路径则必须收割所有 CQE。
+            // 成员销毁时不会再有后台任务引用本对象的状态数组。
             ~UringAsyncIO() override {
+                if (mode_ == Mode::kFallback)
+                    WaitFallbackTasks();
 #ifdef HAS_LIBURING
                 if (ring_inited_) {
                     if (inflight_ != 0) DrainInflight(inflight_);
@@ -66,115 +74,93 @@ namespace lsm {
             // 参数: reqs 本批请求（buf/文件须存活到 Wait 后）。返回: 提交结果。
             // 线程安全: 实例 thread_local；同线程 Submit/Wait 须串行。
             Status Submit(const std::vector<Request>& reqs) override {
+                if (mode_ != Mode::kIdle)
+                    return Status(Code::kBusy, "async I/O batch already submitted");
                 if (reqs.empty()) return Status::OK();
 
+                for (const auto& request : reqs) {
+                    if (!request.file || !request.buf || request.len == 0)
+                        return Status::InvalidArgument("invalid async I/O request");
+                }
 #ifdef HAS_LIBURING
-                // 首次 Submit 时初始化 io_uring；失败则永久标记不可用
-                // 分支: 惰性初始化——避免不用异步读的进程白付建环成本；
-                //   64 = SQ/CQ 深度（覆盖典型一批 SST 预取量，2 的幂是内核要求）。
-                if (!ring_inited_ && !uring_failed_) {
-                    int ret = io_uring_queue_init(64, &ring_, 0);
+                bool can_use_uring = true;
+                for (const auto& request : reqs) {
+                    void* native = request.file->NativeHandle();
+                    const auto raw = reinterpret_cast<intptr_t>(native);
+                    if (!native || raw < 0 || request.len > UINT_MAX) {
+                        can_use_uring = false;
+                        break;
+                    }
+                }
+                if (can_use_uring && !ring_inited_ && !uring_failed_) {
+                    const int ret = io_uring_queue_init(64, &ring_, 0);
                     if (ret < 0) {
-                        // 初始化失败（内核禁用/权限等）：只告警一次，本实例
-                        // 永久走线程池回退，不再反复尝试。
                         std::fprintf(stderr,
-                            "[io_uring] queue_init failed: %s, "
-                            "using thread-pool fallback\n",
+                            "[io_uring] queue_init failed: %s, using bounded fallback pool\n",
                             std::strerror(-ret));
                         uring_failed_ = true;
-                    }
-                    else {
+                    } else {
                         std::fprintf(stderr, "[io_uring] initialized successfully\n");
                         ring_inited_ = true;
                     }
                 }
-
-                // 分支: 环可用 → io_uring 主路径；否则落到下方线程池回退。
-                if (ring_inited_) {
-                    // 上次失败若留下未提交 SQE，其缓冲已由调用方释放。
-                    // 提交队列尾退回到内核已消费的位置，丢弃这些 SQE。
-                    // 已进入内核的请求不在这个区间里，不受影响。
+                if (can_use_uring && ring_inited_) {
+                    try {
+                        uring_tags_.resize(reqs.size());
+                        uring_expected_bytes_.resize(reqs.size());
+                    } catch (...) {
+                        return Status(Code::kIOError);
+                    }
+                    for (size_t i = 0; i < reqs.size(); ++i) {
+                        uring_tags_[i] = reqs[i].user_data;
+                        uring_expected_bytes_[i] = reqs[i].len;
+                    }
                     if (ring_.sq.ktail)
                         ring_.sq.sqe_tail = *ring_.sq.ktail;
-                    // WR-D2：io_uring_submit 的返回值是"本次真正进入内核的
-                    // SQE 数"，可能少于环内待提交数。必须按实际提交数记账，
-                    // 否则未提交的 SQE 滞留环内，会与下一批的完成事件错位。
-                    size_t inflight = 0;   // 已进内核、尚未收割的请求数
-                    size_t queued = 0;     // 已填 SQE、尚未提交的数量
-                    // 未提交 SQE 还没进内核，把提交尾拨回去即可丢弃，
-                    // 不会触发 DMA。必须在返回前做完，否则下次 Submit 会提交它们。
+                    size_t inflight = 0, queued = 0;
                     auto drop_unsubmitted = [&]() noexcept {
-                        if (ring_.sq.ktail)
-                            ring_.sq.sqe_tail = *ring_.sq.ktail;
+                        if (ring_.sq.ktail) ring_.sq.sqe_tail = *ring_.sq.ktail;
                         queued = 0;
                     };
-                    // 提交环内全部待提交 SQE，按真实提交数推进 inflight。
-                    // 提交数大于本批记账时，多出来的是不应存在的 SQE：计入在飞
-                    // 并返回错误，迫使错误路径把它们收割掉，而不是让 queued 下溢。
                     auto flush_sq = [&]() -> int {
-                        int ret = io_uring_submit(&ring_);
+                        const int ret = io_uring_submit(&ring_);
                         if (ret < 0) return ret;
                         const size_t submitted = static_cast<size_t>(ret);
                         inflight += submitted;
-                        if (submitted > queued) {
-                            queued = 0;
-                            return -EIO;
-                        }
+                        if (submitted > queued) { queued = 0; return -EIO; }
                         queued -= submitted;
                         return ret;
                     };
-                    auto fail_inflight = [&](Status st) -> Status {
+                    auto fail_inflight = [&](Status status) -> Status {
                         drop_unsubmitted();
                         if (inflight != 0) DrainInflight(inflight);
-                        inflight = 0;
-                        return st;
+                        return status;
                     };
-                    // 循环: 逐笔取 SQE 填入读请求；遍历完本批即止。
-                    for (auto& r : reqs) {
+                    for (size_t i = 0; i < reqs.size(); ++i) {
                         auto* sqe = io_uring_get_sqe(&ring_);
-                        // 分支: SQ 环满 → 先把已填的先提交腾位，再取一次；
-                        // 仍取不到说明批大小超出环容量，报错。
                         if (!sqe) {
                             if (flush_sq() < 0)
-                                return fail_inflight(Status::IOError(
-                                    "io_uring_submit failed"));
+                                return fail_inflight(Status(Code::kIOError));
                             sqe = io_uring_get_sqe(&ring_);
-                            if (!sqe)
-                                return fail_inflight(Status::IOError("SQ ring full"));
+                            if (!sqe) return fail_inflight(Status(Code::kIOError));
                         }
-                        // NativeHandle 里编码的是 fd（见 env_posix.cpp）。
-                        int fd = static_cast<int>(
-                            reinterpret_cast<intptr_t>(r.file->NativeHandle()));
-                        // prep_read = 内核侧 pread：偏移随 SQE 携带，无共享指针。
-                        io_uring_prep_read(sqe, fd, r.buf,
-                            static_cast<unsigned>(r.len), r.offset);
-                        sqe->user_data = r.user_data;   // 标签原样带回 CQE 供对账
+                        const int fd = static_cast<int>(
+                            reinterpret_cast<intptr_t>(reqs[i].file->NativeHandle()));
+                        io_uring_prep_read(sqe, fd, reqs[i].buf,
+                            static_cast<unsigned>(reqs[i].len), reqs[i].offset);
+                        sqe->user_data = static_cast<uint64_t>(i);
                         ++queued;
                     }
-
-                    // 一次系统调用提交整批（含上面腾位时未提交的余量）。
-                    int ret = flush_sq();
-                    if (ret < 0) {
-                        // WR-D2：提交失败时可能已有请求在飞（含此前腾位提交
-                        // 的部分）。先丢掉仍停在 SQ 上的 SQE，再收割全部在飞
-                        // CQE，调用方才能安全释放缓冲。
-                        return fail_inflight(Status::IOError(
-                            std::string("io_uring_submit: ") + std::strerror(-ret)));
-                    }
-                    if (queued != 0) {
-                        // 提交数与入队数不符属异常状态；同样先丢未提交再排空。
-                        return fail_inflight(Status::IOError(
-                            "io_uring_submit count mismatch"));
-                    }
-
+                    const int ret = flush_sq();
+                    if (ret < 0 || queued != 0)
+                        return fail_inflight(Status(Code::kIOError));
                     inflight_ = inflight;
                     mode_ = Mode::kUring;
                     return Status::OK();
                 }
 #endif
-
-                // 回退：线程池并行 pread
-                ThreadPoolFallback(reqs);
+                const Status fallback = ThreadPoolFallback(reqs);
+                if (!fallback.ok()) return fallback;
                 mode_ = Mode::kFallback;
                 return Status::OK();
             }
@@ -186,65 +172,112 @@ namespace lsm {
             Status Wait(unsigned n,
                 std::vector<uint64_t>* completed,
                 std::vector<Status>* statuses) override {
-                completed->clear();
-                statuses->clear();
-
-                // 分支: 按 Submit 选定的模式收割；kIdle（无在飞批）则空手而归。
+                if (completed) completed->clear();
+                if (statuses) statuses->clear();
+                if (mode_ == Mode::kIdle) {
+                    if (!completed || !statuses)
+                        return Status::InvalidArgument("null async I/O result vector");
+                    return Status::OK();
+                }
+                if (!completed || !statuses) {
+                    if (mode_ == Mode::kUring) {
+#ifdef HAS_LIBURING
+                        const size_t target = inflight_;
+                        if (target != 0) DrainInflight(target);
+                        inflight_ = 0;
+#endif
+                    } else WaitFallbackTasks();
+                    mode_ = Mode::kIdle;
+                    return Status::InvalidArgument("null async I/O result vector");
+                }
                 if (mode_ == Mode::kUring) {
 #ifdef HAS_LIBURING
-                    // WR-D2：收割以"真实在飞数"为准而非调用方的 n——内核
-                    // 可能短提交，多等会挂死、少等会漏收割导致缓冲提前释放。
                     const size_t target = inflight_;
+                    bool collect_results = true;
+                    try {
+                        completed->reserve(target);
+                        statuses->reserve(target);
+                    } catch (...) { collect_results = false; }
+                    if (!collect_results) {
+                        if (target != 0) DrainInflight(target);
+                        inflight_ = 0;
+                        mode_ = Mode::kIdle;
+                        return Status(Code::kIOError);
+                    }
                     size_t waited = 0;
-                    // 循环: 从 CQ 环逐笔取完成事件直到收满在飞批；
-                    // 完成顺序由内核决定，靠 user_data 对账而非下标。
                     while (waited < target) {
                         struct io_uring_cqe* cqe = nullptr;
-                        int ret = io_uring_wait_cqe(&ring_, &cqe);
+                        const int ret = io_uring_wait_cqe(&ring_, &cqe);
                         if (ret < 0) {
-                            // 等待失败（如 EINTR）：剩余请求仍在飞，绝不能
-                            // 直接返回让调用方释放缓冲。先排空全部在飞 CQE
-                            // （失败则本实例永久回退），再上报错误。
-                            DrainInflight(target - waited);
+                            if (target > waited) DrainInflight(target - waited);
                             inflight_ = 0;
                             mode_ = Mode::kIdle;
-                            return Status::IOError(
-                                std::string("io_uring_wait_cqe: ") + std::strerror(-ret));
+                            return Status(Code::kIOError);
                         }
-                        // 分支: CQE.res < 0 是 -errno（该笔读失败）；
-                        // >= 0 为实际读到的字节数，按成功上报。
-                        if (waited < n) {
-                            if (cqe->res < 0) {
-                                completed->push_back(cqe->user_data);
-                                statuses->push_back(
-                                    Status::IOError(std::string("async read: ") +
-                                        std::strerror(-cqe->res)));
-                            }
-                            else {
-                                completed->push_back(cqe->user_data);
-                                statuses->push_back(Status::OK());
-                            }
-                        }
-                        // 关键: cqe_seen 推进 CQ 头指针归还槽位，漏掉会积压环。
+                        const uint64_t raw_index = cqe->user_data;
+                        const int result = cqe->res;
                         io_uring_cqe_seen(&ring_, cqe);
                         ++waited;
+                        try {
+                            if (raw_index >= uring_tags_.size()) {
+                                collect_results = false;
+                            } else {
+                                const size_t index = static_cast<size_t>(raw_index);
+                                completed->push_back(uring_tags_[index]);
+                                if (result < 0 ||
+                                    static_cast<size_t>(result) != uring_expected_bytes_[index]) {
+                                    statuses->push_back(Status::IOError(
+                                        result < 0 ? "asynchronous read failed"
+                                                   : "short asynchronous read"));
+                                } else {
+                                    statuses->push_back(Status::OK());
+                                }
+                            }
+                        } catch (...) { collect_results = false; }
+                        if (!collect_results) {
+                            completed->clear();
+                            statuses->clear();
+                            if (target > waited) DrainInflight(target - waited);
+                            inflight_ = 0;
+                            mode_ = Mode::kIdle;
+                            return Status(Code::kIOError);
+                        }
                     }
                     inflight_ = 0;
+                    mode_ = Mode::kIdle;
+                    if (n != target)
+                        return Status::InvalidArgument(
+                            "io_uring wait count differs from submitted batch");
+                    return Status::OK();
+#else
+                    mode_ = Mode::kIdle;
+                    return Status(Code::kIOError);
 #endif
                 }
-                else if (mode_ == Mode::kFallback) {
-                    // 回退模式：ThreadPoolFallback 已 join 全部线程，结果
-                    // 现成，按下标拷贝前 min(n, 批大小) 笔即可。
-                    unsigned cnt = std::min<unsigned>(
-                        n, static_cast<unsigned>(fallback_statuses_.size()));
-                    for (unsigned i = 0; i < cnt; ++i) {
+
+                WaitFallbackTasks();
+                bool collect_results = true;
+                try {
+                    completed->reserve(fallback_tags_.size());
+                    statuses->reserve(fallback_statuses_.size());
+                    for (size_t i = 0; i < fallback_tags_.size(); ++i) {
                         completed->push_back(fallback_tags_[i]);
                         statuses->push_back(fallback_statuses_[i]);
                     }
+                } catch (...) {
+                    collect_results = false;
+                    completed->clear();
+                    statuses->clear();
                 }
-
-                mode_ = Mode::kIdle;   // 本批收割完毕，回到空闲态
-                return Status::OK();
+                const bool count_matches = n == fallback_tags_.size();
+                mode_ = Mode::kIdle;
+                fallback_requests_.clear();
+                fallback_tags_.clear();
+                fallback_statuses_.clear();
+                if (!count_matches)
+                    return Status::InvalidArgument(
+                        "fallback wait count differs from submitted batch");
+                return collect_results ? Status::OK() : Status(Code::kIOError);
             }
 
         private:
@@ -252,28 +285,30 @@ namespace lsm {
             enum class Mode { kIdle, kUring, kFallback };
 
 #ifdef HAS_LIBURING
-            // WR-D2：排空 count 笔在飞请求的完成事件。错误路径专用——
-            // 只有收割完 CQE，内核才不会继续 DMA 写调用方即将释放的缓冲。
-            // 等待持续失败（环已不可信）时永久标记回退：宁可放弃 io_uring，
-            // 也不允许在飞请求悬空。析构前同样调用，保证环退出时无在飞 I/O。
+            // WR-D2：排空 count 笔在飞请求的完成事件。只有收割完 CQE，
+            // 内核才不会继续访问调用方即将释放的缓冲。
+            // CQ 等待错误先重试；即使错误持续，也不能提前 queue_exit 并把
+            // 用户缓冲视为安全。此处宁可停留在排空点，也不允许潜在 UAF。
             void DrainInflight(size_t count) noexcept {
                 size_t drained = 0;
-                int consecutive_failures = 0;
+                unsigned consecutive_failures = 0;
+                bool reported = false;
                 while (drained < count) {
                     struct io_uring_cqe* cqe = nullptr;
-                    int ret = io_uring_wait_cqe(&ring_, &cqe);
+                    const int ret = io_uring_wait_cqe(&ring_, &cqe);
                     if (ret < 0) {
-                        if (++consecutive_failures >= 64) {
-                            // 环已不可信：永久回退线程池，避免后续批次错位。
-                            uring_failed_ = true;
-                            ring_inited_ = false;
-                            io_uring_queue_exit(&ring_);
+                        if (consecutive_failures < 64) ++consecutive_failures;
+                        if (consecutive_failures == 64 && !reported) {
                             std::fprintf(stderr,
-                                "[io_uring] drain failed (%s); permanent fallback\n",
-                                std::strerror(-ret));
-                            return;
+                                "[io_uring] repeated CQ wait errors (%d); "
+                                "still draining to protect caller buffers\n", -ret);
+                            reported = true;
                         }
-                        continue;   // EINTR 等瞬时错误：重试收割
+                        if (consecutive_failures >= 64)
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        else
+                            std::this_thread::yield();
+                        continue;
                     }
                     consecutive_failures = 0;
                     io_uring_cqe_seen(&ring_, cqe);
@@ -282,63 +317,88 @@ namespace lsm {
             }
 #endif
 
-            // 功能: io_uring 不可用时的兜底——每请求一个线程并行 pread。
-            // 线程池并行 pread：每个请求一个 std::thread
-            // 对 OpenBatch 的 N 个请求，总耗时 ≈ 最慢的那个 pread
-            // 注意: 各线程只写自己下标的 tags/statuses 槽位，无数据竞争；
-            //   join 之后（happens-before）Wait 才能安全读结果。
-            void ThreadPoolFallback(const std::vector<Request>& reqs) {
-                // 进程级只告警一次（relaxed 足够：仅去重打印，无数据依赖）。
+            // 功能: io_uring 不可用时的兜底——固定数量 worker 并行 pread。
+            // Submit 仅把请求放入持久线程池，不在提交线程里创建/等待子线程；
+            // Wait 通过剩余任务计数收敛批次，并确保所有 worker 都不再访问缓冲。
+            Status ThreadPoolFallback(const std::vector<Request>& reqs) {
                 static std::atomic<int> announced{ 0 };
-                if (announced.exchange(1, std::memory_order_relaxed) == 0) {
-                    std::fprintf(stderr, "[io_uring] thread-pool fallback, %zu reqs\n",
-                        reqs.size());
-                }
-
-                fallback_tags_.assign(reqs.size(), 0);
-                fallback_statuses_.assign(reqs.size(), Status::OK());
-
-                // 单笔请求的同步执行体：线程内与内联回退共用，写各自槽位。
-                auto run_one = [this, &reqs](size_t i) {
-                    Slice result;
-                    Status st = reqs[i].file->Read(
-                        reqs[i].offset, reqs[i].len, &result,
-                        static_cast<char*>(reqs[i].buf));
-                    fallback_tags_[i] = reqs[i].user_data;
-                    fallback_statuses_[i] = st;
-                };
-
-                std::vector<std::thread> threads;
-                threads.reserve(reqs.size());
-                // WR-D3：线程资源耗尽时 emplace_back 会抛异常；若放任逃逸，
-                // 已创建的 joinable std::thread 析构即 std::terminate。这里
-                // 捕获后把剩余请求全部内联执行（与 compaction worker 创建
-                // 失败回退 inline 的既有模式一致），保证每笔都有结果。
-                size_t spawned = 0;
+                if (announced.exchange(1, std::memory_order_relaxed) == 0)
+                    std::fprintf(stderr, "[io_uring] using bounded persistent fallback pool\n");
                 try {
-                    // 循环: 每笔请求起一个线程执行同步 Read（内部 pread）；
-                    // 各线程写入互不重叠的数组槽位。
-                    for (size_t i = 0; i < reqs.size(); ++i) {
-                        threads.emplace_back(run_one, i);
-                        ++spawned;
+                    if (!fallback_pool_) {
+                        const unsigned hw = std::thread::hardware_concurrency();
+                        const int workers = static_cast<int>(
+                            std::max(1u, std::min(4u, hw == 0 ? 2u : hw)));
+                        fallback_pool_ = std::make_unique<util::ThreadPool>(
+                            workers, "async-io-fallback", false);
+                    }
+                    fallback_requests_ = reqs;
+                    fallback_tags_.resize(reqs.size());
+                    fallback_statuses_.assign(reqs.size(), Status::OK());
+                } catch (...) {
+                    return Status(Code::kIOError);
+                }
+                for (size_t i = 0; i < reqs.size(); ++i)
+                    fallback_tags_[i] = reqs[i].user_data;
+                {
+                    std::lock_guard<std::mutex> lk(fallback_mutex_);
+                    fallback_remaining_ = reqs.size();
+                }
+                for (size_t i = 0; i < reqs.size(); ++i) {
+                    try {
+                        if (!fallback_pool_->Submit([this, i] { RunFallbackOne(i); }))
+                            RunFallbackOne(i);
+                    } catch (...) {
+                        for (size_t j = i; j < reqs.size(); ++j)
+                            RunFallbackOne(j);
+                        break;
                     }
                 }
-                catch (...) {
-                    for (size_t i = spawned; i < reqs.size(); ++i) run_one(i);
+                return Status::OK();
+            }
+
+            void RunFallbackOne(size_t index) noexcept {
+                Status status;
+                try {
+                    const auto& request = fallback_requests_[index];
+                    Slice result;
+                    status = request.file->Read(request.offset, request.len, &result,
+                        static_cast<char*>(request.buf));
+                    if (status.ok() && result.size() != request.len)
+                        status = Status::IOError("short asynchronous read");
+                } catch (...) {
+                    status = Status(Code::kIOError);
                 }
-                // 循环: join 全部线程——Submit 返回时结果已就绪（同步式回退）。
-                for (auto& t : threads) t.join();
+                fallback_statuses_[index] = std::move(status);
+                {
+                    std::lock_guard<std::mutex> lk(fallback_mutex_);
+                    if (fallback_remaining_ != 0) --fallback_remaining_;
+                }
+                fallback_cv_.notify_all();
+            }
+
+            void WaitFallbackTasks() noexcept {
+                std::unique_lock<std::mutex> lk(fallback_mutex_);
+                fallback_cv_.wait(lk, [this] { return fallback_remaining_ == 0; });
             }
 
 #ifdef HAS_LIBURING
             struct io_uring ring_ {};       // SQ/CQ 环句柄；仅本线程访问
             bool ring_inited_ = false;      // 环已初始化成功；仅本线程访问
             bool uring_failed_ = false;     // 初始化失败过→本实例永久走回退
-            size_t inflight_ = 0;           // 已进内核未收割的请求数；仅本线程访问
+            size_t inflight_ = 0;
+            std::vector<uint64_t> uring_tags_;
+            std::vector<size_t> uring_expected_bytes_;
 #endif
-            Mode                  mode_ = Mode::kIdle;  // 当前批次模式；仅本线程访问
-            std::vector<uint64_t> fallback_tags_;       // 回退模式各笔标签；下标=提交序号
-            std::vector<Status>   fallback_statuses_;   // 回退模式各笔结果；join 后读取
+            Mode mode_ = Mode::kIdle;
+            std::vector<Request> fallback_requests_;
+            std::vector<uint64_t> fallback_tags_;
+            std::vector<Status> fallback_statuses_;
+            std::mutex fallback_mutex_;
+            std::condition_variable fallback_cv_;
+            size_t fallback_remaining_ = 0;
+            // Last member: joins workers before the state they reference is destroyed.
+            std::unique_ptr<util::ThreadPool> fallback_pool_;
         };
 
     } // namespace

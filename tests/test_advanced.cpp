@@ -16,12 +16,14 @@
 // 注意事项: 平台分支仅限临时目录选择；db 析构后再删目录。
 // ============================================================================
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <map>
 #include <random>
@@ -534,6 +536,71 @@ static void TestSchedulerBackpressureProgress() {
         CHECK(st.flush_bytes > 0);
     }
     CleanupDir(opt.db_path);
+}
+
+// 验证 AsyncIOBackend Wait 在 n 不匹配时仍排空整批，且短读必须失败。
+static void TestAsyncIOBackendWaitLifecycle() {
+    const std::string path = FreshPath("async_io_wait_lifecycle.bin");
+    auto* fs = lsm::FileSystem::Default();
+    std::unique_ptr<lsm::WritableFile> writable;
+    CHECK(fs->NewWritableFile(path, &writable).ok());
+    const std::string payload = "0123456789abcdef";
+    if (writable) {
+        CHECK(writable->Append(lsm::Slice(payload.data(), payload.size())).ok());
+        CHECK(writable->Sync().ok());
+    }
+    writable.reset();
+
+    std::unique_ptr<lsm::RandomAccessFile> file;
+    CHECK(fs->NewRandomAccessFile(path, &file).ok());
+    if (!file) { CleanupDir(path); return; }
+
+    auto* backend = lsm::AsyncIOBackend::Default();
+    std::array<char, 16> first{};
+    std::array<char, 8> second{};
+    std::vector<lsm::AsyncIOBackend::Request> requests = {
+        { file.get(), 0, first.data(), first.size(), 101 },
+        { file.get(), 4, second.data(), second.size(), 202 }
+    };
+    CHECK(backend->Submit(requests).ok());
+    const auto busy = backend->Submit(requests);
+    CHECK(!busy.ok() && busy.code() == lsm::Code::kBusy);
+
+    std::vector<uint64_t> completed;
+    std::vector<lsm::Status> statuses;
+    const auto mismatch = backend->Wait(1, &completed, &statuses);
+    CHECK(!mismatch.ok() && mismatch.code() == lsm::Code::kInvalidArgument);
+    CHECK(completed.size() == 2);
+    CHECK(statuses.size() == 2);
+    if (completed.size() == 2) {
+        std::sort(completed.begin(), completed.end());
+        CHECK(completed[0] == 101 && completed[1] == 202);
+    }
+    CHECK(std::string(first.data(), first.size()) == payload);
+    CHECK(std::string(second.data(), second.size()) == payload.substr(4, 8));
+    CHECK(statuses.size() == 2 && statuses[0].ok() && statuses[1].ok());
+
+    std::array<char, 4> next{};
+    requests = { { file.get(), 8, next.data(), next.size(), 303 } };
+    CHECK(backend->Submit(requests).ok());
+    completed.clear();
+    statuses.clear();
+    CHECK(backend->Wait(1, &completed, &statuses).ok());
+    CHECK(completed.size() == 1 && completed[0] == 303);
+    CHECK(statuses.size() == 1 && statuses[0].ok());
+    CHECK(std::string(next.data(), next.size()) == "89ab");
+
+    std::array<char, 32> short_read{};
+    requests = { { file.get(), 0, short_read.data(), short_read.size(), 404 } };
+    CHECK(backend->Submit(requests).ok());
+    completed.clear();
+    statuses.clear();
+    CHECK(backend->Wait(1, &completed, &statuses).ok());
+    CHECK(completed.size() == 1 && completed[0] == 404);
+    CHECK(statuses.size() == 1 && !statuses[0].ok());
+
+    file.reset();
+    CleanupDir(path);
 }
 
 // 验证 block cache lookup/hit/miss 来自同一组实际 Lookup 事件，
@@ -1904,6 +1971,7 @@ int main() {
     TestC3TrivialMove();
     TestC4PrivatePrefetch();
     TestBlockCacheLookupMetrics();
+    TestAsyncIOBackendWaitLifecycle();
     TestC4CompactionBackoff();
     TestC5WalSizeCap();
     TestC5HybridShortWindow();
