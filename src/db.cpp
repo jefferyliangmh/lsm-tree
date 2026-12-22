@@ -6482,7 +6482,9 @@ namespace lsm {
     // 线程安全: const 可并发；impl_->stats_ 与 EngineCounters 均为 atomic。
     // 注意: WAL 累计 = 已轮转 WAL 的转存值 + 当前活动 WAL 的实时值，
     //       两段相加才是全量（轮转时会转存，见 RotateMemtable）。
-    Stats DB::GetStats() const {
+    Stats DB::GetStats() const { return GetStats(false); }
+
+    Stats DB::GetStats(bool quiescent_snapshot) const {
         Stats s;
         s.puts = impl_->stats_.puts.load(std::memory_order_relaxed);
         s.write_calls = impl_->stats_.write_calls.load(std::memory_order_relaxed);
@@ -6500,63 +6502,63 @@ namespace lsm {
         s.write_stops = impl_->stats_.write_stops.load(std::memory_order_relaxed);
         s.immutable_memtables_peak = impl_->stats_.immutable_memtables_peak.load(
             std::memory_order_relaxed);
-        s.write_path.capacity_wait = impl_->stats_.capacity_wait.Snapshot();
-        s.write_path.capacity_mutex_wait = impl_->stats_.capacity_mutex_wait.Snapshot();
-        s.write_path.capacity_recheck_lock_wait = impl_->stats_.capacity_recheck_lock_wait.Snapshot();
+        s.write_path.capacity_wait = snapshot_metrics(impl_->stats_.capacity_wait);
+        s.write_path.capacity_mutex_wait = snapshot_metrics(impl_->stats_.capacity_mutex_wait);
+        s.write_path.capacity_recheck_lock_wait = snapshot_metrics(impl_->stats_.capacity_recheck_lock_wait);
         s.write_path.capacity_wait_ns = s.write_path.capacity_wait.EstimatedTotalNs();
-        s.write_path.write_lock_wait = impl_->stats_.write_lock_wait.Snapshot();
-        s.write_path.write_lock_hold = impl_->stats_.write_lock_hold.Snapshot();
-        s.write_path.memtable_lock_hold = impl_->stats_.memtable_lock_hold.Snapshot();
-        s.write_path.completion_lock_hold = impl_->stats_.completion_lock_hold.Snapshot();
+        s.write_path.write_lock_wait = snapshot_metrics(impl_->stats_.write_lock_wait);
+        s.write_path.write_lock_hold = snapshot_metrics(impl_->stats_.write_lock_hold);
+        s.write_path.memtable_lock_hold = snapshot_metrics(impl_->stats_.memtable_lock_hold);
+        s.write_path.completion_lock_hold = snapshot_metrics(impl_->stats_.completion_lock_hold);
         s.write_path.write_lock_wait_ns = s.write_path.write_lock_wait.EstimatedTotalNs();
-        s.write_path.wal_append = impl_->stats_.wal_append.Snapshot();
+        s.write_path.wal_append = snapshot_metrics(impl_->stats_.wal_append);
         s.write_path.wal_append_ns = s.write_path.wal_append.EstimatedTotalNs();
-        s.write_path.memtable_lock_wait = impl_->stats_.memtable_lock_wait.Snapshot();
+        s.write_path.memtable_lock_wait = snapshot_metrics(impl_->stats_.memtable_lock_wait);
         s.write_path.memtable_lock_wait_ns = s.write_path.memtable_lock_wait.EstimatedTotalNs();
-        s.write_path.memtable_add = impl_->stats_.memtable_add.Snapshot();
+        s.write_path.memtable_add = snapshot_metrics(impl_->stats_.memtable_add);
         s.write_path.memtable_add_ns = s.write_path.memtable_add.EstimatedTotalNs();
-        s.write_path.rotation = impl_->stats_.rotation.Snapshot();
+        s.write_path.rotation = snapshot_metrics(impl_->stats_.rotation);
         s.write_path.rotation_ns = s.write_path.rotation.EstimatedTotalNs();
-        s.write_path.checkpoint_gate_wait = impl_->stats_.checkpoint_gate_wait.Snapshot();
-        s.write_path.completion_prepare = impl_->stats_.completion_prepare.Snapshot();
-        s.write_path.completion_prepare_lock_wait = impl_->stats_.completion_prepare_lock_wait.Snapshot();
-        s.write_path.completion_prepare_reserve = impl_->stats_.completion_prepare_reserve.Snapshot();
-        s.write_path.completion_publish = impl_->stats_.completion_publish.Snapshot();
-        s.write_path.completion_range_update = impl_->stats_.completion_range_update.Snapshot();
-        s.write_path.ryw_cache_miss_lock_wait = impl_->stats_.ryw_cache_miss_lock_wait.Snapshot();
-        s.write_path.completion_lock_wait = impl_->stats_.completion_lock_wait.Snapshot();
-        s.write_path.write_batch_accounting = impl_->stats_.write_batch_accounting.Snapshot();
-        s.write_path.read_your_writes_publish = impl_->stats_.read_your_writes_publish.Snapshot();
-        s.write_path.memtable_key_encode = impl_->stats_.memtable_key_encode.Snapshot();
-        s.write_path.memtable_shard_lock_wait = impl_->stats_.memtable_shard_lock_wait.Snapshot();
-        s.write_path.memtable_skiplist_search = impl_->stats_.memtable_skiplist_search.Snapshot();
-        s.write_path.memtable_skiplist_node_create = impl_->stats_.memtable_skiplist_node_create.Snapshot();
-        s.write_path.memtable_skiplist_node_link = impl_->stats_.memtable_skiplist_node_link.Snapshot();
-        s.write_path.memtable_skiplist_random_height = impl_->stats_.memtable_skiplist_random_height.Snapshot();
-        s.write_path.memtable_skiplist_node_initialize = impl_->stats_.memtable_skiplist_node_initialize.Snapshot();
-        s.write_path.memtable_skiplist_node_copy = impl_->stats_.memtable_skiplist_node_copy.Snapshot();
-        s.write_path.memtable_skiplist_accounting = impl_->stats_.memtable_skiplist_accounting.Snapshot();
-        s.write_path.memtable_arena_fast_allocate = impl_->stats_.memtable_arena_fast_allocate.Snapshot();
-        s.write_path.memtable_arena_standard_block_allocate = impl_->stats_.memtable_arena_standard_block_allocate.Snapshot();
-        s.write_path.memtable_arena_large_object_allocate = impl_->stats_.memtable_arena_large_object_allocate.Snapshot();
-        s.write_path.memtable_flat_chunk_allocate = impl_->stats_.memtable_flat_chunk_allocate.Snapshot();
-        s.write_path.memtable_meta_lock_wait = impl_->stats_.memtable_meta_lock_wait.Snapshot();
-        s.write_path.memtable_meta_append = impl_->stats_.memtable_meta_append.Snapshot();
-        s.write_path.memtable_flat_record_append = impl_->stats_.memtable_flat_record_append.Snapshot();
-        s.write_path.memtable_flat_run_merge = impl_->stats_.memtable_flat_run_merge.Snapshot();
-        s.write_path.memtable_flat_snapshot_publish = impl_->stats_.memtable_flat_snapshot_publish.Snapshot();
-        s.write_path.memtable_flat_index_accounting = impl_->stats_.memtable_flat_index_accounting.Snapshot();
-        s.write_path.rotation_lock_wait = impl_->stats_.rotation_lock_wait.Snapshot();
-        s.write_path.rotation_write_lock_wait = impl_->stats_.rotation_write_lock_wait.Snapshot();
-        s.write_path.rotation_memtable_lock_wait = impl_->stats_.rotation_memtable_lock_wait.Snapshot();
-        s.write_path.rotation_file_number_lock_wait = impl_->stats_.rotation_file_number_lock_wait.Snapshot();
-        s.write_path.memtable_global_accounting = impl_->stats_.memtable_global_accounting.Snapshot();
-        s.write_path.memtable_flat_global_accounting = impl_->stats_.memtable_flat_global_accounting.Snapshot();
-        s.write_path.write_commit_accounting = impl_->stats_.write_commit_accounting.Snapshot();
-        s.write_path.rotation_prepare = impl_->stats_.rotation_prepare.Snapshot();
-        s.write_path.rotation_commit = impl_->stats_.rotation_commit.Snapshot();
-        s.write_path.flush_schedule_submit = impl_->stats_.flush_schedule_submit.Snapshot();
-        s.write_path.compaction_schedule_submit = impl_->stats_.compaction_schedule_submit.Snapshot();
+        s.write_path.checkpoint_gate_wait = snapshot_metrics(impl_->stats_.checkpoint_gate_wait);
+        s.write_path.completion_prepare = snapshot_metrics(impl_->stats_.completion_prepare);
+        s.write_path.completion_prepare_lock_wait = snapshot_metrics(impl_->stats_.completion_prepare_lock_wait);
+        s.write_path.completion_prepare_reserve = snapshot_metrics(impl_->stats_.completion_prepare_reserve);
+        s.write_path.completion_publish = snapshot_metrics(impl_->stats_.completion_publish);
+        s.write_path.completion_range_update = snapshot_metrics(impl_->stats_.completion_range_update);
+        s.write_path.ryw_cache_miss_lock_wait = snapshot_metrics(impl_->stats_.ryw_cache_miss_lock_wait);
+        s.write_path.completion_lock_wait = snapshot_metrics(impl_->stats_.completion_lock_wait);
+        s.write_path.write_batch_accounting = snapshot_metrics(impl_->stats_.write_batch_accounting);
+        s.write_path.read_your_writes_publish = snapshot_metrics(impl_->stats_.read_your_writes_publish);
+        s.write_path.memtable_key_encode = snapshot_metrics(impl_->stats_.memtable_key_encode);
+        s.write_path.memtable_shard_lock_wait = snapshot_metrics(impl_->stats_.memtable_shard_lock_wait);
+        s.write_path.memtable_skiplist_search = snapshot_metrics(impl_->stats_.memtable_skiplist_search);
+        s.write_path.memtable_skiplist_node_create = snapshot_metrics(impl_->stats_.memtable_skiplist_node_create);
+        s.write_path.memtable_skiplist_node_link = snapshot_metrics(impl_->stats_.memtable_skiplist_node_link);
+        s.write_path.memtable_skiplist_random_height = snapshot_metrics(impl_->stats_.memtable_skiplist_random_height);
+        s.write_path.memtable_skiplist_node_initialize = snapshot_metrics(impl_->stats_.memtable_skiplist_node_initialize);
+        s.write_path.memtable_skiplist_node_copy = snapshot_metrics(impl_->stats_.memtable_skiplist_node_copy);
+        s.write_path.memtable_skiplist_accounting = snapshot_metrics(impl_->stats_.memtable_skiplist_accounting);
+        s.write_path.memtable_arena_fast_allocate = snapshot_metrics(impl_->stats_.memtable_arena_fast_allocate);
+        s.write_path.memtable_arena_standard_block_allocate = snapshot_metrics(impl_->stats_.memtable_arena_standard_block_allocate);
+        s.write_path.memtable_arena_large_object_allocate = snapshot_metrics(impl_->stats_.memtable_arena_large_object_allocate);
+        s.write_path.memtable_flat_chunk_allocate = snapshot_metrics(impl_->stats_.memtable_flat_chunk_allocate);
+        s.write_path.memtable_meta_lock_wait = snapshot_metrics(impl_->stats_.memtable_meta_lock_wait);
+        s.write_path.memtable_meta_append = snapshot_metrics(impl_->stats_.memtable_meta_append);
+        s.write_path.memtable_flat_record_append = snapshot_metrics(impl_->stats_.memtable_flat_record_append);
+        s.write_path.memtable_flat_run_merge = snapshot_metrics(impl_->stats_.memtable_flat_run_merge);
+        s.write_path.memtable_flat_snapshot_publish = snapshot_metrics(impl_->stats_.memtable_flat_snapshot_publish);
+        s.write_path.memtable_flat_index_accounting = snapshot_metrics(impl_->stats_.memtable_flat_index_accounting);
+        s.write_path.rotation_lock_wait = snapshot_metrics(impl_->stats_.rotation_lock_wait);
+        s.write_path.rotation_write_lock_wait = snapshot_metrics(impl_->stats_.rotation_write_lock_wait);
+        s.write_path.rotation_memtable_lock_wait = snapshot_metrics(impl_->stats_.rotation_memtable_lock_wait);
+        s.write_path.rotation_file_number_lock_wait = snapshot_metrics(impl_->stats_.rotation_file_number_lock_wait);
+        s.write_path.memtable_global_accounting = snapshot_metrics(impl_->stats_.memtable_global_accounting);
+        s.write_path.memtable_flat_global_accounting = snapshot_metrics(impl_->stats_.memtable_flat_global_accounting);
+        s.write_path.write_commit_accounting = snapshot_metrics(impl_->stats_.write_commit_accounting);
+        s.write_path.rotation_prepare = snapshot_metrics(impl_->stats_.rotation_prepare);
+        s.write_path.rotation_commit = snapshot_metrics(impl_->stats_.rotation_commit);
+        s.write_path.flush_schedule_submit = snapshot_metrics(impl_->stats_.flush_schedule_submit);
+        s.write_path.compaction_schedule_submit = snapshot_metrics(impl_->stats_.compaction_schedule_submit);
         s.write_path.skiplist_node_allocations = impl_->stats_.skiplist_node_allocations.load(std::memory_order_relaxed);
         s.write_path.skiplist_node_bytes = impl_->stats_.skiplist_node_bytes.load(std::memory_order_relaxed);
         s.write_path.arena_fast_allocations = impl_->stats_.arena_fast_allocations.load(std::memory_order_relaxed);
@@ -6593,39 +6595,39 @@ namespace lsm {
         s.write_path.immutable_publish_ns = impl_->stats_.immutable_publish_ns.load(std::memory_order_relaxed);
         s.write_path.compaction_lock_hold_ns =
             impl_->stats_.compaction_lock_hold_ns.load(std::memory_order_relaxed);
-        s.write_path.write_latency = impl_->stats_.write_latency.Snapshot();
-        s.write_path.flush_latency = impl_->stats_.flush_latency.Snapshot();
-        s.write_path.flush_build_latency = impl_->stats_.flush_build_latency.Snapshot();
-        s.write_path.compaction_latency = impl_->stats_.compaction_latency.Snapshot();
-        s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
-        s.write_path.wal_metadata_commit = impl_->stats_.wal_metadata_commit.Snapshot();
-        s.write_path.flush_builder_open = impl_->stats_.flush_builder_open.Snapshot();
-        s.write_path.flush_iterate_add = impl_->stats_.flush_iterate_add.Snapshot();
-        s.write_path.flush_finish = impl_->stats_.flush_finish.Snapshot();
-        s.write_path.flush_file_sync = impl_->stats_.flush_file_sync.Snapshot();
-        s.write_path.flush_directory_sync = impl_->stats_.flush_directory_sync.Snapshot();
-        s.write_path.flush_reader_open = impl_->stats_.flush_reader_open.Snapshot();
-        s.write_path.flush_manifest_commit = impl_->stats_.flush_manifest_commit.Snapshot();
-        s.write_path.flush_publish = impl_->stats_.flush_publish.Snapshot();
-        s.write_path.flush_reclaim = impl_->stats_.flush_reclaim.Snapshot();
-        s.write_path.compaction_plan = impl_->stats_.compaction_plan.Snapshot();
-        s.write_path.compaction_prepare = impl_->stats_.compaction_prepare.Snapshot();
-        s.write_path.compaction_run = impl_->stats_.compaction_run.Snapshot();
-        s.write_path.compaction_input_read = impl_->stats_.compaction_input_read.Snapshot();
-        s.write_path.compaction_merge_pipeline = impl_->stats_.compaction_merge_pipeline.Snapshot();
-        s.write_path.compaction_output_open = impl_->stats_.compaction_output_open.Snapshot();
-        s.write_path.compaction_output_build = impl_->stats_.compaction_output_build.Snapshot();
-        s.write_path.compaction_output_finish = impl_->stats_.compaction_output_finish.Snapshot();
-        s.write_path.compaction_output_sync = impl_->stats_.compaction_output_sync.Snapshot();
-        s.write_path.compaction_commit = impl_->stats_.compaction_commit.Snapshot();
-        s.write_path.compaction_directory_sync = impl_->stats_.compaction_directory_sync.Snapshot();
-        s.write_path.compaction_reader_open = impl_->stats_.compaction_reader_open.Snapshot();
-        s.write_path.compaction_manifest_commit = impl_->stats_.compaction_manifest_commit.Snapshot();
-        s.write_path.compaction_reclaim = impl_->stats_.compaction_reclaim.Snapshot();
+        s.write_path.write_latency = snapshot_metrics(impl_->stats_.write_latency);
+        s.write_path.flush_latency = snapshot_metrics(impl_->stats_.flush_latency);
+        s.write_path.flush_build_latency = snapshot_metrics(impl_->stats_.flush_build_latency);
+        s.write_path.compaction_latency = snapshot_metrics(impl_->stats_.compaction_latency);
+        s.write_path.wal_encode = snapshot_metrics(impl_->stats_.wal_encode);
+        s.write_path.wal_metadata_commit = snapshot_metrics(impl_->stats_.wal_metadata_commit);
+        s.write_path.flush_builder_open = snapshot_metrics(impl_->stats_.flush_builder_open);
+        s.write_path.flush_iterate_add = snapshot_metrics(impl_->stats_.flush_iterate_add);
+        s.write_path.flush_finish = snapshot_metrics(impl_->stats_.flush_finish);
+        s.write_path.flush_file_sync = snapshot_metrics(impl_->stats_.flush_file_sync);
+        s.write_path.flush_directory_sync = snapshot_metrics(impl_->stats_.flush_directory_sync);
+        s.write_path.flush_reader_open = snapshot_metrics(impl_->stats_.flush_reader_open);
+        s.write_path.flush_manifest_commit = snapshot_metrics(impl_->stats_.flush_manifest_commit);
+        s.write_path.flush_publish = snapshot_metrics(impl_->stats_.flush_publish);
+        s.write_path.flush_reclaim = snapshot_metrics(impl_->stats_.flush_reclaim);
+        s.write_path.compaction_plan = snapshot_metrics(impl_->stats_.compaction_plan);
+        s.write_path.compaction_prepare = snapshot_metrics(impl_->stats_.compaction_prepare);
+        s.write_path.compaction_run = snapshot_metrics(impl_->stats_.compaction_run);
+        s.write_path.compaction_input_read = snapshot_metrics(impl_->stats_.compaction_input_read);
+        s.write_path.compaction_merge_pipeline = snapshot_metrics(impl_->stats_.compaction_merge_pipeline);
+        s.write_path.compaction_output_open = snapshot_metrics(impl_->stats_.compaction_output_open);
+        s.write_path.compaction_output_build = snapshot_metrics(impl_->stats_.compaction_output_build);
+        s.write_path.compaction_output_finish = snapshot_metrics(impl_->stats_.compaction_output_finish);
+        s.write_path.compaction_output_sync = snapshot_metrics(impl_->stats_.compaction_output_sync);
+        s.write_path.compaction_commit = snapshot_metrics(impl_->stats_.compaction_commit);
+        s.write_path.compaction_directory_sync = snapshot_metrics(impl_->stats_.compaction_directory_sync);
+        s.write_path.compaction_reader_open = snapshot_metrics(impl_->stats_.compaction_reader_open);
+        s.write_path.compaction_manifest_commit = snapshot_metrics(impl_->stats_.compaction_manifest_commit);
+        s.write_path.compaction_reclaim = snapshot_metrics(impl_->stats_.compaction_reclaim);
         {
             // 共享锁保障 impl_->wal_ 指针读取与轮转的独占替换互斥。
             std::shared_lock write_lk(impl_->write_mu_);
-            const auto wal_stats = impl_->wal_ ? impl_->wal_->GetWriteStats() : WAL::WriteStats{};
+            const auto wal_stats = impl_->wal_ ? impl_->wal_->GetWriteStats(quiescent_snapshot) : WAL::WriteStats{};
             s.write_path.wal_mutex_wait_ns = impl_->stats_.wal_mutex_wait_ns.load(std::memory_order_relaxed) +
                 wal_stats.mutex_wait_ns;
             s.write_path.wal_queue_wait_ns = impl_->stats_.wal_queue_wait_ns.load(std::memory_order_relaxed) +
@@ -6636,27 +6638,27 @@ namespace lsm {
             s.write_path.wal_cas_completion_wait_ns =
                 impl_->stats_.wal_cas_completion_wait_ns.load(std::memory_order_relaxed) +
                 wal_stats.cas_completion_wait_ns;
-            s.write_path.wal_group_commit_wait = impl_->stats_.wal_group_commit_wait.Snapshot();
+            s.write_path.wal_group_commit_wait = snapshot_metrics(impl_->stats_.wal_group_commit_wait);
             MergeDurationSnapshot(&s.write_path.wal_group_commit_wait,
                 wal_stats.group_commit_wait);
-            s.write_path.wal_cas_batch_wait = impl_->stats_.wal_cas_batch_wait.Snapshot();
+            s.write_path.wal_cas_batch_wait = snapshot_metrics(impl_->stats_.wal_cas_batch_wait);
             MergeDurationSnapshot(&s.write_path.wal_cas_batch_wait,
                 wal_stats.cas_batch_wait);
             const auto merge_duration = [](DurationSnapshot total, const DurationSnapshot& active) {
                 MergeDurationSnapshot(&total, active);
                 return total;
             };
-            s.write_path.wal_cas_node_acquire = merge_duration(impl_->stats_.wal_cas_node_acquire.Snapshot(), wal_stats.cas_node_acquire);
-            s.write_path.wal_cas_node_recycle = merge_duration(impl_->stats_.wal_cas_node_recycle.Snapshot(), wal_stats.cas_node_recycle);
-            s.write_path.wal_cas_enqueue_reserve = merge_duration(impl_->stats_.wal_cas_enqueue_reserve.Snapshot(), wal_stats.cas_enqueue_reserve);
-            s.write_path.wal_cas_enqueue_link = merge_duration(impl_->stats_.wal_cas_enqueue_link.Snapshot(), wal_stats.cas_enqueue_link);
-            s.write_path.wal_cas_queue_drain = merge_duration(impl_->stats_.wal_cas_queue_drain.Snapshot(), wal_stats.cas_queue_drain);
-            s.write_path.wal_cas_batch_assemble = merge_duration(impl_->stats_.wal_cas_batch_assemble.Snapshot(), wal_stats.cas_batch_assemble);
-            s.write_path.wal_io_mutex_wait = merge_duration(impl_->stats_.wal_io_mutex_wait.Snapshot(), wal_stats.io_mutex_wait);
-            s.write_path.wal_batch_buffer_build = merge_duration(impl_->stats_.wal_batch_buffer_build.Snapshot(), wal_stats.batch_buffer_build);
-            s.write_path.wal_prepare_write = merge_duration(impl_->stats_.wal_prepare_write.Snapshot(), wal_stats.prepare_write);
-            s.write_path.wal_durable_boundary = merge_duration(impl_->stats_.wal_durable_boundary.Snapshot(), wal_stats.durable_boundary);
-            s.write_path.wal_cas_hole_wait = merge_duration(impl_->stats_.wal_cas_hole_wait.Snapshot(), wal_stats.cas_hole_wait);
+            s.write_path.wal_cas_node_acquire = merge_duration(snapshot_metrics(impl_->stats_.wal_cas_node_acquire), wal_stats.cas_node_acquire);
+            s.write_path.wal_cas_node_recycle = merge_duration(snapshot_metrics(impl_->stats_.wal_cas_node_recycle), wal_stats.cas_node_recycle);
+            s.write_path.wal_cas_enqueue_reserve = merge_duration(snapshot_metrics(impl_->stats_.wal_cas_enqueue_reserve), wal_stats.cas_enqueue_reserve);
+            s.write_path.wal_cas_enqueue_link = merge_duration(snapshot_metrics(impl_->stats_.wal_cas_enqueue_link), wal_stats.cas_enqueue_link);
+            s.write_path.wal_cas_queue_drain = merge_duration(snapshot_metrics(impl_->stats_.wal_cas_queue_drain), wal_stats.cas_queue_drain);
+            s.write_path.wal_cas_batch_assemble = merge_duration(snapshot_metrics(impl_->stats_.wal_cas_batch_assemble), wal_stats.cas_batch_assemble);
+            s.write_path.wal_io_mutex_wait = merge_duration(snapshot_metrics(impl_->stats_.wal_io_mutex_wait), wal_stats.io_mutex_wait);
+            s.write_path.wal_batch_buffer_build = merge_duration(snapshot_metrics(impl_->stats_.wal_batch_buffer_build), wal_stats.batch_buffer_build);
+            s.write_path.wal_prepare_write = merge_duration(snapshot_metrics(impl_->stats_.wal_prepare_write), wal_stats.prepare_write);
+            s.write_path.wal_durable_boundary = merge_duration(snapshot_metrics(impl_->stats_.wal_durable_boundary), wal_stats.durable_boundary);
+            s.write_path.wal_cas_hole_wait = merge_duration(snapshot_metrics(impl_->stats_.wal_cas_hole_wait), wal_stats.cas_hole_wait);
             s.write_path.wal_cas_hole_wait_timeouts = impl_->stats_.wal_cas_hole_wait_timeouts.load(std::memory_order_relaxed) + wal_stats.cas_hole_wait_timeouts;
             s.write_path.wal_cas_hole_wait_wakeups = impl_->stats_.wal_cas_hole_wait_wakeups.load(std::memory_order_relaxed) + wal_stats.cas_hole_wait_wakeups;
             s.write_path.wal_cas_pool_hits = impl_->stats_.wal_cas_pool_hits.load(std::memory_order_relaxed) + wal_stats.cas_pool_hits;
@@ -6666,10 +6668,10 @@ namespace lsm {
             s.write_path.wal_cas_batch_adaptive_skips = impl_->stats_.wal_cas_batch_adaptive_skips.load(std::memory_order_relaxed) + wal_stats.cas_batch_adaptive_skips;
             s.write_path.wal_cas_completion_spin_iterations = impl_->stats_.wal_cas_completion_spin_iterations.load(std::memory_order_relaxed) + wal_stats.cas_completion_spin_iterations;
             s.write_path.wal_cas_completion_yields = impl_->stats_.wal_cas_completion_yields.load(std::memory_order_relaxed) + wal_stats.cas_completion_yields;
-            s.write_path.capacity_fast_check = impl_->stats_.capacity_fast_check.Snapshot();
-            s.write_path.capacity_stop_wait = impl_->stats_.capacity_stop_wait.Snapshot();
-            s.write_path.capacity_slowdown_wait = impl_->stats_.capacity_slowdown_wait.Snapshot();
-            s.write_path.capacity_compaction_backlog_wait = impl_->stats_.capacity_compaction_backlog_wait.Snapshot();
+            s.write_path.capacity_fast_check = snapshot_metrics(impl_->stats_.capacity_fast_check);
+            s.write_path.capacity_stop_wait = snapshot_metrics(impl_->stats_.capacity_stop_wait);
+            s.write_path.capacity_slowdown_wait = snapshot_metrics(impl_->stats_.capacity_slowdown_wait);
+            s.write_path.capacity_compaction_backlog_wait = snapshot_metrics(impl_->stats_.capacity_compaction_backlog_wait);
             s.write_path.wal_append_io_ns = impl_->stats_.wal_append_io_ns.load(std::memory_order_relaxed) +
                 wal_stats.append_io_ns;
             s.write_path.wal_flush_to_os_ns =
@@ -6683,9 +6685,9 @@ namespace lsm {
                 impl_->stats_.wal_flush_to_os_calls.load(std::memory_order_relaxed) + wal_stats.flush_to_os_calls;
             s.write_path.wal_sync_calls =
                 impl_->stats_.wal_sync_calls.load(std::memory_order_relaxed) + wal_stats.sync_calls;
-            s.write_path.wal_encode = impl_->stats_.wal_encode.Snapshot();
+            s.write_path.wal_encode = snapshot_metrics(impl_->stats_.wal_encode);
             MergeDurationSnapshot(&s.write_path.wal_encode, wal_stats.encoding);
-            s.write_path.wal_metadata_commit = impl_->stats_.wal_metadata_commit.Snapshot();
+            s.write_path.wal_metadata_commit = snapshot_metrics(impl_->stats_.wal_metadata_commit);
             MergeDurationSnapshot(&s.write_path.wal_metadata_commit,
                 wal_stats.metadata_commit);
             s.write_path.wal_batches = impl_->stats_.wal_batches.load(std::memory_order_relaxed) +

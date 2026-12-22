@@ -237,6 +237,8 @@ struct LatencyHistogramSnapshot {
     bool per_shard_sampling = false;
     bool mixed_sampling_intervals = false;
     bool shared_sampling_slot = false;
+    // 仅 SnapshotQuiescent 可置 true；调用者保证所有生产者已停止并 join。
+    bool quiescent_snapshot = false;
 
     double ObservedSamplingRatio() const noexcept {
         return eligible_count == 0 ? 0.0 :
@@ -246,8 +248,8 @@ struct LatencyHistogramSnapshot {
     // 零 eligible 代表本窗口没有可观测机会，而不是观测比例为 0%。
     // 快照可能弱一致；若样本数短暂大于 eligible 数，也不能将其当成有效比例。
     bool ObservedSamplingRatioAvailable() const noexcept {
-        return eligible_count != 0 && !count_overflow && !eligible_count_overflow &&
-            count <= eligible_count;
+        return quiescent_snapshot && eligible_count != 0 && !count_overflow &&
+            !eligible_count_overflow && count <= eligible_count;
     }
 
     LatencyPercentileBounds PercentileBounds(double percentile) const noexcept {
@@ -444,6 +446,15 @@ public:
         return out;
     }
 
+    // 仅允许在所有调用 Record/MarkEligible 的线程停止并 join 后调用。
+    // 普通 Snapshot 始终标记弱一致；此接口的静止窗口快照可用于采样率统计。
+    LatencyHistogramSnapshot SnapshotQuiescent() const noexcept {
+        auto out = Snapshot();
+        out.weakly_consistent = false;
+        out.quiescent_snapshot = true;
+        return out;
+    }
+
     // 重置累计窗口。调用方必须先停止并 join 所有 Record/MarkEligible 生产者，
     // 并确保没有并发 Snapshot；采样间隔与已分配分片保留，采样序号从零重新开始。
     void Reset() noexcept {
@@ -575,6 +586,8 @@ struct DurationSnapshot {
     bool per_shard_sampling = false;
     bool mixed_sampling_intervals = false;
     bool shared_sampling_slot = false;
+    // 仅 SnapshotQuiescent 可置 true；调用者保证所有生产者已停止并 join。
+    bool quiescent_snapshot = false;
 
     double ObservedSamplingRatio() const noexcept {
         return eligible_calls == 0 ? 0.0 :
@@ -584,15 +597,15 @@ struct DurationSnapshot {
     // 与直方图相同：没有 eligible 事件时比例不可用；弱一致快照出现 calls > eligible
     // 时也不可用。sampling_interval=0 且 eligible>0 则表示明确的只计数模式，比例为 0。
     bool ObservedSamplingRatioAvailable() const noexcept {
-        return eligible_calls != 0 && !calls_overflow && !eligible_calls_overflow &&
-            calls <= eligible_calls;
+        return quiescent_snapshot && eligible_calls != 0 && !calls_overflow &&
+            !eligible_calls_overflow && calls <= eligible_calls;
     }
 
     // 只有原始样本完整、采样已启用、分母非零且配置一致时，才允许外推阶段总耗时。
     // interval=0 表示只计数不计时；不能因 eligible/calls 饱和而伪造一个 UINT64_MAX 耗时。
     bool EstimatedTotalNsAvailable() const noexcept {
-        return sampling_interval != 0 && calls != 0 && eligible_calls != 0 &&
-            calls <= eligible_calls &&
+        return quiescent_snapshot && sampling_interval != 0 && calls != 0 &&
+            eligible_calls != 0 && calls <= eligible_calls &&
             !total_ns_overflow && !calls_overflow && !eligible_calls_overflow &&
             !mixed_sampling_intervals;
     }
@@ -632,7 +645,14 @@ inline void MergeDurationSnapshot(DurationSnapshot* total,
     total->calls_overflow |= active.calls_overflow;
     total->eligible_calls_overflow |= active.eligible_calls_overflow;
     total->max_ns = std::max(total->max_ns, active.max_ns);
-    if (empty) total->sampling_interval = active.sampling_interval;
+    if (empty) {
+        total->sampling_interval = active.sampling_interval;
+        total->quiescent_snapshot = active.quiescent_snapshot;
+        total->weakly_consistent = active.weakly_consistent;
+    } else {
+        total->quiescent_snapshot = total->quiescent_snapshot && active.quiescent_snapshot;
+        total->weakly_consistent = total->weakly_consistent || active.weakly_consistent;
+    }
     else if (active.eligible_calls != 0 && total->sampling_interval != active.sampling_interval) {
         total->sampling_interval = active.sampling_interval;
         total->mixed_sampling_intervals = true;
@@ -640,7 +660,6 @@ inline void MergeDurationSnapshot(DurationSnapshot* total,
     total->mixed_sampling_intervals |= active.mixed_sampling_intervals;
     total->per_shard_sampling |= active.per_shard_sampling;
     total->shared_sampling_slot |= active.shared_sampling_slot;
-    total->weakly_consistent = true;
 }
 
 class AtomicDurationCounter {
@@ -765,6 +784,18 @@ public:
         return out;
     }
 
+    // 仅允许在所有调用 Record/MarkEligible 的线程停止并 join 后调用。
+    // 普通 Snapshot 保留弱一致语义；只有此静止窗口快照可用于耗时外推。
+    DurationSnapshot SnapshotQuiescent() const noexcept {
+        auto out = Snapshot();
+        // 已合并的历史弱一致数据无法因当前线程静止而变成精确数据。
+        if (!fallback_weak_source_.load(std::memory_order_relaxed)) {
+            out.weakly_consistent = false;
+            out.quiescent_snapshot = true;
+        }
+        return out;
+    }
+
     void Merge(const DurationSnapshot& other) noexcept {
         // WAL 代际收割只向共享后备累计器合并；运行中的 producer shard 不被覆写。
         metrics_detail::SaturatingAdd(
@@ -780,6 +811,8 @@ public:
         if (other.eligible_calls_overflow)
             fallback_eligible_overflow_.store(true, std::memory_order_relaxed);
         metrics_detail::UpdateMaximum(fallback_max_ns_, other.max_ns);
+        if (other.weakly_consistent || !other.quiescent_snapshot)
+            fallback_weak_source_.store(true, std::memory_order_relaxed);
         if (other.mixed_sampling_intervals ||
             (other.eligible_calls != 0 && other.sampling_interval != sampling_interval_)) {
             mixed_intervals_.store(true, std::memory_order_relaxed);
@@ -812,6 +845,7 @@ public:
         fallback_total_overflow_.store(false, std::memory_order_relaxed);
         fallback_calls_overflow_.store(false, std::memory_order_relaxed);
         fallback_eligible_overflow_.store(false, std::memory_order_relaxed);
+        fallback_weak_source_.store(false, std::memory_order_relaxed);
         mixed_intervals_.store(false, std::memory_order_relaxed);
     }
 
@@ -870,6 +904,7 @@ private:
     std::atomic<bool> fallback_shared_sampling_slot_{false};
     std::atomic<bool> fallback_total_overflow_{false}, fallback_calls_overflow_{false};
     std::atomic<bool> fallback_eligible_overflow_{false}, mixed_intervals_{false};
+    std::atomic<bool> fallback_weak_source_{false};
 };
 
 // RAII 阶段计时器。未采中的调用不读取时钟；Stop 可以提前结算且可重复调用。

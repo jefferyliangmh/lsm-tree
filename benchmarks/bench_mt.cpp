@@ -97,6 +97,9 @@ static uint64_t Delta(uint64_t before, uint64_t after) {
 // 否则 1/N 采样会把展示数值低估约 N 倍；也不使用整个生命周期比值替代窗口口径。
 static uint64_t EstimatedDurationDelta(const lsm::DurationSnapshot& before,
     const lsm::DurationSnapshot& after) {
+    // 阶段增量只能从两个静止窗口快照计算；弱一致端点不允许外推。
+    if (before.weakly_consistent || after.weakly_consistent ||
+        !before.quiescent_snapshot || !after.quiescent_snapshot) return 0;
     const uint64_t sampled_ns = Delta(before.total_ns, after.total_ns);
     const uint64_t samples = Delta(before.calls, after.calls);
     const uint64_t eligible = Delta(before.eligible_calls, after.eligible_calls);

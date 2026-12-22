@@ -2211,7 +2211,9 @@ namespace lsm {
     }
 
     // 统计快照：relaxed 读各计数器，允许轻微滞后（仅观测用，不参与判定）。
-    WAL::WriteStats WAL::GetWriteStats() const noexcept {
+    WAL::WriteStats WAL::GetWriteStats() const noexcept { return GetWriteStats(false); }
+
+    WAL::WriteStats WAL::GetWriteStats(bool quiescent_snapshot) const noexcept {
         WriteStats stats;
         stats.mutex_wait_ns = mutex_wait_ns_.load(std::memory_order_relaxed);
         stats.queue_wait_ns = queue_wait_ns_.load(std::memory_order_relaxed);
@@ -2223,23 +2225,23 @@ namespace lsm {
         stats.sync_calls = sync_calls_.load(std::memory_order_relaxed);
         stats.append_io_calls = append_io_calls_.load(std::memory_order_relaxed);
         stats.flush_to_os_calls = flush_to_os_calls_.load(std::memory_order_relaxed);
-        stats.encoding = encoding_duration_.Snapshot();
-        stats.group_commit_wait = group_commit_wait_duration_.Snapshot();
-        stats.metadata_commit = metadata_commit_duration_.Snapshot();
-        stats.cas_batch_wait = cas_batch_wait_duration_.Snapshot();
-        stats.cas_hole_wait = cas_hole_wait_duration_.Snapshot();
+        stats.encoding = snapshot_metrics(encoding_duration_);
+        stats.group_commit_wait = snapshot_metrics(group_commit_wait_duration_);
+        stats.metadata_commit = snapshot_metrics(metadata_commit_duration_);
+        stats.cas_batch_wait = snapshot_metrics(cas_batch_wait_duration_);
+        stats.cas_hole_wait = snapshot_metrics(cas_hole_wait_duration_);
         stats.cas_hole_wait_timeouts = cas_hole_wait_timeouts_.load(std::memory_order_relaxed);
         stats.cas_hole_wait_wakeups = cas_hole_wait_wakeups_.load(std::memory_order_relaxed);
-        stats.cas_node_acquire = cas_node_acquire_duration_.Snapshot();
-        stats.cas_node_recycle = cas_node_recycle_duration_.Snapshot();
-        stats.cas_enqueue_reserve = cas_enqueue_reserve_duration_.Snapshot();
-        stats.cas_enqueue_link = cas_enqueue_link_duration_.Snapshot();
-        stats.cas_queue_drain = cas_queue_drain_duration_.Snapshot();
-        stats.cas_batch_assemble = cas_batch_assemble_duration_.Snapshot();
-        stats.io_mutex_wait = io_mutex_wait_duration_.Snapshot();
-        stats.batch_buffer_build = batch_buffer_build_duration_.Snapshot();
-        stats.prepare_write = prepare_write_duration_.Snapshot();
-        stats.durable_boundary = durable_boundary_duration_.Snapshot();
+        stats.cas_node_acquire = snapshot_metrics(cas_node_acquire_duration_);
+        stats.cas_node_recycle = snapshot_metrics(cas_node_recycle_duration_);
+        stats.cas_enqueue_reserve = snapshot_metrics(cas_enqueue_reserve_duration_);
+        stats.cas_enqueue_link = snapshot_metrics(cas_enqueue_link_duration_);
+        stats.cas_queue_drain = snapshot_metrics(cas_queue_drain_duration_);
+        stats.cas_batch_assemble = snapshot_metrics(cas_batch_assemble_duration_);
+        stats.io_mutex_wait = snapshot_metrics(io_mutex_wait_duration_);
+        stats.batch_buffer_build = snapshot_metrics(batch_buffer_build_duration_);
+        stats.prepare_write = snapshot_metrics(prepare_write_duration_);
+        stats.durable_boundary = snapshot_metrics(durable_boundary_duration_);
         stats.cas_pool_hits = cas_pool_hits_.load(std::memory_order_relaxed);
         stats.cas_pool_misses = cas_pool_misses_.load(std::memory_order_relaxed);
         stats.cas_queue_reserve_retries = cas_queue_reserve_retries_.load(std::memory_order_relaxed);

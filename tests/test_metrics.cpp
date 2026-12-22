@@ -31,7 +31,7 @@ int main() {
         "直方图不应在对象内常驻完整分片指针目录");
     {
         AtomicLatencyHistogram histogram;
-        auto empty = histogram.Snapshot();
+        auto empty = histogram.SnapshotQuiescent();
         REQUIRE_METRIC(empty.count == 0);
         REQUIRE_METRIC(!empty.ObservedSamplingRatioAvailable());
         REQUIRE_METRIC(empty.PercentileNs(50) == 0);
@@ -41,7 +41,7 @@ int main() {
         histogram.Record(3);
         histogram.Record(4);
         histogram.Record(std::numeric_limits<uint64_t>::max());
-        const auto s = histogram.Snapshot();
+        const auto s = histogram.SnapshotQuiescent();
         REQUIRE_METRIC(s.count == 6);
         REQUIRE_METRIC(s.total_ns == std::numeric_limits<uint64_t>::max());
         REQUIRE_METRIC(s.total_ns_overflow);
@@ -74,6 +74,7 @@ int main() {
         REQUIRE_METRIC(!saturated_count.PercentileBounds(50).available);
 
         LatencyHistogramSnapshot zero_sample_ratio;
+        zero_sample_ratio.quiescent_snapshot = true;
         zero_sample_ratio.eligible_count = 64;
         REQUIRE_METRIC(zero_sample_ratio.ObservedSamplingRatioAvailable());
         REQUIRE_METRIC(zero_sample_ratio.ObservedSamplingRatio() == 0.0);
@@ -107,7 +108,7 @@ int main() {
         histogram.Record(1);
         REQUIRE_METRIC(histogram.Snapshot().total_ns_overflow);
         histogram.Reset();
-        auto reset = histogram.Snapshot();
+        auto reset = histogram.SnapshotQuiescent();
         REQUIRE_METRIC(reset.eligible_count == 0 && reset.count == 0);
         REQUIRE_METRIC(reset.total_ns == 0 && reset.max_ns == 0);
         REQUIRE_METRIC(reset.sampling_interval == 2);
@@ -116,7 +117,7 @@ int main() {
         for (int i = 0; i < 2; ++i) {
             ScopedLatencyTimer timer(histogram, true);
         }
-        const auto after = histogram.Snapshot();
+        const auto after = histogram.SnapshotQuiescent();
         REQUIRE_METRIC(after.eligible_count == 2 && after.count == 1);
         REQUIRE_METRIC(after.sampling_interval == 2);
     }
@@ -126,7 +127,7 @@ int main() {
         for (int i = 0; i < 64; ++i) {
             ScopedLatencyTimer timer(default_histogram, true);
         }
-        const auto defaults = default_histogram.Snapshot();
+        const auto defaults = default_histogram.SnapshotQuiescent();
         REQUIRE_METRIC(defaults.sampling_interval == 64);
         REQUIRE_METRIC(defaults.eligible_count == 64);
         REQUIRE_METRIC(defaults.count == 1);
@@ -166,6 +167,7 @@ int main() {
     {
         const uint64_t max = (std::numeric_limits<uint64_t>::max)();
         DurationSnapshot no_events;
+        no_events.quiescent_snapshot = true;
         REQUIRE_METRIC(!no_events.ObservedSamplingRatioAvailable());
         no_events.eligible_calls = 8;
         REQUIRE_METRIC(no_events.ObservedSamplingRatioAvailable());
@@ -298,12 +300,12 @@ int main() {
         AtomicDurationCounter duration;
         duration.Record(10);
         duration.Record(30);
-        const auto d = duration.Snapshot();
+        const auto d = duration.SnapshotQuiescent();
         REQUIRE_METRIC(d.calls == 2 && d.total_ns == 40 && d.max_ns == 30);
         REQUIRE_METRIC(!d.total_ns_overflow);
         AtomicDurationCounter merged;
         merged.Merge(d);
-        const auto m = merged.Snapshot();
+        const auto m = merged.SnapshotQuiescent();
         REQUIRE_METRIC(m.calls == 2 && m.total_ns == 40 && m.max_ns == 30);
         REQUIRE_METRIC(!m.total_ns_overflow);
     }
@@ -313,7 +315,7 @@ int main() {
         duration.Record(std::numeric_limits<uint64_t>::max() - 7);
         duration.Record(8);
         duration.Record(1);
-        const auto saturated = duration.Snapshot();
+        const auto saturated = duration.SnapshotQuiescent();
         REQUIRE_METRIC(saturated.total_ns == std::numeric_limits<uint64_t>::max());
         REQUIRE_METRIC(saturated.total_ns_overflow);
         REQUIRE_METRIC(saturated.EstimatedTotalNsOverflowed());
@@ -323,7 +325,7 @@ int main() {
 
         AtomicDurationCounter merged;
         merged.Merge(saturated);
-        const auto merged_snapshot = merged.Snapshot();
+        const auto merged_snapshot = merged.SnapshotQuiescent();
         REQUIRE_METRIC(merged_snapshot.total_ns == std::numeric_limits<uint64_t>::max());
         REQUIRE_METRIC(merged_snapshot.total_ns_overflow);
         REQUIRE_METRIC(merged_snapshot.EstimatedTotalNsOverflowed());
@@ -342,7 +344,7 @@ int main() {
         duration.SetSamplingInterval(4);
         REQUIRE_METRIC(duration.Snapshot().mixed_sampling_intervals);
         duration.Reset();
-        const auto reset = duration.Snapshot();
+        const auto reset = duration.SnapshotQuiescent();
         REQUIRE_METRIC(reset.eligible_calls == 0 && reset.calls == 0);
         REQUIRE_METRIC(reset.total_ns == 0 && reset.max_ns == 0);
         REQUIRE_METRIC(reset.sampling_interval == 4);
@@ -377,6 +379,7 @@ int main() {
         // 原始样本和未加总的累计值均未溢出，但按 eligible/sample 外推后
         // 超过 uint64_t 上限时，必须单独暴露“估算饱和”状态。
         DurationSnapshot estimated_overflow;
+        estimated_overflow.quiescent_snapshot = true;
         estimated_overflow.total_ns =
             (std::numeric_limits<uint64_t>::max)() / 2 + 1;
         estimated_overflow.calls = 1;
@@ -390,6 +393,7 @@ int main() {
 
         // 精确触及 uint64_t 上限也采用保守的不可精确报告语义。
         DurationSnapshot exact_ceiling;
+        exact_ceiling.quiescent_snapshot = true;
         exact_ceiling.total_ns = (std::numeric_limits<uint64_t>::max)();
         exact_ceiling.calls = 1;
         exact_ceiling.eligible_calls = 1;
@@ -409,7 +413,7 @@ int main() {
         disabled.SetSamplingInterval(0);
         for (int i = 0; i < 8; ++i)
             REQUIRE_METRIC(!disabled.MarkEligible());
-        const auto off = disabled.Snapshot();
+        const auto off = disabled.SnapshotQuiescent();
         REQUIRE_METRIC(off.eligible_calls == 8);
         REQUIRE_METRIC(off.calls == 0);
         REQUIRE_METRIC(off.sampling_interval == 0);
@@ -418,6 +422,7 @@ int main() {
         REQUIRE_METRIC(off.EstimatedTotalNs() == 0);
 
         DurationSnapshot count_saturated_but_not_timed;
+        count_saturated_but_not_timed.quiescent_snapshot = true;
         count_saturated_but_not_timed.sampling_interval = 0;
         count_saturated_but_not_timed.eligible_calls = UINT64_MAX;
         count_saturated_but_not_timed.eligible_calls_overflow = true;
@@ -426,6 +431,7 @@ int main() {
         REQUIRE_METRIC(count_saturated_but_not_timed.EstimatedTotalNs() == 0);
 
         DurationSnapshot mixed_samples;
+        mixed_samples.quiescent_snapshot = true;
         mixed_samples.total_ns = 100;
         mixed_samples.calls = 2;
         mixed_samples.eligible_calls = 8;
@@ -439,7 +445,7 @@ int main() {
         partial.SetSamplingInterval(64);
         for (uint64_t i = 0; i < 100; ++i)
             if (partial.MarkEligible()) partial.Record(100);
-        const auto partial_snapshot = partial.Snapshot();
+        const auto partial_snapshot = partial.SnapshotQuiescent();
         REQUIRE_METRIC(partial_snapshot.eligible_calls == 100);
         REQUIRE_METRIC(partial_snapshot.calls == 1);
         REQUIRE_METRIC(partial_snapshot.EstimatedTotalNs() == 10000);
@@ -463,7 +469,7 @@ int main() {
         t3.join();
         t4.join();
 
-        const auto snapshot = concurrent.Snapshot();
+        const auto snapshot = concurrent.SnapshotQuiescent();
         REQUIRE_METRIC(snapshot.eligible_calls == 4 * kPerThread);
         REQUIRE_METRIC(snapshot.calls == (4 * kPerThread) / 8);
         REQUIRE_METRIC(snapshot.sampling_interval == 8);
@@ -534,7 +540,7 @@ int main() {
             std::this_thread::yield();
         go.store(true, std::memory_order_release);
         for (auto& worker : workers) worker.join();
-        const auto s = sharded.Snapshot();
+        const auto s = sharded.SnapshotQuiescent();
         const uint64_t expected = kThreads * (kPerThread / 8);
         REQUIRE_METRIC(s.eligible_calls == kThreads * kPerThread);
         REQUIRE_METRIC(s.calls == expected);
@@ -581,7 +587,7 @@ int main() {
             std::this_thread::yield();
         go.store(true, std::memory_order_release);
         for (auto& worker : workers) worker.join();
-        const auto s = histogram.Snapshot();
+        const auto s = histogram.SnapshotQuiescent();
         uint64_t bucket_sum = 0;
         for (const auto count : s.buckets) bucket_sum += count;
         REQUIRE_METRIC(s.eligible_count == kThreads * kPerThread);
@@ -591,6 +597,107 @@ int main() {
         REQUIRE_METRIC(!s.eligible_count_overflow && !s.count_overflow);
         REQUIRE_METRIC(s.sampling_interval == 16);
         REQUIRE_METRIC(s.PercentileBounds(50).available);
+    }
+    {
+        // 原子饱和辅助函数必须在边界处保持单调，并在真正超出时设置标志。
+        std::atomic<uint64_t> single{UINT64_MAX - 1};
+        std::atomic<bool> single_overflow{false};
+        REQUIRE_METRIC(metrics_detail::SingleWriterSaturatingIncrement(single, single_overflow) == UINT64_MAX);
+        REQUIRE_METRIC(!single_overflow.load(std::memory_order_relaxed));
+        REQUIRE_METRIC(metrics_detail::SingleWriterSaturatingIncrement(single, single_overflow) == UINT64_MAX);
+        REQUIRE_METRIC(single_overflow.load(std::memory_order_relaxed));
+        std::atomic<uint64_t> shared{UINT64_MAX - 1};
+        std::atomic<bool> shared_overflow{false};
+        REQUIRE_METRIC(metrics_detail::SaturatingIncrement(shared, shared_overflow) == UINT64_MAX);
+        REQUIRE_METRIC(!shared_overflow.load(std::memory_order_relaxed));
+        REQUIRE_METRIC(metrics_detail::SaturatingIncrement(shared, shared_overflow) == UINT64_MAX);
+        REQUIRE_METRIC(shared_overflow.load(std::memory_order_relaxed));
+        std::atomic<uint64_t> sum{UINT64_MAX - 2};
+        std::atomic<bool> sum_overflow{false};
+        metrics_detail::SaturatingAdd(sum, 2, sum_overflow);
+        REQUIRE_METRIC(sum.load(std::memory_order_relaxed) == UINT64_MAX);
+        REQUIRE_METRIC(!sum_overflow.load(std::memory_order_relaxed));
+        metrics_detail::SaturatingAdd(sum, 1, sum_overflow);
+        REQUIRE_METRIC(sum.load(std::memory_order_relaxed) == UINT64_MAX);
+        REQUIRE_METRIC(sum_overflow.load(std::memory_order_relaxed));
+    }
+    {
+        // 并发采样只能得到弱一致快照；不得用于阶段耗时外推。
+        // 生产者停止并 join 后，静止快照恢复估算有效性且字段精确。
+        AtomicDurationCounter duration;
+        duration.SetSamplingInterval(4);
+        std::atomic<bool> start{false};
+        std::atomic<bool> done{false};
+        std::thread writer([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (uint64_t i = 0; i < 20000; ++i)
+                if (duration.MarkEligible()) duration.Record(3);
+            done.store(true, std::memory_order_release);
+        });
+        start.store(true, std::memory_order_release);
+        uint64_t weak_snapshots = 0;
+        bool live_validity_ok = true;
+        do {
+            const auto live = duration.Snapshot();
+            live_validity_ok = live_validity_ok && live.weakly_consistent &&
+                !live.quiescent_snapshot && !live.EstimatedTotalNsAvailable() &&
+                !live.ObservedSamplingRatioAvailable();
+            ++weak_snapshots;
+        } while (!done.load(std::memory_order_acquire));
+        writer.join();
+        const auto stable = duration.SnapshotQuiescent();
+        REQUIRE_METRIC(live_validity_ok);
+        REQUIRE_METRIC(weak_snapshots != 0);
+        REQUIRE_METRIC(!stable.weakly_consistent && stable.quiescent_snapshot);
+        REQUIRE_METRIC(stable.eligible_calls == 20000);
+        REQUIRE_METRIC(stable.calls == 5000);
+        REQUIRE_METRIC(stable.total_ns == 15000);
+        REQUIRE_METRIC(stable.EstimatedTotalNsAvailable());
+        REQUIRE_METRIC(stable.ObservedSamplingRatioAvailable());
+        REQUIRE_METRIC(stable.EstimatedTotalNs() == 60000);
+
+        // 历史弱一致 Merge 不能因为当前没有生产者就被重新标成精确快照。
+        AtomicDurationCounter merged_weak;
+        merged_weak.SetSamplingInterval(4);
+        DurationSnapshot weak_source;
+        weak_source.total_ns = 30;
+        weak_source.calls = 1;
+        weak_source.eligible_calls = 4;
+        weak_source.sampling_interval = 4;
+        merged_weak.Merge(weak_source);
+        const auto still_weak = merged_weak.SnapshotQuiescent();
+        REQUIRE_METRIC(still_weak.weakly_consistent);
+        REQUIRE_METRIC(!still_weak.quiescent_snapshot);
+        REQUIRE_METRIC(!still_weak.EstimatedTotalNsAvailable());
+    }
+    {
+        // 直方图的在线采样率同样不可从跨时点的弱一致分子/分母推导。
+        AtomicLatencyHistogram histogram;
+        histogram.SetSamplingInterval(4);
+        std::atomic<bool> start{false};
+        std::atomic<bool> done{false};
+        std::thread writer([&] {
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (uint64_t i = 0; i < 12000; ++i) {
+                ScopedLatencyTimer timer(histogram, true);
+            }
+            done.store(true, std::memory_order_release);
+        });
+        start.store(true, std::memory_order_release);
+        bool live_validity_ok = true;
+        do {
+            const auto live = histogram.Snapshot();
+            live_validity_ok = live_validity_ok && live.weakly_consistent &&
+                !live.quiescent_snapshot && !live.ObservedSamplingRatioAvailable();
+        } while (!done.load(std::memory_order_acquire));
+        writer.join();
+        const auto stable = histogram.SnapshotQuiescent();
+        REQUIRE_METRIC(live_validity_ok);
+        REQUIRE_METRIC(stable.eligible_count == 12000);
+        REQUIRE_METRIC(stable.count == 3000);
+        REQUIRE_METRIC(stable.ObservedSamplingRatioAvailable());
+        REQUIRE_METRIC(stable.ObservedSamplingRatio() == 0.25);
+        REQUIRE_METRIC(stable.PercentileBounds(95).available);
     }
     {
         AtomicDurationCounter counters[40];
@@ -632,8 +739,8 @@ int main() {
         });
         a.join();
         b.join();
-        const auto first = every4.Snapshot();
-        const auto second = every8.Snapshot();
+        const auto first = every4.SnapshotQuiescent();
+        const auto second = every8.SnapshotQuiescent();
         REQUIRE_METRIC(first.eligible_count == 100);
         REQUIRE_METRIC(first.count == 25);
         REQUIRE_METRIC(first.sampling_interval == 4);
@@ -656,7 +763,7 @@ int main() {
             });
             worker.join();
         }
-        const auto s = churn.Snapshot();
+        const auto s = churn.SnapshotQuiescent();
         const uint64_t expected_samples = kThreads * (kPerThread / 8);
         REQUIRE_METRIC(s.eligible_calls == kThreads * kPerThread);
         REQUIRE_METRIC(s.calls == expected_samples);
@@ -690,7 +797,7 @@ int main() {
             std::this_thread::yield();
         go.store(true, std::memory_order_release);
         for (auto& worker : workers) worker.join();
-        const auto s = overflow.Snapshot();
+        const auto s = overflow.SnapshotQuiescent();
         REQUIRE_METRIC(s.eligible_calls == kThreads * kPerThread);
         REQUIRE_METRIC(s.calls == kThreads);
         REQUIRE_METRIC(s.total_ns == kThreads * 23);

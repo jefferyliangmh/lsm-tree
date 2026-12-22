@@ -286,6 +286,7 @@ namespace lsm {
         }
         // 读取写路径分段统计快照（relaxed 读，允许轻微滞后）。
         WriteStats GetWriteStats() const noexcept;
+        WriteStats GetWriteStats(bool quiescent_snapshot) const noexcept;
 
     private:
         Status CommitSegmentRange(uint32_t first_segment, uint32_t last_segment);
