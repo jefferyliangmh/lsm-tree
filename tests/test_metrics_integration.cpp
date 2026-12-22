@@ -153,10 +153,13 @@ int main(int argc, char** argv) {
         const auto settled_deadline = std::chrono::steady_clock::now() + 20s;
         const auto samples_complete = [](const lsm::Stats& value) {
             const auto histogram_complete = [](const lsm::LatencyHistogramSnapshot& h) {
-                return h.sampling_interval == 1 && h.count == h.eligible_count;
+                return h.sampling_interval == 1 && h.count == h.eligible_count &&
+                    !h.count_overflow && !h.eligible_count_overflow && !h.total_ns_overflow;
             };
             const auto duration_complete = [](const lsm::DurationSnapshot& d) {
-                return d.sampling_interval == 1 && d.calls == d.eligible_calls;
+                return d.sampling_interval == 1 && d.calls == d.eligible_calls &&
+                    !d.total_ns_overflow && !d.calls_overflow && !d.eligible_calls_overflow &&
+                    !d.mixed_sampling_intervals;
             };
             return histogram_complete(value.write_path.write_latency) &&
                 histogram_complete(value.write_path.flush_mutex_wait_latency) &&
@@ -166,29 +169,39 @@ int main(int argc, char** argv) {
                 histogram_complete(value.write_path.flush_latency) &&
                 histogram_complete(value.write_path.flush_build_latency) &&
                 histogram_complete(value.write_path.compaction_latency) &&
+                duration_complete(value.write_path.wal_group_commit_wait) &&
+                duration_complete(value.write_path.wal_encode) &&
+                duration_complete(value.write_path.wal_metadata_commit) &&
+                duration_complete(value.write_path.flush_builder_open) &&
+                duration_complete(value.write_path.flush_iterate_add) &&
+                duration_complete(value.write_path.flush_finish) &&
+                duration_complete(value.write_path.flush_file_sync) &&
+                duration_complete(value.write_path.flush_directory_sync) &&
+                duration_complete(value.write_path.flush_reader_open) &&
+                duration_complete(value.write_path.flush_manifest_commit) &&
+                duration_complete(value.write_path.flush_publish) &&
+                duration_complete(value.write_path.flush_reclaim) &&
+                duration_complete(value.write_path.compaction_plan) &&
+                duration_complete(value.write_path.compaction_prepare) &&
+                duration_complete(value.write_path.compaction_run) &&
+                duration_complete(value.write_path.compaction_input_read) &&
+                duration_complete(value.write_path.compaction_merge_pipeline) &&
+                duration_complete(value.write_path.compaction_output_open) &&
+                duration_complete(value.write_path.compaction_output_build) &&
+                duration_complete(value.write_path.compaction_output_sync) &&
+                duration_complete(value.write_path.compaction_commit) &&
+                duration_complete(value.write_path.compaction_directory_sync) &&
+                duration_complete(value.write_path.compaction_reader_open) &&
+                duration_complete(value.write_path.compaction_manifest_commit) &&
+                duration_complete(value.write_path.compaction_reclaim) &&
+                duration_complete(value.write_path.compaction_output_finish) &&
                 duration_complete(value.write_path.capacity_wait) &&
-                duration_complete(value.write_path.capacity_fast_check) &&
-                duration_complete(value.write_path.capacity_stop_wait) &&
-                duration_complete(value.write_path.capacity_slowdown_wait) &&
-                duration_complete(value.write_path.capacity_compaction_backlog_wait) &&
                 duration_complete(value.write_path.write_lock_wait) &&
-                duration_complete(value.write_path.write_lock_hold) &&
-                duration_complete(value.write_path.memtable_lock_hold) &&
-                duration_complete(value.write_path.completion_lock_hold) &&
                 duration_complete(value.write_path.wal_append) &&
+                duration_complete(value.write_path.memtable_lock_wait) &&
                 duration_complete(value.write_path.memtable_add) &&
                 duration_complete(value.write_path.rotation) &&
-                duration_complete(value.write_path.wal_encode) &&
-                duration_complete(value.write_path.wal_cas_node_acquire) &&
-                duration_complete(value.write_path.wal_cas_node_recycle) &&
-                duration_complete(value.write_path.wal_cas_enqueue_reserve) &&
-                duration_complete(value.write_path.wal_cas_enqueue_link) &&
-                duration_complete(value.write_path.wal_cas_queue_drain) &&
-                duration_complete(value.write_path.wal_cas_batch_assemble) &&
-                duration_complete(value.write_path.wal_io_mutex_wait) &&
-                duration_complete(value.write_path.wal_batch_buffer_build) &&
-                duration_complete(value.write_path.wal_prepare_write) &&
-                duration_complete(value.write_path.wal_durable_boundary) &&
+                duration_complete(value.write_path.wal_cas_batch_wait) &&
                 duration_complete(value.write_path.checkpoint_gate_wait) &&
                 duration_complete(value.write_path.completion_prepare) &&
                 duration_complete(value.write_path.completion_publish) &&
@@ -210,14 +223,45 @@ int main(int argc, char** argv) {
                 duration_complete(value.write_path.memtable_flat_chunk_allocate) &&
                 duration_complete(value.write_path.memtable_meta_lock_wait) &&
                 duration_complete(value.write_path.memtable_meta_append) &&
+                duration_complete(value.write_path.memtable_flat_record_append) &&
+                duration_complete(value.write_path.memtable_flat_run_merge) &&
+                duration_complete(value.write_path.memtable_flat_snapshot_publish) &&
+                duration_complete(value.write_path.memtable_flat_index_accounting) &&
                 duration_complete(value.write_path.rotation_lock_wait) &&
                 duration_complete(value.write_path.rotation_prepare) &&
                 duration_complete(value.write_path.rotation_commit) &&
                 duration_complete(value.write_path.flush_schedule_submit) &&
                 duration_complete(value.write_path.compaction_schedule_submit) &&
-                duration_complete(value.write_path.compaction_input_read) &&
-                duration_complete(value.write_path.compaction_output_build) &&
-                duration_complete(value.write_path.compaction_output_finish);
+                duration_complete(value.write_path.wal_cas_node_acquire) &&
+                duration_complete(value.write_path.wal_cas_node_recycle) &&
+                duration_complete(value.write_path.wal_cas_enqueue_reserve) &&
+                duration_complete(value.write_path.wal_cas_enqueue_link) &&
+                duration_complete(value.write_path.wal_cas_queue_drain) &&
+                duration_complete(value.write_path.wal_cas_batch_assemble) &&
+                duration_complete(value.write_path.wal_io_mutex_wait) &&
+                duration_complete(value.write_path.wal_batch_buffer_build) &&
+                duration_complete(value.write_path.wal_prepare_write) &&
+                duration_complete(value.write_path.wal_durable_boundary) &&
+                duration_complete(value.write_path.capacity_fast_check) &&
+                duration_complete(value.write_path.capacity_stop_wait) &&
+                duration_complete(value.write_path.capacity_slowdown_wait) &&
+                duration_complete(value.write_path.capacity_compaction_backlog_wait) &&
+                duration_complete(value.write_path.capacity_mutex_wait) &&
+                duration_complete(value.write_path.capacity_recheck_lock_wait) &&
+                duration_complete(value.write_path.completion_prepare_lock_wait) &&
+                duration_complete(value.write_path.completion_prepare_reserve) &&
+                duration_complete(value.write_path.completion_range_update) &&
+                duration_complete(value.write_path.ryw_cache_miss_lock_wait) &&
+                duration_complete(value.write_path.rotation_write_lock_wait) &&
+                duration_complete(value.write_path.rotation_memtable_lock_wait) &&
+                duration_complete(value.write_path.rotation_file_number_lock_wait) &&
+                duration_complete(value.write_path.memtable_global_accounting) &&
+                duration_complete(value.write_path.memtable_flat_global_accounting) &&
+                duration_complete(value.write_path.write_commit_accounting) &&
+                duration_complete(value.write_path.wal_cas_hole_wait) &&
+                duration_complete(value.write_path.write_lock_hold) &&
+                duration_complete(value.write_path.memtable_lock_hold) &&
+                duration_complete(value.write_path.completion_lock_hold);
         };
         bool settled = false;
         do {
@@ -243,14 +287,127 @@ int main(int argc, char** argv) {
 
         std::string write_path_property;
         REQUIRE_METRIC(db.GetProperty("lsm.write-path", &write_path_property).ok());
+        REQUIRE_METRIC(write_path_property.find("schema=3") != std::string::npos);
+        REQUIRE_METRIC(write_path_property.find("write_path_stats_enabled=1") != std::string::npos);
+        const char* duration_properties[] = {
+            "capacity_wait",
+            "write_lock_wait",
+            "wal_append_total_inclusive",
+            "memtable_lock_wait",
+            "memtable_add",
+            "rotation",
+            "wal_group_commit_wait",
+            "wal_cas_batch_wait",
+            "wal_encode",
+            "wal_metadata_commit",
+            "flush_builder_open",
+            "flush_iterate_add",
+            "flush_finish",
+            "flush_file_sync",
+            "flush_directory_sync",
+            "flush_reader_open",
+            "flush_manifest_commit",
+            "flush_publish",
+            "flush_reclaim",
+            "compaction_plan",
+            "compaction_prepare",
+            "compaction_run_task_inclusive",
+            "compaction_input_read",
+            "compaction_merge_pipeline_inclusive",
+            "compaction_output_open",
+            "compaction_output_build",
+            "compaction_output_finish",
+            "compaction_output_sync",
+            "compaction_commit_inclusive",
+            "compaction_directory_sync",
+            "compaction_reader_open",
+            "compaction_manifest_commit",
+            "compaction_reclaim",
+            "checkpoint_gate_wait",
+            "completion_prepare",
+            "completion_publish",
+            "completion_lock_wait",
+            "write_batch_accounting",
+            "read_your_writes_publish",
+            "memtable_key_encode",
+            "memtable_shard_lock_wait",
+            "memtable_skiplist_search",
+            "memtable_skiplist_node_create",
+            "memtable_skiplist_node_link",
+            "memtable_skiplist_random_height",
+            "memtable_skiplist_node_initialize",
+            "memtable_skiplist_node_copy",
+            "memtable_skiplist_accounting",
+            "memtable_arena_fast_allocate",
+            "memtable_arena_standard_block_allocate",
+            "memtable_arena_large_object_allocate",
+            "memtable_flat_chunk_allocate",
+            "memtable_meta_lock_wait",
+            "memtable_meta_append",
+            "memtable_flat_record_append",
+            "memtable_flat_run_merge",
+            "memtable_flat_snapshot_publish",
+            "memtable_flat_index_accounting",
+            "rotation_lock_wait",
+            "rotation_prepare",
+            "rotation_commit",
+            "flush_schedule_submit",
+            "compaction_schedule_submit",
+            "wal_cas_node_acquire",
+            "wal_cas_node_recycle",
+            "wal_cas_enqueue_reserve",
+            "wal_cas_enqueue_link",
+            "wal_cas_queue_drain",
+            "wal_cas_batch_assemble",
+            "wal_io_mutex_wait",
+            "wal_batch_buffer_build",
+            "wal_prepare_write",
+            "wal_durable_boundary",
+            "capacity_fast_check",
+            "capacity_stop_wait",
+            "capacity_slowdown_wait",
+            "capacity_compaction_backlog_wait",
+            "capacity_mutex_wait",
+            "capacity_recheck_lock_wait",
+            "completion_prepare_lock_wait",
+            "completion_prepare_reserve",
+            "completion_range_update",
+            "ryw_cache_miss_lock_wait",
+            "rotation_write_lock_wait",
+            "rotation_memtable_lock_wait",
+            "rotation_file_number_lock_wait",
+            "memtable_global_accounting",
+            "memtable_flat_global_accounting",
+            "write_commit_accounting",
+            "wal_cas_hole_wait",
+            "write_lock_hold",
+            "memtable_lock_hold",
+            "completion_lock_hold"
+        };
+        REQUIRE_METRIC(sizeof(duration_properties) / sizeof(duration_properties[0]) == 93);
+        for (const char* prefix : duration_properties) {
+            const std::string calls_key = std::string(prefix) + "_calls=";
+            const std::string eligible_key = std::string(prefix) + "_eligible_calls=";
+            const std::string interval_key = std::string(prefix) + "_sampling_interval=";
+            REQUIRE_METRIC(write_path_property.find(calls_key) != std::string::npos);
+            REQUIRE_METRIC(write_path_property.find(eligible_key) != std::string::npos);
+            REQUIRE_METRIC(write_path_property.find(interval_key) != std::string::npos);
+        }
+
+        std::string pending_property;
+        REQUIRE_METRIC(db.GetProperty("lsm.pending", &pending_property).ok());
         for (const char* key : {
             "schema=3", "write_path_stats_enabled=1",
-            "checkpoint_gate_wait_calls=", "wal_metadata_commit_calls=",
-            "wal_cas_node_acquire_calls=", "memtable_skiplist_search_calls=",
-            "memtable_arena_fast_allocate_calls=", "write_lock_hold_calls=",
-            "completion_lock_hold_calls="
+            "flush_queued_tasks=", "flush_backlog_queued_plus_running=",
+            "flush_tasks_submitted=", "flush_tasks_started=", "flush_tasks_completed=",
+            "flush_tasks_running=", "flush_queue_wait_ns=", "flush_queue_oldest_age_ns=",
+            "flush_inflight_oldest_age_ns=", "compaction_queued_tasks=",
+            "compaction_backlog_queued_plus_running=", "compaction_tasks_submitted=",
+            "compaction_tasks_started=", "compaction_tasks_completed=",
+            "compaction_tasks_running=", "compaction_queue_wait_ns=",
+            "compaction_queue_oldest_age_ns=", "compaction_inflight_oldest_age_ns="
         }) {
-            REQUIRE_METRIC(write_path_property.find(key) != std::string::npos);
+            REQUIRE_METRIC(pending_property.find(key) != std::string::npos);
         }
 
         REQUIRE_METRIC(stats.weakly_consistent);
@@ -560,19 +717,19 @@ int main(int argc, char** argv) {
     // WAL metadata callback 的活动计时器与 DB 轮转累计器必须采用相同采样间隔。
     // 24 次显式同步写会真实触发 durable-boundary -> MANIFEST 元数据回调；
     // 大 MemTable 避免 Flush/WAL generation rotation 引入额外 callback 次数。
-    const fs::path disabled_dir = dir.string() + "_disabled_metrics";
-    fs::remove_all(disabled_dir, ec);
+    const fs::path stats_disabled_dir = dir.string() + "_disabled_metrics";
+    fs::remove_all(stats_disabled_dir, ec);
     {
-        lsm::Options disabled_opt;
-        disabled_opt.db_path = disabled_dir.string();
-        lsm::DB disabled_db(disabled_opt);
-        const auto disabled_stats = disabled_db.GetStats();
-        REQUIRE_METRIC(!disabled_stats.write_path_stats_enabled);
-        std::string disabled_property;
-        REQUIRE_METRIC(disabled_db.GetProperty("lsm.write-path", &disabled_property).ok());
-        REQUIRE_METRIC(disabled_property.find("write_path_stats_enabled=0") != std::string::npos);
+        lsm::Options stats_disabled_opt;
+        stats_disabled_opt.db_path = stats_disabled_dir.string();
+        lsm::DB stats_disabled_db(stats_disabled_opt);
+        const auto stats_disabled_snapshot = stats_disabled_db.GetStats();
+        REQUIRE_METRIC(!stats_disabled_snapshot.write_path_stats_enabled);
+        std::string stats_disabled_property;
+        REQUIRE_METRIC(stats_disabled_db.GetProperty("lsm.write-path", &stats_disabled_property).ok());
+        REQUIRE_METRIC(stats_disabled_property.find("write_path_stats_enabled=0") != std::string::npos);
     }
-    fs::remove_all(disabled_dir, ec);
+    fs::remove_all(stats_disabled_dir, ec);
 
     const fs::path metadata_dir = dir.string() + "_metadata_sampled";
     fs::remove_all(metadata_dir, ec);

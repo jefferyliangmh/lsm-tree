@@ -582,3 +582,18 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 2. overhead 基准同时保留逐轮原始数据、稳健离散度和同轮配对结果；性能判断必须参考中位数与离散程度，而非单轮最佳值。
 3. 在新 HEAD 的 Linux GCC Release 全量 CTest、metrics 单元测试、metrics overhead、实际写入矩阵、Soak 和 Linux TSan 通过之前，本节代码修正不得登记为验证完成。
 4. 当前校准数据表明即使 1/64 采样，单线程延迟成本仍约为 47.90%；不得将带观测的阶段延迟/吞吐混作生产无观测性能。
+
+
+## 26. 2026-12-22 P1 剩余审查批次
+
+本轮将剩余审查和测量贯通缺口合并处理，避免以单个字段或单个测试反复触发 CI。
+
+- P1-1：Flush/Compaction 任务提交、开始、完成、排队等待、运行时间、当前 backlog、排队年龄和在途年龄同时出现在 Stats/Profile/`lsm.pending`；窗口累计与结束时瞬时 gauge 分开解释。
+- P1-2：Flush/Compaction 锁等待与持有分布保持独立；维护锁低频事件使用 1/1 采样，已在 CI #1515 的真实 Profile 中核对样本。
+- P1-3/P1-4：Flush 的 builder/finish/sync/reader/MANIFEST/publish/reclaim，以及 Compaction 的 planning/input/merge/output/commit/reclaim 阶段分别保留；父子阶段与并行累计时间不得相加。
+- P1-5：WAL generation/segment、durable boundary、失败封口和 obsolete 回收由 MANIFEST 跟踪状态、恢复完整性扫描与 WAL 生命周期测试交叉验证；现有 WAL 专项包含 55 个测试函数。
+- P1-6：非空 WAL 恢复使用子进程写入并逐条 Sync 后异常退出，父进程重新打开，验证文件/字节/扫描记录/应用记录及逐条读回；不再将正常析构 Flush 后的 SST 读回当成 WAL replay 证明。
+- P1-7：`WritePathStats` 的 93 个 DurationSnapshot 需要逐字段贯通 GetStats、Profile 与 `lsm.write-path`；属性字段同时输出 calls、eligible_calls、sampling_interval 和估算耗时。通过 `write_path_stats_enabled` 区分 disabled 与 enabled_no_samples。
+- 集成门禁：全采样集成测试对全部 93 项阶段逐项检查采样分母、样本数、采样间隔和溢出状态；同时检查任务 submitted/started/completed 闭合关系及 `lsm.pending` 队列属性。
+
+**验收纪律：** 当前 HEAD 的最新 CI 必须以本批完整提交 SHA 为准；Linux GCC、Linux TSan 任一编译/测试失败均不得标记 P1 完成。Windows 在开发阶段按约定跳过，合并主分支前补跑整体 Windows 测试。

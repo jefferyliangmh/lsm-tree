@@ -346,7 +346,9 @@ namespace lsm {
         uint64_t recovery_wal_records_scanned = 0;
         uint64_t recovery_wal_records_applied = 0;
         uint64_t recovery_sst_files = 0;
-        uint64_t recovery_sst_bytes = 0;
+                uint64_t recovery_sst_bytes = 0;
+        // 区分 disabled 与 enabled_no_samples；否则全零计时字段无法判定是否启用。
+        bool write_path_stats_enabled = false;
     };
 
     // 执行期完整性检查的范围。可按位组合。kFull 只表示下面三种检查都跑完，
@@ -1177,8 +1179,6 @@ namespace lsm {
             uint64_t recovery_wal_records_applied = 0;
             uint64_t recovery_sst_files = 0;
             uint64_t recovery_sst_bytes = 0;
-            // 区分 disabled 与 enabled_no_samples；否则全零计时字段无法判定是否启用。
-            bool write_path_stats_enabled = false;
         };
 
     };
