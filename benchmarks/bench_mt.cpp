@@ -638,6 +638,8 @@ int main(int argc, char** argv) {
         std::vector<std::vector<uint64_t>> read_latency_by_thread(num_threads);
         std::vector<std::thread> ts;
         ts.reserve(num_threads);
+        std::atomic<int> read_ready{ 0 };
+        std::atomic<bool> read_start{ false };
 
         // 循环: 启动读线程；每线程独立 RNG（种子含线程号），键序列可复现
         // 且线程间不同，避免所有线程命中同一热点键。
