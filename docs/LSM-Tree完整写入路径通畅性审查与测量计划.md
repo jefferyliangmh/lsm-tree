@@ -721,4 +721,5 @@ CI Run `50956957121` / commit `70b02e50347172ae42b7ccda73a8ebedaeda4497` 在 Lin
 - 原 ci.yml 在每次 correctness 分支 push 时，除 Linux GCC 全量构建/CTest 和 TSan 外，还默认执行完整 metrics overhead、实际写入矩阵、WAL-CAS 多组 A/B、Flush builder 多轮 A/B、结构 A/B 和持续 Soak。该默认行为与“修复编译/测量口径问题不应触发完整性能测试”的迭代要求冲突。
 - 已将长时性能矩阵改为 workflow_dispatch 显式 opt-in：新增 run_performance（默认 false）；仅手动启用时运行写路径诊断、重复 A/B、CAS/Flush 结构比较及持续 Soak。默认 push 仍保留 Linux GCC 全量构建、CTest、quick smoke、短 profile smoke 和 Linux TSan。
 - run_windows 仍按既有约定仅在合并前手动启用；开发期不触发 Windows。
+- 该门禁从本次策略提交后的新 push 生效；此前已启动的旧 workflow 不会因修改 YAML 自动缩减其正在执行的步骤。
 - 性能 A/B 只在存在明确单变量假设、固定 baseline/head SHA、同 runner/硬件及足够重复轮次时手动启用；编译警告和小型测量修复只跑对应构建/测试，不触发长性能矩阵。
