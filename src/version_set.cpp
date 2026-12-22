@@ -372,8 +372,6 @@ namespace lsm {
         m.reader = std::move(reader);
         m.last_sequence = f.last_sequence;
         m.has_meta = m.reader && m.reader->HasMeta();
-        m.meta_smallest_user = f.meta_smallest_user;
-        m.meta_largest_user = f.meta_largest_user;
         // Q5 数据/元数据范围分离：meta 区覆盖范围单独记录，供 Overlapping 并集。
         m.meta_smallest_user = f.meta_smallest_user;
         m.meta_largest_user = f.meta_largest_user;
