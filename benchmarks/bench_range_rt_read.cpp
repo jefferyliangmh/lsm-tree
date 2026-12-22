@@ -212,19 +212,34 @@ int main(int argc, char** argv) {
             static_cast<unsigned long long>(kMinimumSurvivorPayloadBytes));
         return 2;
     }
-    const fs::path parent = argc > 5 ? fs::path(argv[5]) : fs::temp_directory_path();
-    if (parent.empty() || parent == parent.root_path()) {
+    const fs::path requested_parent =
+        argc > 5 ? fs::path(argv[5]) : fs::temp_directory_path();
+    if (requested_parent.empty()) {
+        std::fprintf(stderr, "empty range benchmark parent directory\n");
+        return 2;
+    }
+    std::error_code ec;
+    // Resolve aliases and symlinks before checking the root: lexical checks alone
+    // would allow paths such as "/tmp/.." to bypass the root-directory guard.
+    fs::create_directories(requested_parent, ec);
+    if (ec) {
+        std::fprintf(stderr, "cannot create range benchmark parent: %s\n", ec.message().c_str());
+        return 1;
+    }
+    const fs::path parent = fs::canonical(requested_parent, ec);
+    if (ec || parent.empty() || parent == parent.root_path()) {
         std::fprintf(stderr, "unsafe range benchmark parent directory\n");
         return 2;
     }
-    // argv[5] is a parent directory, never the DB directory itself. This benchmark
-    // creates and removes only its unique child, so an accidental parent path cannot
-    // cause recursive deletion of user data.
+    // argv[5] is a parent directory, never the DB directory itself. Atomically
+    // create a fresh child and never adopt/delete a pre-existing colliding path.
     const fs::path dir = parent / ("lsm_range_rt_read-" +
         std::to_string(Clock::now().time_since_epoch().count()));
-    std::error_code ec;
-    fs::create_directories(dir, ec);
-    if (ec) return 1;
+    if (!fs::create_directory(dir, ec) || ec) {
+        std::fprintf(stderr, "cannot exclusively create range benchmark directory: %s\n",
+            ec ? ec.message().c_str() : "path already exists");
+        return 1;
+    }
     bool ok = true;
     {
         lsm::Options opt;

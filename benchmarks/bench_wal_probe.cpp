@@ -46,10 +46,13 @@ int main(int argc, char** argv) {
     const fs::path root = fs::temp_directory_path() / ("wal_probe-" +
         std::to_string(Clock::now().time_since_epoch().count()));
     std::error_code ec;
-    fs::remove_all(root, ec);
-    if (ec) return 1;
-    fs::create_directories(root, ec);
-    if (ec) return 1;
+    // Exclusive creation avoids deleting or adopting an existing path if the
+    // timestamp-based name collides with another process or stale user data.
+    if (!fs::create_directory(root, ec) || ec) {
+        std::fprintf(stderr, "cannot exclusively create WAL probe directory: %s\n",
+            ec ? ec.message().c_str() : "path already exists");
+        return 1;
+    }
     bool ok = true;
     {
         lsm::WAL::Tuning tuning;
