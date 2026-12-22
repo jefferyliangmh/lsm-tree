@@ -66,8 +66,11 @@ int main(int argc, char** argv) {
         lsm::Options opt;
         opt.db_path = dir.string();
         opt.memtable_entries = static_cast<size_t>(mt_entries);
-        // 读测量期间不允许后台 Compaction 争用 block I/O 计数。
-        opt.level0_trigger = std::max(4, (total + mt_entries - 1) / mt_entries + 1);
+        // 一个完整 MemTable 达到 entry 阈值时会自动轮转；显式 Flush 还可能
+        // 固化最后的空/残余代际，因此实际 L0 输出最多比 ceil(total/entries) 多一。
+        // 再留一个完整阈值余量，保证任何 Flush 通知唤醒后台循环时 L0 仍低于触发线。
+        const int estimated_flushes = (total + mt_entries - 1) / mt_entries;
+        opt.level0_trigger = std::max(4, estimated_flushes + 2);
         opt.bg_interval_ms = 3600000;
         lsm::DB db(opt);
         const std::string expected(25, 'x');
@@ -83,24 +86,29 @@ int main(int argc, char** argv) {
             }
         }
         if (ok && !db.Flush().ok()) ok = false;
-        // 本基准刻意将 level0_trigger 设为高于本次 Flush 文件数，以保留
-        // 多 L0 SST 的稳定读布局；不调用 Compact（该阈值下 Compact 本来就是 no-op）。
+        // 本基准刻意将 level0_trigger 设为高于 Flush 实际产出的 L0 文件数，
+        // 因为 Flush 会通知后台循环立即唤醒，bg_interval_ms 不能阻止这次唤醒。
+        // 此处验证阈值严格高于实际布局，而不是仅依据估算值认为没有压缩任务。
         if (ok) {
             const auto layout = db.GetStats(true);
             const size_t l0_files = layout.level_files.empty() ? 0 : layout.level_files[0];
-            std::printf("[read-scale-layout] mode=flushed-multi-L0-SST L0_files=%zu pending_bytes=%llu "
+            std::printf("[read-scale-layout] mode=flushed-multi-L0-SST L0_files=%zu trigger=%d pending_bytes=%llu "
                 "flushes=%llu compactions=%llu\n",
-                l0_files,
+                l0_files, opt.level0_trigger,
                 static_cast<unsigned long long>(layout.pending_compaction_bytes),
                 static_cast<unsigned long long>(layout.flushes),
                 static_cast<unsigned long long>(layout.compactions));
-            // Compact 后允许保留一个无法再合并的 L0 文件；“稳定”要求
-            // 无待压缩字节、无 immutable，且后续只读窗口内层级布局不再变化。
-            if (layout.pending_compaction_bytes != 0 || layout.immutable_memtables != 0) {
+            // 稳定读布局要求没有进行中的维护；L0 文件数还必须低于触发阈值，
+            // 避免 Flush 通知唤醒后台线程后在读测期间开始 Compaction。
+            if (l0_files >= static_cast<size_t>(opt.level0_trigger) ||
+                layout.pending_compaction_bytes != 0 || layout.immutable_memtables != 0 ||
+                layout.compactions != 0) {
                 std::fprintf(stderr,
-                    "read-scale layout has pending maintenance after Compact: L0=%zu pending=%llu immutable=%zu\n",
-                    l0_files, static_cast<unsigned long long>(layout.pending_compaction_bytes),
-                    layout.immutable_memtables);
+                    "read-scale layout is not below compaction trigger: L0=%zu trigger=%d pending=%llu immutable=%zu compactions=%llu\n",
+                    l0_files, opt.level0_trigger,
+                    static_cast<unsigned long long>(layout.pending_compaction_bytes),
+                    layout.immutable_memtables,
+                    static_cast<unsigned long long>(layout.compactions));
                 ok = false;
             }
             stable_l0_files = l0_files;

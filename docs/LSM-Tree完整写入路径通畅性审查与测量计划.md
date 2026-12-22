@@ -922,3 +922,24 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 - CI #1547 在恢复 include 后继续编译，进一步指出 ReadAmp 的两个 helper（`ReadPass(lsm::DB&)`、`MeasureState(lsm::DB&)`）仍使用对象引用，但此前机械替换把这四处成员访问改成了 `db->`。主流程 `unique_ptr` 使用箭头正确，helper 的引用参数必须使用点运算符。
 - 已按函数作用域恢复 helper 内的四处 `db.` 访问；主流程保留七处 `db->`；再次扫描没有不正确的 include 路径。没有改变 ReadAmp 阶段逻辑、阈值或窗口。
 - #1547：Linux TSan build + smoke 成功；GCC 全目标构建因上述四处引用/指针运算符错配失败，未执行 CTest/measurement-smoke。修正后必须重新完整验证，不能将 #1547 记为通过。
+
+
+## 38. 2026-12-22 ReadScale/ReadAmp Flush 通知唤醒边界修正
+
+### CI #1548 失败定位
+
+- Linux GCC 全目标构建、CTest、`lsm_tune quick smoke`、Soak profile smoke 均通过；Linux TSan build + smoke 通过。Measurement smoke 在 `bench_read_scale 10000 1000` 第一轮读测结束失败。
+- 实际初始状态：L0=11、Flush=11、Compaction=0；读测后 L0=0、Compaction=1。根因是阈值公式 `ceil(total/mt_entries)+1` 得到 11，而 exact-multiple 写入在自动 MemTable 轮转后再显式 `Flush()`，实际会产出 11 个 L0 文件，刚好达到 `level0_trigger=11`。
+- `bg_interval_ms=3600000` 不能阻止上述压缩：后台线程等待条件还包括 `flush_pending_`，Flush 通知会立即唤醒后台循环；周期间隔只限制无通知时的超时轮询。后台探测发现 L0 已达到触发线后，正常选择并执行 Compaction。这不是计数器错乱，也不是读线程触发压缩。
+
+### 修正
+
+- `bench_read_scale` 和 `bench_read_amp` 的 first/before-compact 阈值统一调整为 `max(4, ceil(total/memtable_entries)+2)`，为最终显式 Flush 可能额外产生的一个代际再留出一个完整阈值余量。
+- 在正式读测前新增实际布局不变量：L0 文件数必须严格小于 `level0_trigger`，同时 pending bytes=0、immutable=0、compactions=0。若具体参数生成的实际文件数超过估算边界，基准应明确失败并打印 L0/trigger，而不能误把后台压缩后的布局当成预热完成。
+- ReadScale 的实验语义仍是 flushed multi-L0 SST 并发 Get 伸缩，不执行 Compact；ReadAmp 则在 before-compact 对照读测后关闭 DB，重开时把阈值设置到当前 L0 文件数，再调用前台 Compact 验证确实发生了布局变化。两者目的不混淆。
+- `bg_interval_ms` 保持长间隔，但文档/注释明确这不阻止 Flush notify 唤醒后台维护；稳定性由严格低于触发线的不变量保障，而不是依赖时间窗口侥幸通过。
+
+### 验证状态
+
+- #1548：GCC build、CTest、quick tune、Soak profile smoke 均通过，TSan 通过；measurement smoke 在 ReadScale 读测期间检测到 Compaction=1、L0 从 11 变为 0，按预期拒绝输出混合布局数据。ReadAmp 尚未在该轮执行（ReadScale 先失败即终止 shell）。
+- 本节修正尚待后续 Linux GCC/CTest/TSan/完整 measurement-smoke 验证。不开启长性能矩阵、不运行 Windows。

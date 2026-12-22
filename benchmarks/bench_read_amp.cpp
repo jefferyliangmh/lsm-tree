@@ -192,10 +192,13 @@ int main(int argc, char** argv) {
         opt.sync_wal = false;
         opt.wal_cas = cas != 0;
         opt.memtable_entries = 400000;
-        // 保留多个 L0 文件直到 before-compact 读测量结束，避免自动 Compaction
-        // 与读线程争用 I/O 计数；周期性后台维护延后到本轮测试之后。
-        opt.level0_trigger = std::max(4, (total + static_cast<int>(opt.memtable_entries) - 1) /
-            static_cast<int>(opt.memtable_entries) + 1);
+        // 保留多个 L0 文件直到 before-compact 读测量结束。Flush 会通知后台循环
+        // 立即唤醒，bg_interval_ms 只控制超时轮询，不能阻止通知唤醒；因此
+        // 阈值须高于估算输出数及显式 Flush 可能产生的额外最终代际。
+        const int estimated_flushes =
+            (total + static_cast<int>(opt.memtable_entries) - 1) /
+                static_cast<int>(opt.memtable_entries);
+        opt.level0_trigger = std::max(4, estimated_flushes + 2);
         opt.bg_interval_ms = 3600000;
         auto db = std::make_unique<lsm::DB>(opt);
         std::printf("[options] total=%d readers=%d wal_cas=%d sync_wal=0 memtable_entries=%zu\n",
@@ -213,16 +216,19 @@ int main(int argc, char** argv) {
             const auto st = db->GetStats(true);
             const size_t l0_files = st.level_files.empty() ? 0 : st.level_files[0];
             if (st.compactions != 0 || st.pending_compaction_bytes != 0 ||
-                st.immutable_memtables != 0 || l0_files < 2) {
-                std::fprintf(stderr, "before-compact state invalid: compactions=%llu "
-                    "immutable=%zu L0_files=%zu\n",
-                    static_cast<unsigned long long>(st.compactions),
-                    st.immutable_memtables, l0_files);
+                st.immutable_memtables != 0 || l0_files < 2 ||
+                l0_files >= static_cast<size_t>(opt.level0_trigger)) {
+                std::fprintf(stderr,
+                    "before-compact state invalid: L0=%zu trigger=%d pending=%llu immutable=%zu compactions=%llu\n",
+                    l0_files, opt.level0_trigger,
+                    static_cast<unsigned long long>(st.pending_compaction_bytes),
+                    st.immutable_memtables,
+                    static_cast<unsigned long long>(st.compactions));
                 ok = false;
             }
-            std::printf("[before-compact-state] L0_files=%zu immutable_current=%zu "
+            std::printf("[before-compact-state] L0_files=%zu trigger=%d immutable_current=%zu "
                 "immutable_peak=%zu pending_bytes=%llu flushes=%llu compactions=%llu\n",
-                l0_files, st.immutable_memtables, st.immutable_memtables_peak,
+                l0_files, opt.level0_trigger, st.immutable_memtables, st.immutable_memtables_peak,
                 static_cast<unsigned long long>(st.pending_compaction_bytes),
                 static_cast<unsigned long long>(st.flushes),
                 static_cast<unsigned long long>(st.compactions));
