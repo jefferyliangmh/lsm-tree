@@ -3664,7 +3664,7 @@ namespace lsm {
         }
         if (jobs.empty()) return Status::OK();
         ScopedLatencyTimer flush_latency_timer(impl_->stats_.flush_latency,
-            impl_->opt_.collect_write_path_stats, 1);
+            impl_->opt_.collect_write_path_stats);
 
         // 文件号一次性按序领取，保证与队列顺序一致。
         {
