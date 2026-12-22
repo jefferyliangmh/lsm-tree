@@ -832,3 +832,28 @@ Version::FileMeta 和 VersionEdit::FileMeta 新增元数据边界字段后，旧
 
 - 前一批 a255209 的 Linux GCC Release 全量构建成功，CTest 29/29 通过，编译警告 0；Linux TSan 通过，编译警告 0；Windows MSVC 按开发阶段约定跳过。
 - 本节新增重复性探针、临时目录隔离和 smoke workflow 尚待下一轮 CI 构建、CTest、TSan 与实际 smoke 执行验证。
+
+
+## 32. 同步调用计数采集与缓存 A/B 归因修正（2026-12-22）
+
+### 本轮发现与修正
+
+- CI #1543 的新 smoke 首次运行在 dual-sync 探针失败：WriteOptions.sync=true 的实际 WAL sync counter 为 0，而期望为 10。原因不是 Put 没有执行同步，而是该探针没有启用 collect_write_path_stats，导致 WAL sync 计数未采集。现在显式启用同一统计配置覆盖 sync=true/false 两组，并输出 metrics_enabled=1；计数仍要求分别为 n/0。
+- 同 runner A/B 的历史日志 #1523 标记 baseline_sha=57661d7、head_sha=0b4b112。两个 revision 都已经包含 TLS cache，故该日志不能用于证明 cache 相对无 cache 的性能收益；它只能说明同一库实现的重复运行波动与指标开销。不能把其中的 baseline/head 差值归因于 cache。
+- 修正后的 A/B 改为分别 checkout 固定的 pre-cache commit 84546f9 与 cache commit 57661d7，两个 worktree 都覆盖同一份当前 bench_metrics_overhead.cpp，再分别 Release 构建并在同一 runner 上五轮交错运行。并且要求两 commit 之间 library source diff 严格只有 include/lsm/metrics.h，否则跳过，避免混入其它库改动。
+
+### 历史指标开销（仅作为测量开销基线）
+
+#1523 的 AMD EPYC 9V74 runner（4 个可见 CPU）上，五轮外层重复中位数显示，Put-only instrumentation 相对 disabled 的开销约为：
+
+| writer 数 | counters-only | 1/64 sampling | full 1/1 sampling |
+|---:|---:|---:|---:|
+| 1 | 28.0% | 36.2% | 254.4% |
+| 4 | 18.7% | 16.1% | 93.8% |
+
+这些数值是指标系统自身的开销，不是 TLS cache 的收益。该 A/B 的两个 revision 都含 cache，不能据此评估 cache；准确 cache 对照须等待新的固定 revision A/B 结果。
+
+### 验证状态
+
+- #1543：Linux TSan 通过；Linux GCC 全目标构建无 compiler warning，CTest 29/29 通过，soak PASS；measurement smoke 在首个 dual-sync probe 因未启用统计采集而失败。此失败已定位并修复，后续 smoke 尚待重跑。
+- 新版固定 revision 双 worktree A/B workflow 和 dual-sync 统计采集修复尚待 CI 验证。

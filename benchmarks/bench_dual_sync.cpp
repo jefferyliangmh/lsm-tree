@@ -106,6 +106,9 @@ static lsm::Options MakeOpt(const fs::path& dir) {
     opt.db_path = dir.generic_string();
     // 每个请求的同步由 WriteOptions.sync 控制；关闭全局/周期性同步。
     opt.sync_wal = false;
+    // 开启 WAL 统计，仅用于验证 WriteOptions.sync 的实际 sync 调用数；
+    // 两个 Put 模式使用同一统计配置，避免把“未采集”误判为“没有 fsync”。
+    opt.collect_write_path_stats = true;
     opt.wal_sync_interval_us = 0;
     opt.wal_bytes_per_sync = 0;
     opt.bg_interval_ms = 3600000;
@@ -257,7 +260,7 @@ int main(int argc, char** argv) {
     raw_samples.reserve(static_cast<size_t>(n) * kRounds);
     paired_median_delta_ms.reserve(kRounds);
     std::printf("dual-sync probe n=%d rounds=%d root=%s key_value_prebuilt=1 "
-        "sync_policy=WriteOptions.sync per_put_sync_count_checked=1 "
+        "sync_policy=WriteOptions.sync per_put_sync_count_checked=1 metrics_enabled=1 "
         "order=alternating\n", n, kRounds, run_root.generic_string().c_str());
     std::printf("note: raw pwrite+fsync matches estimated WAL record length only; "
         "it is a filesystem control, not an LSM WAL/MANIFEST path\n");

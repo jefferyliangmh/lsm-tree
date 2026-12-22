@@ -102,7 +102,7 @@ jobs:
           set -o pipefail
           mkdir -p out/ci
           ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee out/ci/metrics-overhead.log
-      - name: Same-runner fixed baseline vs TLS-cache metrics overhead A/B
+      - name: Same-runner pre-cache vs TLS-cache metrics overhead A/B
         if: inputs.run_performance == true && startsWith(github.ref, 'refs/heads/correctness/')
         run: |
           set -euo pipefail
@@ -113,32 +113,39 @@ jobs:
           git cat-file -e "$baseline_sha^{commit}"
           git cat-file -e "$tls_cache_sha^{commit}"
           git cat-file -e "$head_sha^{commit}"
-          if ! git merge-base --is-ancestor "$tls_cache_sha" "$head_sha"; then
-            echo "[same_runner_ab] status=skipped reason=head_does_not_contain_tls_cache_commit head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
+          if ! git merge-base --is-ancestor "$baseline_sha" "$tls_cache_sha" ||
+             ! git merge-base --is-ancestor "$tls_cache_sha" "$head_sha"; then
+            echo "[same_runner_ab] status=skipped reason=required_revisions_not_in_branch head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
             exit 0
           fi
-          if ! git diff --quiet "$tls_cache_sha" "$head_sha" -- src include/lsm CMakeLists.txt cmake CMakePresets.json; then
-            echo "[same_runner_ab] status=skipped reason=library_sources_changed_after_tls_cache baseline_sha=$baseline_sha tls_cache_sha=$tls_cache_sha head_sha=$head_sha" | tee out/ci/metrics-overhead-same-runner.log
+          changed_library="$(git diff --name-only "$baseline_sha" "$tls_cache_sha" -- src include/lsm)"
+          if [[ "$changed_library" != "include/lsm/metrics.h" ]]; then
+            echo "[same_runner_ab] status=skipped reason=unexpected_library_diff files=$changed_library" | tee out/ci/metrics-overhead-same-runner.log
             exit 0
           fi
-          echo "[same_runner_ab] baseline_sha=$baseline_sha tls_cache_sha=$tls_cache_sha head_sha=$head_sha comparison=pre_tls_cache_vs_tls_cache" | tee out/ci/metrics-overhead-same-runner.log
+          echo "[same_runner_ab] baseline_sha=$baseline_sha tls_cache_sha=$tls_cache_sha head_sha=$head_sha comparison=pre_cache_vs_cache" | tee out/ci/metrics-overhead-same-runner.log
+          echo "[library_diff] $changed_library" | tee -a out/ci/metrics-overhead-same-runner.log
           git worktree add --detach /tmp/lsm-metrics-baseline "$baseline_sha"
-          # 两个 library revision 必须使用完全相同的 benchmark harness，避免基准源码变化污染 A/B。
+          git worktree add --detach /tmp/lsm-metrics-cache "$tls_cache_sha"
+          # 两个 library revision 使用同一份当前 benchmark harness，隔离库实现差异。
           cp "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" /tmp/lsm-metrics-baseline/benchmarks/bench_metrics_overhead.cpp
-          cmp "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" /tmp/lsm-metrics-baseline/benchmarks/bench_metrics_overhead.cpp
+          cp "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" /tmp/lsm-metrics-cache/benchmarks/bench_metrics_overhead.cpp
+          cmp /tmp/lsm-metrics-baseline/benchmarks/bench_metrics_overhead.cpp /tmp/lsm-metrics-cache/benchmarks/bench_metrics_overhead.cpp
           sha256sum "$GITHUB_WORKSPACE/benchmarks/bench_metrics_overhead.cpp" | tee -a out/ci/metrics-overhead-same-runner.log
           cmake -S /tmp/lsm-metrics-baseline -B /tmp/lsm-metrics-baseline-build -DCMAKE_BUILD_TYPE=Release
           cmake --build /tmp/lsm-metrics-baseline-build --target lsm_bench_metrics_overhead --parallel 2
+          cmake -S /tmp/lsm-metrics-cache -B /tmp/lsm-metrics-cache-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/lsm-metrics-cache-build --target lsm_bench_metrics_overhead --parallel 2
           for round in 1 2 3 4 5; do
             echo "[pair] round=$round" | tee -a out/ci/metrics-overhead-same-runner.log
             if (( round % 2 == 1 )); then
               echo "[variant] baseline" | tee -a out/ci/metrics-overhead-same-runner.log
               /tmp/lsm-metrics-baseline-build/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
-              echo "[variant] head" | tee -a out/ci/metrics-overhead-same-runner.log
-              ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
+              echo "[variant] tls_cache" | tee -a out/ci/metrics-overhead-same-runner.log
+              /tmp/lsm-metrics-cache-build/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
             else
-              echo "[variant] head" | tee -a out/ci/metrics-overhead-same-runner.log
-              ./build-linux/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
+              echo "[variant] tls_cache" | tee -a out/ci/metrics-overhead-same-runner.log
+              /tmp/lsm-metrics-cache-build/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
               echo "[variant] baseline" | tee -a out/ci/metrics-overhead-same-runner.log
               /tmp/lsm-metrics-baseline-build/lsm_bench_metrics_overhead 20000 5 | tee -a out/ci/metrics-overhead-same-runner.log
             fi
