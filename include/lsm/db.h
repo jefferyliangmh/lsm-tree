@@ -638,10 +638,11 @@ namespace lsm {
         // 返回: Stats 值拷贝。线程安全: const 可并发（mutable 锁）。
         Stats GetStats() const;
         // true 不会把聚合 Stats 变成线性化快照：Stats::weakly_consistent 始终为 true。
-        // 仅请求各 Duration/Histogram 字段执行 SnapshotQuiescent；字段级 weakly_consistent、
-        // quiescent_snapshot 和 EstimatedTotalNsAvailable 仍是耗时外推/分位数的唯一依据。
-        // 仅当没有 DB/WAL 计时生产者正在调用 Record/MarkEligible 时调用；通常要求前台 worker 已 join、后台维护队列已排空。
-        // 本函数不停止/等待后台线程；不能仅凭调用方的意图或单次弱快照认定生产者已静止。
+        // 对 DB 层计时器请求 SnapshotQuiescent；WAL 子字段还要考虑独立预算刷盘 SyncLoop：
+        // 只要该 jthread 仍 joinable，WAL 自身的 Duration/Histogram 就继续保持弱一致。
+        // 因此必须逐字段检查 weakly_consistent、quiescent_snapshot 和
+        // EstimatedTotalNsAvailable；不能仅看本参数或 Stats::weakly_consistent。
+        // 调用方仍须先停止并 join 前台 worker、排空 DB 维护队列；本函数不停止后台线程。
         Stats GetStats(bool quiescent_snapshot) const;
         // D.2: 属性字符串接口——把 GetStats 等观测数据文本化，对接监控文本采集。
         // 支持的属性名:

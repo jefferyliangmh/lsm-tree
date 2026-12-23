@@ -2220,8 +2220,12 @@ namespace lsm {
     WAL::WriteStats WAL::GetWriteStats() const noexcept { return GetWriteStats(false); }
 
     WAL::WriteStats WAL::GetWriteStats(bool quiescent_snapshot) const noexcept {
-        const auto snapshot_metrics = [quiescent_snapshot](const auto& counter) {
-            return quiescent_snapshot ? counter.SnapshotQuiescent() : counter.Snapshot();
+        // 预算刷盘模式下 SyncLoop 是独立的 WAL 指标生产者。它仍 joinable 时，
+        // 不能因为 DB 前台 worker 已 join 就把 WAL 子字段伪标成静止快照；
+        // DB 层非 WAL 计时器仍可由 GetStats(true) 独立取得静止快照。
+        const bool wal_producers_quiescent = quiescent_snapshot && !sync_thread_.joinable();
+        const auto snapshot_metrics = [wal_producers_quiescent](const auto& counter) {
+            return wal_producers_quiescent ? counter.SnapshotQuiescent() : counter.Snapshot();
         };
         WriteStats stats;
         stats.mutex_wait_ns = mutex_wait_ns_.load(std::memory_order_relaxed);

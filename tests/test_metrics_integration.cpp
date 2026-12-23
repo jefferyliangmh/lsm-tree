@@ -289,6 +289,12 @@ int main(int argc, char** argv) {
         REQUIRE_METRIC(bench::IsMaintenanceIdle(quiescent_stats));
         REQUIRE_METRIC(!quiescent_stats.write_path.write_latency.weakly_consistent);
         REQUIRE_METRIC(quiescent_stats.write_path.write_latency.quiescent_snapshot);
+        // 本测试开启预算 WAL 刷盘；SyncLoop 仍是独立计时生产者，
+        // GetStats(true) 不得把 WAL 子字段强行标成静止快照。
+        REQUIRE_METRIC(quiescent_stats.write_path.wal_prepare_write.weakly_consistent);
+        REQUIRE_METRIC(!quiescent_stats.write_path.wal_prepare_write.quiescent_snapshot);
+        REQUIRE_METRIC(quiescent_stats.write_path.wal_durable_boundary.weakly_consistent);
+        REQUIRE_METRIC(!quiescent_stats.write_path.wal_durable_boundary.quiescent_snapshot);
         REQUIRE_METRIC(stats.write_path_stats_enabled);
         REQUIRE_METRIC(stats.flush_tasks_submitted == stats.flush_tasks_started);
         REQUIRE_METRIC(stats.flush_tasks_started == stats.scheduler_flush_tasks);
