@@ -238,6 +238,58 @@ jobs:
               done
             done
           done
+      - name: WAL CAS Sync-WAL writer-count scaling A/B (1/2/4/8 writers; 5 interleaved rounds)
+        # 独立实验入口；与 sync_wal=0 的结果分开统计，避免混合持久化语义。
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-cas-writer-followup]')
+        timeout-minutes: 180
+        run: |
+          set -euo pipefail
+          for round in 1 2 3 4 5; do
+            case "$round" in
+              1) modes="0 fixed5 adaptive5" ;;
+              2) modes="adaptive5 0 fixed5" ;;
+              3) modes="fixed5 adaptive5 0" ;;
+              4) modes="0 adaptive5 fixed5" ;;
+              5) modes="fixed5 0 adaptive5" ;;
+            esac
+            for threads in 1 2 4 8; do
+              for mode in $modes; do
+                case "$mode" in
+                  0) batch_us=0; adaptive=0 ;;
+                  fixed5) batch_us=5; adaptive=0 ;;
+                  adaptive5) batch_us=5; adaptive=1 ;;
+                esac
+                echo "[cas-sync-writer-scaling] round=$round threads=$threads mode=$mode sync_wal=1 diagnostics=0"
+                timeout --signal=TERM --kill-after=30s 5m \
+                  env LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$batch_us" \
+                    LSM_CAS_BATCH_ADAPTIVE="$adaptive" \
+                    ./build-linux/lsm_bench_mt "$threads" 100000 100000 1 \
+                    "/tmp/lsm_mt_cas_sync_scale_t${threads}_${mode}_r${round}" 0 \
+                  | tee "out/ci/mt-cas-sync-scale-t${threads}-${mode}-r${round}.log"
+              done
+            done
+          done
+      - name: CAS Sync-WAL wait-path diagnostic by writer count (1/2/4/8; not throughput)
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-cas-writer-followup]')
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          for threads in 1 2 4 8; do
+            for mode in 0 fixed5 adaptive5; do
+              case "$mode" in
+                0) batch_us=0; adaptive=0 ;;
+                fixed5) batch_us=5; adaptive=0 ;;
+                adaptive5) batch_us=5; adaptive=1 ;;
+              esac
+              echo "[cas-sync-diagnostic] threads=$threads mode=$mode sync_wal=1 diagnostics=1"
+              timeout --signal=TERM --kill-after=30s 5m \
+                env LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$batch_us" \
+                  LSM_CAS_BATCH_ADAPTIVE="$adaptive" \
+                  ./build-linux/lsm_bench_mt "$threads" 100000 100000 1 \
+                  "/tmp/lsm_mt_cas_sync_diag_t${threads}_${mode}" 1 \
+                | tee "out/ci/mt-cas-sync-diagnostic-t${threads}-${mode}.log"
+            done
+          done
       - name: CAS batch wait-path diagnostic (0/fixed/adaptive; not a throughput comparison)
         if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
@@ -379,6 +431,8 @@ jobs:
             out/ci/write-contention-spins*.log
             out/ci/mt-spins*.log
             out/ci/mt-cas*.log
+            out/ci/mt-cas-sync-scale-*.log
+            out/ci/mt-cas-sync-diagnostic-*.log
             out/ci/mt-flush*.log
             out/ci/soak-flush*.log
             out/ci/write-contention-walcas0.log
