@@ -43,6 +43,25 @@
 
 严格路径采样归因显示 WAL Sync 与 Durable Boundary 两阶段占写路径测量阶段总和约 99%；单线程平均 WAL Sync 约 86.3us/record，durable-boundary callback 约 90.2us/record。8 线程平均 batch 约 4.05 records，两个阶段的摊销成本约 20.4us 和 14.1us/record。采样统计是弱一致诊断值，不能将包含重叠等待的 completion-wait 再与阶段耗时简单相加。
 
+### 2.4 首轮代码审查新增发现
+
+对 `WAL::AppendBatch`、`AppendInternal`、CAS/legacy leader drain 与 `FlushBatch` 的调用路径核对后，发现一个会直接影响 Commit 格式实现的结构事实：
+
+- legacy 非 direct-encode 路径的 `pending_` 以调用 ticket 保存多个写者的编码块；一个物理 FlushBatch 可以拼接多个调用者的块。
+- direct-encode 路径将多个调用者的编码记录连续拼入 `active_buf_`，当前缓冲只保留记录数与最后 sequence，不保留每个逻辑 Append/AppendBatch 的边界。
+- CAS 路径的队列节点粒度是 WAL record；`AppendBatch` 会连续预留并链接多个 record 节点，但当前节点没有持久化的逻辑 batch identity / end-of-batch 标记。
+- 因此当前物理 group-commit batch 与调用方逻辑 WriteBatch 不是同一个概念。多个独立 DB Write/WriteBatch 可被一个物理 Sync 合并；反过来，一个逻辑 WriteBatch 也可能由多个 WAL record 组成。
+
+**实现影响（P0）**：Commit marker 必须保留每个逻辑写批次的边界，同时允许多个逻辑批次共用一次物理 WAL Sync。不能简单地在每个 FlushBatch 末尾追加一个 marker，否则它只能标识物理 leader 批次，无法保证 DB API 的逻辑批次原子性；也不能在每条 WAL record 后都追加 marker，否则会增加写放大并改变聚合模型。
+
+因此 WC-1/WC-2 必须在 CAS、legacy、direct-encode 三条入队路径中统一传递不可变的 batch descriptor（至少包含 batch ID、first/last sequence、record count、数据摘要及逻辑批次结束位置），由 leader 按原入队顺序编码 Commit marker。一个物理 FlushBatch 可包含多个完整逻辑 Commit marker，随后执行一次 WAL Sync；所有对应等待者只有在该次 Sync 及所需的持久化证明完成后才能成功返回。
+
+**新增必测场景**：
+- 两个或多个并发 WriteBatch 的记录在同一物理 FlushBatch 中聚合，但恢复后必须按各自 Commit marker 保持原子提交边界；
+- direct-encode 与 legacy 编码输出的逻辑 Commit 序列完全一致；
+- CAS 批量预留、编码失败/abandon、队列 hole、leader 接管时不得生成错误或缺失的 Commit marker；
+- 一个物理 Sync 覆盖多个逻辑 Commit 时，任一逻辑批次不能被部分应用；Commit marker 的 sequence/count/digest 必须与它所覆盖的连续记录精确匹配。
+
 ### 2.3 已知 CI 结果及失败分类
 
 - 严格同步扩展实验 #1636（run `51253012859`）Linux GCC 失败原因是严格同步 8-thread/fixed5 的单次 benchmark 超过 5 分钟 timeout（exit 124）；Linux TSan 成功，Windows 跳过。它没有完成 60 组完整矩阵，不能作为性能结论。
@@ -233,7 +252,7 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 | WC-I01 | P0 | WAL Sync 后每批再执行 MANIFEST durable-boundary Sync，严格路径双屏障 | 已由代码路径与诊断确认 | 设计单屏障协议并证明持久化语义 |
 | WC-I02 | P0 | 仅靠 WAL 内 Commit marker 无法独立证明已确认尾部未被后续截短 | 设计风险已识别 | 明确承诺与独立锚点方案；未解决前不删 MANIFEST barrier |
 | WC-I03 | P0 | 新 Commit 格式需兼容 WAL v2 与 MANIFEST tag 7/8/9 | 待设计 | 格式版本、升级/降级策略与 golden tests |
-| WC-I04 | P0 | Commit 与 DB 可见性、sequence 分配、leader/follower 的线性化关系需明确 | 待审查 | 追踪全部写入入口和调用者 |
+| WC-I04 | P0 | Commit 与 DB 可见性、sequence 分配、leader/follower 的线性化关系需明确 | 待审查 | 追踪全部写入入口和调用者 |\n| WC-I09 | P0 | 当前 direct-encode/CAS 路径未保留逻辑 WriteBatch 边界，物理 group-commit 与逻辑 batch 粒度不同 | 已由代码审查确认 | 三条入队路径统一传递 batch descriptor，marker 按逻辑 batch 编码 |
 | WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与 Commit 边界交互 | 待审查 | 画完整状态机并补竞态/故障矩阵 |
 | WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已确认实验超时 | 降低单组规模或按吞吐自适应 timeout，保持足够样本 |
 | WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | 已确认 CI 脚本缺陷 | 修正 shell 续行并先做 shellcheck/bash -n |
