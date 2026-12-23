@@ -110,7 +110,7 @@ jobs:
           grep -q "\\[latency_final\\].*snapshot=quiescent status=available" out/ci/soak-profile.log
           ! grep -q "put_ops_per_s=" out/ci/soak-profile.log
       - name: Write-path node attribution diagnostic (no A/B)
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           mkdir -p out/ci
           ./build-linux/lsm_write_path_profile 4 5000 128 0 1 64 out/ci/write-path-profile-baseline.tsv | tee out/ci/write-path-profile.log
@@ -174,17 +174,17 @@ jobs:
             fi
           done
       - name: Actual DB write performance matrix (repeated)
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention.log
       - name: WAL CAS batch-window tuning A/B
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           timeout --signal=TERM --kill-after=30s 10m env LSM_CAS_BATCH_US=5 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas5.log
           timeout --signal=TERM --kill-after=30s 10m env LSM_CAS_BATCH_US=10 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas10.log
           timeout --signal=TERM --kill-after=30s 10m env LSM_CAS_BATCH_US=5 LSM_CAS_BATCH_ADAPTIVE=1 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-cas-adaptive5.log
       - name: End-to-end multi-thread write/read/recovery CAS A/B (fixed vs adaptive)
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           for round in 1 2 3 4 5; do
             case "$round" in
@@ -208,13 +208,13 @@ jobs:
             done
           done
       - name: CAS adaptive decision-path diagnostic (not a throughput comparison)
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           LSM_WAL_CAS=1 LSM_CAS_BATCH_US=5 LSM_CAS_BATCH_ADAPTIVE=1 \
             ./build-linux/lsm_bench_mt 8 100000 100000 0 \
             /tmp/lsm_mt_casadaptive5_diag 1 | tee out/ci/mt-casadaptive5-diagnostic.log
       - name: CAS completion spin-budget Put-only A/B
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           for spins in 0 250 1000 2000 4000 8000; do
             LSM_WAL_CAS=1 LSM_CAS_BATCH_US=0 LSM_CAS_BATCH_ADAPTIVE=0 \
@@ -223,7 +223,7 @@ jobs:
               | tee "out/ci/write-contention-spins${spins}.log"
           done
       - name: CAS completion spin-budget end-to-end A/B (interleaved)
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           for round in 1 2 3 4 5; do
             case "$round" in
@@ -249,7 +249,7 @@ jobs:
               | tee "out/ci/mt-spins${spins}-diagnostic.log"
           done
       - name: Flush parallel-builder end-to-end A/B (1/2/4 builders, 5 repeats)
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           for round in 1 2 3 4 5; do
             case "$round" in
@@ -272,13 +272,13 @@ jobs:
           env -u LSM_P1 LSM_PAR_FLUSH=4 ./build-linux/lsm_bench_mt 8 100000 100000 0 \
             /tmp/lsm_mt_flush4_diag 1 | tee out/ci/mt-flush4-diagnostic.log
       - name: Write-path structural A/B (WAL CAS and MemTable shards)
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           LSM_WAL_CAS=0 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-walcas0.log
           LSM_MEMTABLE_SHARDS=4 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-shards4.log
           LSM_MEMTABLE_SHARDS=8 ./build-linux/lsm_bench_write_contention 10000 6 1000 | tee out/ci/write-contention-shards8.log
       - name: Sustained Flush parallel-builder Soak (4/8 writers, 1/4 builders; min 4 load Flushes)
-        if: inputs.run_performance == true || inputs.run_write_path_experiments == true
+        if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
           for threads in 4 8; do
             for flush_threads in 1 4; do
