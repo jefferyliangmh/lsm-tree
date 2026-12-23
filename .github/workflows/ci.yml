@@ -207,12 +207,19 @@ jobs:
                 | tee "out/ci/mt-cas${mode}-r${round}.log"
             done
           done
-      - name: CAS adaptive decision-path diagnostic (not a throughput comparison)
+      - name: CAS batch wait-path diagnostic (0/fixed/adaptive; not a throughput comparison)
         if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
-          LSM_WAL_CAS=1 LSM_CAS_BATCH_US=5 LSM_CAS_BATCH_ADAPTIVE=1 \
-            ./build-linux/lsm_bench_mt 8 100000 100000 0 \
-            /tmp/lsm_mt_casadaptive5_diag 1 | tee out/ci/mt-casadaptive5-diagnostic.log
+          for mode in 0 fixed5 adaptive5; do
+            case "$mode" in
+              0) batch_us=0; adaptive=0 ;;
+              fixed5) batch_us=5; adaptive=0 ;;
+              adaptive5) batch_us=5; adaptive=1 ;;
+            esac
+            LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$batch_us" LSM_CAS_BATCH_ADAPTIVE="$adaptive" \
+              ./build-linux/lsm_bench_mt 8 100000 100000 0 \
+              "/tmp/lsm_mt_cas${mode}_diag" 1 | tee "out/ci/mt-cas${mode}-diagnostic.log"
+          done
       - name: CAS completion spin-budget Put-only A/B
         if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
