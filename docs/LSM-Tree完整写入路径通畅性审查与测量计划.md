@@ -1892,3 +1892,93 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 - 下一阶段优先补充 adaptive/fixed/0 的独立诊断运行，确认 1/2/4 writers 的 skip/wait 行为与 8 writers 的等待触发情况；吞吐运行和 diagnostics 运行必须分开。
 - 再以相同 writer-count 维度增加 Sync WAL 测试，分别比较吞吐、P95/P99、CPU 时间、上下文切换、恢复正确性；之后再做更长 Soak 和第二 runner 复现。
 - Metrics overhead calibration 与 TLS-cache A/B 仍未完成；本次 #1632 专项入口明确跳过，不将 smoke 或普通 benchmark 输出冒充正式校准。
+
+
+## 27. 2026-12-23 Sync-WAL CAS writer-count scaling 复核
+
+### CI、环境与数据完整性
+
+- CI #1634 / Run ID 51249876346，HEAD d2c9cc1ed50e08b942567604c4e7b1e8a18b3daf，结论 success；Linux GCC Release 与 Linux TSan Debug 均通过，Windows MSVC 按当前阶段约定 skipped。
+- 新增的 Sync-WAL writer-count scaling 与 Sync-WAL wait-path diagnostic 两个步骤均执行成功；本轮其他扩展性能矩阵按设计 skipped。
+- Artifact：write-path-diagnostic-d2c9cc1ed50e08b942567604c4e7b1e8a18b3daf，75 个文件；包含 60 份吞吐原始日志、12 份诊断原始日志及环境信息。
+- 环境：Ubuntu 26.04.1、GCC 15.2.0、Intel Xeon Platinum 8370C、4 个 online logical CPUs、ext4 runner workspace。
+- 60 组吞吐配置为 1/2/4/8 writers × CAS batch=0/fixed 5µs/adaptive 5µs × 5 轮交错；每线程 100,000 ops，100,000 keys，sync_wal=true、diagnostics=false。12 组诊断配置覆盖相同 writer 数和模式，sync_wal=true、diagnostics=true。
+- 完整性核查：60/60 日志均包含初始 Put、并发写、Read、Mixed、Post-MT verify 与 clean-restart recovery。Put errors=0、Read wrong=0、Mixed errors=0、missing=0、wrong=0、Post-MT verify errors=0。恢复 verified_keys 在 1/2/4/8 writers 下分别为 250,000/400,000/700,000/1,300,000。没有发现失败日志或恢复键数不匹配。
+- 每个日志的 Stats 均标记 weakly_consistent；本节不使用这些窗口统计推断精确 backlog 或瞬时维护状态。吞吐和延迟取 diagnostics=false 的端到端日志，P95/P99 为每轮采样延迟分位数再取五轮中位数；CV 为五轮吞吐 population CV。
+
+### 持久化口径说明
+
+- 本实验的 benchmark 参数确认为 sync_wal=true，同时 wal_sync_interval_us=10000、wal_bytes_per_sync=0。因此它是 Sync-WAL 配置路径的验证，不应被描述成每次 Put 都单独执行一次同步系统调用。
+- 诊断日志的 WAL-DETAIL 显示 sync=N/A(reason=background_wal_sync)，说明该负载中的 WAL 同步由后台周期同步路径承担；显式 durable request 与后台同步的语义必须区分。
+- 因此本节结果只能表述为当前 sync_wal=true + 10ms background sync interval 配置下的端到端对比，不能外推为逐请求 fsync 的吞吐，也不能与第 26 节 sync_wal=false 数据合并。
+
+### 并发写入与 Mixed 吞吐
+
+五轮中位数（op/s），括号为相对同一 writer 数 CAS=0 的变化：
+
+| Writers | CAS=0 | Fixed 5µs | Adaptive 5µs |
+|---:|---:|---:|---:|
+| 1 | 396,834 | 282,322 (-28.9%) | 494,733 (+24.7%) |
+| 2 | 389,658 | 268,044 (-31.2%) | 397,668 (+2.1%) |
+| 4 | 435,003 | 327,760 (-24.7%) | 417,112 (-4.1%) |
+| 8 | 258,164 | 245,698 (-4.8%) | 274,543 (+6.3%) |
+
+50% Mixed 读写吞吐五轮中位数（op/s）：
+
+| Writers | CAS=0 | Fixed 5µs | Adaptive 5µs |
+|---:|---:|---:|---:|
+| 1 | 542,354 | 361,914 (-33.3%) | 542,299 (-0.0%) |
+| 2 | 389,383 | 312,492 (-19.7%) | 379,312 (-2.6%) |
+| 4 | 380,975 | 333,489 (-12.5%) | 379,074 (-0.5%) |
+| 8 | 167,355 | 168,649 (+0.8%) | 169,996 (+1.6%) |
+
+### 延迟与离散程度
+
+五轮 P95/P99 中位数（ns）；CV 为五轮吞吐 population CV：
+
+| Writers | Mode | Write P95/P99 | Mixed P95/P99 | Write CV | Mixed CV |
+|---:|---|---:|---:|---:|---:|
+| 1 | CAS=0 | 5,790 / 8,471 | 4,132 / 6,280 | 18.05% | 20.29% |
+| 1 | Fixed 5µs | 5,288 / 8,478 | 6,809 / 12,301 | 11.49% | 16.32% |
+| 1 | Adaptive 5µs | 4,043 / 6,068 | 4,242 / 7,661 | 18.11% | 25.75% |
+| 2 | CAS=0 | 12,795 / 21,364 | 14,680 / 23,039 | 4.91% | 9.27% |
+| 2 | Fixed 5µs | 16,885 / 22,929 | 18,167 / 25,542 | 6.91% | 2.43% |
+| 2 | Adaptive 5µs | 13,075 / 21,153 | 15,505 / 23,509 | 3.17% | 6.20% |
+| 4 | CAS=0 | 18,472 / 31,176 | 32,335 / 47,946 | 3.18% | 0.93% |
+| 4 | Fixed 5µs | 19,963 / 30,072 | 32,928 / 50,014 | 2.51% | 1.38% |
+| 4 | Adaptive 5µs | 18,139 / 28,956 | 31,645 / 50,294 | 1.93% | 5.66% |
+| 8 | CAS=0 | 157,914 / 274,777 | 154,414 / 203,786 | 9.85% | 2.24% |
+| 8 | Fixed 5µs | 138,231 / 284,451 | 148,802 / 201,821 | 2.61% | 1.46% |
+| 8 | Adaptive 5µs | 112,561 / 274,855 | 150,599 / 201,783 | 3.75% | 1.64% |
+
+### Sync-WAL admission 诊断（diagnostics=1）
+
+下表为独立诊断运行。采样间隔为 64；calls 是采样观测值，不是所有实际 wait 调用的精确总数。计数器 weakly consistent，不与吞吐日志混算。
+
+| Writers | Mode | sampled calls | eligible | sampled wait ms | avg sampled wait ns | adaptive skips |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | CAS=0 | 0 | 0 | 0 | 0 | 0 |
+| 1 | Fixed 5µs | 1,562 | 100,000 | 1.807 | 1,157 | 0 |
+| 1 | Adaptive 5µs | 0 | 0 | 0 | 0 | 100,000 |
+| 2 | CAS=0 | 0 | 0 | 0 | 0 | 0 |
+| 2 | Fixed 5µs | 2,000 | 128,055 | 3.745 | 1,873 | 0 |
+| 2 | Adaptive 5µs | 0 | 0 | 0 | 0 | 143,838 |
+| 4 | CAS=0 | 0 | 0 | 0 | 0 | 0 |
+| 4 | Fixed 5µs | 2,268 | 145,513 | 6.128 | 2,702 | 0 |
+| 4 | Adaptive 5µs | 0 | 0 | 0 | 0 | 174,569 |
+| 8 | CAS=0 | 0 | 0 | 0 | 0 | 0 |
+| 8 | Fixed 5µs | 4,595 | 294,729 | 11.852 | 2,579 | 0 |
+| 8 | Adaptive 5µs | 2,374 | 152,500 | 5.914 | 2,491 | 169,636 |
+
+- adaptive 在 1/2/4 writers 诊断中全部跳过额外 batch wait；8 writers 时出现 wait 采样，同时仍有大量 skip。该行为符合当前 4-vCPU runner 上的 active-writer admission 设计。
+- fixed 5µs 在所有 writer 数下均有 wait 采样，且 sampled wait duration 随 writer 数增加；与低并发吞吐回归方向一致。
+- 8 writers 下 adaptive 的 leader contention 为 477,864，fixed 为 505,271，CAS=0 为 458,812；completion CPU-relax iterations 分别为 458,987,125、395,349,050、549,129,525；completion yields 分别为 347,589、646,522、1,042,323。该组计数来自 diagnostics=1，不能据此推导 CPU 时间或总等待时间。
+- sync=N/A(reason=background_wal_sync) 表明 WAL 同步走后台周期路径；不能把本组 leader batch wait 计数解释成 fsync 次数或同步系统调用等待总量。
+
+### 结论与决策
+
+1. **Fixed 5µs 不应作为默认**：1/2/4 writers 的写吞吐分别下降 28.9%/31.2%/24.7%，Mixed 分别下降 33.3%/19.7%/12.5%；诊断显示 fixed 在所有 writer 数都触发额外 wait。
+2. **Adaptive 5µs 在 Sync-WAL 下总体接近 CAS=0，但收益有限且依赖负载**：2/4 writers 的写吞吐变化 +2.1%/-4.1%，Mixed -2.6%/-0.5%；8 writers 写/Mixed 分别 +6.3%/+1.6%。1 writer 的写吞吐 +24.7%，但五轮 CV 达 18.11%，Mixed CV 达 25.75%，不能作为稳定收益。
+3. **尾延迟信号不完全一致**：8 writers adaptive 的 Write P95 低于 CAS=0（112,561ns vs 157,914ns），但 P99 基本持平；Mixed P95/P99 也基本持平。不能把 P95 改善描述为整体尾延迟改善。
+4. 单一 4-vCPU CI runner、单一 synthetic workload、五轮样本仍不足以改变生产默认。当前仍保持 wal_cas_batch_us=0、wal_cas_batch_adaptive=false；adaptive 只保留为候选，不启用默认。
+5. 本轮没有测量 CPU time、上下文切换、实际设备 fsync 延迟或跨 runner 复现；也没有覆盖 wal_sync_interval_us=0 的逐请求同步语义。后续优先补充这些测量，再考虑生产配置决策。
