@@ -1588,6 +1588,7 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 
 - 解释：本次 TLS-cache 与 baseline 的差异落在约 -2.77% 至 +2.35% 范围，方向随线程数/模式变化，没有显示出稳定且显著的 Put-only 吞吐回归或收益。该结论仅限当前 runner、当前 Put-only 负载和该两个 revision；不能替代真实混合读写/Flush/Compaction 负载，也不能据此调整生产默认值。
 - 主校准与同 runner A/B 需区分：主校准单次执行的五轮配对开销反映 instrumentation 相对 disabled 的成本；同 runner A/B 则对比两个库 revision，二者回答不同问题。
-- 主要测量开销结论：1 thread 主校准中 disabled/counters-only/1:64/1:1 中位数约为 611.3/845.5/880.3/2346.4 ns/op；4 threads 约为 748.0/864.2/882.0/1423.9 ns/op（取自 baseline 五个交错 round 中位数的中位数）。1:1 采样代价很高；1:64 仍有约 44.0%（1 thread）和 17.9%（4 threads）的汇总开销；counters-only 也并非零成本。应在报告中始终显式标注测量模式，性能结论优先使用 disabled 或经校准的低开销配置。
+- **独立测量开销主校准（CI #1591）**：1 thread 的 disabled/counters-only/1:64/1:1 中位数分别为 892.3/1110.3/1163.3/3111.9 ns/op；4 threads 分别为 1092.1/1332.7/1355.3/2182.5 ns/op。相对 disabled 的汇总开销分别为 1 thread +24.43%/+30.37%/+248.75%，4 threads +22.04%/+24.10%/+99.85%；其中 4-thread counters-only 的 CV=22.33%，存在明显离群轮次，不能视为稳定精确估计。详细配对 median/MAD/范围见第 63 节。
+- **同 runner A/B 的 baseline 侧数据（CI #1593）**：1 thread 的 disabled/counters-only/1:64/1:1 中位数分别为 611.3/845.5/880.3/2346.4 ns/op；4 threads 分别为 748.0/864.2/882.0/1423.9 ns/op。这些数值是 baseline revision 在五个交错 A/B round 中的 round 中位数再取中位数，属于版本对照数据，不是独立测量开销主校准。按该组数据相对 disabled 计算，1:64 约为 +44.0%（1 thread）/+17.9%（4 threads），counters-only 约为 +38.3%/+15.5%，1:1 约为 +284.0%/+90.1%；这些比例仅作该 A/B harness 下的参考，不能替代 #1591 主校准结果。1:1 采样代价很高；counters-only 也并非零成本。应在报告中始终显式标注实验批次与测量模式，性能结论优先使用 disabled 或经校准的低开销配置。
 - 已验证：历史 worktree 缺失 `bench_temp_dir.h` 的问题修复有效；A/B 两边使用相同 harness，五轮均执行；Linux GCC/TSan 成功。
 - 未验证/待处理：本轮 sustained Flush builder Soak 未执行；尚未完成真实库完整性能矩阵、持续 Flush Soak、CAS/Flush builder 的正式五轮性能比较；Windows 整体验证仍按计划留到合并主分支前。不得把本次 Put-only A/B 解释为整个 TLS-cache 优化的最终性能结论。
