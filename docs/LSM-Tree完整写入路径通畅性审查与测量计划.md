@@ -1824,3 +1824,71 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 3. 预期策略行为仅作为待验证假设：adaptive 在不超过 4 个 active writers 时跳过等待，8 writers 时才可能等待。必须用单独 diagnostics 日志核对实际跳过/等待计数；diagnostics=1 结果不得参与吞吐比较。
 4. fixed 5µs 若在 1/2/4 writers 下持续低于 batch=0，说明无条件等待对低并发不利；adaptive 若低并发接近 batch=0 且在 8 writers 下改善吞吐或尾延迟，才具备继续扩展验证的依据。
 5. 不因单一 runner 的五轮结果修改生产默认值。默认仍为 wal_cas_batch_us=0、wal_cas_batch_adaptive=false，直到 Sync WAL、CPU 成本、长时 Soak 和跨 runner 复现均有证据。
+
+
+## 26. 2026-12-23 CAS writer-count scaling 五轮结果
+
+### CI、环境与完整性
+
+- CI #1632 / Run ID 51247432128，HEAD 1cf75cb395e30fff2d6d628789a72e47a86861bc，结论 success；Linux GCC Release 与 Linux TSan Debug 均通过，Windows MSVC 按阶段约定 skipped。
+- Artifact：write-path-diagnostic-1cf75cb395e30fff2d6d628789a72e47a86861bc，63 个文件，其中 60 份 writer-count 原始日志。
+- 环境：Ubuntu 26.04.1、GCC 15.2.0、Intel Xeon Platinum 8370C、4 个 online logical CPUs、ext4 runner workspace。
+- 60 组运行全部完成，覆盖 1/2/4/8 writers × CAS batch=0/fixed 5µs/adaptive 5µs × 5 轮交错；sync_wal=false、diagnostics=false。每组 100,000 keys、每线程 100,000 ops。
+- 完整性核查：60/60 日志均包含 Put、并发写、Read、Mixed、Post-MT verify 和 clean-restart recovery。Put errors=0、Read wrong=0、Mixed errors=0、missing=0、wrong=0、Post-MT verify errors=0；recovery verified_keys 在 1/2/4/8 writers 下分别为 250,000/400,000/700,000/1,300,000。所有组均通过。
+- benchmark 输出中的 Stats 标记为 weakly_consistent；本节不使用这些窗口统计推断队列或维护状态。吞吐和延迟取 diagnostics=false 的端到端日志，P95/P99 是每轮采样延迟分位数再取五轮中位数。
+
+### 吞吐结果
+
+五轮中位数（op/s），括号为相对同一 writer 数 CAS=0 的变化：
+
+| Writers | CAS=0 | Fixed 5µs | Adaptive 5µs |
+|---:|---:|---:|---:|
+| 1 | 1,368,495 | 541,819 (-60.4%) | 1,385,553 (+1.2%) |
+| 2 | 909,513 | 394,915 (-56.6%) | 923,142 (+1.5%) |
+| 4 | 797,438 | 487,948 (-38.8%) | 795,613 (-0.2%) |
+| 8 | 385,748 | 420,308 (+9.0%) | 447,783 (+16.1%) |
+
+50% Mixed 读写吞吐五轮中位数（op/s）：
+
+| Writers | CAS=0 | Fixed 5µs | Adaptive 5µs |
+|---:|---:|---:|---:|
+| 1 | 1,022,774 | 630,520 (-38.4%) | 1,016,048 (-0.7%) |
+| 2 | 1,057,120 | 575,930 (-45.5%) | 1,036,469 (-2.0%) |
+| 4 | 687,876 | 413,336 (-39.9%) | 696,664 (+1.3%) |
+| 8 | 326,874 | 309,099 (-5.4%) | 325,675 (-0.4%) |
+
+### 延迟与离散程度
+
+以下为五轮 P95/P99 中位数（ns）；CV 为五轮吞吐的 population CV：
+
+| Writers | Mode | Write P95/P99 | Mixed P95/P99 | Write CV | Mixed CV |
+|---:|---|---:|---:|---:|---:|
+| 1 | CAS=0 | 867 / 2,838 | 1,544 / 2,815 | 0.3% | 2.1% |
+| 1 | Fixed 5µs | 1,949 / 4,094 | 1,944 / 4,106 | 0.3% | 1.8% |
+| 1 | Adaptive 5µs | 805 / 2,805 | 1,569 / 2,882 | 1.0% | 2.2% |
+| 2 | CAS=0 | 4,143 / 10,174 | 4,442 / 10,605 | 2.2% | 2.7% |
+| 2 | Fixed 5µs | 7,239 / 16,279 | 6,056 / 13,548 | 0.4% | 1.5% |
+| 2 | Adaptive 5µs | 4,124 / 10,919 | 3,522 / 11,537 | 2.6% | 1.0% |
+| 4 | CAS=0 | 11,631 / 24,907 | 23,722 / 40,322 | 1.8% | 1.9% |
+| 4 | Fixed 5µs | 15,263 / 21,963 | 31,091 / 44,197 | 0.9% | 1.0% |
+| 4 | Adaptive 5µs | 12,190 / 35,138 | 24,353 / 40,590 | 8.1% | 1.7% |
+| 8 | CAS=0 | 110,923 / 192,461 | 113,243 / 167,392 | 7.4% | 1.4% |
+| 8 | Fixed 5µs | 55,691 / 185,265 | 91,186 / 137,348 | 1.2% | 1.2% |
+| 8 | Adaptive 5µs | 84,563 / 201,897 | 111,826 / 166,989 | 5.8% | 0.1% |
+
+### 结果解释
+
+1. **Fixed 5µs 在低并发下明显不合适**：1/2/4 writers 的写吞吐分别下降 60.4%/56.6%/38.8%，Mixed 吞吐分别下降 38.4%/45.5%/39.9%。其 8-writer 写吞吐虽提高 9.0%，Mixed 却下降 5.4%；不能据此作为通用默认策略。
+2. **Adaptive 5µs 在 1/2/4 writers 下基本维持 CAS=0**：写吞吐变化 +1.2%/+1.5%/-0.2%，Mixed 变化 -0.7%/-2.0%/+1.3%。这与低于或等于 4 个逻辑 CPU 时跳过额外等待的设计目标相符，但本轮未单独启用诊断计数器，因此不能仅凭吞吐证明每个请求的 admission 分支行为。
+3. **8 writers 下 adaptive 有正向写吞吐信号**：写吞吐中位数 +16.1%，Write P95 从 110,923ns 降到 84,563ns；但 Write P99 从 192,461ns 增至 201,897ns。Mixed 吞吐基本持平（-0.4%），Mixed P95/P99 也基本持平。故收益主要体现于并发写阶段，不是全面的读写混合收益。
+4. 8 writers 的 CAS=0 写吞吐 CV 为 7.4%，adaptive 为 5.8%；4 writers adaptive CV 为 8.1%，受第 5 轮 647,158 op/s 的低值影响。五轮数据足以作为候选筛选信号，但仍有 runner 噪声和尾部离散风险。
+5. Fixed 5µs 在 8 writers 下 Write/Mixed P95/P99 均有较低观测值，但其 Mixed 吞吐下降且低并发性能严重退化。不能仅以部分尾延迟分位数改善推导默认启用。
+6. 本专项仅覆盖 sync_wal=false、单一 4-vCPU runner、当前 synthetic workload；未测 CPU time、上下文切换、能耗、Sync WAL、长时 Soak 或跨 runner。Stats 为 weakly consistent，不能从中得出精确 backlog 或内部等待总量。
+
+### 决策与后续
+
+- 不改生产默认：wal_cas_batch_us=0、wal_cas_batch_adaptive=false。
+- Fixed 5µs 不进入默认候选；Adaptive 5µs 保留为需要继续验证的可选候选，当前证据不足以全局启用。
+- 下一阶段优先补充 adaptive/fixed/0 的独立诊断运行，确认 1/2/4 writers 的 skip/wait 行为与 8 writers 的等待触发情况；吞吐运行和 diagnostics 运行必须分开。
+- 再以相同 writer-count 维度增加 Sync WAL 测试，分别比较吞吐、P95/P99、CPU 时间、上下文切换、恢复正确性；之后再做更长 Soak 和第二 runner 复现。
+- Metrics overhead calibration 与 TLS-cache A/B 仍未完成；本次 #1632 专项入口明确跳过，不将 smoke 或普通 benchmark 输出冒充正式校准。
