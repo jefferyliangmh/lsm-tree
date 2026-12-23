@@ -335,7 +335,7 @@ static RunResult RunOne(const lsm::Options& base, const Config& cfg,
 
         // ----------------------------------------------------------------
         // 阶段 2: 多线程并发写（主评分）。键空间按线程号隔离 mt_<t>_<i>，
-        // 每 64 次操作采 1 个 µs 延迟样本（线程独立容器，零共享争用）。
+        // 每 64 次操作采 1 个 ns 精度延迟样本（线程独立容器，零共享争用）。
         // ----------------------------------------------------------------
         std::vector<std::vector<uint64_t>> latency_by_thread(kThreads);
         std::atomic<uint64_t> write_errors{ 0 };
@@ -618,10 +618,9 @@ static std::string BuildExportJson(const std::vector<Stage>& stages,
     using lsm::options_json::detail::Quote;
     std::string j = "{\n";
     j += "  \"generator\": \"lsm_tune\",\n";
-    // D.4 schema 版本演进：version=2 在 v1 基础上每候选增 median_pending_bytes_snapshot
-    //   （C.3 写停预警观测），full 档增归并并行/策略阶段。加载端（--verify 与
-    //   options_json::Deserialize）只读 \"options\" 子对象，新增字段向后兼容——
-    //   v1 旧文件仍可加载（缺 median_pending_bytes_snapshot 时按 0 处理）。
+    // D.4 schema 版本演进：version=3 在 v2 基础上统一纳秒分位数和瞬时 pending 快照字段。
+    //   加载端（--verify 与 options_json::Deserialize）只读 \"options\" 子对象，
+    //   因此 v1/v2 旧文件仍可加载；缺少新增 evidence 字段不影响 Options 反序列化。
     j += "  \"version\": 3,\n";
     j += "  \"schema_notes\": \"v3: nearest-rank nanosecond latency; pending bytes are final instantaneous snapshots, not peaks; v1/v2 options remain loadable\",\n";
     j += "  \"generated_at\": " + Quote(TimestampLocal()) + ",\n";
@@ -747,7 +746,7 @@ static int RunVerify(const Config& cli_cfg, const fs::path& root, uint64_t run_i
         return 1;
     }
     std::printf("[VERIFY] write=%.0f ops/s mixed=%.0f ops/s p95=%llu ns p99=%llu ns "
-        "slowdowns=%llu stops=%llu pending_bytes=%llu\n", res.write_ops, res.mixed_ops,
+        "slowdowns=%llu stops=%llu pending_bytes_snapshot=%llu\n", res.write_ops, res.mixed_ops,
         (unsigned long long)res.write_p95_ns, (unsigned long long)res.write_p99_ns,
         (unsigned long long)res.slowdowns, (unsigned long long)res.stops,
         (unsigned long long)res.pending_bytes_snapshot);

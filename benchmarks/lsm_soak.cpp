@@ -1130,12 +1130,21 @@ int main(int argc, char** argv) {
             append_duration(&compact_line, "reclaim", p.compaction_reclaim, q.compaction_reclaim);
             SoakLog(report, "%s\n", compact_line.c_str());
 
-            const auto write_p50 = p.write_latency.PercentileBounds(50);
-            const auto write_p95 = p.write_latency.PercentileBounds(95);
-            const auto write_p99 = p.write_latency.PercentileBounds(99);
-            const auto flush_p95 = p.flush_latency.PercentileBounds(95);
-            const auto build_p95 = p.flush_build_latency.PercentileBounds(95);
-            const auto compact_p95 = p.compaction_latency.PercentileBounds(95);
+            // 周期采样来自并发 GetStats 弱一致快照：即使桶总数暂时与 count 相等，
+            // 也不能把非静止快照的分位数标记为 available。最终 join 后的静止快照
+            // 会在 latency_final 中提供可用分位数。
+            const auto percentile_if_quiescent = [](
+                const lsm::LatencyHistogramSnapshot& snapshot, double percentile) {
+                return (!snapshot.weakly_consistent && snapshot.quiescent_snapshot)
+                    ? snapshot.PercentileBounds(percentile)
+                    : lsm::LatencyPercentileBounds{};
+            };
+            const auto write_p50 = percentile_if_quiescent(p.write_latency, 50);
+            const auto write_p95 = percentile_if_quiescent(p.write_latency, 95);
+            const auto write_p99 = percentile_if_quiescent(p.write_latency, 99);
+            const auto flush_p95 = percentile_if_quiescent(p.flush_latency, 95);
+            const auto build_p95 = percentile_if_quiescent(p.flush_build_latency, 95);
+            const auto compact_p95 = percentile_if_quiescent(p.compaction_latency, 95);
             SoakLog(report,
                 "[latency_cumulative] weak_snapshot=1 "
                 "write_eligible=%llu write_sampled=%llu write_ratio=%.6f write_every=%u "

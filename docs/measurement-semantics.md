@@ -28,7 +28,7 @@
 - `ObservedSamplingRatio()`：实际 `count / eligible_count`。只有分母非零、两个计数未饱和且 count<=eligible_count 时才可用于比率判断；eligible=0 表示没有观测机会，应报告 unavailable，不代表 0%。共享 overflow slot 或分配失败后备路径必须另行披露，实际覆盖率不能直接等同于配置的 1/N。
 - `total_ns` 使用原子饱和加法；累计值达到 `UINT64_MAX` 后保持上限，并通过 `total_ns_overflow` 明确标记，不允许无声回绕。
 - 当区间起点或终点的 `total_ns_overflow=1` 时，无法再从累计值恢复真实窗口差分；报告必须将该窗口耗时标为 unavailable，不能把饱和值解释为精确延迟。
-- P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点；弱一致快照若桶计数不足目标秩或输入百分位为 NaN，标记为 unavailable。`lsm_write_path_profile` 对 write/Flush/Flush-build/前台 Compact 直方图先逐桶做窗口差分，再计算 P50/P95/P99；输出桶区间、rank、sampled、eligible 和采样间隔。`total_ns` 饱和不影响独立的桶计数百分位，但会使总耗时差分不可用。
+- P50/P95/P99 使用最近秩 `rank=max(1,ceil(p*N/100))`，返回命中桶的下界和上界。它是近似百分位区间，不是精确单点。弱一致快照即使桶计数暂时与 count 相等，也不得把分位数标记为可用；只有生产者停止并 join 后取得的静止快照，或经过有效性检查的静止窗口差分，才能报告 available。`lsm_soak` 周期 GetStats 输出的累计直方图标记 `weak_snapshot=1`，其 P50/P95/P99 必须 unavailable；运行结束后停止并 join 所有 worker，再由 `latency_final` 输出静止态分位数。`lsm_write_path_profile` 对 write/Flush/Flush-build/前台 Compact 直方图先逐桶做窗口差分，再计算 P50/P95/P99；输出桶区间、rank、sampled、eligible 和采样间隔。`total_ns` 饱和不影响独立的桶计数百分位，但会使总耗时差分不可用。
 
 写路径默认 1/64 采样。`write_path_stats_sample_every` 控制选定高频阶段：写延迟直方图、写请求标量计时、WAL 编码、legacy/CAS 聚批等待，以及 Compaction 的 input_read/output_build；各阶段独立维护 eligible 分母和采样序号。Flush/Compaction 整体延迟直方图、Flush 子阶段、Compaction 任务级与提交阶段、WAL 元数据提交等低频阶段在观测开启时全量采集。interval=0 时选定高频阶段只累计 eligible，不读取时钟、不产生时长样本。开销基准的 disabled→1/64 对照衡量整体观测开启成本（包括全量低频阶段计数），1/64→1/1 对照衡量选定高频阶段增加采样密度的增量成本。窗口变化优先用阶段计时器的 calls/total_ns 增量；延迟直方图当前输出的是累计分布，应按同一测量轮次读取，不把累计样本误当作窗口样本。
 

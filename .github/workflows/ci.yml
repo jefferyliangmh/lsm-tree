@@ -100,6 +100,9 @@ jobs:
           grep -q "success_requests_per_s=" out/ci/soak-profile.log
           grep -q "applied_write_entries_per_s=" out/ci/soak-profile.log
           grep -q "_sampled_avg_us=" out/ci/soak-profile.log
+          # 周期 GetStats 是弱一致快照，累计分位数必须 unavailable；静止终态另行验证。
+          grep -q "write_p95_available=0" out/ci/soak-profile.log
+          grep -q "\\[latency_final\\].*snapshot=quiescent status=available" out/ci/soak-profile.log
           ! grep -q "put_ops_per_s=" out/ci/soak-profile.log
       - name: Write-path node attribution diagnostic (no A/B)
         if: inputs.run_performance == true
