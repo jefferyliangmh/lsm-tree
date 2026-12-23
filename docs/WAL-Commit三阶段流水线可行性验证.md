@@ -726,3 +726,80 @@ worker 不获取 WAL `mu_`/`io_mu_`/`segment_prepare_mu_`、DB `write_mu_`/`rota
 | 生产代码/真实并发测试 | 尚未开始 |
 
 本节只更新设计与源码审查记录；未修改生产代码或测试代码，不需要编译、测试或触发 CI。
+
+
+## 16. 写者等待 MANIFEST 时的 memtable 锁释放要求（第六轮锁审查）
+
+本节补充第 15 节 worker 无环证明中遗漏的**调用者侧持锁等待**。即使 MANIFEST worker 自身从不获取 `memtable_mu_`，也不能据此推导整个等待关系无环：等待 worker 的前台写者可能仍持有该锁。
+
+### 16.1 已确认的真实锁环
+
+当前 `WriteInternalT` 的非线程安全 MemTable 分支，在持有 `memtable_mu_` 时执行 Add，并在该作用域内调用 `CompleteSequenceRange`。当前 Flush 提交路径明确持有：
+
+```text
+memtable_mu_
+  -> wal_metadata_mu_
+  -> VersionSet::LogAndApply (VersionSet::mu_)
+```
+
+对应源码位置：
+- `src/db.cpp` 的串行 Flush 提交（约 3597–3612 行）。
+- 多线程 Flush 的 `commit_one`（约 3839–3851 行）。
+- 并行提交路径（约 3987–3999 行）。
+
+如果未来将 MANIFEST durable wait 放在非线程安全 MemTable 的 Add 锁作用域内，会形成：
+
+```text
+writer: holds memtable_mu_ -> waits for manifest worker
+worker: waits for wal_metadata_mu_
+flush:  holds wal_metadata_mu_ -> waits for memtable_mu_
+```
+
+这是实际可达的三方死锁环，不能由“worker 不获取 memtable_mu_”这一条规则排除。
+
+### 16.2 必须采用的写路径阶段顺序
+
+严格写的慢路径必须重排为：
+
+```text
+reserve completion slot
+  -> WAL Append / Sync
+  -> MemTable Apply (if non-thread-safe, hold memtable_mu_)
+  -> release memtable_mu_
+  -> wait for MANIFEST durable boundary (if this WAL prefix was synced)
+  -> CompleteSequenceRange / publish completed_seq_
+  -> publish RYW bound and write statistics
+  -> release write_mu_ shared lock
+```
+
+约束：
+
+1. **绝不在持有 `memtable_mu_` 时等待 MANIFEST token/watermark。**
+2. `CompleteSequenceRange` 必须移到 MemTable Apply 锁作用域之外、MANIFEST wait 成功之后。它只获取 `watermark_mu_`，不需要与 MemTable Add 原子持锁。
+3. 等待 MANIFEST 时仍持有 `write_mu_` 共享锁，防止 Rotate 替换 mutable MemTable/WAL；worker 不获取该锁，因此不会形成反向依赖。
+4. 若 MANIFEST 失败或状态不确定：先 release-store write-path recovery-required，唤醒所有相关 waiter；调用 completion reservation 的 `AbortWithoutPublish`（仅递减 `completion_slots_inflight_`，不改 `seq_`、`next_expected_`、`completed_ranges_` 或 `completed_seq_`）；不更新 RYW bound，不触发 Flush/Rotate。
+5. 快速线程安全 MemTable 分支本来不持 `memtable_mu_`，也统一使用上述“Apply → durable wait → Complete”顺序，避免两条写路径产生不同可见性契约。
+
+### 16.3 reservation abort 与现有实现的关系
+
+当前局部 `CompletionSlotGuard::Cancel()` 已实现“只递减预约槽、不发布序列区间”的原语，但目前主要用于序列号尚未分配的失败路径。异步 MANIFEST 失败路径必须在 sticky recovery 状态发布后调用该原语；不能调用 `CompleteSequenceRange` 消耗该区间，因为那会推进连续完成水位并允许读者观察一个没有 MANIFEST durable 证明的写入。
+
+实施时建议把该操作明确命名为 `AbortWithoutPublish()`，并加入确定性测试断言：
+- reservation 计数减一且只减一次；
+- `seq_`、`next_expected_`、`completed_ranges_`、`completed_seq_` 均保持不变；
+- RYW bound 不推进；
+- 已在等待 RYW/水位的线程因 sticky recovery 状态被唤醒并返回错误；
+- Flush/Rotate 不会固化或清理失败批次对应的 WAL。
+
+### 16.4 锁审查结论修订
+
+| 项目 | 修订后结论 |
+|---|---|
+| worker 不获取 `memtable_mu_` | 必须保持 |
+| writer 等待 MANIFEST 时持有 `memtable_mu_` | 明确禁止 |
+| MemTable Apply 锁作用域 | 仅覆盖 Add/Apply；durable wait 和 completion 发布移出该作用域 |
+| `write_mu_` shared | 严格写等待期间继续持有，保护 mutable/WAL 生命周期 |
+| Flush 的 `memtable_mu_ -> wal_metadata_mu_` | 保留现有顺序；worker 只获取 metadata，不反向请求 memtable |
+| Completion abort | MANIFEST 失败时仅取消预约，不推进任何可见水位 |
+
+本节是进入生产实现前的强制门禁。此前第 15.5 节的无环证明应按本节补充理解：它只证明 worker 锁方向无反向依赖；前台写者必须在等待 worker 前释放所有 Flush 可能持有并反向等待的锁。
