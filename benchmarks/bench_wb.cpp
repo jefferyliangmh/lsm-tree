@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
+#include <limits>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
