@@ -35,8 +35,10 @@
 //   平台采样分支仅限本工具（库业务代码的平台判断只在 port/port.h 与
 //   CMakeLists.txt，此处沿用 bench_write_contention.cpp 的辅助代码惯例）。
 // ============================================================================
+#include <algorithm>
 #include <atomic>
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include <charconv>
 #include <limits>
 #include <chrono>
@@ -691,7 +693,7 @@ int main(int argc, char** argv) {
     try {
         db = std::make_unique<lsm::DB>(opt);
         const auto recovery = db->GetStats();
-        SoakLog(report, "[recovery] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu\n",
+        SoakLog(report, "[recovery] available=%d total_ns=%llu manifest_ns=%llu wal_scan_ns=%llu wal_replay_ns=%llu wal_files=%llu wal_bytes=%llu wal_records_scanned=%llu wal_records_applied=%llu sst_files=%llu sst_bytes=%llu snapshot=weakly_consistent\n",
             recovery.recovery_metrics_available ? 1 : 0,
             static_cast<unsigned long long>(recovery.recovery_total_ns),
             static_cast<unsigned long long>(recovery.recovery_manifest_ns),
@@ -747,7 +749,11 @@ int main(int argc, char** argv) {
     SoakLog(report, "[soak] time_s write_entries gets flushes compactions imm/peak fq/cq rss_MiB handles\n");
     int sample_round = 0;
     while (std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::seconds(cfg.sample_secs));
+        const auto next_sample = std::min(deadline,
+            std::chrono::steady_clock::now() + std::chrono::seconds(cfg.sample_secs));
+        std::this_thread::sleep_until(next_sample);
+        // 不在 deadline 之后再补采样；负载结束边界的计数另行立即捕获。
+        if (std::chrono::steady_clock::now() >= deadline) break;
         ++sample_round;
         // 采样过程不得改变被测系统：不切换后台限速、不触发 Bloom 调参。
         // 这些操作会改变后台队列与 CPU/I/O 负载，破坏窗口间可比性。
@@ -798,7 +804,7 @@ int main(int argc, char** argv) {
         s.flush_inflight_oldest_age_ns = st.flush_inflight_oldest_age_ns;
         s.compaction_inflight_oldest_age_ns = st.compaction_inflight_oldest_age_ns;
         samples.push_back(s);
-        SoakLog(report, "[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu\n",
+        SoakLog(report, "[sample] %.0f %llu %llu %llu %llu %zu/%zu %zu/%zu %.1f %llu weak_snapshot=1\n",
             s.elapsed_s,
             static_cast<unsigned long long>(s.write_entries), static_cast<unsigned long long>(s.gets),
             static_cast<unsigned long long>(s.flushes), static_cast<unsigned long long>(s.compactions),
@@ -1245,6 +1251,9 @@ int main(int argc, char** argv) {
 #endif
         if (report) std::fflush(report);
     }
+    // 在负载 deadline 处立即捕获 Flush 完成计数，不能等 worker join；
+    // join 期间仍可能有负载触发的后台 Flush 完成，否则会被错算进负载窗口。
+    const lsm::Stats load_end_stats = db->GetStats();
     for (auto& w : workers) w.join();
 
     uint64_t total_writes = 0;
@@ -1257,10 +1266,10 @@ int main(int argc, char** argv) {
     double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     // 在显式收尾 Flush 之前读取计数，只统计持续负载实际完成的 Flush；
     // 末尾强制 Flush 不得冒充负载阶段覆盖。
-    const uint64_t load_flushes = db->GetStats().flushes;
+    const uint64_t load_flushes = load_end_stats.flushes;
     const bool flush_coverage_ok = load_flushes >= cfg.min_flushes_during_load;
     SoakLog(report,
-        "[soak] load_flush_coverage completed=%llu minimum_required=%llu status=%s\n",
+        "[soak] load_flush_coverage completed=%llu minimum_required=%llu status=%s snapshot=weakly_consistent\n",
         static_cast<unsigned long long>(load_flushes),
         static_cast<unsigned long long>(cfg.min_flushes_during_load),
         flush_coverage_ok ? "PASS" : "FAIL");
@@ -1279,41 +1288,14 @@ int main(int argc, char** argv) {
         SoakLog(report, "[soak] final flush/compact failed: %s / %s\n", fs.ToString().c_str(), cs.ToString().c_str());
         errors.fetch_add(1);
     }
-    // 所有写线程已 join，显式 Flush/Compact 已返回；用 quiescent snapshot
-    // 核实真实 Compaction 次数和输出字节，拒绝把 Compact() 的 OK/no-op 当覆盖。
-    // 写线程已 join 且 Flush/Compact 返回后，先用弱快照检查维护队列是否静止。
-    // 只有静止条件成立才请求 quiescent 指标快照，避免先把仍在更新的计数器
-    // 强行标记为静止快照。
-    const lsm::Stats pre_final_stats = db->GetStats();
+    // 所有负载 worker 已 join，Flush/Compact 已返回；要求多个连续弱快照静止，
+    // 再以 quiescent snapshot 复核，避免一次跨字段撕裂观察误判维护已排空。
+    lsm::Stats run_end_stats;
     const bool pre_final_maintenance_quiescent =
-        pre_final_stats.immutable_memtables == 0 &&
-        pre_final_stats.flush_backlog_depth == 0 && pre_final_stats.flush_tasks_inflight == 0 &&
-        pre_final_stats.compaction_backlog_depth == 0 && pre_final_stats.compaction_tasks_inflight == 0 &&
-        pre_final_stats.pending_compaction_bytes == 0 &&
-        pre_final_stats.flush_queue_oldest_age_ns == 0 &&
-        pre_final_stats.compaction_queue_oldest_age_ns == 0 &&
-        pre_final_stats.flush_inflight_oldest_age_ns == 0 &&
-        pre_final_stats.compaction_inflight_oldest_age_ns == 0 &&
-        pre_final_stats.flush_tasks_submitted == pre_final_stats.flush_tasks_started &&
-        pre_final_stats.flush_tasks_started == pre_final_stats.scheduler_flush_tasks &&
-        pre_final_stats.compaction_tasks_submitted == pre_final_stats.compaction_tasks_started &&
-        pre_final_stats.compaction_tasks_started == pre_final_stats.scheduler_compaction_tasks;
-    const lsm::Stats run_end_stats = db->GetStats(pre_final_maintenance_quiescent);
-    // 只有前置静止检查和最终快照都闭合，才报告本轮累计直方图。
+        bench::WaitForMaintenanceIdle(*db, "lsm_soak final", &run_end_stats);
     const bool final_maintenance_quiescent =
-        pre_final_maintenance_quiescent &&
-        run_end_stats.immutable_memtables == 0 &&
-        run_end_stats.flush_backlog_depth == 0 && run_end_stats.flush_tasks_inflight == 0 &&
-        run_end_stats.compaction_backlog_depth == 0 && run_end_stats.compaction_tasks_inflight == 0 &&
-        run_end_stats.pending_compaction_bytes == 0 &&
-        run_end_stats.flush_queue_oldest_age_ns == 0 &&
-        run_end_stats.compaction_queue_oldest_age_ns == 0 &&
-        run_end_stats.flush_inflight_oldest_age_ns == 0 &&
-        run_end_stats.compaction_inflight_oldest_age_ns == 0 &&
-        run_end_stats.flush_tasks_submitted == run_end_stats.flush_tasks_started &&
-        run_end_stats.flush_tasks_started == run_end_stats.scheduler_flush_tasks &&
-        run_end_stats.compaction_tasks_submitted == run_end_stats.compaction_tasks_started &&
-        run_end_stats.compaction_tasks_started == run_end_stats.scheduler_compaction_tasks;
+        pre_final_maintenance_quiescent && !run_end_stats.weakly_consistent &&
+        bench::IsMaintenanceIdle(run_end_stats);
     SoakLog(report,
         "[soak] final_measurement_quiescence snapshot=%s status=%s "
         "flush_backlog=%zu flush_inflight=%zu compaction_backlog=%zu compaction_inflight=%zu "

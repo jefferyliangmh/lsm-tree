@@ -44,6 +44,7 @@
 // ============================================================================
 #include <algorithm>
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -447,7 +448,8 @@ static void PrintConfig(const Params& p, Mode mode) {
     std::fflush(stdout);
 }
 
-static std::string OurShape(const lsm::Stats& st, const char* when, uint64_t logical) {
+static std::string OurShape(const lsm::Stats& st, const char* when, uint64_t logical,
+    const char* snapshot_semantics) {
     const uint64_t physical = SumBytes(st.level_bytes);
     const double space = logical == 0 ? 0 : static_cast<double>(physical) / static_cast<double>(logical);
     const double wamp = st.user_write_bytes == 0 ? 0
@@ -457,11 +459,11 @@ static std::string OurShape(const lsm::Stats& st, const char* when, uint64_t log
     const double hit = cache_total == 0 ? 0 : 100.0 * static_cast<double>(st.block_cache_hits) / static_cast<double>(cache_total);
     char buf[640];
     std::snprintf(buf, sizeof(buf),
-        "[our %s] files=%s space_amp=%.2f wamp=%.2f stops=%llu slowdowns=%llu pending=%lluB cache_hit=%.1f%%",
+        "[our %s] files=%s space_amp=%.2f wamp=%.2f stops=%llu slowdowns=%llu pending=%lluB cache_hit=%.1f%% snapshot=%s",
         when, LevelList(st.level_files, st.level_bytes).c_str(), space, wamp,
         static_cast<unsigned long long>(st.write_stops),
         static_cast<unsigned long long>(st.write_slowdowns),
-        static_cast<unsigned long long>(st.pending_compaction_bytes), hit);
+        static_cast<unsigned long long>(st.pending_compaction_bytes), hit, snapshot_semantics);
     return buf;
 }
 
@@ -551,7 +553,8 @@ static EngineResult BenchOur(const Params& p, Mode mode, const Prepared& w, cons
         if (!st.ok()) { sink.note("put " + st.ToString()); return false; }
         return true;
     });
-    r.shape_after_write = OurShape(db->GetStats(), "after-write", logical);
+    r.shape_after_write = OurShape(db->GetStats(), "after-write", logical,
+        "weakly_consistent");
 
     r.read_live = RunParallel(p.threads, n, [&](int t, int i) {
         const uint32_t ki = w.read_idx[static_cast<size_t>(t)][static_cast<size_t>(i)];
@@ -572,9 +575,21 @@ static EngineResult BenchOur(const Params& p, Mode mode, const Prepared& w, cons
             st = db->Compact();
             if (!st.ok()) sink.note("compact " + st.ToString());
         }
+        lsm::Stats settled;
+        if (sink.get().empty() &&
+            !bench::WaitForMaintenanceIdle(*db, "bench_ab after-settle", &settled)) {
+            sink.note("our maintenance did not quiesce after Flush/Compact");
+        }
+        // settle_s 包含 Flush/Compact 调用及后台维护真正排空的时间。
         r.settle_s = SecsSince(t0);
-    }
-    r.shape_after_settle = OurShape(db->GetStats(), "after-settle", logical);
+        if (!sink.get().empty()) {
+            r.error = sink.get();
+            db.reset();
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(path, cleanup_ec);
+            return r;
+        }
+        r.shape_after_settle = OurShape(settled, "after-settle", logical, "quiescent");
 
     r.read_settled = RunParallel(p.threads, n, [&](int t, int i) {
         const uint32_t ki = w.read_idx[static_cast<size_t>(t)][static_cast<size_t>(i)];
@@ -608,7 +623,8 @@ static EngineResult BenchOur(const Params& p, Mode mode, const Prepared& w, cons
         }
         return true;
     }, true);
-    r.shape_final = OurShape(db->GetStats(), "final", logical);
+    r.shape_final = OurShape(db->GetStats(), "final", logical,
+        "weakly_consistent");
 
     const uint64_t op_errors = r.write.errors + r.read_live.errors + r.read_settled.errors +
         r.overwrite.errors + r.mixed.errors;

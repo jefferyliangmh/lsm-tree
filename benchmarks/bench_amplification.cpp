@@ -25,6 +25,7 @@
 // ============================================================================
 #include <algorithm>
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -87,10 +88,7 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
             current.scheduler_compaction_tasks == current.compaction_tasks_submitted;
         const size_t l0_files = current.level_files.empty() ? 0 : current.level_files[0];
         const bool maintenance_idle =
-            current.immutable_memtables == 0 &&
-            current.flush_backlog_depth == 0 && current.flush_tasks_inflight == 0 &&
-            current.compaction_backlog_depth == 0 && current.compaction_tasks_inflight == 0 &&
-            current.pending_compaction_bytes == 0 &&
+            bench::IsMaintenanceIdle(current) &&
             level0_trigger > 0 && l0_files < static_cast<size_t>(level0_trigger) &&
             flush_tasks_closed && compaction_tasks_closed;
         const bool actual_compaction =
@@ -101,8 +99,18 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
         stable_idle_observations = (maintenance_idle && actual_compaction)
             ? stable_idle_observations + 1 : 0;
         if (stable_idle_observations >= 3) {
+            // 对静止快照再次核对所有队列/年龄/提交计数；若轮询与最终采样之间
+            // 出现调度竞态，则继续等待，不能把一次瞬时 idle 直接当成成功排空。
             *snapshot = db.GetStats(true);
-            return true;
+            const size_t settled_l0 = snapshot->level_files.empty()
+                ? 0 : snapshot->level_files[0];
+            const bool settled_compaction =
+                snapshot->compactions > baseline.compactions &&
+                snapshot->compaction_output_bytes > baseline.compaction_output_bytes;
+            if (!snapshot->weakly_consistent && bench::IsMaintenanceIdle(*snapshot) &&
+                settled_l0 < static_cast<size_t>(level0_trigger) && settled_compaction)
+                return true;
+            stable_idle_observations = 0;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }

@@ -9,6 +9,7 @@
 // ============================================================================
 #include <algorithm>
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -55,39 +56,8 @@ static double CvPct(const std::vector<double>& v) {
 }
 static bool WaitForMaintenanceIdle(lsm::DB& db, const char* label,
     std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
-    const auto deadline = Clock::now() + timeout;
-    lsm::Stats stats;
-    do {
-        // Poll with a weak snapshot: the quiescent form is reserved for the
-        // final snapshot after all producers and maintenance tasks have stopped.
-        stats = db.GetStats();
-        const bool idle = stats.pending_compaction_bytes == 0 &&
-            stats.immutable_memtables == 0 &&
-            stats.flush_backlog_depth == 0 && stats.flush_tasks_inflight == 0 &&
-            stats.compaction_backlog_depth == 0 && stats.compaction_tasks_inflight == 0 &&
-            stats.flush_tasks_submitted == stats.flush_tasks_started &&
-            stats.scheduler_flush_tasks == stats.flush_tasks_submitted &&
-            stats.compaction_tasks_submitted == stats.compaction_tasks_started &&
-            stats.scheduler_compaction_tasks == stats.compaction_tasks_submitted;
-        if (idle) return true;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    } while (Clock::now() < deadline);
-    std::fprintf(stderr,
-        "%s maintenance did not quiesce within %lldms: pending=%llu immutable=%zu "
-        "flush_backlog=%zu flush_inflight=%zu flush_submitted/started/completed=%llu/%llu/%llu "
-        "compaction_backlog=%zu compaction_inflight=%zu "
-        "compaction_submitted/started/completed=%llu/%llu/%llu\n",
-        label, static_cast<long long>(timeout.count()),
-        static_cast<unsigned long long>(stats.pending_compaction_bytes),
-        stats.immutable_memtables, stats.flush_backlog_depth, stats.flush_tasks_inflight,
-        static_cast<unsigned long long>(stats.flush_tasks_submitted),
-        static_cast<unsigned long long>(stats.flush_tasks_started),
-        static_cast<unsigned long long>(stats.scheduler_flush_tasks),
-        stats.compaction_backlog_depth, stats.compaction_tasks_inflight,
-        static_cast<unsigned long long>(stats.compaction_tasks_submitted),
-        static_cast<unsigned long long>(stats.compaction_tasks_started),
-        static_cast<unsigned long long>(stats.scheduler_compaction_tasks));
-    return false;
+    lsm::Stats settled;
+    return bench::WaitForMaintenanceIdle(db, label, &settled, timeout);
 }
 struct Result {
     double ops_s = 0.0, block_reads_get = 0.0, block_bytes_get = 0.0;

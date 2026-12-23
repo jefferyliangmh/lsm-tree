@@ -7,6 +7,7 @@
 #include "lsm/db.h"
 #include "lsm/options.h"
 #include "lsm/write_options.h"
+#include "../benchmarks/bench_stats.h"
 
 #include <chrono>
 #include <cstdio>
@@ -279,6 +280,13 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(1ms);
         } while (std::chrono::steady_clock::now() < settled_deadline);
         REQUIRE_METRIC(settled);
+        // 验证 benchmark 共用的排空辅助：弱一致轮询稳定后仍必须由静止快照复核。
+        lsm::Stats quiescent_stats;
+        REQUIRE_METRIC(bench::WaitForMaintenanceIdle(
+            db, "metrics-integration final", &quiescent_stats, 5s));
+        REQUIRE_METRIC(!quiescent_stats.weakly_consistent);
+        REQUIRE_METRIC(bench::IsMaintenanceIdle(quiescent_stats));
+        REQUIRE_METRIC(quiescent_stats.write_path.write_latency.quiescent_snapshot);
         REQUIRE_METRIC(stats.write_path_stats_enabled);
         REQUIRE_METRIC(stats.flush_tasks_submitted == stats.flush_tasks_started);
         REQUIRE_METRIC(stats.flush_tasks_started == stats.scheduler_flush_tasks);

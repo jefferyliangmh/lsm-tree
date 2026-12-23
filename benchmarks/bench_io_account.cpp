@@ -13,6 +13,7 @@
 // ============================================================================
 #include <algorithm>
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -169,7 +170,8 @@ int main(int argc, char** argv) {
         // 收尾：显式 Flush+Compact 把全部后台写计入测量窗口（否则析构里的
         // final flush 会漏计）。Compact 排空让 compaction 字节也进窗口。
         if (!db.Flush().ok() || !db.Compact().ok()) return 1;
-        stats = db.GetStats(true);
+        if (!bench::WaitForMaintenanceIdle(db, "bench_io_account final", &stats))
+            return 1;
     }
     const double secs = SecsSince(t0);
     uint64_t io_after = 0;

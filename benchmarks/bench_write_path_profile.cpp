@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -861,7 +862,9 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "final Compact failed: %s\n", compact_status.ToString().c_str());
             return 1;
         }
-        const auto after_stats = db.GetStats(true);
+        lsm::Stats after_stats;
+        if (!bench::WaitForMaintenanceIdle(db, "write_path_profile final", &after_stats))
+            return 1;
         if (after_stats.puts != total_ops) {
             std::fprintf(stderr, "Put accounting mismatch: actual=%llu expected=%llu\n",
                 static_cast<unsigned long long>(after_stats.puts),

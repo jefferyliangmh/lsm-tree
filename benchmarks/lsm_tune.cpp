@@ -273,6 +273,7 @@ struct RunResult {
     uint64_t stops = 0;        // 全程 stop 阻塞次数
     size_t immutable_peak = 0; // immutable 队列峰值（背压健康度）
     uint64_t pending_bytes_snapshot = 0; // 收尾瞬时值，不是运行期峰值
+    bool pending_snapshot_weak = true; // GetStats 默认弱一致；仅作诊断，不作严格守恒判定
 };
 
 // RAII 目录清理器：任何退出路径都删除本轮数据库目录；失败仅告警。
@@ -439,7 +440,10 @@ static RunResult RunOne(const lsm::Options& base, const Config& cfg,
             std::fprintf(stderr, "flush after mixed phase failed\n");
             return result;
         }
+        // 保留 Flush 后的即时状态，用于观察工作负载结束时的剩余积压；
+        // 不等待排空，以免把瞬时 backlog 误改成静止后的 0。该快照必须标记弱一致。
         const auto stats = db.GetStats();
+        result.pending_snapshot_weak = stats.weakly_consistent;
         result.slowdowns = stats.write_slowdowns;
         result.stops = stats.write_stops;
         result.immutable_peak = stats.immutable_memtables_peak;
@@ -662,6 +666,7 @@ static std::string BuildExportJson(const std::vector<Stage>& stages,
                 ", \"median_slowdowns\": " + JsonNum(cd.median_slowdowns) +
                 ", \"median_stops\": " + JsonNum(cd.median_stops) +
                 ", \"median_pending_bytes_snapshot\": " + JsonNum(cd.median_pending_bytes_snapshot) +
+                ", \"pending_bytes_snapshot_semantics\": \"weakly_consistent\"" +
                 ", \"rounds\": " + JsonNum(static_cast<double>(cd.runs.size())) + "}";
             j += (c + 1 < st.cands.size()) ? ",\n" : "\n";
         }
@@ -746,10 +751,11 @@ static int RunVerify(const Config& cli_cfg, const fs::path& root, uint64_t run_i
         return 1;
     }
     std::printf("[VERIFY] write=%.0f ops/s mixed=%.0f ops/s p95=%llu ns p99=%llu ns "
-        "slowdowns=%llu stops=%llu pending_bytes_snapshot=%llu\n", res.write_ops, res.mixed_ops,
+        "slowdowns=%llu stops=%llu pending_bytes_snapshot=%llu pending_snapshot=%s\n", res.write_ops, res.mixed_ops,
         (unsigned long long)res.write_p95_ns, (unsigned long long)res.write_p99_ns,
         (unsigned long long)res.slowdowns, (unsigned long long)res.stops,
-        (unsigned long long)res.pending_bytes_snapshot);
+        (unsigned long long)res.pending_bytes_snapshot,
+        res.pending_snapshot_weak ? "weakly_consistent" : "quiescent");
     // 分支: 文件记录了 final_write_ops 才做对比（旧文件/手工文件可能没有）。
     if (ExtractNumber(text, "final_write_ops", &d) && d > 0) {
         const double ratio = res.write_ops / d;

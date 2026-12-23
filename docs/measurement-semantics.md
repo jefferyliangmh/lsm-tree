@@ -16,6 +16,10 @@
 
 `DB::GetStats()` 中多个 relaxed 原子字段、线程池计数、当前 WAL 指针和层级状态不是通过一个全局锁同时读取的。因此 `Stats::weakly_consistent=true`：它是弱一致观测快照，不是线性化快照，不得用于事务正确性、崩溃持久性或数据一致性判定。短窗口中，submitted/started/completed 等字段可能暂时不满足精确相等关系。
 
+`DB::GetStats(true)` **不会暂停或等待 DB/WAL 工作线程**；它只要求调用方保证观测生产者已经停止并 join，再把耗时计时器按静止快照读取，并将 `weakly_consistent=false`、`quiescent_snapshot=true` 置位。调用方不能仅因为某一次普通快照显示 backlog/inflight 为 0，或 submitted/started/completed 恰好相等，就直接请求静止快照。推荐边界是：停止并 join 所有前台操作线程，以普通 `GetStats()` 连续观察维护队列、inflight、immutable、pending bytes、oldest age 和提交/开始/完成计数均静止，再调用 `GetStats(true)`，并复核该快照仍满足静止条件。静止复核失败时应继续等待，不能把该结果作为静止数据。
+
+弱一致快照仍可用于单字段诊断（例如 worker join 后只读取 Put 的单调累计计数），但不得把同一 Stats 对象内不同时间点采集的多个字段组合成严格守恒或静止状态结论。用两个弱一致端点形成的差分属于弱一致窗口，必须标记 `weak_window=1`；不得用于要求严格一致的门槛、采样覆盖率或跨字段守恒断言。对运行期负载门槛，应在实际负载时间边界立即采集并标记快照语义，避免在 worker join 或收尾 Flush 期间完成的后台工作被错算进负载窗口。
+
 相邻快照做窗口差分时，只有 after>=before 才有定义。若 after<before，表示 Reset、代际切换或累计值异常；调用方必须标记 unavailable，不能把差值强制成 0。快照读取之间发生并发时，窗口值存在轻微时间边界误差；应与窗口长度、当前 backlog 和 oldest age 一起判读。
 
 ## 2. 延迟直方图

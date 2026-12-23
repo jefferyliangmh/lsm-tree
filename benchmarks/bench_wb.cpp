@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
             std::printf("[write-batch] repeats=1 threads=%d batch=%d records=%llu key_prebuilt=1 "
                 "sync_wal=%d sync_policy=%s wal_sync_interval_us=%llu wal_bytes_per_sync=%llu cas=%d "
                 "seconds=%.3f records/s=%.0f user_payload_MiB=%.2f payload_MiB/s=%.1f "
-                "puts_delta=%llu errors=0\n",
+                "puts_delta=%llu errors=0 stats_snapshot=weakly_consistent\n",
                 threads, batch_size, static_cast<unsigned long long>(total), sync_wal,
                 sync_wal ? "budgeted_background" : "disabled",
                 static_cast<unsigned long long>(opt.wal_sync_interval_us),

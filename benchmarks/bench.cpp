@@ -23,6 +23,7 @@
 // ============================================================================
 #include <algorithm>
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -251,10 +252,14 @@ int main(int argc, char** argv) {
             return 1;
         }
         double wt = SecsSince(t0);
-        auto st = db.GetStats();
+        // 吞吐计时在显式 Flush 返回处结束；随后等待后台维护排空，
+        // 再取得稳定布局快照供读阶段与结构统计使用，不把后台等待计入写吞吐。
+        lsm::Stats st;
+        if (!bench::WaitForMaintenanceIdle(db, "lsm_bench after-write", &st))
+            return 1;
         // 输出写吞吐与引擎内部计数（flush/compaction 次数、immutable 峰值、
-        // 背压 slowdown/stop 次数），用于解释吞吐差异的来源。
-        std::printf("[WRITE]  %d puts in %.3fs  =>  %.0f ops/s  batch=%d  "
+        // 背压 slowdown/stop 次数），该状态为维护排空后的静止快照。
+        std::printf("[WRITE] %d puts in %.3fs  =>  %.0f ops/s  batch=%d  "
                     "(flushes=%llu, compactions=%llu, immutable_peak=%zu, "
                     "slowdowns=%llu, stops=%llu)\n",
                     kNumKeys, wt, kNumKeys / wt, batch_size,
@@ -263,6 +268,7 @@ int main(int argc, char** argv) {
                     st.immutable_memtables_peak,
                     (unsigned long long)st.write_slowdowns,
                     (unsigned long long)st.write_stops);
+        std::printf(" snapshot=quiescent\n");
         PrintLatency("WRITE", std::move(write_latency_ns));
 
         // 命中读阶段：固定种子 42 保证键序列可复现（跨运行/跨引擎可比）。

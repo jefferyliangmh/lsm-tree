@@ -28,6 +28,7 @@
 // ============================================================================
 #include <algorithm>
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -522,7 +523,13 @@ int main(int argc, char** argv) {
         std::vector<std::thread> writers;
         writers.reserve(num_threads);
         // 诊断快照：阶段前后差值才是本阶段的分段耗时。
-        const auto write_before_stats = db.GetStats();
+        lsm::Stats write_before_stats;
+        if (opt.collect_write_path_stats) {
+            if (!bench::WaitForMaintenanceIdle(db, "bench_mt before concurrent write",
+                    &write_before_stats)) return 1;
+        } else {
+            write_before_stats = db.GetStats();
+        }
         const auto write_path_before = write_before_stats.write_path;
         // 循环: 启动 num_threads 个写线程；键空间按线程号隔离（mt_<t>_<i>），
         // 无跨线程同键覆盖，重启校验可逐键断言精确值。
@@ -559,7 +566,13 @@ int main(int argc, char** argv) {
         // 吞吐口径含最慢 worker 的最后一个 Put，但不含线程创建/初始化。
         for (auto& writer : writers) writer.join();
         const double concurrent_write_secs = SecsSince(concurrent_write_start);
-        const auto write_after_stats = db.GetStats();
+        lsm::Stats write_after_stats;
+        if (opt.collect_write_path_stats) {
+            if (!bench::WaitForMaintenanceIdle(db, "bench_mt after concurrent write",
+                    &write_after_stats)) return 1;
+        } else {
+            write_after_stats = db.GetStats();
+        }
         if (write_after_stats.puts < write_before_stats.puts ||
             write_after_stats.puts - write_before_stats.puts !=
                 static_cast<uint64_t>(num_threads) * static_cast<uint64_t>(ops_per_thread)) {
@@ -585,7 +598,7 @@ int main(int argc, char** argv) {
         PrintLatency("MT-WRITE", std::move(write_latency_ns));
         // 分支: diagnostics=1 才输出分段诊断（插桩有开销，默认关保口径）。
         if (opt.collect_write_path_stats)
-            PrintWritePathDelta(write_path_before, db.GetStats().write_path, concurrent_ops);
+            PrintWritePathDelta(write_path_before, write_after_stats.write_path, concurrent_ops);
 
         // 显式 Flush 把残余 memtable 落成 SST，读阶段面对确定磁盘布局。
         auto t_flush = Clock::now();
@@ -603,7 +616,9 @@ int main(int argc, char** argv) {
 
         // 引擎计数：flush/compaction 次数、immutable 峰值与背压 slowdown/stop
         // 次数，用于解释吞吐差异（如 P1 背压快路径减少 stop）。
-        auto stats = db.GetStats();
+        lsm::Stats stats;
+        if (!bench::WaitForMaintenanceIdle(db, "bench_mt after Flush/Compact", &stats))
+            return 1;
         std::printf("  Stats: puts=%llu flushes=%llu compactions=%llu immutable=%zu "
             "immutable_peak=%zu slowdowns=%llu stops=%llu levels=",
             (unsigned long long)stats.puts,
@@ -615,7 +630,7 @@ int main(int argc, char** argv) {
             (unsigned long long)stats.write_stops);
         // 循环: 打印各层 SST 文件数，观察 leveled 布局是否符合预期。
         for (auto n : stats.level_files) std::printf(" %zu", n);
-        std::printf("\n");
+        std::printf(" snapshot=quiescent\n");
 
         // ====================================================================
         // 阶段 2：单线程全量验证（关键：定位 2% 丢失）
@@ -746,7 +761,13 @@ int main(int argc, char** argv) {
         std::atomic<uint64_t> mixed_errors{ 0 };
         ts.clear();
         ts.reserve(num_threads);
-        const auto mixed_before_stats = db.GetStats();
+        lsm::Stats mixed_before_stats;
+        if (opt.collect_write_path_stats) {
+            if (!bench::WaitForMaintenanceIdle(db, "bench_mt before mixed phase",
+                    &mixed_before_stats)) return 1;
+        } else {
+            mixed_before_stats = db.GetStats();
+        }
         const auto mixed_write_path_before = mixed_before_stats.write_path;
         std::atomic<int> mixed_ready{ 0 };
         std::atomic<bool> mixed_start_gate{ false };
@@ -801,7 +822,13 @@ int main(int argc, char** argv) {
         mixed_start_gate.store(true, std::memory_order_release);
         for (auto& th : ts) th.join();
         const double mixed_secs = std::chrono::duration<double>(Clock::now() - mixed_start).count();
-        const auto mixed_after_stats = db.GetStats();
+        lsm::Stats mixed_after_stats;
+        if (opt.collect_write_path_stats) {
+            if (!bench::WaitForMaintenanceIdle(db, "bench_mt after mixed phase",
+                    &mixed_after_stats)) return 1;
+        } else {
+            mixed_after_stats = db.GetStats();
+        }
         const uint64_t mixed_total_ops = static_cast<uint64_t>(num_threads) *
             static_cast<uint64_t>(kOpsPerThread);
         if (mixed_after_stats.puts < mixed_before_stats.puts ||
@@ -856,7 +883,7 @@ int main(int argc, char** argv) {
         if (mixed_errors.load(std::memory_order_relaxed) != 0) return 1;
         // 诊断分母只用 puts 数（读操作不走写路径，计入会稀释 ns/op）。
         if (opt.collect_write_path_stats)
-            PrintWritePathDelta(mixed_write_path_before, db.GetStats().write_path,
+            PrintWritePathDelta(mixed_write_path_before, mixed_after_stats.write_path,
                 mixed_puts_expected);
         // 混合阶段收尾 Flush：把 mix_ 键全部落盘，供重启校验走 SST 路径。
         const auto mixed_flush_start = Clock::now();
