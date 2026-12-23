@@ -1,8 +1,4 @@
-# WAL Commit：严格持久化路径优化设计与测试计划
-
-> 状态：设计/实施计划（本分支首个提交仅建立计划，不代表实现完成）
->
-> 基线：`correctness/integrity-gate-20261213b`，commit `ab76c06903cf85246ef3bc9c2192c15eebeea1ca`
+| WC-I11 | P1（条件项） | v3 Commit marker 与 MANIFEST boundary 映射（仅在格式扩展获批时需要） | 条件性风险；默认 v2 pipeline 不引入 marker | 不纳入当前性能优化；若产品批准 crash-recovery batch atomicity，再独立立项 |ne 不引入 marker | 不纳入当前性能优化；若产品批准 crash-recovery batch atomicity，再独立立项 |ncode/legacy 逻辑 WriteBatch 边界（仅在 crash-recovery 原子性扩展时需要） | 条件性风险；默认 v2 pipeline 不引入 marker | 不纳入当前性能优化；若产品批准 crash-recovery batch atomicity，再独立立项 |ness/integrity-gate-20261213b`，commit `ab76c06903cf85246ef3bc9c2192c15eebeea1ca`
 >
 > 专项分支：`correctness/wal-commit-strict-durability-optimization-20261223`
 
@@ -10,7 +6,7 @@
 
 本工作包只优化 `sync_wal=true` 且 `wal_sync_interval_us=0`、`wal_bytes_per_sync=0` 的**严格逐批持久化**路径。每个成功返回的写入批次必须满足现有承诺：该批次的 WAL 字节已完成 Sync，且对应 MANIFEST durable-boundary 已完成持久化；进程崩溃或系统掉电恢复后，不得静默丢失已确认数据。当前 API/代码注释明确保证的是运行期 WriteBatch 可见性原子性，但没有明确承诺错误返回批次在崩溃恢复中全有或全无；本专项不得擅自扩大或改变这一语义。
 
-主要目标是消除当前严格路径中每个写批次串行承担的两次持久化屏障：
+主要目标是降低当前严格路径中两个持久化阶段的串行等待成本。默认保留两次屏障及其先后语义：
 
 1. WAL 数据 `Append + Sync`；
 2. `durable-boundary callback -> VersionSet::LogAndApply -> MANIFEST Append + Sync`。
@@ -116,19 +112,6 @@
 - MANIFEST snapshot rewrite、CURRENT 切换、checkpoint/restore、VerifyIntegrity：新旧格式 feature/high-water/Commit digest 一致；
 - MANIFEST durable boundary 分别位于 v2 record 末尾、v3 data record 末尾、v3 Commit marker 末尾时，字节偏移与逻辑 last sequence 校验正确。
 
-### 2.9 第四轮审查：WriteBatch 契约与无格式变更优化方向
-
-继续核对当前分支的 `include/lsm/db.h`、`include/lsm/write_batch.h`、`src/db.cpp` 与恢复实现，发现需要收敛此前 Commit marker 方案的适用范围：
-
-- DB 门面注释明确说明：读路径以连续完成水位避免并发批次乱序完成时暴露部分 WriteBatch；这是运行期可见性保证。
-- WriteBatch 类型注释说明 DB::Write 负责原子性，并指出 WAL 记录与逐条 Append 的磁盘字节一致、恢复逻辑无需改动；这并未定义崩溃恢复时错误返回批次的事务原子性。
-- 当前恢复端按完整 WAL record 逐条 replay。对于 WAL 已写入/Sync 但 MANIFEST callback 失败的调用，API 返回错误而磁盘可能已有副作用，属于结果不确定；现有恢复行为允许恢复有效 WAL 前缀。若引入 Commit marker 并丢弃无 marker 的记录，会改变这一历史行为与磁盘协议。
-- 因此，WC-I09/WC-I10 中 batch descriptor、Commit marker 和“错误批次恢复全有或全无”要求，只有在产品明确要求崩溃恢复事务原子性时才是必须项；它们不能作为本次性能优化的默认前置条件。
-
-**当前保守决策**：第一轮优化保持 WAL v2 字节格式与逐条恢复语义，不新增 Commit marker，不改变错误返回后的不确定结果裁决，不删除 WAL Sync 或 MANIFEST durable-boundary Sync。优先研究把“WAL group N 的 MANIFEST boundary commit”与“后续 WAL group N+1 的 Append/Sync”流水化：调用者仍必须等待自己所覆盖的 boundary commit 成功后才能返回成功；metadata boundary 必须按 generation/segment/size/sequence 单调提交，任何失败仍 fail-closed。该方案的主要潜在收益是多写者下跨 group 的阶段重叠，单线程 strict 不承诺获得收益。
-
-流水化设计必须证明：WAL 文件 Append/Sync 的物理顺序不变；较新 boundary 只有在其覆盖的 WAL 前缀 Sync 成功后才能提交；旧 callback 晚到时只能幂等忽略，不能倒退；每个等待者拿到与其 ticket/sequence 区间对应的 boundary 成功或原始错误；Reset/Rotate/Close 必须排空 WAL 队列和 metadata commit 队列；metadata 线程异常、MANIFEST sticky error 与对象析构均不得遗留悬挂 waiter。若这些条件不能在 CAS 与 legacy 两条路径同时满足，则先缩小实现范围，不得用弱化同步语义换吞吐。
-
 ### 2.7 CI #1645 验证结果
 
 - Linux GCC Release：全目标构建成功；回归（含磁盘格式守护）通过；`lsm_tune` quick smoke、`lsm_soak` write-path profile smoke、measurement benchmark smoke 通过。
@@ -144,6 +127,19 @@
 - WriteBatch 诊断：原 workflow 将多行命令续行符重复转义，Bash 在管道符处报 syntax error（exit 2），诊断没有运行。当前分支已加入独立 marker 触发的诊断步骤，采用输出文件重定向后再 cat 的方式，避免 /usr/bin/time 与多行 pipeline 的续行歧义；仍保留 3 轮、1/4/8 writers、batch 1/16/64、strict 与 10ms background 两种不同语义配置。
 - 严格同步扩展矩阵：#51253012859 的 8-thread/fixed5、100k/线程样本超过单组 5 分钟 timeout（exit 124）。当前 workflow 将该专项矩阵每线程工作量降为 20k，保留 5 轮交错顺序、1/2/4/8 writers 和三种 CAS window 配置；每组仍保留 5 分钟保护上限与 CPU/RSS/context-switch 采样。该矩阵用于 CAS wait-path 诊断，不替代后续 WAL Commit 新旧协议 A/B。
 - 本轮只修改 workflow 与本计划文档，不改生产代码。按要求不触发编译、CTest 或性能实验；后续在明确触发对应 marker 后才运行专项诊断。workflow 的实际 GitHub Actions 执行结果仍待验证。
+
+### 2.9 第四轮审查：WriteBatch 契约与无格式变更优化方向
+
+继续核对当前分支的 `include/lsm/db.h`、`include/lsm/write_batch.h`、`src/db.cpp` 与恢复实现，发现需要收敛此前 Commit marker 方案的适用范围：
+
+- DB 门面注释明确说明：读路径以连续完成水位避免并发批次乱序完成时暴露部分 WriteBatch；这是运行期可见性保证。
+- WriteBatch 类型注释说明 DB::Write 负责原子性，并指出 WAL 记录与逐条 Append 的磁盘字节一致、恢复逻辑无需改动；这并未定义崩溃恢复时错误返回批次的事务原子性。
+- 当前恢复端按完整 WAL record 逐条 replay。对于 WAL 已写入/Sync 但 MANIFEST callback 失败的调用，API 返回错误而磁盘可能已有副作用，属于结果不确定；现有恢复行为允许恢复有效 WAL 前缀。若引入 Commit marker 并丢弃无 marker 的记录，会改变这一历史行为与磁盘协议。
+- 因此，WC-I09/WC-I10 中 batch descriptor、Commit marker 和“错误批次恢复全有或全无”要求，只有在产品明确要求崩溃恢复事务原子性时才是必须项；它们不能作为本次性能优化的默认前置条件。
+
+**当前保守决策**：第一轮优化保持 WAL v2 字节格式与逐条恢复语义，不新增 Commit marker，不改变错误返回后的不确定结果裁决，不删除 WAL Sync 或 MANIFEST durable-boundary Sync。优先研究把“WAL group N 的 MANIFEST boundary commit”与“后续 WAL group N+1 的 Append/Sync”流水化：调用者仍必须等待自己所覆盖的 boundary commit 成功后才能返回成功；metadata boundary 必须按 generation/segment/size/sequence 单调提交，任何失败仍 fail-closed。该方案的主要潜在收益是多写者下跨 group 的阶段重叠，单线程 strict 不承诺获得收益。
+
+流水化设计必须证明：WAL 文件 Append/Sync 的物理顺序不变；较新 boundary 只有在其覆盖的 WAL 前缀 Sync 成功后才能提交；旧 callback 晚到时只能幂等忽略，不能倒退；每个等待者拿到与其 ticket/sequence 区间对应的 boundary 成功或原始错误；Reset/Rotate/Close 必须排空 WAL 队列和 metadata commit 队列；metadata 线程异常、MANIFEST sticky error 与对象析构均不得遗留悬挂 waiter。若这些条件不能在 CAS 与 legacy 两条路径同时满足，则先缩小实现范围，不得用弱化同步语义换吞吐。
 
 ## 3. 关键设计问题：Commit 证明与 MANIFEST 边界
 
@@ -168,7 +164,7 @@
 3. **兼容路径**：旧 WAL v2 与现有 MANIFEST tag 7/8/9 必须继续读取；新格式需显式版本/feature 标记，不能通过猜测文件内容启用。
 4. **提交发布顺序**：Commit Sync 失败、写入部分成功、回调失败、MANIFEST 失败、segment seal、generation rotate、Reset、Close 等状态必须定义清楚；不得把不确定提交错误当作成功。
 
-如果无法证明新协议保留当前严格承诺，保守方案是保留当前双屏障语义，只优化 MANIFEST durable-boundary 的**合并/批量提交**，并继续由每批调用等待其边界提交完成；该方案可能无法消除第二次 Sync，但不降低正确性。任何语义降级必须单独列为产品决策，不能作为性能重构的隐式副作用。
+当前默认方案是保留双屏障与独立 MANIFEST 锚点，优先评估跨 group 流水化：group N 的 WAL Sync 完成后排入有序 boundary 队列，WAL leader 可继续处理 group N+1；metadata worker 依次持久化 N 的 boundary，而 group N 的调用者仍等待其 boundary 完成。若无法证明此流水化在 CAS/legacy 两路径、故障与生命周期下安全，则保持现状，不以删除 MANIFEST Sync 作为替代。任何语义降级必须单独列为产品决策，不能作为性能重构的隐式副作用。
 
 ## 4. 目标架构与状态机草案
 
@@ -180,7 +176,7 @@
 
 - `AppendFailed`：本批未提交，错误返回；后续写入按 WAL sticky-error/恢复策略处理。
 - `WalSyncFailed`：提交结果不确定或失败，必须 fail-closed；不得向调用方返回成功。
-- `MetadataAnchorFailed`（若最终方案仍需要独立锚点）：不返回成功；恢复/重试策略必须避免重复提交和序号错乱。
+- `BoundaryCommitFailed`：不返回成功，设置 sticky error/fail-closed；WAL 已 Sync 时 API 结果仍可能不确定，恢复按磁盘锚点裁决。
 - `Close/Rotate/Reset`：必须等待在途批次完成或明确失败，再封存当前代际。
 
 状态转移必须有唯一线性化点，明确 WAL ticket、WAL Sync、ordered durable-boundary commit、sequence high-water 与 DB 可见性发布的先后关系。Commit marker 只在单独批准的崩溃恢复事务原子性扩展中启用。
@@ -321,10 +317,10 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 
 | ID | 级别 | 现象/风险 | 状态 | 下一步 |
 |---|---|---|---|---|
-| WC-I01 | P0 | WAL Sync 后每批再执行 MANIFEST durable-boundary Sync，严格路径双屏障 | 已由代码路径与诊断确认 | 设计单屏障协议并证明持久化语义 |
+| WC-I01 | P0 | WAL Sync 后每批再执行 MANIFEST durable-boundary Sync，严格路径双屏障 | 已由代码路径与诊断确认；默认保留两屏障 | 评估跨 group pipeline，证明独立锚点与每 ticket 等待不变 |
 | WC-I02 | P0 | 仅靠 WAL 内 Commit marker 无法独立证明已确认尾部未被后续截短 | 设计风险已识别 | 明确承诺与独立锚点方案；未解决前不删 MANIFEST barrier |
-| WC-I03 | P0 | 新 Commit 格式需兼容 WAL v2 与 MANIFEST tag 7/8/9 | 待设计 | 格式版本、升级/降级策略与 golden tests |
-| WC-I04 | P0 | Commit 与 DB 可见性、sequence 分配、leader/follower 的线性化关系需明确 | 已审查主要写入路径，协议未定 | 明确 WAL 成功、DB 应用、完成水位发布的线性化点 |
+| WC-I03 | P1（条件项） | 若产品要求崩溃恢复 WriteBatch 原子性，需引入新 Commit 格式并兼容 v2/tag 7/8/9 | 当前优化默认不改格式 | 仅在明确批准语义扩展后启动格式设计 |
+| WC-I04 | P0 | WAL Sync 与 metadata boundary completion 解耦后的 ticket/sequence 线性化关系需明确 | 已审查现有路径；pipeline 协议待设计 | 明确 WAL Sync、boundary commit、DB 应用、完成水位发布和 waiter 返回顺序 |
 | WC-I09 | P0 | CAS/direct-encode/legacy 需要统一保留逻辑 WriteBatch 边界 | 已由代码审查确认 | 三条入队路径统一传递不可变 batch descriptor，marker 按逻辑 batch 编码 |
 | WC-I10 | P0 | 当前恢复逐条 replay v2 record，缺少逻辑 batch 原子边界；尾部有效记录前缀可能被单独应用 | 已由代码审查确认；产品语义待确认 | 新格式恢复必须先验证完整 Commit 再整体应用；旧 v2 保留兼容语义 |
 | WC-I11 | P0 | v3 Commit marker 与 MANIFEST durable_size/last_sequence 的边界映射及快照持久化需兼容 | 已由代码审查确认 | 定义 marker 结束偏移到逻辑 last_sequence 的映射；快照/checkpoint/VerifyIntegrity 全链路覆盖 |
