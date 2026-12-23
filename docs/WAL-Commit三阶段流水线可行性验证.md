@@ -607,3 +607,122 @@ WAL 侧也要审查现有 `segment_prepare_mu_ → io_mu_ / mu_`、`SealActiveSe
 | 实现与真实测试 | 未开始 |
 
 本轮仅完成源码审查与设计文档更新；没有生产代码或测试代码变更，不需要编译、测试或触发 CI。
+
+
+## 15. 完整锁依赖图与有界 descriptor 协议（第五轮源码核对）
+
+本节以当前 HEAD `8d1041b8ae12e4ca882cf782b811c739e146b0fe` 的实际代码为准，修订第 11 节中“普通 `sync_order_mu_`”方案。源码核对确认：`SealActiveSegment` 的 sealed-file Sync 在 `mu_/io_mu_` 释放后执行，因此单纯以 `io_mu_` 包围全部 Sync 的假设不成立；同时不能在锁持有期间等待 descriptor 队列容量。
+
+### 15.1 当前锁依赖边
+
+| 锁 / 顺序 | 源码位置与用途 | 允许的嵌套/约束 |
+|---|---|---|
+| WAL `mu_ -> io_mu_` | `SealActiveSegment` 封口时保护 `file_/next_` 交换 | 当前明确存在；不能反向引入 `io_mu_ -> mu_` 的嵌套 |
+| WAL `segment_prepare_mu_ -> io_mu_` | `PrepareNextSegment` 串行预建段、读取/更新段池 | 预建期间持有 prepare 锁；元数据回调可能在 prepare 锁仍持有时进入 DB 元数据层 |
+| WAL `segment_prepare_mu_ -> wal_metadata_mu_` | `PrepareNextSegment -> CommitSegmentRange -> publish_segments callback` | callback 在 prepare 流程内同步完成；boundary worker 不得获取 prepare 锁 |
+| WAL `io_mu_ -> physical Sync` | `FlushBatch`、CAS `DrainCas`、`SyncFileInPlace` | 活动文件的 Append/Flush/Sync 和句柄快照受此锁保护；释放后才调用 boundary callback |
+| WAL `mu_ -> io_mu_ -> sealed handle swap` | `SealActiveSegment` | 交换后释放两锁，随后对独立 sealed handle 执行 Sync；这次 Sync 不持 `io_mu_` |
+| DB `rotate_mu_ -> write_mu_(exclusive)` | 异步轮转串行化与写路径冻结 | 持有 rotate 锁等待写者退出；worker 不得获取 rotate/write 锁 |
+| DB `write_mu_(exclusive) -> memtable_mu_` | Rotate 的 mutable/WAL 指针替换 | 轮转切换阶段；worker 不得等待 memtable 锁 |
+| DB `flush_mu_ -> memtable_mu_ -> wal_metadata_mu_ -> VersionSet` | Flush 提交、immutable 出队与 SuperVersion 发布 | 其中 `memtable_mu_ -> wal_metadata_mu_` 是必须保留的顺序 |
+| DB `wal_metadata_mu_ -> VersionSet` | durable boundary、segment range、generation 创建及 replay-floor 编辑 | boundary worker 只允许走此元数据入口，不得反向请求 DB 写/flush/rotate 锁 |
+| DB `watermark_mu_` | completion reservation 与连续完成水位 | 与 `write_mu_`/`memtable_mu_` 独立；不得在持有 WAL/metadata 锁时调用会等待该锁的 DB waiter 操作 |
+
+**重要区别：**`PrepareNextSegment` 的 `segment_prepare_mu_` 会跨过同步的 segment-range callback；而 durable-boundary callback 发生在 WAL `mu_/io_mu_` 释放之后。MANIFEST worker 不能复用 segment preparation 路径，也不能持有队列锁调用 VersionSet。
+
+### 15.2 新方案：两阶段 slot reservation + I/O 线性化 ordinal
+
+第 11.2 节的普通嵌套 `sync_order_mu_` 方案不予采用。新的方案不增加一把覆盖所有 WAL 路径的嵌套 mutex：
+
+**阶段 1：Reserve slot（不持任何 WAL 内部锁）**
+
+- DB 级 coordinator 预分配固定容量 descriptor/token 槽池，首版容量建议 256；容量是背压阈值，不是并发写入上限。
+- 每个可能执行 durable Sync 的物理 group/封口事件，在获取 `mu_`、`io_mu_` 或 `segment_prepare_mu_` 之前取得一个槽。
+- 队列满时只允许在 coordinator 自己的容量等待条件变量上等待；此时不得持有 WAL 锁、`wal_metadata_mu_`、`memtable_mu_` 或 `write_mu_` 的独占端。
+- 预算模式未触发 Sync 的普通 Append 不预留 durable descriptor；后台 SyncLoop 在决定封口前预留。
+- 若随后发现没有实际 Sync（空段、状态改变、Flush 失败等），释放未编号槽，不产生 ordinal。
+
+**阶段 2：Assign ordinal（在现有 I/O 线性化点内）**
+
+ordinal 由 DB 级共享 coordinator 单调分配，覆盖不同 WAL generation。分配点必须处于决定物理 WAL 前缀/句柄归属的现有保护区内：
+
+| Sync 入口 | ordinal 分配点 |
+|---|---|
+| Legacy/Ticket `FlushBatch` | 持有 `io_mu_`，确认当前活动文件及本次 Sync 范围后、调用 `file_->Sync()` 前 |
+| CAS Leader `DrainCas` | 持有 `io_mu_`，确认本次物理 batch 的文件与 sequence 边界后、调用 `file_->Sync()` 前 |
+| `SyncFileInPlace/FinalSync` | 持有 `io_mu_`，捕获文件/size/last_sequence 后、调用 `file_->Sync()` 前 |
+| `SealActiveSegment` | 已按既有 `mu_ -> io_mu_` 取得两锁，Flush 成功并确定 sealed segment 后、交换活动句柄前分配；随后释放锁并 Sync sealed handle |
+
+封口事件在句柄交换的线性化点先取得 ordinal。即使 sealed handle 的物理 Sync 稍后才结束，后续新段 Sync 也只能取得更大的 ordinal。worker 按这个定义的 WAL 前缀顺序提交 MANIFEST，不按 callback 到达或 Sync 完成的调度顺序提交。
+
+**不能在持有 WAL 锁时等待 slot。**因此 slot 必须在进入上述锁区之前预留。ordinal 分配本身必须是无分配、无等待、noexcept 的短操作（例如 coordinator 原子序号）；不得在该位置执行队列扩容、内存分配或 MANIFEST I/O。
+
+### 15.3 Descriptor 状态机与异常窗口
+
+每个固定槽只承载一个物理 WAL durable event；首版不合并多个 descriptor：
+
+```text
+Free
+  -> Reserved (has slot, no ordinal)
+  -> Ordered (ordinal assigned, Sync in progress)
+  -> Ready (Sync succeeded and boundary captured)
+  -> Processing
+  -> Settled
+  -> Free
+```
+
+失败分支：
+
+- `Reserved -> Free`：Sync 前失败、确认不需要 Sync 或未取得 ordinal；不产生序号空洞。
+- `Ordered -> Ready(Failed/Tombstone)`：Sync 失败、抛异常，或 ordinal 分配后任意步骤失败；必须发布失败 tombstone，不能让 worker 永久等待缺失 ordinal。
+- MANIFEST worker 一旦失败，先 release-store DB recovery-required，再将当前及后续已编号 descriptor 结算为 failed/unknown 并唤醒 waiter；不再继续提交更高 ordinal。
+- 任意槽只能被一个终结路径回收一次；token 对槽使用稳定引用/代数校验句柄，不能指向 WAL 栈帧或 CAS node。
+- descriptor 只保存固定大小 boundary 元数据与 token state。逻辑写者各自持有共享 token，不在 descriptor 内动态增长 waiter vector。
+
+### 15.4 有界队列实现约束
+
+首版采用固定 256 个预分配槽，worker 以 `next_expected_ordinal` 消费。槽分配顺序不等于 ordinal 分配顺序，因此不能直接把“slot reserve FIFO”当作 durable 顺序。worker 在固定槽表中定位下一个 ordinal（容量小且固定，允许先用有界扫描；后续测量确认需要再优化为无分配有序索引）。
+
+- `Reserved` 槽也计入容量，避免 Sync 后无槽可发布。
+- worker 处理 descriptor 时先在队列互斥区标记/摘取，再释放队列锁；之后才获取 `wal_metadata_mu_` 并调用 VersionSet。
+- worker 释放槽后通知容量等待者；容量等待者醒来必须重新检查 worker 状态与槽位。
+- 队列满产生自然背压：严格写在 WAL Sync 前等待槽位；预算 SyncLoop 在封口 Sync 前等待槽位，允许活动文件继续接收预算写入，但不能无限积累 MANIFEST descriptor。
+- 不允许队列满时丢弃 boundary、同步退化为在 WAL 锁内执行 MANIFEST，或分配无界备用 vector。
+- 256 是首版工程上限，后续必须通过最大并发写者、MANIFEST 延迟、预算 Sync 周期和轮转压测验证；若需要调整容量，只改变固定池容量，不改变协议。
+
+### 15.5 无环证明（worker 方向）
+
+worker 的唯一 DB 锁路径为：
+
+```text
+descriptor queue lock (摘取后释放)
+  -> wal_metadata_mu_
+  -> VersionSet internal commit
+  -> release wal_metadata_mu_
+  -> settle token / release slot
+```
+
+worker 不获取 WAL `mu_`/`io_mu_`/`segment_prepare_mu_`、DB `write_mu_`/`rotate_mu_`/`flush_mu_`/`memtable_mu_`/`watermark_mu_`。因此：
+
+- Flush 可以持有 `memtable_mu_` 等待 `wal_metadata_mu_`；worker 不会反向等待 `memtable_mu_`。
+- Rotate 可以持有 `rotate_mu_` 并等待 `write_mu_` 独占；严格写者持共享锁等待 token 时，worker 不需要 write/rotate 锁即可提交并唤醒它。
+- `PrepareNextSegment` 可以持有 `segment_prepare_mu_` 同步提交 segment high-water；worker 不获取该锁。
+- worker 不在持有队列锁时等待 metadata 锁，容量生产者也不在持有 WAL 锁时等待队列槽。
+
+这证明了新增 worker 方向不引入上述锁环。VersionSet 内部锁仍需在实施时结合 `version_set.cpp` 具体实现做一次调用层核验；本节不声称完成了 VersionSet 所有内部锁的静态证明。
+
+### 15.6 当前实现门禁更新
+
+| 项目 | 结论 |
+|---|---|
+| 当前分支 HEAD | 已核验：`8d1041b8ae12e4ca882cf782b811c739e146b0fe` |
+| WAL 锁嵌套 | 已核验：`SealActiveSegment` 有 `mu_ -> io_mu_`；`PrepareNextSegment` 有 `segment_prepare_mu_ -> io_mu_` |
+| sealed-file Sync 锁外执行 | 已核验；普通 `sync_order_mu_` 嵌套方案撤销 |
+| DB Flush 元数据锁序 | 已核验：`memtable_mu_ -> wal_metadata_mu_ -> VersionSet` |
+| 新增 worker 无环方向 | 已完成设计级证明；VersionSet 内部锁仍待代码核验 |
+| descriptor 有界容量 | 首版 256 个固定槽，需压测验证容量与背压 |
+| slot reserve / ordinal assign 分离 | 已确定，未实现 |
+| Sync 异常 tombstone | 已确定，未实现 |
+| 生产代码/真实并发测试 | 尚未开始 |
+
+本节只更新设计与源码审查记录；未修改生产代码或测试代码，不需要编译、测试或触发 CI。
