@@ -1732,3 +1732,75 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 - 诊断字段需重点比较 leader batch-wait calls/eligible、wait sampled duration、adaptive skips、leader contention、completion CPU relax/yields、batch records/bytes（若现有输出未覆盖则明确记为缺口）。
 - diagnostics=1 会改变运行成本；三组诊断只用于解释内部路径，不参与吞吐排名。吞吐结论仍取第 21 节 diagnostics=0 的五轮交错数据。
 - 本次后续专用 CI 由提交标记 `[run-write-path-experiments]` 触发；其余已经通过的回归、Soak 和 A/B 不重复扩大运行范围。
+
+## 24. 2026-12-23 CAS 三模式同构诊断与五轮交错复核
+
+### CI 与产物
+
+- CI #1629 / Run ID `51238016317`，HEAD `37e9bb19a18a1fba69c8821de2229e0f2d20d574`，结论 success。
+- Linux GCC Release 全部步骤通过；Linux TSan Debug 通过；Windows MSVC 按当前阶段约定 skipped。
+- 本轮完成真实 DB 写入矩阵、WAL CAS batch-window A/B、五轮端到端 CAS A/B、三模式诊断、spin A/B、Flush builder A/B、结构对照、持续 Flush Soak 与结果归档。
+- Artifact：`write-path-diagnostic-37e9bb19a18a1fba69c8821de2229e0f2d20d574`（78 个文件，约 227 KB）；三份诊断日志与五轮端到端日志均存在。
+
+### 五轮交错端到端 A/B（diagnostics=0）
+
+同一 runner、8 threads、每线程 100,000 ops，三种模式按五种轮次顺序交错。吞吐中位数（op/s）：
+
+| 模式 | 并发写入 | Mixed 读写 | 相对 batch=0 |
+|---|---:|---:|---:|
+| batch=0 | 473,946 | 455,882 | 基准 |
+| fixed 5µs | 434,110 | 433,613 | 写入 -8.4%；Mixed -4.9% |
+| adaptive 5µs | 524,861 | 478,378 | 写入 +10.7%；Mixed +4.9% |
+
+五轮 Mixed 吞吐原始值：
+- batch=0：445,823 / 455,882 / 432,509 / 467,965 / 460,739。
+- fixed 5µs：433,613 / 433,647 / 433,992 / 422,322 / 428,714。
+- adaptive 5µs：465,000 / 478,836 / 458,064 / 478,378 / 481,705。
+
+尾延迟中位数（ns，端到端日志采样口径）：
+
+| 模式 | Write P95 | Write P99 | Mixed P95 | Mixed P99 |
+|---|---:|---:|---:|---:|
+| batch=0 | 78,396 | 153,295 | 82,366 | 107,042 |
+| fixed 5µs | 71,361 | 158,575 | 55,876 | 91,958 |
+| adaptive 5µs | 68,997 | 148,029 | 82,043 | 107,091 |
+
+- fixed 5µs 的吞吐中位数低于 batch=0，但其 Mixed P95/P99 采样值也更低；不能只看尾延迟就认定它更优，需同时看吞吐和等待成本。
+- adaptive 5µs 在本轮并发写入与 Mixed 吞吐中位数均高于 batch=0，Write P95/P99 也较低；Mixed P95/P99 与 batch=0 接近。
+- 五轮样本仍只来自单一 CI runner，不能证明跨机器普遍收益，也没有测量 CPU 时间/能耗；当前结果只能作为继续复核的性能信号。
+
+### 三模式同构诊断（diagnostics=1，仅用于解释路径）
+
+相同 8-thread、100,000 keys、100,000 ops/thread 诊断负载。diagnostics 开启会改变运行成本，以下数据不参与吞吐排名：
+
+| 指标 | batch=0 | fixed 5µs | adaptive 5µs |
+|---|---:|---:|---:|
+| leader batch-wait sampled calls | 0 | 4,321 | 1,048 |
+| eligible | 0 | 277,813 | 68,031 |
+| observed ratio | 0% | 1.56% | 1.54% |
+| sampled wait duration | 0 ms | 13.987 ms | 3.075 ms |
+| avg sampled wait | 0 ns | 3,237 ns | 2,934 ns |
+| adaptive skips | 0 | 0 | 395,038 |
+| leader contention | 315,114 | 522,187 | 336,931 |
+| completion CPU-relax iterations | 352,762,026 | 242,651,764 | 239,076,509 |
+| completion yields | 467,394 | 117,464 | 200,864 |
+| WAL batch count（写阶段） | 486,555 | 278,204 | 464,273 |
+| WAL records（写阶段） | 800,000 | 800,000 | 800,000 |
+| 平均 records/batch | 1.64 | 2.88 | 1.72 |
+
+- fixed 5µs 的 wait calls 与 sampled wait duration 明显高于 adaptive；同时 fixed 的平均 WAL batch 从 1.64 增至 2.88，但 leader contention 也从 315,114 增至 522,187。也就是说，fixed 确实形成更大的批次，却没有转化为更高吞吐；额外 leader 等待/竞争成本是需要关注的路径。
+- adaptive 有 395,038 次跳过，wait calls 和 sampled wait duration 均显著低于 fixed；其平均 batch 1.72 接近 batch=0 的 1.64。该行为与 admission 策略一致。
+- calls/eligible/observed ratio 是诊断计数器在当前采样配置下的观测值，不应把 sampled calls 误读成所有 leader 的无采样总调用数；计数器标记 weakly consistent。
+- 当前诊断没有提供 CPU time、每批 bytes、leader handoff 次数的可靠独立分布；这些仍是测量缺口。completion wait 与 leader batch wait 可能重叠，禁止简单相加作为总等待时间。
+- 三组均完成 Post-MT verify（errors=0）与 clean-restart recovery（verified_keys=1,300,000）；无数据完整性错误。
+
+### 结论与决策
+
+1. **fixed 5µs 不应进入默认配置**：五轮端到端写入与 Mixed 吞吐中位数分别低 8.4% 和 4.9%；诊断证实它无条件等待，等待调用/时间和 leader contention 均高于 adaptive。
+2. **adaptive 5µs 是候选而非默认变更依据**：本轮五轮写入与 Mixed 吞吐分别高 10.7% 和 4.9%，且诊断显示大部分 leader 跳过窗口；但仅单 runner、单负载，不足以改变默认。
+3. **生产默认保持不变**：`wal_cas_batch_us=0`、`wal_cas_batch_adaptive=false`。不修改 WAL leader、完成水位和批处理语义。
+4. 后续集中完成：
+   - 固定 runner 与 CPU 配额，增加 1/2/4/8 writers 交错 A/B，至少 5 轮，保留 diagnostics=0 吞吐主口径。
+   - 对 adaptive/fixed/0 采集进程 CPU time、上下文切换与更完整的 wait 分布；如需增加计数器，先审查插桩开销并与吞吐运行隔离。
+   - 增加更长的持续负载，覆盖 Sync WAL 与非 Sync WAL 两种语义；分别比较吞吐、P95/P99、CPU、flush/compaction backlog 和恢复正确性。
+   - 独立完成 Metrics overhead calibration 与 TLS-cache A/B；当前专用入口跳过这两项，不得宣称已完成。
