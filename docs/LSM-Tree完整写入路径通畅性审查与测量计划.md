@@ -1804,3 +1804,23 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
    - 对 adaptive/fixed/0 采集进程 CPU time、上下文切换与更完整的 wait 分布；如需增加计数器，先审查插桩开销并与吞吐运行隔离。
    - 增加更长的持续负载，覆盖 Sync WAL 与非 Sync WAL 两种语义；分别比较吞吐、P95/P99、CPU、flush/compaction backlog 和恢复正确性。
    - 独立完成 Metrics overhead calibration 与 TLS-cache A/B；当前专用入口跳过这两项，不得宣称已完成。
+
+
+## 25. 2026-12-23 WAL CAS writer-count scaling 专项验证
+
+### 目的与边界
+
+- 第 24 节已经在 8 writers 下观察到 adaptive 5µs 的正向信号，但还不能验证其门控策略在低并发与高并发之间的切换是否合理。
+- CI runner 报告 4 个逻辑 CPU；策略边界是 active_writers > hardware_threads 才允许 adaptive 等待。因此本专项固定 runner，比较 1/2/4/8 writers，验证 1/2/4 writers 是否避免不必要等待、8 writers 是否能在竞争压力较高时形成有效批次。
+- 比较模式：CAS batch=0、fixed 5µs、adaptive 5µs。每个 writer 数至少 5 轮，轮内交错三种模式，五轮改变模式顺序，降低固定执行顺序偏差。
+- 主吞吐运行 diagnostics=0，并固定 sync_wal=0；不把统计插桩数据混入吞吐结论。当前专项只回答非 Sync WAL 下 writer-count 的门控行为，不外推到 Sync WAL。
+- 每个配置使用 lsm_bench_mt <writers> 100000 100000 0 <db-root> 0；保留并发写、读、50% Mixed、完整性验证与 clean-restart recovery 输出。每次运行设 5 分钟超时，任一失败即使专项失败。
+- 日志按 writer 数、模式、轮次独立归档：mt-cas-scale-t<writers>-<mode>-r<round>.log。共 4 × 3 × 5 = 60 次运行。
+
+### 判读规则
+
+1. 先核对每次运行的 errors、missing、wrong、recovery verified keys；任何正确性失败都使该配置无效。
+2. 分别对 1/2/4/8 writers 计算三种模式的五轮吞吐中位数、P95/P99 中位数与离散程度；不可将不同 writer 数的吞吐直接混成一个总排名。
+3. 预期策略行为仅作为待验证假设：adaptive 在不超过 4 个 active writers 时跳过等待，8 writers 时才可能等待。必须用单独 diagnostics 日志核对实际跳过/等待计数；diagnostics=1 结果不得参与吞吐比较。
+4. fixed 5µs 若在 1/2/4 writers 下持续低于 batch=0，说明无条件等待对低并发不利；adaptive 若低并发接近 batch=0 且在 8 writers 下改善吞吐或尾延迟，才具备继续扩展验证的依据。
+5. 不因单一 runner 的五轮结果修改生产默认值。默认仍为 wal_cas_batch_us=0、wal_cas_batch_adaptive=false，直到 Sync WAL、CPU 成本、长时 Soak 和跨 runner 复现均有证据。
