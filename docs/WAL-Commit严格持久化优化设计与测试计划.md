@@ -116,6 +116,14 @@
 - MANIFEST snapshot rewrite、CURRENT 切换、checkpoint/restore、VerifyIntegrity：新旧格式 feature/high-water/Commit digest 一致；
 - MANIFEST durable boundary 分别位于 v2 record 末尾、v3 data record 末尾、v3 Commit marker 末尾时，字节偏移与逻辑 last sequence 校验正确。
 
+### 2.7 CI #1645 验证结果
+
+- Linux GCC Release：全目标构建成功；回归（含磁盘格式守护）通过；`lsm_tune` quick smoke、`lsm_soak` write-path profile smoke、measurement benchmark smoke 通过。
+- Linux TSan Debug：并发/WAL/快照/DB 数据完整性构建与 smoke 通过。
+- Windows MSVC：skipped（本阶段按约定暂不执行）。
+- 严格持久化 writer scaling、WAL CAS tuning、其他性能 A/B 矩阵均 skipped；本次是文档提交触发的常规 CI，不构成严格持久化性能验证。
+- Run #1645：`51263034153`，结论 success；artifact `17634015715`。本次没有修改生产代码。
+
 ### 2.8 历史 CI 诊断脚本修复（本轮）
 
 回读 #51259775631 与 #51253012859 的完整 Linux GCC job 日志后，确认两项失败均发生在实验入口，不是库正确性回归：
