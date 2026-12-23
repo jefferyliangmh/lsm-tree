@@ -172,7 +172,8 @@ namespace {
     }
 
     void FillStats(Report* r, const lsm::Stats& s, const Limits& L, bool watch_deltas,
-        uint64_t delta_stops, uint64_t interval_sec, int rise_run, int rise_need) {
+        uint64_t delta_stops, bool delta_stops_available,
+        uint64_t interval_sec, int rise_run, int rise_need) {
         r->Section("stats");
         r->Field("puts", s.puts);
         r->Field("gets", s.gets);
@@ -188,7 +189,11 @@ namespace {
         r->Field("write_amplification", wa_buf);
         r->Field("write_slowdowns", s.write_slowdowns);
         r->Field("write_stops", s.write_stops);
-        if (watch_deltas) r->Field("delta_stops", delta_stops);
+        if (watch_deltas) {
+            r->Field("delta_stops", delta_stops_available
+                ? std::to_string(delta_stops) : "unavailable");
+            r->Field("delta_stops_available", delta_stops_available ? "true" : "false");
+        }
         r->Field("memtable_entries", static_cast<uint64_t>(s.memtable_entries));
         r->Bytes("memtable_arena_bytes", s.memtable_arena_bytes);
         r->Field("immutable_memtables", static_cast<uint64_t>(s.immutable_memtables));
@@ -246,7 +251,8 @@ namespace {
         if (s.active_snapshots > L.snapshots_max) {
             r->Alert("active snapshots above --snapshots-max");
         }
-        if (watch_deltas && interval_sec > 0 && L.stops_per_min > 0) {
+        if (watch_deltas && delta_stops_available &&
+            interval_sec > 0 && L.stops_per_min > 0) {
             const uint64_t limit = std::max<uint64_t>(
                 1, (L.stops_per_min * interval_sec + 59) / 60);
             if (delta_stops > limit) {
@@ -290,7 +296,7 @@ namespace {
         auto handle = OpenRo(db);
         Report r("status", a.Has("json"));
         r.Field("db", db);
-        FillStats(&r, handle->GetStats(), L, false, 0, 0, 0, 0);
+        FillStats(&r, handle->GetStats(), L, false, 0, true, 0, 0, 0);
         FillDisk(&r, ReadDisk(db), L.min_free_percent);
         return r.Finish();
     }
@@ -314,8 +320,9 @@ namespace {
         for (uint64_t n = 0; !g_stop.load() && (count == 0 || n < count); ++n) {
             const lsm::Stats s = handle->GetStats();
             uint64_t delta = 0;
+            const bool delta_stops_available = !have_prev || s.write_stops >= prev_stops;
             if (have_prev) {
-                delta = s.write_stops >= prev_stops ? s.write_stops - prev_stops : 0;
+                if (delta_stops_available) delta = s.write_stops - prev_stops;
                 if (s.pending_compaction_bytes > prev_pending) ++rise_run;
                 else rise_run = 0;
             }
@@ -323,7 +330,10 @@ namespace {
             r.Field("db", db);
             r.Field("sample", n);
             r.Field("interval_sec", interval);
-            FillStats(&r, s, L, have_prev, delta, interval, rise_run, rise_need);
+            FillStats(&r, s, L, have_prev, delta, delta_stops_available,
+                interval, rise_run, rise_need);
+            if (have_prev && !delta_stops_available)
+                r.Alert("write_stops cumulative counter regressed; interval delta unavailable");
             FillDisk(&r, ReadDisk(db), L.min_free_percent);
             const int rc = (quiet && !r.alerting())
                 ? lsm::ops::kExitOk
