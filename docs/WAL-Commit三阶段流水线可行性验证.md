@@ -358,3 +358,129 @@ MANIFEST worker 仍通过 DB 的 `wal_metadata_mu_` 串行化 VersionSet boundar
 | C++ 并发原型、真实测试 | 未运行，不能记为通过 |
 
 本轮只完成源码审查和设计文档更新；没有生产代码或测试代码变更，因此不需要编译、测试或触发 CI。
+
+
+## 13. Completion token 与 DB 汇合点协议（第三轮审查）
+
+本节结合 `DB::WriteInternalT`、`CompleteSequenceRange` 和当前 WAL 公共接口，确定首版 API 形态与失败语义。
+
+### 13.1 不能把现有 Append 返回值直接改成“只代表 WAL Sync”
+
+当前 WAL 的 `Append/AppendBatch` 在严格同步路径中，返回前不仅完成 WAL Append + Sync，还同步执行 `CommitDurableBoundary`。DB 当前紧接着执行 MemTable Apply，再调用 `CompleteSequenceRange`。因此仅把 callback 改成异步并让原 Append 立即返回，会改变其既有“严格成功”语义，也会使调用方无法判断 MANIFEST 是否完成。
+
+建议采用兼容式双 API，而不是静默改变旧 API：
+
+- 新增内部/扩展接口 `AppendWithCompletion`、`AppendBatchWithCompletion`，返回 WAL append 状态、sequence range 和一个可等待的 durable-boundary token。
+- 旧 `Append/AppendBatch` 保持既有语义：内部调用新接口并等待 token，确保现有 WAL 单测、独立使用者和调用契约不被悄悄改变。
+- DB 的 `AppendWalEntries` 改用新接口，拿到 token 后先执行 MemTable Apply，再等待 token 的 MANIFEST 结果。
+- token 必须拥有稳定共享状态（例如 intrusive/ref-counted completion state 或预分配池槽句柄），不能引用 WAL 栈帧、临时 batch vector 或 CAS queue node 的生命周期。
+- token 的等待结果至少区分 `durable`、`failed`、`unknown`、`cancelled/stopped`；MANIFEST Append/Sync 错误或异常都不能映射为成功。
+
+概念返回值：
+
+```cpp
+struct WalAppendCompletion {
+    Status append_status;
+    SequenceRange sequence_range;
+    DurableBoundaryToken boundary; // 仅本次确实完成 Sync 且需要严格 boundary 时非空
+};
+```
+
+这只是接口语义草图；不要求直接采用该名字或把它暴露为稳定公共 ABI。更稳妥的首版是 WAL/DB 内部接口，避免扩大用户可见 API。
+
+### 13.2 物理 group 与逻辑写请求的关联
+
+- Legacy/Ticket：一个 FlushBatch 可能包含多个 Append 调用各自领取的 ticket。该物理批次对应一个 durable token；本批所有等待者共享 token，但每个 DB caller 保留自己的 sequence range。
+- CAS Leader：一个 DrainCas 写入并 Sync 的物理批次对应一个 token；该批包含的多个 CasNode（包括 AppendBatch 的连续节点）均绑定该 token。节点不得在 MANIFEST completion 前被回收，除非 token 已独立持有所有必要状态。
+- MANIFEST descriptor：一个 descriptor 对应一个已 Sync 的物理 WAL group；首版一个 descriptor 一个 MANIFEST edit。未来合并多个 descriptor 时，Edit completion 必须一次性完成所有被覆盖 token。
+- 同一个逻辑请求绝不能只靠 sequence first/last 推断 token 所属关系；token 在入队/批次组装时显式绑定，sequence range 用于验证覆盖范围。
+
+### 13.3 DB 写入线程的顺序
+
+DB 每个写调用保持以下顺序：
+
+```text
+预留 DB completion slot + RYW bound
+  -> WAL append / sync
+  -> 取得 WalDurableToken
+  -> MemTable Apply（不发布 completed_seq）
+  -> 等待 token 的 MANIFEST durable
+  -> CompleteSequenceRange(first, last)
+  -> 更新线程 RYW bound / 统计 / 轮转判断
+  -> API 返回成功
+```
+
+WAL durable 后，DB caller 不需要等待 MANIFEST worker 才能开始 MemTable Apply。多个 caller 可同时 Apply；MANIFEST worker 独立进行 VersionSet boundary edit。最终可见性发布仍由原调用线程在两者均成功后完成。
+
+**写锁生命周期：**当前 `WriteInternalT` 从 WAL Append 前持有 `write_mu_` 共享锁，并一直保护 MemTable 指针、Add 与轮转判断。首版应继续持有该共享锁直到 MANIFEST token 完成和 completion 发布。不能在 Apply 后简单释放它：否则 RotateMemtable 可能把尚未 MANIFEST durable 的数据冻结并 Flush 到 SST，破坏严格提交边界。该选择会让轮转等待 MANIFEST，但并不阻塞其他共享写者；后续若要缩短轮转等待，必须另建可证明的 in-flight commit fence，而不是提前解锁。
+
+### 13.4 completion reservation 的成功与取消
+
+当前 `completion_slots_inflight_` 已在 WAL 分配 sequence 前预约，`CompleteSequenceRange` 负责递减槽并推进连续完成水位。需要将槽操作明确拆成两个互斥终结动作：
+
+1. **Commit(first,last)：**原子地消费一个 reservation，登记区间并按既有规则推进连续完成前缀。
+2. **AbortWithoutPublish：**只递减 reservation，不修改 `seq_`、`next_expected_`、`completed_ranges_` 或 `completed_seq_`。
+
+建议把当前局部 `CompletionSlotGuard::Cancel` 提炼为可审查的 DB 内部操作，或增加明确的 `CancelSequenceCompletionReservation`。要求：
+- 必须在 `watermark_mu_` 下与新 reservation 互斥；
+- 每个 reservation 只能 Commit 或 Abort 一次；
+- Commit/Abort 均 noexcept，或其异常行为有明确 fail-closed 兜底；
+- MANIFEST 失败、token unknown、Apply 异常都走 AbortWithoutPublish；
+- WAL 在 sequence 分配前失败走 AbortWithoutPublish；
+- WAL 已分配 sequence 但 Append 失败的既有“消耗失败区间”语义可暂时保留，但必须冻结 DB；它与 MANIFEST 失败不同，不能混用。
+
+MANIFEST 失败后，较高 sequence 的已完成区间即使已经 Apply，也不能越过失败区间发布。实例进入 recovery-required，后续写入拒绝，隐式读/R​​YW 等待通过 sticky failure 退出。重开后以 MANIFEST durable boundary 和 WAL recovery 结果重新构建可见前缀。
+
+### 13.5 Sticky failure 与收尾保护
+
+当前 `memtable_apply_failed_` 已被写入准入、析构最终 Flush、轮转/Flush 保护等路径使用，其实际语义是“当前写路径可能有 WAL 已分配/已持久化但 DB 状态未能安全完成，必须保留活动 WAL 并重开”。MANIFEST 失败和 token unknown 可以复用这一 fail-closed 状态，但应评估改名为更准确的 `write_path_recovery_required_`，或增加统一 helper 以避免某条后台维护路径漏检。
+
+设置顺序必须是：
+1. 先 release-store sticky recovery-required；
+2. 再 AbortWithoutPublish；
+3. 再唤醒 RYW、写入背压、memtable/background 等相关 waiter；
+4. 返回失败/unknown。
+
+任何路径都不得先唤醒 waiter，再发布 sticky failure。
+
+### 13.6 预算 Sync 的兼容边界
+
+预算模式中，非显式 Sync 的 Append 当前只要求 Flush 到 OS，并由后台 SyncLoop 在稍后封段/Sync；DB API 不等待掉电持久性。这一现有语义不能因为增加 token 而被意外收紧或改变：
+
+- 严格同步请求（全局严格模式或显式 `sync=true`）必须取得 token，并等待 MANIFEST durable 后才返回成功。
+- 预算模式下未要求同步的写请求，仍按当前契约在 WAL Flush + MemTable Apply 后返回；后台 SyncLoop 产生的 descriptor 没有前台逻辑 waiter，但仍须通过同一个 MANIFEST worker/descriptor 协议更新 durable boundary。
+- 后台 descriptor 与前台 token 可以共享相同的队列和 ordinal 机制；区别只是 waiter 集合为空。
+- 预算模式下显式 Sync 必须保持“返回前 fsync”的强制要求，不能被后台预算降级。
+
+### 13.7 首版实现范围与禁止事项
+
+首版只做：
+- 一个 DB 级 MANIFEST worker；
+- 一个物理 WAL Sync 对应一个 descriptor / token；
+- 一个 descriptor 对应一个 MANIFEST edit；
+- DB caller 自己执行 MemTable Apply；
+- 最终由 DB caller 汇合 token 与 Apply 状态后调用 CompleteSequenceRange；
+- 保留旧 WAL Append API 的同步兼容包装。
+
+首版禁止：
+- 多 descriptor 合并 MANIFEST Edit；
+- 独立 DB Apply worker pool；
+- 把 MANIFEST 失败的序列区间作为“已完成空洞”推进水位；
+- 让后台 Flush/Rotate 越过仍未 MANIFEST durable 的严格写入；
+- token 持有裸指针指向 CAS node、batch 栈变量或可提前析构的 WAL；
+- worker 停止早于 FinalSync descriptor 发布和队列 drain。
+
+### 13.8 当前状态
+
+| 项目 | 结论 |
+|---|---|
+| WAL 五类 Sync 入口映射 | 已完成 |
+| 全局 Sync 顺序闸门 | 设计完成，未实现 |
+| descriptor/token 兼容 API | 设计完成，未实现 |
+| DB Apply 与 MANIFEST 并行 | 调用顺序明确，未实现 |
+| reservation Commit/Abort 拆分 | 语义明确，未实现 |
+| 预算模式旧契约 | 已明确保留边界 |
+| worker 生命周期、generation fence | 下一轮需继续细化 |
+| 真实 C++ 并发/故障测试 | 未运行 |
+
+本轮仍只修改设计文档，没有生产代码或测试代码变更；不需要编译、测试或触发 CI。
