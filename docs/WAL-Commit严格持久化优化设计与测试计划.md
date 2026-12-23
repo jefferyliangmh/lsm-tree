@@ -62,6 +62,32 @@
 - CAS 批量预留、编码失败/abandon、队列 hole、leader 接管时不得生成错误或缺失的 Commit marker；
 - 一个物理 Sync 覆盖多个逻辑 Commit 时，任一逻辑批次不能被部分应用；Commit marker 的 sequence/count/digest 必须与它所覆盖的连续记录精确匹配。
 
+### 2.5 第二轮审查：恢复粒度、失败结果与持久化边界
+
+继续逐段核对 `WAL::AppendBatch`、`WAL::DrainCas`、`WAL::FlushBatch`、`WAL::Recover` 以及 DB 的 WAL replay 后，确认以下实现事实：
+
+- legacy `AppendBatch` 在 `pending_` 中以一个 `PendingWrite` 保存整次调用；direct-encode 路径虽然把该调用的所有记录连续编码到线程本地缓冲，但合并到 `active_buf_` 后只保留记录数和最后 sequence；CAS `AppendBatch` 则为每条记录分配一个 MPSC 节点，批次只在一次 `TryPushReserveBatch` / 连续 Link 的执行期间存在，节点本身没有 batch-end 标志。
+- CAS `DrainCas` 与 legacy `FlushBatch` 都按可刷出的物理前缀执行一次 Append(+Sync)，完成状态按物理批次结果发布。物理批次可以包含多个独立调用；CAS 物理批次还可能在队列节点层切分。
+- `WAL::Recover` 目前把每条合法 v2 记录独立解码为 `Record`，没有逻辑 batch/commit 解析状态；DB Open 随后逐条调用 `ApplyWrite`。因此仅凭当前 WAL v2 记录格式，恢复端无法知道哪些连续记录属于同一次 `WriteBatch`。
+- `DB::WriteInternalT` 在 WAL 调用成功后才把整批应用到 MemTable，并在该调用范围内处理完成序列区间；这保证正常运行时的写入路径顺序，但不能替代恢复端的批次边界信息。
+- `FlushBatch` / CAS drain 的顺序是 WAL Append、WAL Sync（strict 或显式 sync）、释放 WAL I/O 锁，再调用 `CommitDurableBoundary`；DB 回调进一步经 `wal_metadata_mu_` 和 `VersionSet::LogAndApply` 追加并 Sync MANIFEST。回调失败会使 WAL 写调用失败并设置 sticky error，但 WAL 数据 Sync 可能已经成功，因而调用方得到错误时，重开后仍可能重放该 WAL 后缀。该结果必须定义为“提交结果不确定”，不能误报为“确定未提交”。
+- MANIFEST durable boundary 校验的是文件字节长度与该边界处最后一条 WAL record 的 sequence；它保护已登记前缀的完整性，但本身不描述逻辑 WriteBatch 的 first/last/count/digest，也不能让恢复端识别同一逻辑批次是否只恢复了部分记录。
+
+**P0 结论**：Commit marker 不是单纯的性能标记，而是恢复端建立逻辑提交原子性的必要协议元素（如果产品契约要求 WriteBatch 在崩溃恢复中全有或全无）。新协议必须在恢复解析层先验证完整 Commit，再把该 Commit 覆盖的全部数据记录作为一个逻辑单元交给 DB 应用；不能继续把每条 v2 record 无条件独立重放。对于没有 Commit marker 的旧 v2 WAL，必须保留旧版逐条 replay 语义，除非存在明确、持久化且可验证的格式迁移边界。
+
+同时需要区分三类结果，不可混为一谈：
+
+1. **已确认**：调用成功返回，严格模式要求该逻辑批次及协议要求的持久化证明均已完成。
+2. **明确失败且未写入**：在序列分配/任何 WAL 字节写入之前失败。
+3. **结果不确定**：WAL Append/Sync 或 MANIFEST callback 已经部分/全部产生持久化副作用，但后续步骤失败或返回错误；恢复必须按磁盘上的有效提交证明裁决，调用方不得假定“错误即未生效”。
+
+新增测试要求：
+- 多记录 `WriteBatch` 在最后一条记录前被截断、在所有数据记录后但 Commit marker 前被截断、Commit marker 自身部分写入：恢复不得只应用该批前缀；
+- 同一物理 Sync 中包含多个逻辑 batch 时，某个 marker 缺失/损坏不能让其前面的完整 batch 被误删，也不能让 marker 后的不完整 batch 被应用；
+- WAL Sync 成功但 MANIFEST callback 失败、MANIFEST Append 成功但 MANIFEST Sync 失败、回调抛异常：核对 API 返回、sticky error、重开恢复和 sequence high-water，覆盖“结果不确定”；
+- direct-encode、legacy、CAS 单条 Append 与多记录 AppendBatch 均生成相同的逻辑 Commit 边界；
+- 旧 v2 WAL fixture 无 marker 时仍按原有兼容语义恢复，不得误把旧记录解释成 v3 Commit 数据。
+
 ### 2.3 已知 CI 结果及失败分类
 
 - 严格同步扩展实验 #1636（run `51253012859`）Linux GCC 失败原因是严格同步 8-thread/fixed5 的单次 benchmark 超过 5 分钟 timeout（exit 124）；Linux TSan 成功，Windows 跳过。它没有完成 60 组完整矩阵，不能作为性能结论。
