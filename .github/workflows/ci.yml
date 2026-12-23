@@ -290,6 +290,31 @@ jobs:
                 | tee "out/ci/mt-cas-sync-diagnostic-t${threads}-${mode}.log"
             done
           done
+      # [run-strict-sync-writebatch-diagnostic] 专项触发；先做 shell 语法修复后的 WriteBatch 聚合诊断。
+      - name: Strict-sync WriteBatch aggregation diagnostic (strict vs 10ms background)
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-strict-sync-writebatch-diagnostic]')
+        timeout-minutes: 90
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci
+          for round in 1 2 3; do
+            if (( round % 2 == 1 )); then modes="strict background"; else modes="background strict"; fi
+            for threads in 1 4 8; do
+              for batch in 1 16 64; do
+                for mode in $modes; do
+                  if [[ "$mode" == strict ]]; then interval=0; bytes=0; else interval=10000; bytes=1048576; fi
+                  log="out/ci/mt-strict-wb-t${threads}-b${batch}-${mode}-r${round}.log"
+                  time_log="out/ci/mt-strict-wb-time-t${threads}-b${batch}-${mode}-r${round}.log"
+                  echo "[strict-writebatch] round=$round threads=$threads batch=$batch mode=$mode sync_interval_us=$interval bytes_per_sync=$bytes"
+                  # 避免 /usr/bin/time 的多行 pipeline 续行歧义：保存完整输出后再展示。
+                  /usr/bin/time -v -o "$time_log" timeout --signal=TERM --kill-after=15s 3m env \
+                    LSM_BENCH_WB_SYNC_INTERVAL_US="$interval" LSM_BENCH_WB_BYTES_PER_SYNC="$bytes" \
+                    ./build-linux/lsm_bench_wb "$threads" "$batch" 20000 1 1 > "$log" 2>&1
+                  cat "$log"
+                done
+              done
+            done
+          done
       - name: Strict per-batch durable-sync writer-count scaling (1/2/4/8 writers; 5 interleaved rounds)
         # LSM_WAL_SYNC_INTERVAL_US=0：每批返回前完成 WAL 持久化；与 10ms background sync 和 sync_wal=0 完全分开。
         # diagnostics=0 测吞吐；/usr/bin/time 记录整个 benchmark 进程的 CPU/RSS/context-switch 成本。
@@ -316,12 +341,15 @@ jobs:
                 log="out/ci/mt-cas-strict-sync-t${threads}-${mode}-r${round}.log"
                 time_log="out/ci/mt-cas-strict-time-t${threads}-${mode}-r${round}.log"
                 echo "[cas-strict-sync] round=$round threads=$threads mode=$mode sync_wal=1 sync_interval_us=0 diagnostics=0"
+                # 100k/线程的 strict fixed5 组曾超过单组 5 分钟上限；缩为 20k/线程，
+                # 保留 5 轮交错和 1/2/4/8 writers，避免单个慢样本截断整套矩阵。
                 /usr/bin/time -v -o "$time_log" timeout --signal=TERM --kill-after=30s 5m \
                   env LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$batch_us" \
                     LSM_CAS_BATCH_ADAPTIVE="$adaptive" LSM_WAL_SYNC_INTERVAL_US=0 \
-                    ./build-linux/lsm_bench_mt "$threads" 100000 100000 1 \
+                    ./build-linux/lsm_bench_mt "$threads" 20000 20000 1 \
                     "/tmp/lsm_mt_cas_strict_t${threads}_${mode}_r${round}" 0 \
-                  | tee "$log"
+                  > "$log" 2>&1
+                cat "$log"
               done
             done
           done
