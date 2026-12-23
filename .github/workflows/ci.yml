@@ -290,6 +290,7 @@ jobs:
                 | tee "out/ci/mt-cas-sync-diagnostic-t${threads}-${mode}.log"
             done
           done
+      # [run-strict-sync-writebatch-diagnostic] isolated WriteBatch A/B trigger
       - name: Strict-sync WriteBatch aggregation diagnostic (strict vs 10ms background)
         if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-strict-sync-writebatch-diagnostic]')
         timeout-minutes: 90
