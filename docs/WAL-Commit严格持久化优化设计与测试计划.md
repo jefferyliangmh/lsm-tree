@@ -661,3 +661,46 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 - 已确认的实施门禁：AUD-P0-01 至 AUD-P0-10。
 - 尚未验证：新 completion token/queue/worker 的任何实现正确性；多 boundary Edit 组合故障矩阵；Linux TSan/压力测试；性能 A/B。
 - 本次未修改生产代码、未修改测试代码、未运行编译/测试/性能测试，也未触发 CI。文档更新仅记录审查结果和实施约束。
+
+
+### 12.8 追加核验：现有测试覆盖与 CAS 节点所有权（2026-12-23）
+
+本节在 12.1—12.7 的静态审查基础上，继续核对当前分支的 `tests/test_wal_recovery.cpp`、`src/wal.cpp`、`include/lsm/wal.h` 与 `src/db.cpp`。本次是源码/测试清单核验，不代表执行了这些测试。
+
+#### 现有测试覆盖盘点
+
+当前 `tests/test_wal_recovery.cpp` 中可识别到 55 个测试函数。与本专项直接相关的已有覆盖包括：
+
+- `TestWalMetadataCallbacksAndStickyFailure`：验证 metadata callback 失败进入 WAL sticky error，并阻止后续写入。
+- `TestWalDurableBoundaryTracksExactSequence`：核验显式 Sync、批量写及不同写路径记录的 durable boundary 序列号。
+- `TestWalSyncThenManifestBoundarySyncFailure`：覆盖 WAL Sync 成功后 MANIFEST boundary Sync 失败的恢复/错误语义。
+- `TestWalBoundaryCallbacksCommitOutOfOrderDeterministically`：使用真实 WAL 路径和暂停钩子，确定性制造 segment 1 boundary 先于 segment 0 boundary 提交；这验证了 callback 乱序是现实路径，而非仅理论竞态。
+- `TestTransactionalWalResetWaitsForBackgroundSegmentPreparation`、`TestTransactionalWalResetStopsOnOldFinalSyncFailure` 等：覆盖部分代际轮转、后台段准备和最终 Sync 失败情形。
+- 多个 completion reservation / allocation failure 测试：覆盖 DB 连续完成区间的容量预约与部分失败处理。
+
+但这些测试并未覆盖新 worker 的核心协议。当前仍缺少：暂停 worker 时 N/N+1 两个 strict group 的独立推进；一个较新同段 boundary 覆盖较旧 descriptor 后唤醒全部 waiter；descriptor 队列预留失败与字节/数量双重上界；worker backlog 下 Close/RetireGeneration 的 fence；一个 MANIFEST Edit 覆盖多个 descriptor 时所有 waiter 的原子结果；worker 失败时跨队列全部等待者无遗漏唤醒。原 AUD-T01—T12 仍然有效，不能因现有 55 个测试数量较多而降低门槛。
+
+#### CAS 节点与持久化 token 必须分离
+
+源码进一步确认 CAS 写入的 sequence 在 MPSC `TryPushReserveBatch` 入队预留时分配。CAS 节点除 payload 外，还承载 abandon 占位、写者引用和消费者引用；写者需等待节点 `done` 后才能释放自己的引用，消费者还需按队列推进/hold 规则回收节点。
+
+因此新实现不得把 CAS 节点的 `done` 改成 MANIFEST boundary 完成，也不得让 metadata worker 保存或访问 CAS 节点指针。否则 MANIFEST 延迟会延长节点存活期，改变 MPSC 复用/回收节奏，并可能使节点池耗尽或引入复用后的悬挂引用。
+
+正确的所有权划分是：
+
+1. **WAL I/O 节点**只负责入队、Append/Sync、leader drain、MPSC writer/consumer 引用与节点回收；其完成点仍是 WAL I/O 阶段结束。
+2. **持久化完成 token**由物理 WAL group 独立持有，携带 generation/segment/size/sequence 和最终 boundary 状态；token 不引用 CAS 节点。
+3. strict 调用者在自己的 token 达到 boundary committed 后才能从 Append/AppendBatch 返回成功；CAS 节点则按现有 WAL I/O 协议及时完成并回收。
+4. token/descriptor 的生命周期由 DB metadata worker 与 generation fence 管理，不能依赖 WAL 节点池、MPSC head/tail 或 CAS hold list。
+
+#### DB 写路径约束补充
+
+`DB::WriteInternalT` 当前在调用 WAL 前预约 `completion_slots_inflight_` 并预留 `completed_ranges_` 容量；WAL 返回成功后才应用 MemTable，并在适当的锁释放后发布连续完成水位。其 `write_mu_` 是共享锁，覆盖 WAL 调用、MemTable Apply 和轮转判断：多个普通写者可并行持有，但 checkpoint/rotation 的独占端必须等在途写者退出。
+
+异步化时，WAL 物理 leader 可以在 WAL Sync 后交出 leader 身份并让后续 group 继续；逻辑写者仍等待自己的持久化 token，之后才执行当前的 MemTable Apply/完成水位语义。不得把“leader 已释放”误解为“逻辑写者已完成”，也不得为了提前释放 DB 共享写锁而破坏 checkpoint/rotation 的排空保证。
+
+#### 本次状态
+
+- 已核对：现有 WAL recovery 测试函数清单共 55 项；case53 对应的跨段 callback 乱序测试确实存在；CAS sequence 预留和节点引用/回收与 MANIFEST token 是两套不同生命周期。
+- 仍未实现：completion token、独立 descriptor 队列、ManifestWorker、generation fence 和新增确定性测试。
+- 本次只形成审查结论；未修改生产代码或测试代码，未运行编译、测试、TSan 或性能实验。
