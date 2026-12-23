@@ -207,7 +207,7 @@ Descriptor、通知状态和 CAS 节点引用必须在 WAL Append/Sync 前准备
 
 - worker 每次只在不持有队列锁时调用 DB callback；callback 返回后再发布完成水位。worker 不持有 boundary queue mutex 调用 `VersionSet`，也不在回调期间持有 `io_mu_`。
 - 第一个 boundary callback 失败成为 WAL sticky error。该 descriptor 和队列中所有后继 descriptor 均以同一首个错误完成；后继不再尝试写 MANIFEST。已经 WAL Sync 的 group 仍是结果不确定，任何 waiter 都不得收到成功。
-- descriptor 队列必须有界，初始上限建议 8 个在途 group。Sync 生产者在进入 Append/Sync 前预留 slot；达到上限时在不持有 `mu_`/`io_mu_` 的条件下等待 worker 释放 slot。封段路径也要先预留 slot，再切换活动文件，避免队列满时留下无法排队的已封段。
+- descriptor 队列必须有界，初始上限建议 8 个在途 group。legacy/CAS leader 选定物理 group 后、开始该 group 的 WAL Append/Sync 前预留一个 slot；达到上限时 leader 保持当前批次所有权，但不持有 `mu_`/`io_mu_`，等待 worker 释放 slot。封段路径也要在切换活动文件前预留 slot，避免队列满时留下无法排队的已封段。非 leader writer 不逐个预留 slot，避免组内每个写者都占用一个 completion 名额。
 - WAL 构造时启动 metadata worker；线程创建失败作为 WAL open/初始化错误返回。worker 由 WAL 持有，DB::Impl 当前声明顺序为 `VersionSet versions_` 在 `std::unique_ptr<WAL> wal_` 之前，故 WAL 析构先于 VersionSet 析构。WAL 析构必须先停止新任务、排空/失败全部 descriptor、唤醒所有 waiter，再 join worker。
 - `StopAndSync` 先关闭/等待 writer admission 和 WAL I/O，再执行 FinalSync，最后等待 boundary 队列 drain；`RetireGeneration` 只有在这一步成功后才能交接新代际。worker 失败时所有等待者必须被唤醒，不能依赖析构阶段传播错误。
 - 锁序约束：生产者可在 `io_mu_ -> boundary_queue_mu_` 下完成 descriptor 入队；worker pop 后立即释放 queue mutex，再调用 DB callback（其内部锁序是 `wal_metadata_mu_ -> VersionSet`），最后独立更新 WAL waiter 状态。worker 不得在持有 queue mutex 时获取 `mu_`、`io_mu_` 或 `wal_metadata_mu_`，避免形成反向锁序。
