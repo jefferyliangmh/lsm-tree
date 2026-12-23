@@ -6516,7 +6516,13 @@ namespace lsm {
             append_kv("compaction_latency_sampling_interval", wp.compaction_latency.sampling_interval);
             auto append_percentile = [&](const char* name,
                 const LatencyHistogramSnapshot& histogram, double percentile) {
-                const auto bounds = histogram.PercentileBounds(percentile);
+                // GetProperty 的源快照来自默认 GetStats()，始终弱一致。
+                // 桶与 count 即使在某一瞬间恰好相等，也不能据此声称分位数可用；
+                // 只有经过生产者静止边界验证的快照才能对外发布 P50/P95/P99。
+                const auto bounds =
+                    (!histogram.weakly_consistent && histogram.quiescent_snapshot)
+                    ? histogram.PercentileBounds(percentile)
+                    : LatencyPercentileBounds{};
                 const std::string prefix(name);
                 append_kv((prefix + "_available").c_str(), bounds.available ? 1 : 0);
                 append_kv((prefix + "_rank").c_str(), bounds.rank);
