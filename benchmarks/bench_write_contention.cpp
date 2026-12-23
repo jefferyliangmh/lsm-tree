@@ -135,10 +135,13 @@ std::string FreshPath(const std::string& suffix) {
 
 void PrintPercentile(const char* name,
     const lsm::LatencyHistogramSnapshot& histogram, double percentile) {
+    // Percentiles require a stopped-writer, quiescent snapshot. Matching bucket
+    // and count totals alone cannot make independently relaxed reads coherent.
+    if (histogram.weakly_consistent || !histogram.quiescent_snapshot) {
+        std::printf(" %s=N/A(reason=weak_snapshot)", name);
+        return;
+    }
     const auto bounds = histogram.PercentileBounds(percentile);
-    // PercentileBounds verifies bucket_sum == count and rejects overflow. Keep
-    // this distributional result when complete, but the enclosing Stats snapshot
-    // is still labeled weak below; do not infer a sampling ratio from it.
     if (!bounds.available) {
         std::printf(" %s=N/A", name);
         return;
@@ -297,7 +300,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
 
         // writer 已 join，且本 workload 必须不触发后台轮转；在这个静止边界
         // 请求 quiescent snapshot，避免把 weak snapshot 的默认 0 当成耗时。
-        const lsm::Stats stats = db.GetStats(!sync);
+        const lsm::Stats stats = db.GetStats(true);
         if (stats.flushes != 0 || stats.compactions != 0 ||
             stats.immutable_memtables != 0) {
             std::fprintf(stderr, "[write_bench] Put-only window unexpectedly triggered maintenance "

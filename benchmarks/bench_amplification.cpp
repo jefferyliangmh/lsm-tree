@@ -75,6 +75,7 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
     if (!snapshot || timeout_ms <= 0) return false;
     const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(timeout_ms);
+    unsigned stable_idle_observations = 0;
     while (std::chrono::steady_clock::now() < deadline) {
         // 轮询期间后台生产者仍可能运行；这里只读取队列/计数状态，必须使用弱一致快照。
         const lsm::Stats current = db.GetStats();
@@ -95,13 +96,17 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
         const bool actual_compaction =
             current.compactions > baseline.compactions &&
             current.compaction_output_bytes > baseline.compaction_output_bytes;
-        if (maintenance_idle && actual_compaction) {
-            *snapshot = current;
+        // GetStats() is weakly consistent. Require repeated idle observations,
+        // then capture a quiescent snapshot at the completed drain boundary.
+        stable_idle_observations = (maintenance_idle && actual_compaction)
+            ? stable_idle_observations + 1 : 0;
+        if (stable_idle_observations >= 3) {
+            *snapshot = db.GetStats(true);
             return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    *snapshot = db.GetStats();
+    *snapshot = db.GetStats(true);
     return false;
 }
 
