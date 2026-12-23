@@ -321,11 +321,11 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 | WC-I02 | P0 | 仅靠 WAL 内 Commit marker 无法独立证明已确认尾部未被后续截短 | 设计风险已识别 | 明确承诺与独立锚点方案；未解决前不删 MANIFEST barrier |
 | WC-I03 | P1（条件项） | 若产品要求崩溃恢复 WriteBatch 原子性，需引入新 Commit 格式并兼容 v2/tag 7/8/9 | 当前优化默认不改格式 | 仅在明确批准语义扩展后启动格式设计 |
 | WC-I04 | P0 | WAL Sync 与 metadata boundary completion 解耦后的 ticket/sequence 线性化关系需明确 | 已审查现有路径；pipeline 协议待设计 | 明确 WAL Sync、boundary commit、DB 应用、完成水位发布和 waiter 返回顺序 |
-| WC-I09 | P0 | CAS/direct-encode/legacy 需要统一保留逻辑 WriteBatch 边界 | 已由代码审查确认 | 三条入队路径统一传递不可变 batch descriptor，marker 按逻辑 batch 编码 |
-| WC-I10 | P0 | 当前恢复逐条 replay v2 record，缺少逻辑 batch 原子边界；尾部有效记录前缀可能被单独应用 | 已由代码审查确认；产品语义待确认 | 新格式恢复必须先验证完整 Commit 再整体应用；旧 v2 保留兼容语义 |
-| WC-I11 | P0 | v3 Commit marker 与 MANIFEST durable_size/last_sequence 的边界映射及快照持久化需兼容 | 已由代码审查确认 | 定义 marker 结束偏移到逻辑 last_sequence 的映射；快照/checkpoint/VerifyIntegrity 全链路覆盖 |
+| WC-I09 | P1（条件项） | CAS/direct-encode/legacy 逻辑 WriteBatch 边界（仅在 crash-recovery 原子性扩展时需要） | 条件性风险；默认 v2 pipeline 不引入 marker | 不纳入当前性能优化；若产品批准 crash-recovery batch atomicity，再独立立项 |
+| WC-I10 | P1（条件项） | v2 逐条 replay 与错误返回批次的恢复行为（本专项保持既有语义） | 条件性风险；默认不改变现有恢复行为 | 只有产品批准 crash-recovery batch atomicity 时才设计新格式 |
+| WC-I11 | P1（条件项） | v3 Commit marker 与 MANIFEST boundary 映射（仅在格式扩展获批时需要） | 条件性风险；当前默认不改 WAL v2 | 格式扩展获批后再覆盖 snapshot/checkpoint/VerifyIntegrity 全链路 |
 | WC-I12 | P1 | 现有物理 group commit 已将多个逻辑写者合并到一次 WAL Sync + 一次 MANIFEST boundary commit | 已由代码审查确认 | 性能计划区分屏障次数、物理批次大小和每逻辑操作 CPU/编码成本 |
-| WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与 Commit 边界交互 | 主要生命周期路径已审查；跨段 batch 协议未定 | 第一版禁止 batch 跨 segment/generation；补 seal/rotate/close/recovery 故障矩阵 |
+| WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与双阶段 completion pipeline 的排空/错误传播 | 主要生命周期路径已审查；pipeline worker/队列生命周期待设计 | 补 seal/rotate/close/reset 与 metadata worker 退出、失败、排空矩阵 |
 | WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已调整专项矩阵为 20k/线程并保留 5 轮；未运行新矩阵 | 触发专项 marker，核对完整率与样本离散程度 |
 | WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | workflow 已改为重定向输出后 cat；未执行专项 CI | 触发专项 marker，核对 54 组样本及恢复校验 |
 | WC-I08 | P1 | 性能结果需保留 CPU/RSS/context switch 和完整原始样本 | 方案已定义 | 新 workflow 实施 |
