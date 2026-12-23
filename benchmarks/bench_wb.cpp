@@ -26,11 +26,21 @@ int main(int argc, char** argv) {
     const uint64_t total = argc > 3 ? std::strtoull(argv[3], nullptr, 10) : 4000000;
     const int sync_wal = argc > 4 ? std::atoi(argv[4]) : 1;
     const int cas = argc > 5 ? std::atoi(argv[5]) : 1;
+    // 同步策略可由命令行显式指定，确保 strict 与 background 基准确实不同。
+    // 默认值保持旧基准行为，避免改变既有调用者的测试口径。
+    const uint64_t sync_interval_us = argc > 6
+        ? std::strtoull(argv[6], nullptr, 10) : 10000;
+    const uint64_t bytes_per_sync = argc > 7
+        ? std::strtoull(argv[7], nullptr, 10) : 1048576;
     if (threads < 1 || threads > 256 || batch_size < 1 || batch_size > 1000000 ||
         total < 100 || total > 20000000 || (sync_wal != 0 && sync_wal != 1) ||
-        (cas != 0 && cas != 1)) {
+        (cas != 0 && cas != 1) ||
+        sync_interval_us > (std::numeric_limits<uint32_t>::max)() ||
+        bytes_per_sync > (std::numeric_limits<size_t>::max)() ||
+        (!sync_wal && (sync_interval_us != 0 || bytes_per_sync != 0))) {
         std::fprintf(stderr, "usage: %s [threads:1..256] [batch:1..1000000] "
-            "[total:100..20000000] [sync_wal:0|1] [cas:0|1]\n", argv[0]);
+            "[total:100..20000000] [sync_wal:0|1] [cas:0|1] "
+            "[wal_sync_interval_us:uint32] [wal_bytes_per_sync:size_t]\n", argv[0]);
         return 2;
     }
     namespace fs = std::filesystem;
@@ -54,8 +64,8 @@ int main(int argc, char** argv) {
     opt.db_path = dir.string();
     opt.sync_wal = sync_wal != 0;
     opt.wal_cas = cas != 0;
-    opt.wal_bytes_per_sync = 1048576;
-    opt.wal_sync_interval_us = 10000;
+    opt.wal_bytes_per_sync = static_cast<size_t>(bytes_per_sync);
+    opt.wal_sync_interval_us = static_cast<uint32_t>(sync_interval_us);
     opt.bg_interval_ms = 3600000;
     opt.memtable_entries = static_cast<size_t>(total + 1);
     opt.memtable_bytes = 16ull * 1024 * 1024 * 1024;
@@ -124,7 +134,9 @@ int main(int argc, char** argv) {
                 "seconds=%.3f records/s=%.0f user_payload_MiB=%.2f payload_MiB/s=%.1f "
                 "puts_delta=%llu errors=0 stats_snapshot=weakly_consistent\n",
                 threads, batch_size, static_cast<unsigned long long>(total), sync_wal,
-                sync_wal ? "budgeted_background" : "disabled",
+                !sync_wal ? "disabled" :
+                    (opt.wal_sync_interval_us == 0 && opt.wal_bytes_per_sync == 0
+                        ? "strict_per_batch" : "budgeted_background"),
                 static_cast<unsigned long long>(opt.wal_sync_interval_us),
                 static_cast<unsigned long long>(opt.wal_bytes_per_sync), cas,
                 seconds, static_cast<double>(total) / seconds, payload_mib,
