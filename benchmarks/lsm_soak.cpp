@@ -241,7 +241,7 @@ namespace {
         if (!p50.available || !p95.available || !p99.available)
             return "status=unavailable reason=incomplete_buckets";
         std::ostringstream out;
-        out << "status=available samples=" << window.count
+        out << "status=available weak_window=1 samples=" << window.count
             << " eligible=" << window.eligible_count
             << " sample_every=" << window.sampling_interval
             << " p50_ns=" << p50.upper_bound_ns
@@ -841,7 +841,7 @@ int main(int argc, char** argv) {
             const uint64_t write_failures_delta = delta(s.write_failures, prev.write_failures);
             const uint64_t write_entries_delta = delta(s.write_entries, prev.write_entries);
             SoakLog(report,
-                "[write_outcomes] metrics_enabled=%d window_s=%.3f calls_delta=%llu success_delta=%llu "
+                "[write_outcomes] weak_snapshot=1 metrics_enabled=%d window_s=%.3f calls_delta=%llu success_delta=%llu "
                 "failure_delta=%llu applied_write_entries_delta=%llu calls_per_s=%.2f success_requests_per_s=%.2f "
                 "applied_write_entries_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
                 "invalid_argument_errors_delta=%llu busy_errors_delta=%llu not_found_errors_delta=%llu\n",
@@ -916,7 +916,7 @@ int main(int argc, char** argv) {
             // run_ns 是多个任务运行时间的累计和，任务并发区间会重叠；
             // 使用 aggregate_task_run_ms_delta，避免被误读成窗口墙钟耗时。
             SoakLog(report,
-                "[queue] window_s=%.3f flush_queued=%zu flush_backlog=%zu backlog_delta=%lld inflight=%zu "
+                "[queue] weak_snapshot=1 window_s=%.3f flush_queued=%zu flush_backlog=%zu backlog_delta=%lld inflight=%zu "
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
                 "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
                 "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
@@ -932,7 +932,7 @@ int main(int argc, char** argv) {
                 s.flush_queue_oldest_age_ns / 1.0e6, s.flush_inflight_oldest_age_ns / 1.0e6,
                 static_cast<double>(delta(s.flush_task_run_ns, prev.flush_task_run_ns)) / 1.0e6);
             SoakLog(report,
-                "[compaction_queue] queued=%zu backlog=%zu backlog_delta=%lld inflight=%zu "
+                "[compaction_queue] weak_snapshot=1 queued=%zu backlog=%zu backlog_delta=%lld inflight=%zu "
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
                 "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
                 "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
@@ -1019,7 +1019,8 @@ int main(int argc, char** argv) {
                 *line += " ";
                 *line += name;
                 *line += "_sampled_avg_us=" +
-                    ((!calls_overflow && !total_ns_overflow && sampled_calls != 0)
+                    ((!now.weakly_consistent && !before.weakly_consistent &&
+                        !calls_overflow && !total_ns_overflow && sampled_calls != 0)
                         ? std::to_string(static_cast<double>(sampled_ns) /
                             static_cast<double>(sampled_calls) / 1.0e3)
                         : std::string("unavailable"));
@@ -1057,7 +1058,7 @@ int main(int argc, char** argv) {
             };
             const auto& p = s.write_path;
             const auto& q = prev.write_path;
-            std::string write_line = "[write_path_phase] weak_snapshot=1 timing_semantics=overlapping_components_not_additive=1";
+            std::string write_line = "[write_path_phase] weak_snapshot=1 weak_window=1 timing_semantics=overlapping_components_not_additive=1";
             append_duration(&write_line, "capacity_wait", p.capacity_wait, q.capacity_wait);
             append_duration(&write_line, "write_lock_wait", p.write_lock_wait, q.write_lock_wait);
             append_duration(&write_line, "wal_append_inclusive", p.wal_append, q.wal_append);
@@ -1066,7 +1067,7 @@ int main(int argc, char** argv) {
             append_duration(&write_line, "rotation", p.rotation, q.rotation);
             SoakLog(report, "%s\n", write_line.c_str());
 
-            std::string wal_line = "[wal_phase] weak_snapshot=1 timing_semantics=overlapping_components_not_additive=1";
+            std::string wal_line = "[wal_phase] weak_snapshot=1 weak_window=1 timing_semantics=overlapping_components_not_additive=1";
             append_duration(&wal_line, "encode", p.wal_encode, q.wal_encode);
             append_duration(&wal_line, "legacy_group_commit_wait", p.wal_group_commit_wait,
                 q.wal_group_commit_wait);
@@ -1100,7 +1101,7 @@ int main(int argc, char** argv) {
                     std::to_string(delta(p.wal_batch_hist[i], q.wal_batch_hist[i]));
             SoakLog(report, "%s\n", wal_line.c_str());
 
-            std::string flush_line = "[flush_phase] weak_snapshot=1 timing_semantics=aggregate_stage_work_not_wall_clock=1 stage_sum_not_total=1";
+            std::string flush_line = "[flush_phase] weak_snapshot=1 weak_window=1 timing_semantics=aggregate_stage_work_not_wall_clock=1 stage_sum_not_total=1";
             append_duration(&flush_line, "builder_open", p.flush_builder_open, q.flush_builder_open);
             append_duration(&flush_line, "iterate_add", p.flush_iterate_add, q.flush_iterate_add);
             append_duration(&flush_line, "finish", p.flush_finish, q.flush_finish);
@@ -1112,7 +1113,7 @@ int main(int argc, char** argv) {
             append_duration(&flush_line, "reclaim", p.flush_reclaim, q.flush_reclaim);
             SoakLog(report, "%s\n", flush_line.c_str());
 
-            std::string compact_line = "[compaction_phase] weak_snapshot=1 timing_semantics=aggregate_stage_work_not_wall_clock=1 stage_sum_not_total=1";
+            std::string compact_line = "[compaction_phase] weak_snapshot=1 weak_window=1 timing_semantics=aggregate_stage_work_not_wall_clock=1 stage_sum_not_total=1";
             append_duration(&compact_line, "plan", p.compaction_plan, q.compaction_plan);
             append_duration(&compact_line, "prepare", p.compaction_prepare, q.compaction_prepare);
             append_duration(&compact_line, "run_task_inclusive", p.compaction_run, q.compaction_run);
