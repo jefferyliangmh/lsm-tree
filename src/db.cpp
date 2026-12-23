@@ -1909,15 +1909,6 @@ namespace lsm {
                     return Status(Code::kIOError);
                 }
                 }
-                // C0.1: 批内插入全部完成 → 登记区间 [s, last]：推进 impl_->seq_
-                //（只前进不后退，release 与读侧 acquire 配对 5.5）并把连续
-                // 完成前缀吸收进快照水位（乱序批由挂起集合补发）。
-                // 在进入 CompleteSequenceRange 之前把预约转移给它；guard 不得
-                // 递减完成后路径可能已经消费过的槽（如果它抛异常）。
-                completion_slot.Release();
-                CompleteSequenceRange(s, s + entries.size() - 1);
-                wal_range_pending_apply = 0;
-                batch_completed = true;
                 // 轮转阈值: 条数 >= memtable_entries 或字节 >= memtable_bytes
                 //（默认 400000 条 / 64MiB）。任一命中即触发轮转。
                 // C5: WAL 代际字节达 max_wal_bytes 也触发——限制崩溃重放体量。
@@ -1964,19 +1955,20 @@ namespace lsm {
                     return Status(Code::kIOError);
                 }
                 }
-                // C0.1: 与快路径一致——整段插入在锁内完成后登记区间。
-                // 进入 CompleteSequenceRange 后由它消费 slot；提前转移所有权，
-                // 避免水位发布异常发生在 slot 扣减之后时 RAII 再次扣减。
-                completion_slot.Release();
-                CompleteSequenceRange(s, s + entries.size() - 1);
-                wal_range_pending_apply = 0;
-                batch_completed = true;
                 // C5: 与快路径同一口径（含 WAL 字节上限）。
                 need_flush = impl_->mutable_mem_->Size() >= impl_->opt_.memtable_entries ||
                     impl_->mutable_mem_->Bytes() >= impl_->opt_.memtable_bytes ||
                     (impl_->opt_.max_wal_bytes > 0 && impl_->wal_ &&
                         impl_->wal_->BytesWritten() >= impl_->opt_.max_wal_bytes);
             }
+            // 两种 MemTable 路径统一在 Add 完成、且非线程安全路径已释放
+            // memtable_mu_ 后发布连续完成水位。后续严格持久化流水线在此之前
+            // 可等待 MANIFEST durable boundary，绝不能在 MemTable 锁内等待 worker。
+            completion_slot.Release();
+            CompleteSequenceRange(s, s + entries.size() - 1);
+            wal_range_pending_apply = 0;
+            batch_completed = true;
+
             if (ryw_bound) {
                 ScopedDurationRecorder ryw_timer(impl_->stats_.read_your_writes_publish,
                     impl_->opt_.collect_write_path_stats);
