@@ -1621,3 +1621,83 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 - `lsm_tune` quick/full 原为 2/3 轮，现改为 5/7 轮，满足至少五轮的比较下限。
 - `pending_bytes` 原字段实际为收尾瞬时快照，现改为 `pending_bytes_snapshot`，JSON schema 升为 v3，并明确不是峰值。
 - 本表是输出参数解释和使用边界，不代表所有路径均已完成正式性能覆盖；缺少独立环境元数据或真实负载覆盖的项目仍须由 CI 归档与专项基准补齐。
+
+## 21. 2026-12-23 真实写入路径矩阵、CAS/Spin/Flush A/B 与持续 Soak 结果
+
+### 验证身份与 CI
+
+- 分支：`correctness/integrity-gate-20261213b`
+- HEAD：`df08efd586737d698a81f1a671ac8faa271bdab7`
+- CI：[ #1625 ](https://github.com/jefferyliangmh/lsm-tree/actions/runs/51235219335)，Linux GCC Release 与 Linux TSan Debug 均成功；Windows MSVC 按阶段策略跳过。
+- GCC 的全目标构建、回归、`lsm_tune quick smoke`、Soak profile smoke、写入路径归因、真实 DB 写入矩阵、WAL CAS batch-window、CAS fixed/adaptive 端到端、adaptive 决策诊断、completion spin Put-only 与端到端、Flush builder 五轮 A/B、结构对照、持续 Flush Soak、measurement benchmark smoke、结果归档均成功。
+- 独立 Metrics overhead calibration 与同 runner TLS-cache A/B 在本次专用入口中按设计跳过；measurement benchmark smoke 中出现的短校准数据不得冒充正式主校准。
+- 结果归档：Actions artifact `write-path-diagnostic-df08efd586737d698a81f1a671ac8faa271bdab7`，76 个文件，压缩后 222,827 bytes，保留 30 天。包含环境信息、基线 TSV、各轮 A/B 原始日志和四组 Soak 日志。
+
+### 真实 DB 写入矩阵的初步观察
+
+以下为 `lsm_bench_write_contention` 的六次重复中位数，单位 op/s；`collect_stats=0` 为主要吞吐口径，`collect_stats=1` 只用于归因：
+
+| Sync WAL | Writer 数 | 关闭统计 | 开启统计 |
+|---|---:|---:|---:|
+| 0 | 1 | 1,700,480 | 1,033,805 |
+| 0 | 2 | 804,533 | 626,279 |
+| 0 | 4 | 859,549 | 664,721 |
+| 0 | 8 | 275,659 | 227,976 |
+| 1 | 1 | 763,162 | 498,691 |
+| 1 | 2 | 410,493 | 337,655 |
+| 1 | 4 | 422,235 | 343,615 |
+| 1 | 8 | 212,700 | 195,672 |
+
+- 统计开启时吞吐明显低于关闭统计；因此任何阶段归因结果都必须和无统计吞吐分开呈现，不能把插桩运行速率当作生产吞吐。
+- 2 writer 的 Sync=1 以及部分 4 writer 轮次 CV 偏高，需在独立、同 runner、交错实验中复核，不据此下精细扩展性结论。
+- Sync=0/1 是不同持久化语义，必须分开比较；此矩阵是 CI runner 合成 workload，不代表生产盘的持久化吞吐。
+
+### CAS 与 Flush builder 端到端 A/B
+
+`bench_mt` 五轮数据的 Put、8-thread Read、Mixed 中位数（op/s）：
+
+| 配置 | Put | Read | Mixed |
+|---|---:|---:|---:|
+| WAL CAS batch=0 | 1,333,727 | 2,029,336 | 282,241 |
+| WAL CAS fixed 5µs | 532,210 | 2,002,317 | 272,777 |
+| WAL CAS adaptive 5µs | 1,332,041 | 2,036,747 | 290,279 |
+| Flush builders=1 | 1,323,321 | 1,932,871 | 289,887 |
+| Flush builders=2 | 1,336,579 | 1,972,179 | 290,653 |
+| Flush builders=4 | 1,325,609 | 1,993,433 | 296,511 |
+
+- 在该端到端样本中，fixed 5µs 的 Put 中位数明显低于 batch=0 和 adaptive 5µs；adaptive 5µs 与 batch=0 的 Put 中位数接近。当前不能接受 fixed 5µs 为默认候选；须检查 fixed wait 的实际触发路径、调度等待和 WAL batch 形成情况，并做独立复核。
+- Flush builders=1/2/4 的 Put 中位数差异不足约 1.1%，Read/Mixed 有小幅波动；本次数据没有证明增加 builder 能带来稳定的前台吞吐收益。是否增加默认 builder 数应继续看持续 Soak 的后台积压、CPU/RSS 和尾延迟，而非只看 Put。
+- 五轮结果的端到端有效性检查和数据完整性均通过；本表为当前 runner 观察，不作为跨机器绝对性能结论。
+
+### Completion spin 与结构参数的边界
+
+- Put-only spin-budget 的 8 writer 结果对 spin 数高度敏感，但不同配置日志中仍有显著环境/运行波动；不能单凭该组 Put-only 结果调整默认值。
+- 五轮 `bench_mt` 端到端对照中，spin=250/1000/4000 的 Put 中位数分别约 1.347M/1.353M/1.367M op/s；Mixed 中位数分别约 371k/354k/294k op/s。当前样本提示低 spin 可能改善 Mixed，但 Put 差异很小；需要结合 P95/P99、CPU 消耗和重复环境复核。
+- MemTable shards=4/8 的 Put-only 对照已执行，但当前 CI 输出尚不足以证明其端到端收益；不据此更改默认 shard 数。
+- WAL CAS batch=0 与其他配置的 Put-only 结果显示配置敏感性很强；端到端数据优先于单一 Put-only 数值。
+
+### 持续 Flush builder Soak
+
+四组 10 秒负载 Soak 全部 PASS：
+
+| Writers | Flush builders | 负载期完成 Flush | Compaction 完成 | 输出字节 | 正确性/资源门禁 |
+|---:|---:|---:|---:|---:|---|
+| 4 | 1 | 496 | 35 | 777,183,781 | PASS |
+| 8 | 1 | 625 | 64 | 678,598,455 | PASS |
+| 4 | 4 | 486 | 17 | 751,227,167 | PASS |
+| 8 | 4 | 650 | 73 | 756,829,180 | PASS |
+
+- 四组均满足至少 4 次负载期 Flush；`errors=0`、`live_bad=0`、`reopen_bad=0`，RSS 与 handle 门禁均 OK。
+- Soak 的窗口快照标记为 weakly consistent；队列 backlog/inflight 是窗口观测，不应将瞬时 backlog=1 解读为持续积压。Flush completed 与 Compaction completed 是已完成任务计数，不能用 scheduler submitted 数替代。
+- 4 builders 在 8 writers 组的 Flush/Compaction 完成数较高，但 4 writers 组并未显示相同趋势；10 秒短 Soak 不足以据此认定 4 builders 普遍更优。需要更长时间、相同输入规模和配对运行后再判断稳态收益。
+
+### 本阶段结论与后续工作
+
+1. **已验证**：真实 DB 矩阵和指定 A/B/Soak 入口可运行；Linux GCC 回归与 TSan 均通过；四组 Soak 正确性与资源门禁通过。
+2. **初步性能信号**：fixed 5µs CAS 在端到端 Put 上出现显著回归；adaptive 5µs 未出现同等回归；Flush builder 数对短时 Put 的影响很小；低 completion spin 对 Mixed 有值得复核的信号。
+3. **未验证**：正式独立 Metrics overhead calibration、TLS-cache 版本 A/B、长时间持续 Soak、生产磁盘 Sync=1 持久化性能、跨机器复现、Windows 整体验证。
+4. **下一步优先级**：
+   - 首先审查 fixed 5µs WAL CAS 的实际等待/批次形成路径，解释端到端 Put 中位数约 60% 的下降；在解释清楚前禁止将其设为默认。
+   - 以固定 CPU/runner、交错次序复核 spin=250/1000/4000 的 Mixed P95/P99、CPU 时间与吞吐。
+   - 对 Flush builders=1/2/4 做更长的相同输入规模 Soak，比较 flush publish rate、compaction backlog、pending bytes、CPU/RSS 和尾延迟。
+   - 将本轮基线、原始日志与环境信息作为当前 runner 的参考点；不得将其外推为生产环境承诺。
