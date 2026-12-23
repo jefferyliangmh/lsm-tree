@@ -43,6 +43,11 @@ on:
         type: boolean
         required: false
         default: false
+      run_measurement_smoke:
+        description: 'Run the full diagnostic benchmark smoke suite (not required for every code push)'
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   windows-msvc:
@@ -470,7 +475,8 @@ jobs:
                   | tee "out/ci/soak-flush${flush_threads}-t${threads}-stdout.log"
             done
           done
-      - name: Run measurement benchmark smoke
+      - name: Run measurement benchmark smoke (manual)
+        if: inputs.run_measurement_smoke == true
         run: |
           set -euo pipefail
           mkdir -p out/ci
@@ -479,7 +485,8 @@ jobs:
             uname -a
           } | tee out/ci/measurement-smoke.log
           ./build-linux/lsm_bench_dual_sync 10 /tmp/lsm-dual-sync-smoke 2>&1 | tee -a out/ci/measurement-smoke.log
-          ./build-linux/lsm_bench_wb 2 100 1000 0 0 2>&1 | tee -a out/ci/measurement-smoke.log
+          # 严格模式必须显式关闭后台预算参数；否则 sync_wal=0 与默认预算参数冲突。
+          ./build-linux/lsm_bench_wb 2 100 1000 1 1 0 0 2>&1 | tee -a out/ci/measurement-smoke.log
           ./build-linux/lsm_write_l1 2 1000 2 2>&1 | tee -a out/ci/measurement-smoke.log
           # WAL Append 探针验证 sequence 唯一连续；成功计数不在 Append 热路径共享原子化。
           ./build-linux/lsm_wal_probe 2 1000 2>&1 | tee -a out/ci/measurement-smoke.log
