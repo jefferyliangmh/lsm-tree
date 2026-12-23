@@ -214,6 +214,10 @@ Descriptor、通知状态和 CAS 节点引用必须在 WAL Append/Sync 前准备
 
 **实施前置条件**：先为普通严格 group、CAS group、sealed segment group 分别定义可注入的状态转移点；用 deterministic barrier 测试证明 FIFO 预留顺序、worker 暂停期间后续 WAL group 可继续 Sync、队列满时 admission 有界阻塞、callback 失败时所有已排队 waiter 均被唤醒。以上证明完成后才开始 WC-2 生产代码改造。
 
+现有 `tests/test_wal_recovery.cpp::case53`（B18）专门验证旧实现允许段1 boundary 先于段0 callback 提交，当前断言顺序为 `[1,0,...]`。引入 FIFO reservation 后必须将该用例改造成流水化测试：暂停 worker 处理段0 descriptor；另一个线程在段1 完成 WAL Sync 并入队；通过 queue-pending test hook 确认段1 descriptor 已排队且 API waiter 尚未返回；释放 worker 后断言 callback 顺序为 `[0,1,...]`、两个调用都成功、重开恢复两条记录。不能继续保留旧的 `[1,0]` 断言，否则测试会因预期语义变化而误报或死锁。
+
+新增故障用例覆盖：worker callback 失败后当前及后继 descriptor 全部返回首个 sticky error；StopAndSync 在队列非空时等待；析构前所有 waiter 被唤醒；slot 上限被占满时新 leader 等待而不持有 WAL 内部锁；sealed descriptor 未 ready 时后续 segment descriptor 不得越过。
+
 ## 3. 关键设计问题：Commit 证明与 MANIFEST 边界
 
 显式 WAL Commit marker 仅是一个候选方向，不是当前默认实施决策。只有产品明确要求 WriteBatch 在崩溃恢复中也全有或全无时，才继续评估该格式变更。若启用，数据记录与 Commit 记录需先完整 Append，再执行 WAL Sync；Commit 记录可包含：
