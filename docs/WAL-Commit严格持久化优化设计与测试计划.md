@@ -116,6 +116,14 @@
 - MANIFEST snapshot rewrite、CURRENT 切换、checkpoint/restore、VerifyIntegrity：新旧格式 feature/high-water/Commit digest 一致；
 - MANIFEST durable boundary 分别位于 v2 record 末尾、v3 data record 末尾、v3 Commit marker 末尾时，字节偏移与逻辑 last sequence 校验正确。
 
+### 2.8 历史 CI 诊断脚本修复（本轮）
+
+回读 #51259775631 与 #51253012859 的完整 Linux GCC job 日志后，确认两项失败均发生在实验入口，不是库正确性回归：
+
+- WriteBatch 诊断：原 workflow 将多行命令续行符重复转义，Bash 在管道符处报 syntax error（exit 2），诊断没有运行。当前分支已加入独立 marker 触发的诊断步骤，采用输出文件重定向后再 cat 的方式，避免 /usr/bin/time 与多行 pipeline 的续行歧义；仍保留 3 轮、1/4/8 writers、batch 1/16/64、strict 与 10ms background 两种不同语义配置。
+- 严格同步扩展矩阵：#51253012859 的 8-thread/fixed5、100k/线程样本超过单组 5 分钟 timeout（exit 124）。当前 workflow 将该专项矩阵每线程工作量降为 20k，保留 5 轮交错顺序、1/2/4/8 writers 和三种 CAS window 配置；每组仍保留 5 分钟保护上限与 CPU/RSS/context-switch 采样。该矩阵用于 CAS wait-path 诊断，不替代后续 WAL Commit 新旧协议 A/B。
+- 本轮只修改 workflow 与本计划文档，不改生产代码。按要求不触发编译、CTest 或性能实验；后续在明确触发对应 marker 后才运行专项诊断。workflow 的实际 GitHub Actions 执行结果仍待验证。
+
 ### 2.7 CI #1645 验证结果
 
 - Linux GCC Release：全目标构建成功；回归（含磁盘格式守护）通过；`lsm_tune` quick smoke、`lsm_soak` write-path profile smoke、measurement benchmark smoke 通过。
@@ -313,8 +321,8 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 | WC-I11 | P0 | v3 Commit marker 与 MANIFEST durable_size/last_sequence 的边界映射及快照持久化需兼容 | 已由代码审查确认 | 定义 marker 结束偏移到逻辑 last_sequence 的映射；快照/checkpoint/VerifyIntegrity 全链路覆盖 |
 | WC-I12 | P1 | 现有物理 group commit 已将多个逻辑写者合并到一次 WAL Sync + 一次 MANIFEST boundary commit | 已由代码审查确认 | 性能计划区分屏障次数、物理批次大小和每逻辑操作 CPU/编码成本 |
 | WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与 Commit 边界交互 | 主要生命周期路径已审查；跨段 batch 协议未定 | 第一版禁止 batch 跨 segment/generation；补 seal/rotate/close/recovery 故障矩阵 |
-| WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已确认实验超时 | 降低单组规模或按吞吐自适应 timeout，保持足够样本 |
-| WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | 已确认 CI 脚本缺陷 | 修正 shell 续行并先做 shellcheck/bash -n |
+| WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已调整专项矩阵为 20k/线程并保留 5 轮；未运行新矩阵 | 触发专项 marker，核对完整率与样本离散程度 |
+| WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | workflow 已改为重定向输出后 cat；未执行专项 CI | 触发专项 marker，核对 54 组样本及恢复校验 |
 | WC-I08 | P1 | 性能结果需保留 CPU/RSS/context switch 和完整原始样本 | 方案已定义 | 新 workflow 实施 |
 
 ## 10. 完成定义（Definition of Done）
