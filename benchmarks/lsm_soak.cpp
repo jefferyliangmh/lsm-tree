@@ -1294,17 +1294,16 @@ int main(int argc, char** argv) {
     const bool pre_final_maintenance_quiescent =
         bench::WaitForMaintenanceIdle(*db, "lsm_soak final", &run_end_stats);
     const bool final_maintenance_quiescent =
-        pre_final_maintenance_quiescent && !run_end_stats.weakly_consistent &&
-        bench::IsMaintenanceIdle(run_end_stats);
+        pre_final_maintenance_quiescent && bench::IsMaintenanceIdle(run_end_stats);
     SoakLog(report,
-        "[soak] final_measurement_quiescence snapshot=%s status=%s "
+        "[soak] final_measurement_quiescence maintenance=%s stats_consistency=weakly_consistent status=%s "
         "flush_backlog=%zu flush_inflight=%zu compaction_backlog=%zu compaction_inflight=%zu "
         "pending_compaction_bytes=%llu flush_queue_oldest_age_ms=%.3f "
         "compaction_queue_oldest_age_ms=%.3f flush_inflight_oldest_age_ms=%.3f "
         "compaction_inflight_oldest_age_ms=%.3f immutable=%zu "
         "flush_submitted_started_completed=%llu/%llu/%llu "
         "compaction_submitted_started_completed=%llu/%llu/%llu\n",
-        final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
+        final_maintenance_quiescent ? "idle" : "not_idle_or_unverified",
         final_maintenance_quiescent ? "PASS" : "FAIL",
         run_end_stats.flush_backlog_depth, run_end_stats.flush_tasks_inflight,
         run_end_stats.compaction_backlog_depth, run_end_stats.compaction_tasks_inflight,

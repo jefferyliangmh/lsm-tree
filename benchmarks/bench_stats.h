@@ -45,10 +45,10 @@ inline bool WaitForMaintenanceIdle(lsm::DB& db, const char* label,
         if (IsMaintenanceIdle(last)) {
             ++stable_observations;
             if (stable_observations >= required_stable_observations) {
-                // true 只改变采样器的快照标记，不会暂停工作线程；
-                // 因此必须再次核对静止条件，不能盲信前面的弱一致轮询。
+                // true 只请求各计时器执行 SnapshotQuiescent，不会把 Stats 整体变为线性化快照，
+                // 也不会暂停工作线程；因此仍需再次核对维护边界，计时字段还要逐项检查标志。
                 lsm::Stats settled = db.GetStats(true);
-                if (!settled.weakly_consistent && IsMaintenanceIdle(settled)) {
+                if (IsMaintenanceIdle(settled)) {
                     *snapshot = std::move(settled);
                     return true;
                 }
@@ -63,13 +63,12 @@ inline bool WaitForMaintenanceIdle(lsm::DB& db, const char* label,
 
     *snapshot = std::move(last);
     std::fprintf(stderr,
-        "%s maintenance did not quiesce within %lldms: weak_snapshot=%d "
+        "%s maintenance did not reach a stable idle boundary within %lldms: "
         "pending=%llu immutable=%zu flush_backlog=%zu flush_inflight=%zu "
         "flush_submitted/started/completed=%llu/%llu/%llu "
         "compaction_backlog=%zu compaction_inflight=%zu "
         "compaction_submitted/started/completed=%llu/%llu/%llu\n",
         label ? label : "DB", static_cast<long long>(timeout.count()),
-        snapshot->weakly_consistent ? 1 : 0,
         static_cast<unsigned long long>(snapshot->pending_compaction_bytes),
         snapshot->immutable_memtables,
         snapshot->flush_backlog_depth, snapshot->flush_tasks_inflight,

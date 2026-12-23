@@ -16,7 +16,7 @@
 
 `DB::GetStats()` 中多个 relaxed 原子字段、线程池计数、当前 WAL 指针和层级状态不是通过一个全局锁同时读取的。因此 `Stats::weakly_consistent=true`：它是弱一致观测快照，不是线性化快照，不得用于事务正确性、崩溃持久性或数据一致性判定。短窗口中，submitted/started/completed 等字段可能暂时不满足精确相等关系。
 
-`DB::GetStats(true)` **不会暂停或等待 DB/WAL 工作线程**；它只要求调用方保证观测生产者已经停止并 join，再把耗时计时器按静止快照读取，并将 `weakly_consistent=false`、`quiescent_snapshot=true` 置位。调用方不能仅因为某一次普通快照显示 backlog/inflight 为 0，或 submitted/started/completed 恰好相等，就直接请求静止快照。推荐边界是：停止并 join 所有前台操作线程，以普通 `GetStats()` 连续观察维护队列、inflight、immutable、pending bytes、oldest age 和提交/开始/完成计数均静止，再调用 `GetStats(true)`，并复核该快照仍满足静止条件。静止复核失败时应继续等待，不能把该结果作为静止数据。
+`DB::GetStats(true)` **不会暂停或等待 DB/WAL 工作线程，也不会把整个 `Stats` 对象变成线性化快照**。`Stats::weakly_consistent` 对普通及 true 重载均保持 true，因为 puts/gets/flushes、队列、层级布局、WAL 汇总等字段仍由不同 relaxed 原子或独立互斥区读取。true 重载只要求调用方保证调用 `Record/MarkEligible` 的计时生产者已经停止并 join，再对各个 Duration/Histogram 字段请求 `SnapshotQuiescent()`；每个字段分别设置自己的 `weakly_consistent` 与 `quiescent_snapshot`，且存在历史弱一致 fallback 数据的字段仍可能不可用于外推。调用方不能仅因为某一次普通快照显示 backlog/inflight 为 0，或 submitted/started/completed 恰好相等，就直接请求静止计时快照。推荐边界是：停止并 join 所有前台操作线程，以普通 `GetStats()` 连续观察维护队列、inflight、immutable、pending bytes、oldest age 和提交/开始/完成计数均稳定，再调用 `GetStats(true)`，并复核维护边界仍满足静止条件。静止复核失败时应继续等待。随后，对每个要计算分位数、采样覆盖率或耗时外推的字段，必须单独检查该字段的 `weakly_consistent=false` 和 `quiescent_snapshot=true`；不能用整个 `Stats` 的弱一致标志替代字段级判断。
 
 弱一致快照仍可用于单字段诊断（例如 worker join 后只读取 Put 的单调累计计数），但不得把同一 Stats 对象内不同时间点采集的多个字段组合成严格守恒或静止状态结论。用两个弱一致端点形成的差分属于弱一致窗口，必须标记 `weak_window=1`；不得用于要求严格一致的门槛、采样覆盖率或跨字段守恒断言。对运行期负载门槛，应在实际负载时间边界立即采集并标记快照语义，避免在 worker join 或收尾 Flush 期间完成的后台工作被错算进负载窗口。
 

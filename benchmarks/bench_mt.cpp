@@ -630,7 +630,7 @@ int main(int argc, char** argv) {
             (unsigned long long)stats.write_stops);
         // 循环: 打印各层 SST 文件数，观察 leveled 布局是否符合预期。
         for (auto n : stats.level_files) std::printf(" %zu", n);
-        std::printf(" snapshot=quiescent\n");
+        std::printf(" stats_consistency=weakly_consistent maintenance=idle\n");
 
         // ====================================================================
         // 阶段 2：单线程全量验证（关键：定位 2% 丢失）

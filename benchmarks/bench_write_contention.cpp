@@ -324,15 +324,14 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
         const auto& wp = stats.write_path;
         const auto duration_ns_per_op = [total_operations, &stats](
             const lsm::DurationSnapshot& duration) -> std::string {
-            if (total_operations == 0 || stats.weakly_consistent ||
-                !duration.EstimatedTotalNsAvailable())
+            if (total_operations == 0 || !duration.EstimatedTotalNsAvailable())
                 return "unavailable";
             return std::to_string(static_cast<double>(duration.EstimatedTotalNs()) /
                 static_cast<double>(total_operations));
         };
         const auto raw_ns_per_op = [total_operations, &stats](uint64_t total_ns,
             uint64_t calls) -> std::string {
-            if (total_operations == 0 || stats.weakly_consistent || calls == 0)
+            if (total_operations == 0 || calls == 0)
                 return "unavailable";
             return std::to_string(static_cast<double>(total_ns) /
                 static_cast<double>(total_operations));

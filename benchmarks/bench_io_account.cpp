@@ -267,7 +267,8 @@ int main(int argc, char** argv) {
     std::printf("\n");
     {
         const auto& wp = stats.write_path;
-        const bool stages_available = !stats.weakly_consistent &&
+        // Stats 聚合快照始终弱一致；耗时字段必须检查自身的静止/可用标志。
+        const bool stages_available =
             wp.capacity_wait.EstimatedTotalNsAvailable() &&
             wp.write_lock_wait.EstimatedTotalNsAvailable() &&
             wp.wal_append.EstimatedTotalNsAvailable() &&

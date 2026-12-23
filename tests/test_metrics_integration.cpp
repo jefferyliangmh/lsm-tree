@@ -284,8 +284,10 @@ int main(int argc, char** argv) {
         lsm::Stats quiescent_stats;
         REQUIRE_METRIC(bench::WaitForMaintenanceIdle(
             db, "metrics-integration final", &quiescent_stats, 5s));
-        REQUIRE_METRIC(!quiescent_stats.weakly_consistent);
+        // Stats 的聚合快照始终弱一致；只有各个计时字段可独立标记静止采样。
+        REQUIRE_METRIC(quiescent_stats.weakly_consistent);
         REQUIRE_METRIC(bench::IsMaintenanceIdle(quiescent_stats));
+        REQUIRE_METRIC(!quiescent_stats.write_path.write_latency.weakly_consistent);
         REQUIRE_METRIC(quiescent_stats.write_path.write_latency.quiescent_snapshot);
         REQUIRE_METRIC(stats.write_path_stats_enabled);
         REQUIRE_METRIC(stats.flush_tasks_submitted == stats.flush_tasks_started);

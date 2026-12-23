@@ -268,7 +268,7 @@ int main(int argc, char** argv) {
                     st.immutable_memtables_peak,
                     (unsigned long long)st.write_slowdowns,
                     (unsigned long long)st.write_stops);
-        std::printf(" snapshot=quiescent\n");
+        std::printf(" stats_consistency=weakly_consistent maintenance=idle\n");
         PrintLatency("WRITE", std::move(write_latency_ns));
 
         // 命中读阶段：固定种子 42 保证键序列可复现（跨运行/跨引擎可比）。

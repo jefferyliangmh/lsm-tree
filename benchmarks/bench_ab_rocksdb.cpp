@@ -449,7 +449,7 @@ static void PrintConfig(const Params& p, Mode mode) {
 }
 
 static std::string OurShape(const lsm::Stats& st, const char* when, uint64_t logical,
-    const char* snapshot_semantics) {
+    const char* maintenance_state) {
     const uint64_t physical = SumBytes(st.level_bytes);
     const double space = logical == 0 ? 0 : static_cast<double>(physical) / static_cast<double>(logical);
     const double wamp = st.user_write_bytes == 0 ? 0
@@ -459,11 +459,11 @@ static std::string OurShape(const lsm::Stats& st, const char* when, uint64_t log
     const double hit = cache_total == 0 ? 0 : 100.0 * static_cast<double>(st.block_cache_hits) / static_cast<double>(cache_total);
     char buf[640];
     std::snprintf(buf, sizeof(buf),
-        "[our %s] files=%s space_amp=%.2f wamp=%.2f stops=%llu slowdowns=%llu pending=%lluB cache_hit=%.1f%% snapshot=%s",
+        "[our %s] files=%s space_amp=%.2f wamp=%.2f stops=%llu slowdowns=%llu pending=%lluB cache_hit=%.1f%% stats_consistency=weakly_consistent maintenance=%s",
         when, LevelList(st.level_files, st.level_bytes).c_str(), space, wamp,
         static_cast<unsigned long long>(st.write_stops),
         static_cast<unsigned long long>(st.write_slowdowns),
-        static_cast<unsigned long long>(st.pending_compaction_bytes), hit, snapshot_semantics);
+        static_cast<unsigned long long>(st.pending_compaction_bytes), hit, maintenance_state);
     return buf;
 }
 
@@ -554,7 +554,7 @@ static EngineResult BenchOur(const Params& p, Mode mode, const Prepared& w, cons
         return true;
     });
     r.shape_after_write = OurShape(db->GetStats(), "after-write", logical,
-        "weakly_consistent");
+        "unconfirmed");
 
     r.read_live = RunParallel(p.threads, n, [&](int t, int i) {
         const uint32_t ki = w.read_idx[static_cast<size_t>(t)][static_cast<size_t>(i)];
@@ -589,7 +589,7 @@ static EngineResult BenchOur(const Params& p, Mode mode, const Prepared& w, cons
             std::filesystem::remove_all(path, cleanup_ec);
             return r;
         }
-        r.shape_after_settle = OurShape(settled, "after-settle", logical, "quiescent");
+        r.shape_after_settle = OurShape(settled, "after-settle", logical, "idle");
     }
 
     r.read_settled = RunParallel(p.threads, n, [&](int t, int i) {

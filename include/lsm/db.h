@@ -637,7 +637,10 @@ namespace lsm {
         // 功能: 汇总观测快照（原子计数 relaxed 读 + 短暂持锁读队列/层布局）。
         // 返回: Stats 值拷贝。线程安全: const 可并发（mutable 锁）。
         Stats GetStats() const;
-        // 仅当所有 DB/WAL 观测生产者均已停止并 join 时调用，耗时快照才可用于外推。
+        // true 不会把聚合 Stats 变成线性化快照：Stats::weakly_consistent 始终为 true。
+        // 仅请求各 Duration/Histogram 字段执行 SnapshotQuiescent；字段级 weakly_consistent、
+        // quiescent_snapshot 和 EstimatedTotalNsAvailable 仍是耗时外推/分位数的唯一依据。
+        // 仅当所有 DB/WAL 观测生产者均已停止并 join 时调用；本函数不会暂停后台线程。
         Stats GetStats(bool quiescent_snapshot) const;
         // D.2: 属性字符串接口——把 GetStats 等观测数据文本化，对接监控文本采集。
         // 支持的属性名:

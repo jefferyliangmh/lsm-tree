@@ -107,7 +107,7 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
             const bool settled_compaction =
                 snapshot->compactions > baseline.compactions &&
                 snapshot->compaction_output_bytes > baseline.compaction_output_bytes;
-            if (!snapshot->weakly_consistent && bench::IsMaintenanceIdle(*snapshot) &&
+            if (bench::IsMaintenanceIdle(*snapshot) &&
                 settled_l0 < static_cast<size_t>(level0_trigger) && settled_compaction)
                 return true;
             stable_idle_observations = 0;
