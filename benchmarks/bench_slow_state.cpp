@@ -155,12 +155,20 @@ int main(int argc, char** argv) {
             written += n;
         }
         const double write_ms = Ms(write_begin);
+        if (!(write_ms > 0.0) || !std::isfinite(write_ms)) {
+            std::fprintf(stderr, "write duration unavailable at window=%zu\n", chunk_index);
+            file.Close(); return 1;
+        }
         const auto sync_begin = Clock::now();
         if (!file.Sync()) {
             std::fprintf(stderr, "sync failed at window=%zu\n", chunk_index);
             file.Close(); return 1;
         }
         const double sync_elapsed_ms = Ms(sync_begin);
+        if (!(sync_elapsed_ms > 0.0) || !std::isfinite(sync_elapsed_ms)) {
+            std::fprintf(stderr, "sync duration unavailable at window=%zu\n", chunk_index);
+            file.Close(); return 1;
+        }
         const double window_mib = static_cast<double>(target) / kMiB;
         const double rate = window_mib / ((write_ms + sync_elapsed_ms) / 1000.0);
         throughput.push_back(rate);
@@ -186,7 +194,12 @@ int main(int argc, char** argv) {
     for (double x : sync_ms) max_sync = std::max(max_sync, x);
     first /= static_cast<double>(half);
     second /= static_cast<double>(throughput.size() - half);
-    const double ratio = first > 0.0 ? second / first : 0.0;
+    if (!(first > 0.0) || !(second > 0.0) ||
+        !std::isfinite(first) || !std::isfinite(second)) {
+        std::fprintf(stderr, "early/late throughput comparison unavailable (non-positive mean)\n");
+        return 1;
+    }
+    const double ratio = second / first;
     std::printf("[summary] windows=%zu first_half_MiB/s=%.1f second_half_MiB/s=%.1f "
         "late_early_ratio=%.3f max_sync_ms=%.2f\n",
         throughput.size(), first, second, ratio, max_sync);

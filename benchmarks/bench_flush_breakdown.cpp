@@ -33,7 +33,11 @@ static double MsSince(Clock::time_point t) {
 
 struct Acc {
     std::vector<double> v;
-    void Add(double x) { v.push_back(x); }
+    bool Add(double x) {
+        if (!(x > 0.0) || !std::isfinite(x)) return false;
+        v.push_back(x);
+        return true;
+    }
     void Report(const char* name) {
         if (v.empty()) return;
         std::sort(v.begin(), v.end());
@@ -102,14 +106,14 @@ int main(int argc, char** argv) {
         auto builder = std::make_unique<lsm::TableBuilder>(path, opt);
         auto it = mem.NewIterator();
         while (it.Valid()) { builder->Add(it.Key(), it.Value()); it.Next(); }
-        build.Add(MsSince(t));
+        if (!build.Add(MsSince(t))) return 1;
         // ②a Finish 前排空用户态缓冲：Flush 只下发字节不落盘。
         // （TableBuilder 未暴露底层句柄，用同尺寸独立文件对照拆两段：
         //   这里先测 builder->Finish 全程，再用 ②b 的裸文件对照拆出
         //   排空 vs FlushFileBuffers 的占比。）
         t = Clock::now();
         if (!builder->Finish().ok()) return 1;
-        finish.Add(MsSince(t));
+        if (!finish.Add(MsSince(t))) return 1;
         // ②b 裸文件对照：写等量字节（分 64KiB 块模拟缓冲下发）→ Flush 排空
         //   计时 → Sync 设备落盘计时。与 ② 的 SST 尺寸一致（近似）。
         {
@@ -123,26 +127,26 @@ int main(int argc, char** argv) {
                     std::min(chunk.size(), total - off))).ok()) return 1;
             t = Clock::now();
             if (!raw->Flush().ok()) return 1;
-            drain.Add(MsSince(t));
+            if (!drain.Add(MsSince(t))) return 1;
             t = Clock::now();
             if (!raw->Sync().ok()) return 1;
-            devsync.Add(MsSince(t));
+            if (!devsync.Add(MsSince(t))) return 1;
             raw.reset();
             if (!fs_default->DeleteFile(raw_path).ok()) return 1;
         }
         // ③ SyncDir
         t = Clock::now();
         if (!fs_default->SyncDir(root.string()).ok()) return 1;
-        syncdir.Add(MsSince(t));
+        if (!syncdir.Add(MsSince(t))) return 1;
         // ④ Open reader
         t = Clock::now();
         auto reader = lsm::TableReader::Open(path, nullptr);
-        open.Add(MsSince(t));
+        if (!open.Add(MsSince(t))) return 1;
         if (!reader) return 1;
         // ⑤ MANIFEST Append+Sync
         t = Clock::now();
         if (!mf->Append(lsm::Slice(record)).ok() || !mf->Sync().ok()) return 1;
-        manifest.Add(MsSince(t));
+        if (!manifest.Add(MsSince(t))) return 1;
         reader.reset();
         builder.reset();
         if (!fs_default->DeleteFile(path).ok()) return 1;

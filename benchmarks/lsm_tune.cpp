@@ -373,15 +373,17 @@ static RunResult RunOne(const lsm::Options& base, const Config& cfg,
                 (unsigned long long)write_errors.load());
             return result;
         }
+        if (!(write_secs > 0.0) || !std::isfinite(write_secs)) { std::fprintf(stderr, "write duration unavailable\n"); return result; }
         const uint64_t write_total = static_cast<uint64_t>(kThreads) * kOps;
-        result.write_ops = write_secs > 0 ? write_total / write_secs : 0;
+        result.write_ops = write_total / write_secs;
 
         // 合并延迟样本算 p95/p99（已 join，无并发访问）。
         std::vector<uint64_t> samples;
         // 循环: 拼接各线程样本。
         for (auto& s : latency_by_thread) samples.insert(samples.end(), s.begin(), s.end());
         // 分支: 有样本才排序取分位（最近秩分位，保留纳秒精度；避免亚微秒样本截断为 0）。
-        if (!samples.empty()) {
+        if (samples.empty()) { std::fprintf(stderr, "write latency produced no samples\n"); return result; }
+        {
             std::sort(samples.begin(), samples.end());
             result.write_p95_ns = samples[static_cast<size_t>(std::ceil(0.95 * samples.size())) - 1];
             result.write_p99_ns = samples[static_cast<size_t>(std::ceil(0.99 * samples.size())) - 1];
@@ -432,8 +434,9 @@ static RunResult RunOne(const lsm::Options& base, const Config& cfg,
                 (unsigned long long)mixed_errors.load());
             return result;
         }
+        if (!(mixed_secs > 0.0) || !std::isfinite(mixed_secs)) { std::fprintf(stderr, "mixed duration unavailable\n"); return result; }
         const uint64_t mixed_total = static_cast<uint64_t>(kThreads) * kOps;
-        result.mixed_ops = mixed_secs > 0 ? mixed_total / mixed_secs : 0;
+        result.mixed_ops = mixed_total / mixed_secs;
 
         // 收尾 Flush + 观测快照：背压计数取全程累计（含混合阶段 puts）。
         if (!db.Flush().ok()) {

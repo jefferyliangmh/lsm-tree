@@ -252,6 +252,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         double wt = SecsSince(t0);
+        if (!(wt > 0.0) || !std::isfinite(wt)) { std::fprintf(stderr, "write measurement duration unavailable\n"); return 1; }
         // 吞吐计时在显式 Flush 返回处结束；随后等待后台维护排空，
         // 再取得稳定布局快照供读阶段与结构统计使用，不把后台等待计入写吞吐。
         lsm::Stats st;
@@ -297,6 +298,7 @@ int main(int argc, char** argv) {
                         Clock::now() - operation_start).count()));
         }
         double rt = SecsSince(t0);
+        if (!(rt > 0.0) || !std::isfinite(rt)) { std::fprintf(stderr, "hit-read measurement duration unavailable\n"); return 1; }
         std::printf("[READ-H] %d gets in %.3fs  =>  %.0f ops/s  (hits=%d)\n",
                     kReads, rt, kReads / rt, hits);
         PrintLatency("READ-H", std::move(hit_latency_ns));
@@ -323,6 +325,7 @@ int main(int argc, char** argv) {
                         Clock::now() - operation_start).count()));
         }
         double mt = SecsSince(t0);
+        if (!(mt > 0.0) || !std::isfinite(mt)) { std::fprintf(stderr, "miss-read measurement duration unavailable\n"); return 1; }
         std::printf("[READ-M] %d gets in %.3fs  =>  %.0f ops/s\n",
                     kReads, mt, kReads / mt);
         PrintLatency("READ-M", std::move(miss_latency_ns));
@@ -383,6 +386,7 @@ int main(int argc, char** argv) {
         }
         if (!submit_mixed(kReads)) return 1;
         double xt = SecsSince(t0);
+        if (!(xt > 0.0) || !std::isfinite(xt)) { std::fprintf(stderr, "mixed measurement duration unavailable\n"); return 1; }
         std::printf("[MIXED] %d ops in %.3fs  =>  %.0f ops/s (puts=%d gets=%d)\n",
                     kReads, xt, kReads / xt, mixed_puts, mixed_gets);
         PrintLatency("MIXED", std::move(mixed_latency_ns));
@@ -395,6 +399,7 @@ int main(int argc, char** argv) {
         auto t0 = Clock::now();
         lsm::DB db(opt);
         double open_time = SecsSince(t0);   // 恢复耗时：MANIFEST/WAL 回放成本
+        if (!(open_time > 0.0) || !std::isfinite(open_time)) { std::fprintf(stderr, "recovery open measurement duration unavailable\n"); return 1; }
         const auto verify_start = Clock::now();
         std::string v;
         // 循环: 全量校验基线键（顺序读，覆盖所有 SST）。
@@ -415,8 +420,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        const double verify_seconds = SecsSince(verify_start);
+        if (!(verify_seconds > 0.0) || !std::isfinite(verify_seconds)) { std::fprintf(stderr, "recovery verify measurement duration unavailable\n"); return 1; }
         std::printf("[RECOV] open=%.4fs verify=%.3fs; verified %d base + %zu mixed keys\n",
-            open_time, SecsSince(verify_start), kNumKeys, mixed_keys.size());
+            open_time, verify_seconds, kNumKeys, mixed_keys.size());
     }
 
     return 0;

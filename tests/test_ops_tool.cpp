@@ -104,6 +104,7 @@ int main(int argc, char** argv) {
     CHECK(st.code == 0);
     CHECK(st.text.find("\"result\":\"ok\"") != std::string::npos);
     CHECK(st.text.find("\"command\":\"status\"") != std::string::npos);
+    CHECK(st.text.find("\"stats_consistency\":\"weakly_consistent\"") != std::string::npos);
 
     auto bad = Run(ops, { "status", "--db", db_path.string(), "--immutable-max", "0",
         "--min-free-percent", "0" });

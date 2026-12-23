@@ -183,6 +183,11 @@ namespace {
         const double elapsed_ns =
             static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 end - begin).count());
+        if (!(elapsed_ns > 0.0) || !std::isfinite(elapsed_ns) || operations == 0) {
+            std::fprintf(stderr, "mode=%s threads=%u repeat=%d measurement window unavailable\n",
+                mode, writer_threads, repeat);
+            std::exit(1);
+        }
         out.elapsed_ms = elapsed_ns / 1.0e6;
         out.ns_per_op = elapsed_ns / static_cast<double>(operations);
         out.ops_per_sec = static_cast<double>(operations) * 1.0e9 / elapsed_ns;

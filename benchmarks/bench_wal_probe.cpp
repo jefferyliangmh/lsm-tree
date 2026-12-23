@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -120,15 +121,17 @@ int main(int argc, char** argv) {
             }
             for (uint64_t seq = 1; seq <= total; ++seq)
                 if (seen[static_cast<size_t>(seq)] != 1) ++duplicates_or_gaps;
-            ok = seconds > 0.0 && errors == 0 && successes == total &&
+            const bool duration_valid = seconds > 0.0 && std::isfinite(seconds);
+            ok = duration_valid && errors == 0 && successes == total &&
                 invalid == 0 && duplicates_or_gaps == 0;
+            const std::string append_rate = duration_valid
+                ? std::to_string(static_cast<double>(successes) / seconds) : "unavailable";
             std::printf("[wal-probe] threads=%d ops_per_thread=%d expected=%llu "
-                "success=%llu errors=%llu seconds=%.3f append_ops/s=%.0f "
+                "success=%llu errors=%llu seconds=%.3f append_ops/s=%s "
                 "sequence_invalid=%llu duplicates_or_gaps=%llu result=%s\n",
                 thread_count, per_thread, static_cast<unsigned long long>(total),
                 static_cast<unsigned long long>(successes),
-                static_cast<unsigned long long>(errors), seconds,
-                seconds > 0.0 ? static_cast<double>(successes) / seconds : 0.0,
+                static_cast<unsigned long long>(errors), seconds, append_rate.c_str(),
                 static_cast<unsigned long long>(invalid),
                 static_cast<unsigned long long>(duplicates_or_gaps), ok ? "PASS" : "FAIL");
         }

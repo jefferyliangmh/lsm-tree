@@ -168,6 +168,8 @@ int main(int argc, char** argv) {
                 std::atomic<bool> start{false};
                 std::vector<uint64_t> thread_errors(static_cast<size_t>(threads), 0);
                 std::vector<std::thread> workers;
+                // 静止基线在读线程创建前取得；不得对尚未 join 的 worker 请求静止快照。
+                const auto before = db.GetStats(true);
                 const size_t base = keys.size() / static_cast<size_t>(threads);
                 const size_t rem = keys.size() % static_cast<size_t>(threads);
                 for (int t = 0; t < threads; ++t) {
@@ -187,8 +189,6 @@ int main(int argc, char** argv) {
                     });
                 }
                 while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
-                // reader workers 已创建并在 start gate 等待；基线只用于单项计数差分。
-                const auto before = db.GetStats();
                 const auto t0 = Clock::now();
                 start.store(true, std::memory_order_release);
                 for (auto& worker : workers) worker.join();
@@ -200,13 +200,18 @@ int main(int argc, char** argv) {
                 const uint64_t hits = static_cast<uint64_t>(total) - errors;
                 const size_t after_l0_files =
                     after.level_files.empty() ? 0 : after.level_files[0];
-                const uint64_t cache_lookups =
-                    after.block_cache_lookups - before.block_cache_lookups;
-                const uint64_t cache_hits =
-                    after.block_cache_hits - before.block_cache_hits;
-                const uint64_t cache_misses =
-                    after.block_cache_misses - before.block_cache_misses;
-                if (seconds <= 0.0 || errors != 0 ||
+                const bool cache_counters_monotonic =
+                    after.block_cache_lookups >= before.block_cache_lookups &&
+                    after.block_cache_hits >= before.block_cache_hits &&
+                    after.block_cache_misses >= before.block_cache_misses;
+                const uint64_t cache_lookups = cache_counters_monotonic
+                    ? after.block_cache_lookups - before.block_cache_lookups : 0;
+                const uint64_t cache_hits = cache_counters_monotonic
+                    ? after.block_cache_hits - before.block_cache_hits : 0;
+                const uint64_t cache_misses = cache_counters_monotonic
+                    ? after.block_cache_misses - before.block_cache_misses : 0;
+                if (seconds <= 0.0 || !std::isfinite(seconds) ||
+                    !cache_counters_monotonic || errors != 0 ||
                     hits != static_cast<uint64_t>(total) ||
                     cache_lookups != cache_hits + cache_misses ||
                     after.gets < before.gets ||

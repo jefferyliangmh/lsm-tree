@@ -221,7 +221,13 @@ static std::vector<double> MeasureRawFsync(const fs::path& path, int n) {
             (void)::close(fd);
             return {};
         }
-        samples.push_back(MsSince(t0));
+        const double elapsed = MsSince(t0);
+        if (!(elapsed > 0.0) || !std::isfinite(elapsed)) {
+            std::fprintf(stderr, "raw fsync sample duration unavailable at op=%d\n", i);
+            (void)::close(fd);
+            return {};
+        }
+        samples.push_back(elapsed);
         file_offset += static_cast<off_t>(payload.size());
     }
     if (::close(fd) != 0) {

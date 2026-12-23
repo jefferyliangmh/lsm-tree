@@ -517,9 +517,9 @@ int main(int argc, char** argv) {
             }
         }
         double write_secs = SecsSince(t_write);
-        std::printf("  Put: %.3fs, %.0f ops/s, errors=%d\n",
-            write_secs, kKeys / write_secs, put_errors);
+        if (!(write_secs > 0.0) || !std::isfinite(write_secs)) { std::fprintf(stderr, "single Put duration unavailable\n"); return 1; }
         if (put_errors != 0) return 1;
+        std::printf("  Put: %.3fs, %.0f ops/s, errors=0\n", write_secs, kKeys / write_secs);
 
         std::printf("--- Concurrent write/backpressure phase (%d threads) ---\n",
             num_threads);
@@ -574,6 +574,7 @@ int main(int argc, char** argv) {
         // 吞吐口径含最慢 worker 的最后一个 Put，但不含线程创建/初始化。
         for (auto& writer : writers) writer.join();
         const double concurrent_write_secs = SecsSince(concurrent_write_start);
+        if (!(concurrent_write_secs > 0.0) || !std::isfinite(concurrent_write_secs)) { std::fprintf(stderr, "concurrent write duration unavailable\n"); return 1; }
         lsm::Stats write_after_stats;
         if (opt.collect_write_path_stats) {
             if (!bench::WaitForMaintenanceIdle(db, "bench_mt after concurrent write",
@@ -612,15 +613,17 @@ int main(int argc, char** argv) {
         auto t_flush = Clock::now();
         auto st_flush = db.Flush();
         double flush_secs = SecsSince(t_flush);
-        std::printf("  Flush: %.3fs, status=%s\n",
-            flush_secs, st_flush.ok() ? "OK" : st_flush.ToString().c_str());
-        if (!st_flush.ok()) return 1;
+        if (!st_flush.ok() || !(flush_secs > 0.0) || !std::isfinite(flush_secs)) {
+            std::fprintf(stderr, "Flush failed or duration unavailable: %s\n", st_flush.ok() ? "non-positive duration" : st_flush.ToString().c_str()); return 1;
+        }
+        std::printf("  Flush: %.3fs, status=OK\n", flush_secs);
         auto t_compact = Clock::now();
         const auto st_compact = db.Compact();
         const double compact_secs = SecsSince(t_compact);
-        std::printf("  Compact: %.3fs, status=%s\n",
-            compact_secs, st_compact.ok() ? "OK" : st_compact.ToString().c_str());
-        if (!st_compact.ok()) return 1;
+        if (!st_compact.ok() || !(compact_secs > 0.0) || !std::isfinite(compact_secs)) {
+            std::fprintf(stderr, "Compact failed or duration unavailable: %s\n", st_compact.ok() ? "non-positive duration" : st_compact.ToString().c_str()); return 1;
+        }
+        std::printf("  Compact: %.3fs, status=OK\n", compact_secs);
 
         // 引擎计数：flush/compaction 次数、immutable 峰值与背压 slowdown/stop
         // 次数，用于解释吞吐差异（如 P1 背压快路径减少 stop）。
@@ -668,10 +671,12 @@ int main(int argc, char** argv) {
             }
         }
         double verify_secs = SecsSince(t_verify);
-        std::printf("  Verify: %.3fs, %d ops/s, missing=%d wrong=%d\n",
-            verify_secs,
-            static_cast<int>(kKeys / verify_secs),
-            get_missing, get_wrong_value);
+        if (!(verify_secs > 0.0) || !std::isfinite(verify_secs)) { std::fprintf(stderr, "verification duration unavailable\n"); return 1; }
+        if (get_missing > 0 || get_wrong_value > 0) {
+            std::printf("  Verify: invalid, missing=%d wrong=%d\n", get_missing, get_wrong_value);
+            return 1;
+        }
+        std::printf("  Verify: %.3fs, %d ops/s, missing=0 wrong=0\n", verify_secs, static_cast<int>(kKeys / verify_secs));
 
         // 如果单线程验证就失败，多线程测试没有意义
         if (get_missing > 0 || get_wrong_value > 0) {
@@ -733,6 +738,7 @@ int main(int argc, char** argv) {
         read_start.store(true, std::memory_order_release);
         for (auto& th : ts) th.join();
         double dt = std::chrono::duration<double>(Clock::now() - read_start_time).count();
+        if (!(dt > 0.0) || !std::isfinite(dt)) { std::fprintf(stderr, "concurrent read duration unavailable\n"); return 1; }
         double total_ops = static_cast<double>(num_threads) * kOpsPerThread;
         uint64_t hits = total_hits.load();
         uint64_t miss = total_miss.load();
@@ -744,20 +750,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "concurrent read Get accounting mismatch\n");
             return 1;
         }
+        if (miss != 0 || wrong != 0) {
+            std::fprintf(stderr, "concurrent read verification failed: miss=%llu wrong=%llu\n",
+                static_cast<unsigned long long>(miss), static_cast<unsigned long long>(wrong));
+            return 1;
+        }
         std::printf("[MT-READ] %d threads × %d ops in %.3fs  =>  %.0f ops/s  "
-            "(hits=%llu miss=%llu wrong=%llu hit_rate=%.2f%%)\n",
-            num_threads, kOpsPerThread, dt, total_ops / dt,
-            (unsigned long long)hits,
-            (unsigned long long)miss,
-            (unsigned long long)wrong,
-            total_ops > 0 ? 100.0 * hits / total_ops : 0.0);
+            "(hits=%llu miss=0 wrong=0 hit_rate=100.00%%)\n",
+            num_threads, kOpsPerThread, dt, total_ops / dt, static_cast<unsigned long long>(hits));
         std::vector<uint64_t> read_latency_ns;
         // 循环: 合并各线程延迟样本统一算分位。
         for (auto& samples : read_latency_by_thread)
             read_latency_ns.insert(read_latency_ns.end(), samples.begin(), samples.end());
         PrintLatency("MT-READ", std::move(read_latency_ns));
-        // 读阶段命中率必须 100%（键全部已写入且 Flush 过）。
-        if (miss != 0 || wrong != 0) return 1;
+        // 读阶段命中率必须 100%；错误样本已在输出前拒绝。
 
         // 混合阶段：读写同池并发。偶数下标写新键、奇数下标读基线键，
         // 恰好 50% puts（确定性分流，比随机分流更可复现）。
@@ -830,6 +836,10 @@ int main(int argc, char** argv) {
         mixed_start_gate.store(true, std::memory_order_release);
         for (auto& th : ts) th.join();
         const double mixed_secs = std::chrono::duration<double>(Clock::now() - mixed_start).count();
+        if (!(mixed_secs > 0.0) || !std::isfinite(mixed_secs)) { std::fprintf(stderr, "mixed duration unavailable\n"); return 1; }
+        if (mixed_errors.load(std::memory_order_relaxed) != 0) {
+            std::fprintf(stderr, "mixed operation failures=%llu\n", static_cast<unsigned long long>(mixed_errors.load(std::memory_order_relaxed))); return 1;
+        }
         lsm::Stats mixed_after_stats;
         if (opt.collect_write_path_stats) {
             if (!bench::WaitForMaintenanceIdle(db, "bench_mt after mixed phase",
@@ -896,9 +906,12 @@ int main(int argc, char** argv) {
         // 混合阶段收尾 Flush：把 mix_ 键全部落盘，供重启校验走 SST 路径。
         const auto mixed_flush_start = Clock::now();
         const auto mixed_flush_status = db.Flush();
-        std::printf("[MT-MIXED-FLUSH] %.3fs status=%s\n", SecsSince(mixed_flush_start),
-            mixed_flush_status.ok() ? "OK" : mixed_flush_status.ToString().c_str());
-        if (!mixed_flush_status.ok()) return 1;
+        const double mixed_flush_secs = SecsSince(mixed_flush_start);
+        if (!mixed_flush_status.ok() || !(mixed_flush_secs > 0.0) || !std::isfinite(mixed_flush_secs)) {
+            std::fprintf(stderr, "mixed Flush failed or duration unavailable: %s\n",
+                mixed_flush_status.ok() ? "non-positive duration" : mixed_flush_status.ToString().c_str()); return 1;
+        }
+        std::printf("[MT-MIXED-FLUSH] %.3fs status=OK\n", mixed_flush_secs);
 
         // ====================================================================
         // 阶段 4：再次单线程验证（检查多线程读是否影响数据）

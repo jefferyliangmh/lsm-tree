@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <limits>
 #include <thread>
 
 #if defined(_WIN32)
@@ -175,6 +176,7 @@ namespace {
         uint64_t delta_stops, bool delta_stops_available,
         uint64_t interval_sec, int rise_run, int rise_need) {
         r->Section("stats");
+        r->Field("stats_consistency", "weakly_consistent");
         r->Field("puts", s.puts);
         r->Field("gets", s.gets);
         r->Field("flushes", s.flushes);
@@ -205,8 +207,12 @@ namespace {
         r->Bytes("pending_compaction_bytes", s.pending_compaction_bytes);
         r->Field("compaction_queue_depth", static_cast<uint64_t>(s.compaction_queue_depth));
         r->Field("flush_queue_depth", static_cast<uint64_t>(s.flush_queue_depth));
-        const uint64_t lookups = s.block_cache_hits + s.block_cache_misses;
-        r->Field("block_cache_lookups", lookups);
+        const bool cache_lookup_sum_valid =
+            s.block_cache_hits <= (std::numeric_limits<uint64_t>::max)() - s.block_cache_misses;
+        const uint64_t lookups = cache_lookup_sum_valid
+            ? s.block_cache_hits + s.block_cache_misses : 0;
+        if (cache_lookup_sum_valid) r->Field("block_cache_lookups", lookups);
+        else r->Field("block_cache_lookups", "unavailable");
         r->Field("block_cache_hits", s.block_cache_hits);
         r->Field("block_cache_misses", s.block_cache_misses);
         r->Field("block_reads", s.block_reads);
@@ -221,8 +227,11 @@ namespace {
         r->Field("active_snapshots", static_cast<uint64_t>(s.active_snapshots));
         r->Field("memtable_type", s.memtable_type);
         r->Field("filter_kind", s.filter_kind);
-        const uint64_t filter_denom = s.filter_false_positives + s.filter_rejects;
-        if (filter_denom != 0) {
+        const bool filter_sum_valid =
+            s.filter_false_positives <= (std::numeric_limits<uint64_t>::max)() - s.filter_rejects;
+        const uint64_t filter_denom = filter_sum_valid
+            ? s.filter_false_positives + s.filter_rejects : 0;
+        if (filter_sum_valid && filter_denom != 0) {
             char fpr[32];
             std::snprintf(fpr, sizeof(fpr), "%.4f",
                 static_cast<double>(s.filter_false_positives) / filter_denom);

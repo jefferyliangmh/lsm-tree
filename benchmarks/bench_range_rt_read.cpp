@@ -148,13 +148,14 @@ static bool RunReadClass(lsm::DB& db, const char* label,
         if (lookups != 0)
             result->cache_hit_pct.push_back(static_cast<double>(cache_hits) / lookups * 100.0);
     }
-    const double cache_hit = result->cache_hit_pct.empty() ? -1.0 :
-        Median(result->cache_hit_pct);
+    const bool cache_hit_available = result->cache_hit_pct.size() == result->ops_s.size();
+    const std::string cache_hit = cache_hit_available
+        ? std::to_string(Median(result->cache_hit_pct)) : "unavailable";
     std::printf("[%s] n=%d rounds=3 ops/s median=%.0f MAD=%.0f "
         "logical_block_reads/get=%.4f logical_block_bytes/get=%.1f cache_hit=%s stats_consistency=weakly_consistent maintenance=idle\n",
         label, reads, Median(result->ops_s), Mad(result->ops_s),
         Median(result->block_reads_per_get), Median(result->block_bytes_per_get),
-        cache_hit < 0.0 ? "unavailable" : std::to_string(cache_hit).c_str());
+        cache_hit.c_str());
     return true;
 }
 static bool Measure(lsm::DB& db, const char* tag,

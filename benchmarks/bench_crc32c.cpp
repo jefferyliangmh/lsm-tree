@@ -16,6 +16,7 @@
 // 注意事项: LSM_CRC_BACKEND 环境变量可强制指定后端（见 crc32c.h）。
 // ============================================================================
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -56,6 +57,10 @@ int main() {
     auto t0 = Clock::now();
     for (int i = 0; i < ITERS; ++i) sink ^= lsm::CRC32C::Compute(data.data(), SZ);
     double sw_s = SecsSince(t0);
+    if (!(sw_s > 0.0) || !std::isfinite(sw_s)) {
+        std::fprintf(stderr, "CRC32C software duration unavailable\n");
+        return 1;
+    }
     std::printf("[software] %.3f s  %.2f GB/s\n", sw_s, (double)SZ * ITERS / sw_s / 1e9);
 
     // 分支: 仅当 CPU 支持 SSE4.2 才测硬件后端并计算加速比。
@@ -66,6 +71,10 @@ int main() {
         t0 = Clock::now();
         for (int i = 0; i < ITERS; ++i) sink ^= lsm::CRC32C::Compute(data.data(), SZ);
         double hw_s = SecsSince(t0);
+        if (!(hw_s > 0.0) || !std::isfinite(hw_s)) {
+            std::fprintf(stderr, "CRC32C hardware duration unavailable\n");
+            return 1;
+        }
         double hw_gbs = (double)SZ * ITERS / hw_s / 1e9;
         std::printf("[hardware] %.3f s  %.2f GB/s  (speedup %.2fx)\n",
                     hw_s, hw_gbs, sw_s / hw_s);
@@ -84,7 +93,7 @@ int main() {
     }
 
     // 测量闭包：指定后端 → 预热 3 遍 → 计时 500 遍（共 50 万次调用）。
-    auto bench = [&](lsm::CRC32C::Backend b, const char* name) {
+    auto bench = [&](lsm::CRC32C::Backend b, const char* name) -> bool {
         lsm::CRC32C::Configure(b);
         for (int w = 0; w < 3; ++w)
             for (auto& r : recs) sink ^= lsm::CRC32C::Compute(r.data(), r.size());
@@ -95,14 +104,16 @@ int main() {
         for (int k = 0; k < REPS; ++k)
             for (auto& r : recs) sink ^= lsm::CRC32C::Compute(r.data(), r.size());
         double s = SecsSince(t);
+        if (!(s > 0.0) || !std::isfinite(s)) return false;
         double ops = (double)recs.size() * REPS;
         // 输出带宽（ops×200B）与调用速率 Mops/s 两个口径。
         std::printf("  [%s] %.3f s  %.2f GB/s  %.2f Mops/s\n",
                     name, s, ops * 200 / s / 1e9, ops / s / 1e6);
+        return true;
     };
-    bench(lsm::CRC32C::Backend::kSoftware, "software");
-    if (lsm::CRC32C::HardwareAvailable())
-        bench(lsm::CRC32C::Backend::kHardware, "hardware");
+    if (!bench(lsm::CRC32C::Backend::kSoftware, "software")) return 1;
+    if (lsm::CRC32C::HardwareAvailable() &&
+        !bench(lsm::CRC32C::Backend::kHardware, "hardware")) return 1;
 
     // 恢复自动分派，不影响后续（本进程内）默认行为。
     lsm::CRC32C::Configure(lsm::CRC32C::Backend::kAuto);

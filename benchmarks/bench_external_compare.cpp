@@ -257,6 +257,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 		return false;
 	}
 	const double open_seconds = Seconds(t);
+	if (!(open_seconds > 0.0) || !std::isfinite(open_seconds)) { std::fprintf(stderr, "open duration unavailable\n"); return false; }
 	std::printf("[RUN %d] open=%.4fs\n", run, open_seconds);
 
 	std::vector<uint64_t> latency;
@@ -273,6 +274,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 	}
 	const double write_seconds = Seconds(t);
+	if (!(write_seconds > 0.0) || !std::isfinite(write_seconds)) { std::fprintf(stderr, "write duration unavailable\n"); return false; }
 	std::printf("  [WRITE] %d puts in %.3fs => %.0f ops/s\n", keys, write_seconds, keys / write_seconds);
 	PrintLatency("WRITE", std::move(latency));
 
@@ -293,6 +295,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 	}
 	const double hit_seconds = Seconds(t);
+	if (!(hit_seconds > 0.0) || !std::isfinite(hit_seconds)) { std::fprintf(stderr, "hit-read duration unavailable\n"); return false; }
 	std::printf("  [READ-H] %d gets in %.3fs => %.0f ops/s\n", reads, hit_seconds, reads / hit_seconds);
 	PrintLatency("READ-H", std::move(latency));
 
@@ -311,6 +314,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 	}
 	const double miss_seconds = Seconds(t);
+	if (!(miss_seconds > 0.0) || !std::isfinite(miss_seconds)) { std::fprintf(stderr, "miss-read duration unavailable\n"); return false; }
 	std::printf("  [READ-M] %d gets in %.3fs => %.0f ops/s\n", reads, miss_seconds, reads / miss_seconds);
 	PrintLatency("READ-M", std::move(latency));
 
@@ -343,6 +347,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 			latency.push_back(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - op).count()));
 	}
 	const double mixed_seconds = Seconds(t);
+	if (!(mixed_seconds > 0.0) || !std::isfinite(mixed_seconds)) { std::fprintf(stderr, "mixed duration unavailable\n"); return false; }
 	std::printf("  [MIXED] %d ops in %.3fs => %.0f ops/s (puts=%d gets=%d)\n",
 		reads, mixed_seconds, reads / mixed_seconds, mixed_puts, reads - mixed_puts);
 	PrintLatency("MIXED", std::move(latency));
@@ -379,6 +384,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 	start.store(true, std::memory_order_release);
 	for (auto& worker : workers) worker.join();
 	const double concurrent_write_seconds = Seconds(t);
+	if (!(concurrent_write_seconds > 0.0) || !std::isfinite(concurrent_write_seconds)) { std::fprintf(stderr, "concurrent write duration unavailable\n"); return false; }
 	// 任一写失败即本轮失败。
 	if (concurrent_errors.load(std::memory_order_relaxed) != 0) {
 		std::fprintf(stderr, "concurrent write failures=%llu (%s)\n",
@@ -429,6 +435,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 	start.store(true, std::memory_order_release);
 	for (auto& worker : workers) worker.join();
 	const double concurrent_read_seconds = Seconds(t);
+	if (!(concurrent_read_seconds > 0.0) || !std::isfinite(concurrent_read_seconds)) { std::fprintf(stderr, "concurrent read duration unavailable\n"); return false; }
 	if (concurrent_errors.load(std::memory_order_relaxed) != 0) {
 		std::fprintf(stderr, "concurrent read failures=%llu (%s)\n",
 			static_cast<unsigned long long>(concurrent_errors.load()), store.Error().c_str());
@@ -450,6 +457,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 	t = Clock::now();
 	store.Close();
 	const double close_seconds = Seconds(t);
+	if (!(close_seconds > 0.0) || !std::isfinite(close_seconds)) { std::fprintf(stderr, "close duration unavailable\n"); return false; }
 	std::printf("  [CLOSE] %.3fs\n", close_seconds);
 
 	// 重开校验：守护"正常关闭后全部写入可恢复"的不变量。
@@ -460,6 +468,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 		return false;
 	}
 	const double reopen_seconds = Seconds(t);
+	if (!(reopen_seconds > 0.0) || !std::isfinite(reopen_seconds)) { std::fprintf(stderr, "reopen duration unavailable\n"); return false; }
 	t = Clock::now();
 	// 循环: 校验基线键。
 	for (int i = 0; i < keys; ++i) {
@@ -487,6 +496,7 @@ static bool RunOne(int run, int keys, int reads, int threads, int ops_per_thread
 		}
 	}
 	const double verify_seconds = Seconds(t);
+	if (!(verify_seconds > 0.0) || !std::isfinite(verify_seconds)) { std::fprintf(stderr, "recovery verification duration unavailable\n"); return false; }
 	std::printf("  [RECOVERY] reopen=%.4fs verify=%.3fs keys=%d+%d+%llu\n",
 		reopen_seconds, verify_seconds, keys, mixed_puts,
 		static_cast<unsigned long long>(concurrent_ops));

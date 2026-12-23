@@ -263,6 +263,11 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
                 static_cast<unsigned long long>(explicit_flushes));
             return false;
         }
+        if (!(write_put_sec > 0.0) || !std::isfinite(write_put_sec) ||
+            !(flush_sec > 0.0) || !std::isfinite(flush_sec)) {
+            std::fprintf(stderr, "write/flush measurement window has non-positive duration\n");
+            return false;
+        }
 
         // Flush 到至少四个 L0 SST 后，等待触发阈值对应的真实后台归并完成。
         // 此等待窗口单独报告，不混入 Put 吞吐、Put P99 或 Get RA。
@@ -289,6 +294,10 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             return false;
         }
         maintenance_drain_sec = Secs(maintenance_started);
+        if (!(maintenance_drain_sec > 0.0) || !std::isfinite(maintenance_drain_sec)) {
+            std::fprintf(stderr, "maintenance drain duration unavailable\n");
+            return false;
+        }
         measured_flushes = maintenance_stats.flushes - maintenance_baseline.flushes;
         if (measured_flushes != 4) {
             std::fprintf(stderr,
@@ -368,6 +377,10 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
             }
         }
         read_sec = Secs(read_started);
+        if (!(read_sec > 0.0) || !std::isfinite(read_sec)) {
+            std::fprintf(stderr, "read measurement window has non-positive duration\n");
+            return false;
+        }
         // 在 Compact 前捕获读阶段快照，避免把归并迭代器读取混入 RA 分子。
         const lsm::Stats filter_after = db.GetStats(true);
         if (filter_after.block_reads < block_reads_before_gets ||
@@ -497,14 +510,14 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         "filter_lookups=%llu filter_fp=%llu filter_rejects=%llu user_bytes=%llu flush_bytes=%llu "
         "compact_out=%llu space_bytes=%llu read_block_reads=%llu get_ops=%d prefetch=%llu stats_consistency=weakly_consistent maintenance=idle\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
-        keys / (write_put_sec == 0 ? 1 : write_put_sec),
+        keys / write_put_sec,
         static_cast<unsigned long long>(Percentile(write_latency_ns, 0.99)),
         write_latency_ns.size(), flush_sec, maintenance_drain_sec,
         static_cast<unsigned long long>(measured_flushes),
         static_cast<unsigned long long>(measured_compactions),
         static_cast<unsigned long long>(measured_compaction_output_bytes),
         settled_l0_files,
-        reads / (read_sec == 0 ? 1 : read_sec),
+        reads / read_sec,
         static_cast<unsigned long long>(Percentile(read_latency_ns, 0.99)),
         read_latency_ns.size(),
         static_cast<unsigned long long>(read_stage_cache_lookups),

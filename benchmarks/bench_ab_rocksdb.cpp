@@ -271,9 +271,10 @@ static PhaseResult RunParallel(int threads, int n, Fn&& fn,
     r.errors = errors.load(std::memory_order_relaxed);
     const double secs = SecsSince(t0);
     const double total = static_cast<double>(threads) * static_cast<double>(n);
-    r.ops = secs > 0 ? total / secs : 0;
     std::vector<uint64_t> all;
     for (auto& s : samples) all.insert(all.end(), s.begin(), s.end());
+    if (!(secs > 0.0) || !std::isfinite(secs) || all.empty()) { ++r.errors; return r; }
+    r.ops = total / secs;
     r.p50 = Percentile(all, 0.50);
     r.p99 = Percentile(all, 0.99);
     return r;
@@ -760,10 +761,10 @@ static EngineResult BenchRocks(const Params& p, Mode mode, const Prepared& w, co
 }
 
 static void PrintPhase(const char* name, const PhaseResult& o, const PhaseResult& b) {
-    const double ratio = b.ops > 0 ? o.ops / b.ops : 0;
-    std::printf("  %-12s our %10.0f ops/s p50=%5lluns p99=%5lluns   rocks %10.0f ops/s p50=%5lluns p99=%5lluns   ratio %5.2f\n",
+    const std::string ratio = b.ops > 0.0 ? std::to_string(o.ops / b.ops) : "unavailable";
+    std::printf("  %-12s our %10.0f ops/s p50=%5lluns p99=%5lluns   rocks %10.0f ops/s p50=%5lluns p99=%5lluns   ratio %s\n",
         name, o.ops, static_cast<unsigned long long>(o.p50), static_cast<unsigned long long>(o.p99),
-        b.ops, static_cast<unsigned long long>(b.p50), static_cast<unsigned long long>(b.p99), ratio);
+        b.ops, static_cast<unsigned long long>(b.p50), static_cast<unsigned long long>(b.p99), ratio.c_str());
 }
 
 static int RunMode(const Params& p, Mode mode, const Prepared& w) {

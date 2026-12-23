@@ -108,7 +108,7 @@ static bool ReadPass(lsm::DB& db, const std::vector<std::string>& keys,
     const uint64_t hits = expected_gets - errors;
     // ReadPass 期间必须维持同一静止 SST 布局；单个残留 L0 文件并不等于仍有
     // pending compaction，不能将“L0 必须为零”误当成静止快照条件。
-    if (seconds <= 0.0 || errors != 0 || hits != expected_gets ||
+    if (!(seconds > 0.0) || !std::isfinite(seconds) || errors != 0 || hits != expected_gets ||
         after.gets < before.gets || after.gets - before.gets != expected_gets ||
         after.block_reads < before.block_reads ||
         after.block_read_bytes < before.block_read_bytes ||

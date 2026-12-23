@@ -16,6 +16,7 @@
 // 注意事项: LSM_HASH_BACKEND 环境变量可强制指定后端（见 hash_avx2.h）。
 // ============================================================================
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -57,7 +58,7 @@ int main() {
     std::vector<uint64_t> hashes(N);   // 输出缓冲复用，避免测量中分配
 
     // 测量闭包：指定后端 → 预热 1 遍 → 计时 10 遍全量批哈希。
-    auto bench = [&](lsm::BloomHash::Backend b, const char* name) {
+    auto bench = [&](lsm::BloomHash::Backend b, const char* name) -> bool {
         lsm::BloomHash::Configure(b);
         lsm::BloomHash::HashBatch(ptrs.data(), lens.data(), N, hashes.data());
 
@@ -67,17 +68,19 @@ int main() {
         for (int r = 0; r < REPS; ++r)
             lsm::BloomHash::HashBatch(ptrs.data(), lens.data(), N, hashes.data());
         double s = SecsSince(t);
+        if (!(s > 0.0) || !std::isfinite(s)) return false;
         double total = static_cast<double>(N) * REPS * KEYLEN;
         // 双口径输出：字节带宽 GB/s 与键速率 Mkey/s。
         std::printf("[%-20s] %.3f s  %.2f GB/s  %.2f Mkey/s\n",
                     name, s, total / s / 1e9,
                     static_cast<double>(N) * REPS / s / 1e6);
+        return true;
     };
 
-    bench(lsm::BloomHash::Backend::kSoftware, "software-scalar");
+    if (!bench(lsm::BloomHash::Backend::kSoftware, "software-scalar")) return 1;
     // 分支: 仅当 CPU 支持 AVX2 才测 4 路并行实现。
-    if (lsm::BloomHash::AVX2Available())
-        bench(lsm::BloomHash::Backend::kAVX2, "avx2-4way");
+    if (lsm::BloomHash::AVX2Available() &&
+        !bench(lsm::BloomHash::Backend::kAVX2, "avx2-4way")) return 1;
 
     // 恢复自动分派。
     lsm::BloomHash::Configure(lsm::BloomHash::Backend::kAuto);

@@ -84,6 +84,7 @@ struct RunResult {
     uint64_t puts = 0;
     uint64_t wal_batches = 0;
     uint64_t wal_records = 0;
+    bool avg_batch_available = false;
     double avg_batch = 0.0;
 };
 
@@ -360,14 +361,18 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
         result->puts = stats.puts;
         result->wal_batches = wp.wal_batches;
         result->wal_records = wp.wal_records;
-        result->avg_batch = wp.wal_batches == 0 ? 0.0 :
-            static_cast<double>(wp.wal_records) / static_cast<double>(wp.wal_batches);
+        result->avg_batch_available = collect_stats && wp.wal_batches != 0;
+        result->avg_batch = result->avg_batch_available
+            ? static_cast<double>(wp.wal_records) / static_cast<double>(wp.wal_batches)
+            : 0.0;
+        const std::string avg_batch_text = result->avg_batch_available
+            ? std::to_string(result->avg_batch) : "unavailable";
 
         std::printf(
             "[write_run] sync=%d collect_stats=%d threads=%d repeat=%d operations=%llu elapsed_ms=%.3f "
             "ops_per_sec=%.0f puts=%llu write_calls=%llu write_successes=%llu write_failures=%llu "
             "write_error_io=%llu write_error_corruption=%llu memtable=%s sample_every=%u sampled=%llu eligible=%llu "
-            "wal_batches=%llu wal_records=%llu avg_batch=%.3f "
+            "wal_batches=%llu wal_records=%llu avg_batch=%s "
             "write_lock_wait_est_ns_per_op=%s write_lock_hold_est_ns_per_op=%s "
             "memtable_add_est_ns_per_op=%s wal_append_est_ns_per_op=%s "
             "wal_append_io_ns_per_op=%s wal_sync_ns_per_op=%s adaptive_skips=%llu "
@@ -386,7 +391,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             static_cast<unsigned long long>(wp.write_latency.count),
             static_cast<unsigned long long>(wp.write_latency.eligible_count),
             static_cast<unsigned long long>(wp.wal_batches),
-            static_cast<unsigned long long>(wp.wal_records), result->avg_batch,
+            static_cast<unsigned long long>(wp.wal_records), avg_batch_text.c_str(),
             write_lock_wait_estimate.c_str(),
             write_lock_hold_estimate.c_str(),
             memtable_add_estimate.c_str(),
