@@ -333,13 +333,16 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
         // 完成最后一次 Seal/Sync；它的累计 Sync 标量不是已排空的稳定窗口。
         const bool background_wal_sync = sync &&
             (opt.wal_sync_interval_us > 0 || opt.wal_bytes_per_sync > 0);
-        const auto raw_ns_per_op = [total_operations, background_wal_sync](
+        const auto raw_ns_per_op = [total_operations](
             uint64_t total_ns, uint64_t calls) -> std::string {
-            if (total_operations == 0 || calls == 0 || background_wal_sync)
+            if (total_operations == 0 || calls == 0)
                 return "unavailable";
             return std::to_string(static_cast<double>(total_ns) /
                 static_cast<double>(total_operations));
         };
+        const auto wal_sync_ns_per_op = background_wal_sync
+            ? std::string("unavailable")
+            : raw_ns_per_op(wp.wal_sync_ns, wp.wal_sync_calls);
         const std::string write_lock_wait_estimate =
             duration_ns_per_op(wp.write_lock_wait);
         const std::string write_lock_hold_estimate =
@@ -350,8 +353,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
             duration_ns_per_op(wp.wal_append);
         const std::string wal_append_io_estimate =
             raw_ns_per_op(wp.wal_append_io_ns, wp.wal_append_io_calls);
-        const std::string wal_sync_estimate =
-            raw_ns_per_op(wp.wal_sync_ns, wp.wal_sync_calls);
+        const std::string wal_sync_estimate = wal_sync_ns_per_op;
         result->elapsed_ms = elapsed_seconds * 1000.0;
         result->ops_per_sec = static_cast<double>(total_operations) / elapsed_seconds;
         result->operations = total_operations;
