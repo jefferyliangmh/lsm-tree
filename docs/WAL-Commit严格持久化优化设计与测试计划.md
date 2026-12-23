@@ -126,6 +126,10 @@
 
 本轮涉及 benchmark 代码和 workflow，必须进行 Linux GCC 编译及 WriteBatch 专项 CI 验证；Windows 仍按当前阶段约定跳过。此前的 54 组诊断没有产生有效 strict/background 对照数据，必须以修复后的新结果为准。
 
+### 2.12 修复后专项验证触发
+
+修复 `bench_wb.cpp` 的同步策略参数后，使用提交消息标记 `[run-strict-sync-writebatch-diagnostic]` 触发 Linux GCC 完整构建及 54 组 WriteBatch 专项矩阵。该轮日志必须逐组核验打印的 `sync_policy`、`wal_sync_interval_us`、`wal_bytes_per_sync` 与实际传参一致；strict 组必须是 `strict_per_batch / 0 / 0`，background 组必须是 `budgeted_background / 10000 / 1048576`。在 run 完成并检查 artifacts 前，不把该专项标记为验证通过。TSan 常规 smoke 由同一 workflow 执行；Windows 仍跳过。
+
 ### 2.7 CI #1645 验证结果
 
 - Linux GCC Release：全目标构建成功；回归（含磁盘格式守护）通过；`lsm_tune` quick smoke、`lsm_soak` write-path profile smoke、measurement benchmark smoke 通过。
