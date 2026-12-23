@@ -704,3 +704,69 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 - 已核对：现有 WAL recovery 测试函数清单共 55 项；case53 对应的跨段 callback 乱序测试确实存在；CAS sequence 预留和节点引用/回收与 MANIFEST token 是两套不同生命周期。
 - 仍未实现：completion token、独立 descriptor 队列、ManifestWorker、generation fence 和新增确定性测试。
 - 本次只形成审查结论；未修改生产代码或测试代码，未运行编译、测试、TSan 或性能实验。
+
+
+### 12.9 第一阶段代码接入点与对象生命周期（2026-12-23）
+
+本节把异步 boundary 第一阶段的抽象协议映射到当前实际函数和成员布局，避免实现时只改 DB callback、遗漏 WAL leader 完成条件。
+
+#### 12.9.1 四个 boundary 生产点
+
+当前 `src/wal.cpp` 中 `CommitDurableBoundary` 有四个实际调用点（不含定义）：
+
+| 生产路径 | 当前所在位置 | WAL Sync 完成后的现状 | 第一阶段需要的改动 |
+|---|---|---|---|
+| CAS 前台写组 | `WAL::DrainCas` | 调 callback 后才发布 `cas_flushed_seq_`、`CasNode::done` | Sync 后把独立 token/descriptor 发布到 worker；随后按现有规则发布 WAL I/O 节点完成；每个 CAS 写者在释放节点引用前后均可安全等待独立 token，但 token 不得引用节点 |
+| Legacy/ticket 前台写组 | `WAL::FlushBatch` | callback 在函数返回前同步执行；`AppendInternal` leader 之后才更新 `flushed_ticket_` 并唤醒 follower | FlushBatch 返回值拆成 WAL I/O 结果与 boundary token；leader 只负责推进 I/O ticket，所有属于该物理组的逻辑写者分别等待共享 token |
+| 预算后台同步 | `WAL::SyncFileInPlace` | Sync 成功后同步执行 callback，失败写入 WAL sticky error | 无前台调用者时使用无 waiter 的后台 descriptor；仍需计入 generation outstanding，错误必须 sticky，StopAndSync 等待该 descriptor 的 boundary 结果 |
+| 段封口 | `WAL::SealActiveSegment` | 切换活动文件后，对独立 sealed handle Sync，再同步执行 callback | descriptor 捕获稳定的 generation/segment/size/sequence；不能在 worker 中重新读取后续变化的 `file_`、`segment_index_` 或持有 sealed handle |
+
+`FinalSync` 通过 `SyncFileInPlace` 生产最终 descriptor；`StopAndSync` 目前 join SyncLoop 后调用 `FinalSync`。改造后必须在 `StopAndSync` 返回前等待本 generation 已提交的全部 descriptor 完成 boundary，不能只等待 SyncLoop join 或 WAL 文件 Sync。
+
+#### 12.9.2 Legacy 与 CAS 的调用者等待拆分
+
+- Legacy 路径目前以 `my_ticket < flushed_ticket_` 判断成功。该水位只能继续表示物理 WAL I/O 已完成，不能再同时代表 MANIFEST boundary 已完成。需要将每个物理 batch 的共享 token 关联到其票号区间；leader 发布 I/O 进度后即可交接，所有票号对应的调用者在各自返回前等待 token。
+- CAS 路径目前以 `cas_flushed_seq_` 和节点 `done` 表示 leader 已处理对应节点。它们继续只表达 WAL I/O 阶段。每个写者必须持有独立 token 引用，节点仍按既有 writer/consumer ref 协议回收；不得将 MANIFEST waiter 链接到 MPSC 节点或 hold list。
+- 同一物理组的多个调用者共享一个 completion token，不能为每个逻辑记录重复创建 MANIFEST descriptor；但每个调用者的 API 返回仍受该 token 约束。
+- token 的成功状态只能在 MANIFEST Append+Sync 成功后发布。WAL Sync 成功而 descriptor 无法入队时，不能返回成功；必须在 WAL Sync 前完成 descriptor 槽位预约，或在不可逆 Sync 后立即 fail-closed 并向该组报告结果不确定。
+
+#### 12.9.3 ManifestWorker 的成员声明位置
+
+当前 `DB::Impl` 的关键成员顺序是：
+
+`wal_metadata_mu_ -> versions_ -> wal_`
+
+C++ 成员按声明逆序析构。若 worker 由 `DB::Impl` 拥有，正确顺序必须调整为：
+
+`wal_metadata_mu_ -> versions_ -> manifest_worker_ -> wal_`
+
+这样析构顺序才是：
+
+1. `wal_` 先析构；其 `StopAndSync/FinalSync` 仍能向 worker 提交最终 descriptor。
+2. `manifest_worker_` 随后 drain 并 join；worker 仍可访问尚未析构的 `versions_` 与 `wal_metadata_mu_`。
+3. `versions_` 最后析构。
+
+worker 不可声明在 `versions_` 之前（否则 worker 析构时 VersionSet 已先析构），也不可声明在 `wal_` 之后（否则 worker 先于 WAL 停止，最终 callback 会投递到已停止的 worker）。
+
+此外，DB 显式析构体中的最终 Flush/Compact 发生在成员析构之前；worker 在此期间保持运行。只读实例不启动 worker，或必须确保其无任务且析构无文件写入。worker 的 stop/drain 不应在 `DB::~DB` 入口执行。
+
+#### 12.9.4 第一阶段最小边界
+
+第一阶段只做 pipeline，不做 Metadata Group Commit：
+
+1. 一个物理 WAL group 只预留一个 descriptor slot 和一个共享 completion state；slot 的数量与字节预算在执行 WAL Sync 前预约。
+2. descriptor 内容固定为 generation、segment、durable_size、last_sequence、ordinal、completion state；不保存 WAL 文件句柄、CAS 节点指针、DB 临时对象指针。
+3. WAL Sync 完成后，leader 以不分配内存的方式将已预约 descriptor 发布到有界队列；发布失败属于协议错误，必须冻结该代际，不能丢弃 descriptor。
+4. worker 消费时释放队列锁，再获取 `wal_metadata_mu_`，沿用现有 generation/obsolete/high-water/stale 判定并调用 VersionSet；worker 不获取 `memtable_mu_`、WAL `mu_` 或 `io_mu_`。
+5. 每个 descriptor 独立执行一个 MANIFEST Edit；第一阶段不 coalesce、不跨 descriptor 合并，不把 FIFO 当作 WAL Sync 顺序。ordinal/边界比较负责识别迟到旧 descriptor；被新边界覆盖的旧 waiter 只能在覆盖它的 MANIFEST commit 成功后完成。
+6. worker 失败先关闭 DB/WAL 新准入并发布 generation sticky error，再完成/唤醒全部受影响 token；VersionSet uncertain 后不得继续尝试后继 Edit。
+7. 每代际维护 outstanding descriptor 计数和 fence。RetireGeneration、StopAndSync、析构均等待 fence；最终 descriptor 完成或失败后才允许旧 WAL 代际退役。
+
+只有第一阶段确定性测试和 TSan 通过，才进入 ready-prefix、多 boundary Edit 与 coalesce。这样能独立判断流水线本身是否改善端到端延迟，也避免把 token 所有权、异步错误传播与聚合顺序三个风险一次性耦合。
+
+#### 本次核验状态
+
+- 已确认四个真实 boundary 生产点：DrainCas、FlushBatch、SyncFileInPlace、SealActiveSegment；FinalSync 通过 SyncFileInPlace 触发最终提交。
+- 已确认 Legacy ticket 水位和 CAS node done 当前都同时位于 WAL leader 完成链上；改造后只能表示 WAL I/O 完成，boundary 由独立 token 表达。
+- 已确认 `DB::Impl` 当前 `versions_ → wal_` 声明顺序。worker 必须插在两者之间，确保析构顺序为 WAL → worker → VersionSet。
+- 本节只记录代码接入门槛，未修改生产代码/测试代码，未运行编译、测试、TSan 或性能测试。
