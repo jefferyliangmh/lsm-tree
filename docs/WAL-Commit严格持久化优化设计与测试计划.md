@@ -141,6 +141,19 @@
 
 流水化设计必须证明：WAL 文件 Append/Sync 的物理顺序不变；较新 boundary 只有在其覆盖的 WAL 前缀 Sync 成功后才能提交；旧 callback 晚到时只能幂等忽略，不能倒退；每个等待者拿到与其 ticket/sequence 区间对应的 boundary 成功或原始错误；Reset/Rotate/Close 必须排空 WAL 队列和 metadata commit 队列；metadata 线程异常、MANIFEST sticky error 与对象析构均不得遗留悬挂 waiter。若这些条件不能在 CAS 与 legacy 两条路径同时满足，则先缩小实现范围，不得用弱化同步语义换吞吐。
 
+### 2.10 第五轮审查：当前 leader 生命周期对两阶段流水化的约束
+
+对当前分支 `src/wal.cpp` 的 `FlushBatch`、legacy leader 主循环、`DrainCas` 与 `src/db.cpp::CommitWalDurableBoundary` 再次核对，确认流水化不能只把 callback 移到线程池就完成：
+
+- legacy 路径中 `FlushBatch` 在 `io_mu_` 外执行 WAL Sync，随后同步调用 `CommitDurableBoundary`；只有整个 `FlushBatch` 返回后，Append 主循环才重新持有 `mu_`、清理批缓冲、释放 `leader_active_` 并发布 `flushed_ticket_`。因此当前下一批 leader 被 MANIFEST callback 串行阻塞。
+- CAS 路径中 `DrainCas` 在 WAL Sync 后直接调用 `CommitDurableBoundary`；callback 返回后才更新 `cas_flushed_seq_`、设置节点 `done`、释放节点引用并结束 drain。外层直到 `DrainCasGuarded` 返回才释放 `cas_leader_`。因此 CAS 下一批也被 metadata commit 串行阻塞。
+- WAL Append/Sync 由 `io_mu_` 串行化；但若释放 `io_mu_` 后才把 boundary descriptor 入队，group N+1 可能先于 group N 把 descriptor 放入队列。必须在 Sync 顺序的线性化点分配单调 sync-order，并确保 metadata worker 按该顺序提交；不能依赖线程调度顺序。
+- CAS 节点目前由 `cas_hold_head_/tail_` 与 ref 计数保护，直到 boundary callback 返回后才标记 done/recycle。若提前释放 CAS leader，必须把节点所有权/引用安全转移到 completion descriptor，不能让 producer 读到已回收节点，也不能让后续 drain 重复消费。
+- metadata worker 一旦 MANIFEST Append/Sync 失败，必须 sticky fail-closed；此前已 WAL Sync 但尚未 boundary commit 的批次均不得成功返回。worker 失败后队列中后续 descriptor 的结果、已完成 WAL Sync 的不确定副作用、WAL admission 停止点必须明确定义。
+- RetireGeneration/StopAndSync/Close/Reset 必须同时等待 WAL I/O leader 与 metadata queue 排空；segment seal、generation publish/obsolete callback 与 durable-boundary callback 必须有统一顺序，避免跨 segment 的 boundary 被提前提交或遗漏。
+
+**当前结论**：流水化在架构上有明确的潜在收益，但属于 WAL completion 状态机重构，不是局部移动 callback。下一步先设计 sync-order、descriptor 所有权、waiter 完成、sticky failure 与 shutdown 协议，再统一实施 legacy/CAS 两路径；未完成上述证明前不改生产代码。
+
 ## 3. 关键设计问题：Commit 证明与 MANIFEST 边界
 
 显式 WAL Commit marker 仅是一个候选方向，不是当前默认实施决策。只有产品明确要求 WriteBatch 在崩溃恢复中也全有或全无时，才继续评估该格式变更。若启用，数据记录与 Commit 记录需先完整 Append，再执行 WAL Sync；Commit 记录可包含：
@@ -325,6 +338,7 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 | WC-I10 | P1（条件项） | v2 逐条 replay 与错误返回批次的恢复行为（本专项保持既有语义） | 条件性风险；默认不改变现有恢复行为 | 只有产品批准 crash-recovery batch atomicity 时才设计新格式 |
 | WC-I11 | P1（条件项） | v3 Commit marker 与 MANIFEST boundary 映射（仅在格式扩展获批时需要） | 条件性风险；当前默认不改 WAL v2 | 格式扩展获批后再覆盖 snapshot/checkpoint/VerifyIntegrity 全链路 |
 | WC-I12 | P1 | 现有物理 group commit 已将多个逻辑写者合并到一次 WAL Sync + 一次 MANIFEST boundary commit | 已由代码审查确认 | 性能计划区分屏障次数、物理批次大小和每逻辑操作 CPU/编码成本 |
+| WC-I13 | P0 | legacy/CAS leader 当前都在 MANIFEST callback 返回后才释放 leader/发布 waiter completion | 已由源码路径确认 | 设计 sync-order descriptor 队列、CAS 节点所有权转移与每 ticket 完成语义 |
 | WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与双阶段 completion pipeline 的排空/错误传播 | 主要生命周期路径已审查；pipeline worker/队列生命周期待设计 | 补 seal/rotate/close/reset 与 metadata worker 退出、失败、排空矩阵 |
 | WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已调整专项矩阵为 20k/线程并保留 5 轮；未运行新矩阵 | 触发专项 marker，核对完整率与样本离散程度 |
 | WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | workflow 已改为重定向输出后 cat；未执行专项 CI | 触发专项 marker，核对 54 组样本及恢复校验 |
