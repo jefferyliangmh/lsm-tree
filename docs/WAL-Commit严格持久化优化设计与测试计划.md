@@ -43,6 +43,12 @@
 
 严格路径采样归因显示 WAL Sync 与 Durable Boundary 两阶段占写路径测量阶段总和约 99%；单线程平均 WAL Sync 约 86.3us/record，durable-boundary callback 约 90.2us/record。8 线程平均 batch 约 4.05 records，两个阶段的摊销成本约 20.4us 和 14.1us/record。采样统计是弱一致诊断值，不能将包含重叠等待的 completion-wait 再与阶段耗时简单相加。
 
+### 2.3 已知 CI 结果及失败分类
+
+- 严格同步扩展实验 #1636（run `51253012859`）Linux GCC 失败原因是严格同步 8-thread/fixed5 的单次 benchmark 超过 5 分钟 timeout（exit 124）；Linux TSan 成功，Windows 跳过。它没有完成 60 组完整矩阵，不能作为性能结论。
+- WriteBatch 诊断 #51259775631（run `51259775631`）Linux GCC 在 shell 中因管道续行语法错误（`syntax error near unexpected token '|'`，exit 2）而失败；Linux TSan 成功，Windows 跳过。该结果是 CI 脚本错误，不是库正确性失败，也没有产生可用的 WriteBatch A/B 数据。
+- 因此本分支必须修正实验运行时限和 shell 管道脚本，再运行完整专项矩阵。不得将上述失败标记为实现失败或测试通过。
+
 ### 2.4 首轮代码审查新增发现
 
 对 `WAL::AppendBatch`、`AppendInternal`、CAS/legacy leader drain 与 `FlushBatch` 的调用路径核对后，发现一个会直接影响 Commit 格式实现的结构事实：
@@ -61,12 +67,6 @@
 - direct-encode 与 legacy 编码输出的逻辑 Commit 序列完全一致；
 - CAS 批量预留、编码失败/abandon、队列 hole、leader 接管时不得生成错误或缺失的 Commit marker；
 - 一个物理 Sync 覆盖多个逻辑 Commit 时，任一逻辑批次不能被部分应用；Commit marker 的 sequence/count/digest 必须与它所覆盖的连续记录精确匹配。
-
-### 2.3 已知 CI 结果及失败分类
-
-- 严格同步扩展实验 #1636（run `51253012859`）Linux GCC 失败原因是严格同步 8-thread/fixed5 的单次 benchmark 超过 5 分钟 timeout（exit 124）；Linux TSan 成功，Windows 跳过。它没有完成 60 组完整矩阵，不能作为性能结论。
-- WriteBatch 诊断 #51259775631（run `51259775631`）Linux GCC 在 shell 中因管道续行语法错误（`syntax error near unexpected token '|'`，exit 2）而失败；Linux TSan 成功，Windows 跳过。该结果是 CI 脚本错误，不是库正确性失败，也没有产生可用的 WriteBatch A/B 数据。
-- 因此本分支必须修正实验运行时限和 shell 管道脚本，再运行完整专项矩阵。不得将上述失败标记为实现失败或测试通过。
 
 ### 2.5 第二轮审查：恢复粒度、失败结果与持久化边界
 
