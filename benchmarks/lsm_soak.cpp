@@ -1050,9 +1050,10 @@ int main(int argc, char** argv) {
                     std::to_string(estimated_delta_available ? 1 : 0);
                 *line += " ";
                 *line += name;
-                *line += "_sampled_ms_delta=" + ((total_ns_overflow || !total_ns_monotonic)
-                    ? std::string("unavailable")
-                    : std::to_string(static_cast<double>(sampled_ns) / 1.0e6));
+                *line += "_sampled_ms_delta=" +
+                    ((total_ns_overflow || !counter_delta_valid)
+                        ? std::string("unavailable")
+                        : std::to_string(static_cast<double>(sampled_ns) / 1.0e6));
                 *line += " ";
                 *line += name;
                 *line += "_sampled_avg_us=" +
@@ -1102,6 +1103,8 @@ int main(int argc, char** argv) {
             append_duration(&write_line, "memtable_lock_wait", p.memtable_lock_wait, q.memtable_lock_wait);
             append_duration(&write_line, "memtable_add", p.memtable_add, q.memtable_add);
             append_duration(&write_line, "rotation", p.rotation, q.rotation);
+            write_line += " counter_window_valid=" +
+                std::to_string(counter_regression_seen ? 0 : 1);
             SoakLog(report, "%s\n", write_line.c_str());
 
             std::string wal_line = "[wal_phase] weak_snapshot=1 weak_window=1 timing_semantics=overlapping_components_not_additive=1";
@@ -1136,6 +1139,8 @@ int main(int argc, char** argv) {
             for (size_t i = 1; i < 9; ++i)
                 wal_line += " batch_size_" + std::to_string(i) + "_delta=" +
                     std::to_string(delta(p.wal_batch_hist[i], q.wal_batch_hist[i]));
+            wal_line += " counter_window_valid=" +
+                std::to_string(counter_regression_seen ? 0 : 1);
             SoakLog(report, "%s\n", wal_line.c_str());
 
             std::string flush_line = "[flush_phase] weak_snapshot=1 weak_window=1 timing_semantics=aggregate_stage_work_not_wall_clock=1 stage_sum_not_total=1";
@@ -1148,6 +1153,8 @@ int main(int argc, char** argv) {
             append_duration(&flush_line, "manifest", p.flush_manifest_commit, q.flush_manifest_commit);
             append_duration(&flush_line, "publish", p.flush_publish, q.flush_publish);
             append_duration(&flush_line, "reclaim", p.flush_reclaim, q.flush_reclaim);
+            flush_line += " counter_window_valid=" +
+                std::to_string(counter_regression_seen ? 0 : 1);
             SoakLog(report, "%s\n", flush_line.c_str());
 
             std::string compact_line = "[compaction_phase] weak_snapshot=1 weak_window=1 timing_semantics=aggregate_stage_work_not_wall_clock=1 stage_sum_not_total=1";
@@ -1166,6 +1173,8 @@ int main(int argc, char** argv) {
             append_duration(&compact_line, "reader_open", p.compaction_reader_open, q.compaction_reader_open);
             append_duration(&compact_line, "manifest", p.compaction_manifest_commit, q.compaction_manifest_commit);
             append_duration(&compact_line, "reclaim", p.compaction_reclaim, q.compaction_reclaim);
+            compact_line += " counter_window_valid=" +
+                std::to_string(counter_regression_seen ? 0 : 1);
             SoakLog(report, "%s\n", compact_line.c_str());
 
             // 周期采样来自并发 GetStats 弱一致快照：即使桶总数暂时与 count 相等，
