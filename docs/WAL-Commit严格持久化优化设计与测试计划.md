@@ -62,6 +62,12 @@
 - CAS 批量预留、编码失败/abandon、队列 hole、leader 接管时不得生成错误或缺失的 Commit marker；
 - 一个物理 Sync 覆盖多个逻辑 Commit 时，任一逻辑批次不能被部分应用；Commit marker 的 sequence/count/digest 必须与它所覆盖的连续记录精确匹配。
 
+### 2.3 已知 CI 结果及失败分类
+
+- 严格同步扩展实验 #1636（run `51253012859`）Linux GCC 失败原因是严格同步 8-thread/fixed5 的单次 benchmark 超过 5 分钟 timeout（exit 124）；Linux TSan 成功，Windows 跳过。它没有完成 60 组完整矩阵，不能作为性能结论。
+- WriteBatch 诊断 #51259775631（run `51259775631`）Linux GCC 在 shell 中因管道续行语法错误（`syntax error near unexpected token '|'`，exit 2）而失败；Linux TSan 成功，Windows 跳过。该结果是 CI 脚本错误，不是库正确性失败，也没有产生可用的 WriteBatch A/B 数据。
+- 因此本分支必须修正实验运行时限和 shell 管道脚本，再运行完整专项矩阵。不得将上述失败标记为实现失败或测试通过。
+
 ### 2.5 第二轮审查：恢复粒度、失败结果与持久化边界
 
 继续逐段核对 `WAL::AppendBatch`、`WAL::DrainCas`、`WAL::FlushBatch`、`WAL::Recover` 以及 DB 的 WAL replay 后，确认以下实现事实：
@@ -88,12 +94,35 @@
 - direct-encode、legacy、CAS 单条 Append 与多记录 AppendBatch 均生成相同的逻辑 Commit 边界；
 - 旧 v2 WAL fixture 无 marker 时仍按原有兼容语义恢复，不得误把旧记录解释成 v3 Commit 数据。
 
-### 2.3 已知 CI 结果及失败分类
+### 2.6 第三轮审查：DB 可见性、代际生命周期与锚点格式
 
-- 严格同步扩展实验 #1636（run `51253012859`）Linux GCC 失败原因是严格同步 8-thread/fixed5 的单次 benchmark 超过 5 分钟 timeout（exit 124）；Linux TSan 成功，Windows 跳过。它没有完成 60 组完整矩阵，不能作为性能结论。
-- WriteBatch 诊断 #51259775631（run `51259775631`）Linux GCC 在 shell 中因管道续行语法错误（`syntax error near unexpected token '|'`，exit 2）而失败；Linux TSan 成功，Windows 跳过。该结果是 CI 脚本错误，不是库正确性失败，也没有产生可用的 WriteBatch A/B 数据。
-- 因此本分支必须修正实验运行时限和 shell 管道脚本，再运行完整专项矩阵。不得将上述失败标记为实现失败或测试通过。
+本轮继续审查 `DB::WriteInternalT`、`WAL::StopAndSync`、`WAL::RetireGeneration`、`DB::RotateMemtable`、`VersionSet::AppendEditLocked`、`WriteSnapshotLocked` 与 checkpoint/完整性验证路径，确认：
 
+- DB 正常写入的顺序是 WAL append 成功后，按逻辑调用遍历全部 entries 执行 `ApplyWrite`，最后才调用 `CompleteSequenceRange(first,last)` 发布连续完成水位。读侧快照以完成水位为上界；因此运行期不会在整个逻辑批次应用完成前发布该批的完成水位。若 MemTable 应用中途异常，DB 设置 `memtable_apply_failed_`、冻结写入并保留活动 WAL，重开恢复。
+- 但恢复路径先由 `WAL::Recover` 收集每条完整 record，再由 DB 逐条 `ApplyWrite`。若一个逻辑批次的前若干条 record 完整、后续 record/Commit 缺失，当前 tolerate-tail 逻辑会把完整前缀交给 DB，重开成功后可能只恢复逻辑批次前缀。Commit 协议必须在 Open 发布首个 SuperVersion 之前验证逻辑批次完整性。
+- `WAL::RetireGeneration` 先关闭 writer admission，等待写者/leader/队列排空，再 `StopAndSync`（join 后台同步线程并执行幂等 `FinalSync`），最后验证新代际的 generation、路径、空文件、配置与 sequence 不重叠。退役失败时旧代际 fail-closed；DB 也会冻结 SuperVersion 发布。新代际在轮转前已创建并通过 MANIFEST `kCreate` 登记，因此失败路径可能留下一个完整的空代际，恢复必须保留现有代际状态机语义。
+- `WAL` 析构函数无法向上传播最终同步错误；代码明确要求需要淘汰活跃代际的调用方先显式 `StopAndSync` 并检查结果。新协议不能把 Commit 状态的最终裁决寄托在析构函数。
+- `VersionSet::AppendEditLocked` 在 MANIFEST Append 或 Sync 失败/抛异常时置 `commit_state_uncertain_`，阻止后续元数据提交；`WriteSnapshotLocked` 将 WAL tracking、generation/segment 高水位和 durable boundary 一并写入新快照，Sync 文件和目录后再原子切换 CURRENT。新 WAL 格式的 feature/version、Commit high-water 或摘要若成为恢复必需状态，也必须进入 snapshot，不能只存在于旧 MANIFEST 的增量记录。
+- checkpoint 会在同一检查点边界复制 MANIFEST/CURRENT 与 WAL 文件；DB 完整性验证也复用 WAL 恢复/边界检查。因此新 Commit 格式必须同时被正常 Open、只读 Open、point-in-time recovery、checkpoint restore 和 VerifyIntegrity 接受，不能只改普通恢复入口。
+- 当前 MANIFEST durable boundary 的 `durable_size` 指向 WAL 字节偏移，`last_sequence` 指向该偏移处已提交的数据序号。若边界落在 Commit marker 之后，解析器必须把 marker 的结束偏移映射回其覆盖的 last sequence；若落在数据 record 与 marker 之间，则不能把该逻辑批次视为完整提交。旧 v2 边界语义必须保持不变。
+- 当前每个物理 WAL FlushBatch/显式 Sync 完成后只调用一次 durable-boundary callback；多个逻辑写者已可共享一次 WAL Sync 和一次 MANIFEST boundary commit。回调由 `wal_metadata_mu_` 串行化，并拒绝 durable size/sequence 不一致或倒退；因此性能优化要区分“减少每个物理组提交的屏障数”和“提高组内批次数”，不能把现有 group commit 的收益重复计算。
+
+**本轮结论**：WC-I05 已完成主要生命周期路径的静态审查，但跨段 batch 的协议仍未定。第一版应禁止一个逻辑 batch 跨 WAL segment/generation；轮转必须只在逻辑 batch 边界发生。若未来允许跨段，必须另行设计跨段 Commit 与多段 durable boundary 的原子恢复协议。
+
+新增测试要求：
+- 完整逻辑 batch 的 WAL 已 Sync，但 MemTable 应用在中途注入异常：当前实例冻结，重开后整批恢复且完成水位不提前发布；
+- 截断在 batch 内任意数据 record、Commit marker、marker 后 padding/next record：Open/tolerate/absolute/point-in-time 模式均按已定义批次边界处理；
+- segment seal、generation rotate、Close/StopAndSync 与并发 AppendBatch 竞态：不得拆分逻辑批次，不得丢失最后一个 Commit，不得复用 sequence；
+- MANIFEST snapshot rewrite、CURRENT 切换、checkpoint/restore、VerifyIntegrity：新旧格式 feature/high-water/Commit digest 一致；
+- MANIFEST durable boundary 分别位于 v2 record 末尾、v3 data record 末尾、v3 Commit marker 末尾时，字节偏移与逻辑 last sequence 校验正确。
+
+### 2.7 CI #1645 验证结果
+
+- Linux GCC Release：全目标构建成功；回归（含磁盘格式守护）通过；`lsm_tune` quick smoke、`lsm_soak` write-path profile smoke、measurement benchmark smoke 通过。
+- Linux TSan Debug：并发/WAL/快照/DB 数据完整性构建与 smoke 通过。
+- Windows MSVC：skipped（本阶段按约定暂不执行）。
+- 严格持久化 writer scaling、WAL CAS tuning、其他性能 A/B 矩阵均 skipped；本次是文档提交触发的常规 CI，不构成严格持久化性能验证。
+- Run #1645：`51263034153`，结论 success；artifact `17634015715`。本次没有修改生产代码。
 ## 3. 关键设计问题：Commit 证明与 MANIFEST 边界
 
 候选方向是在 WAL 中引入显式 Commit 记录：同一批次的数据记录与 Commit 记录先完整 Append，再执行一次 WAL Sync；Sync 成功后才向调用方返回成功。Commit 记录可包含：
@@ -281,7 +310,9 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 | WC-I04 | P0 | Commit 与 DB 可见性、sequence 分配、leader/follower 的线性化关系需明确 | 已审查主要写入路径，协议未定 | 明确 WAL 成功、DB 应用、完成水位发布的线性化点 |
 | WC-I09 | P0 | CAS/direct-encode/legacy 需要统一保留逻辑 WriteBatch 边界 | 已由代码审查确认 | 三条入队路径统一传递不可变 batch descriptor，marker 按逻辑 batch 编码 |
 | WC-I10 | P0 | 当前恢复逐条 replay v2 record，缺少逻辑 batch 原子边界；尾部有效记录前缀可能被单独应用 | 已由代码审查确认；产品语义待确认 | 新格式恢复必须先验证完整 Commit 再整体应用；旧 v2 保留兼容语义 |
-| WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与 Commit 边界交互 | 待审查 | 画完整状态机并补竞态/故障矩阵 |
+| WC-I11 | P0 | v3 Commit marker 与 MANIFEST durable_size/last_sequence 的边界映射及快照持久化需兼容 | 已由代码审查确认 | 定义 marker 结束偏移到逻辑 last_sequence 的映射；快照/checkpoint/VerifyIntegrity 全链路覆盖 |
+| WC-I12 | P1 | 现有物理 group commit 已将多个逻辑写者合并到一次 WAL Sync + 一次 MANIFEST boundary commit | 已由代码审查确认 | 性能计划区分屏障次数、物理批次大小和每逻辑操作 CPU/编码成本 |
+| WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与 Commit 边界交互 | 主要生命周期路径已审查；跨段 batch 协议未定 | 第一版禁止 batch 跨 segment/generation；补 seal/rotate/close/recovery 故障矩阵 |
 | WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已确认实验超时 | 降低单组规模或按吞吐自适应 timeout，保持足够样本 |
 | WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | 已确认 CI 脚本缺陷 | 修正 shell 续行并先做 shellcheck/bash -n |
 | WC-I08 | P1 | 性能结果需保留 CPU/RSS/context switch 和完整原始样本 | 方案已定义 | 新 workflow 实施 |
