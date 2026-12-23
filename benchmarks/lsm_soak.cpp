@@ -1279,6 +1279,11 @@ int main(int argc, char** argv) {
         pre_final_stats.immutable_memtables == 0 &&
         pre_final_stats.flush_backlog_depth == 0 && pre_final_stats.flush_tasks_inflight == 0 &&
         pre_final_stats.compaction_backlog_depth == 0 && pre_final_stats.compaction_tasks_inflight == 0 &&
+        pre_final_stats.pending_compaction_bytes == 0 &&
+        pre_final_stats.flush_queue_oldest_age_ns == 0 &&
+        pre_final_stats.compaction_queue_oldest_age_ns == 0 &&
+        pre_final_stats.flush_inflight_oldest_age_ns == 0 &&
+        pre_final_stats.compaction_inflight_oldest_age_ns == 0 &&
         pre_final_stats.flush_tasks_submitted == pre_final_stats.flush_tasks_started &&
         pre_final_stats.flush_tasks_started == pre_final_stats.scheduler_flush_tasks &&
         pre_final_stats.compaction_tasks_submitted == pre_final_stats.compaction_tasks_started &&
@@ -1290,6 +1295,11 @@ int main(int argc, char** argv) {
         run_end_stats.immutable_memtables == 0 &&
         run_end_stats.flush_backlog_depth == 0 && run_end_stats.flush_tasks_inflight == 0 &&
         run_end_stats.compaction_backlog_depth == 0 && run_end_stats.compaction_tasks_inflight == 0 &&
+        run_end_stats.pending_compaction_bytes == 0 &&
+        run_end_stats.flush_queue_oldest_age_ns == 0 &&
+        run_end_stats.compaction_queue_oldest_age_ns == 0 &&
+        run_end_stats.flush_inflight_oldest_age_ns == 0 &&
+        run_end_stats.compaction_inflight_oldest_age_ns == 0 &&
         run_end_stats.flush_tasks_submitted == run_end_stats.flush_tasks_started &&
         run_end_stats.flush_tasks_started == run_end_stats.scheduler_flush_tasks &&
         run_end_stats.compaction_tasks_submitted == run_end_stats.compaction_tasks_started &&
@@ -1297,12 +1307,20 @@ int main(int argc, char** argv) {
     SoakLog(report,
         "[soak] final_measurement_quiescence snapshot=%s status=%s "
         "flush_backlog=%zu flush_inflight=%zu compaction_backlog=%zu compaction_inflight=%zu "
-        "immutable=%zu flush_submitted_started_completed=%llu/%llu/%llu "
+        "pending_compaction_bytes=%llu flush_queue_oldest_age_ms=%.3f "
+        "compaction_queue_oldest_age_ms=%.3f flush_inflight_oldest_age_ms=%.3f "
+        "compaction_inflight_oldest_age_ms=%.3f immutable=%zu "
+        "flush_submitted_started_completed=%llu/%llu/%llu "
         "compaction_submitted_started_completed=%llu/%llu/%llu\n",
         final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
         final_maintenance_quiescent ? "PASS" : "FAIL",
         run_end_stats.flush_backlog_depth, run_end_stats.flush_tasks_inflight,
         run_end_stats.compaction_backlog_depth, run_end_stats.compaction_tasks_inflight,
+        static_cast<unsigned long long>(run_end_stats.pending_compaction_bytes),
+        run_end_stats.flush_queue_oldest_age_ns / 1.0e6,
+        run_end_stats.compaction_queue_oldest_age_ns / 1.0e6,
+        run_end_stats.flush_inflight_oldest_age_ns / 1.0e6,
+        run_end_stats.compaction_inflight_oldest_age_ns / 1.0e6,
         run_end_stats.immutable_memtables,
         static_cast<unsigned long long>(run_end_stats.flush_tasks_submitted),
         static_cast<unsigned long long>(run_end_stats.flush_tasks_started),
