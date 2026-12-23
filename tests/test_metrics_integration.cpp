@@ -316,6 +316,22 @@ int main(int argc, char** argv) {
             REQUIRE_METRIC(write_path_property.find(name + "_available=0\n") != std::string::npos);
             REQUIRE_METRIC(write_path_property.find(name + "=0.000000\n") != std::string::npos);
         }
+        // GetStats(true) 已在维护排空后取得静止直方图，正向验证 P95
+        // 可计算；但 GetProperty 内部调用默认 GetStats()，必须拒绝弱快照分位数。
+        REQUIRE_METRIC(quiescent_stats.write_path.write_latency.count > 0);
+        REQUIRE_METRIC(quiescent_stats.write_path.write_latency.PercentileBounds(95).available);
+        const char* weak_snapshot_percentiles[] = {
+            "write_latency_p50_approx",
+            "write_latency_p95_approx",
+            "write_latency_p99_approx",
+            "flush_latency_p95_approx",
+            "flush_build_latency_p95_approx",
+            "compaction_latency_p95_approx"
+        };
+        for (const char* prefix : weak_snapshot_percentiles) {
+            REQUIRE_METRIC(write_path_property.find(
+                std::string(prefix) + "_available=0\n") != std::string::npos);
+        }
 
         const char* duration_properties[] = {
             "capacity_wait",
