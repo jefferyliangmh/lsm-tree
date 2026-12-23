@@ -141,8 +141,10 @@ struct ProfileRow {
     int precision = 2;
 };
 
-uint64_t Delta(uint64_t before, uint64_t after) {
-    return after >= before ? after - before : 0;
+bool TryDelta(uint64_t before, uint64_t after, uint64_t* delta) {
+    if (!delta || after < before) return false;
+    *delta = after - before;
+    return true;
 }
 
 bool WindowDurationValid(const lsm::DurationSnapshot& before,
@@ -681,9 +683,17 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     c("wal_cas_pool_misses","WAL-CAS","cas_node_pool_misses",b.wal_cas_pool_misses,a.wal_cas_pool_misses,"miss","降低池耗尽和节点冷分配","每次写未命中次数");
     c("wal_batches","WAL","wal_batches",b.wal_batches,a.wal_batches,"batch","提高有益聚批，避免无谓等待","每次用户写的批次数");
     c("wal_records","WAL","wal_records",b.wal_records,a.wal_records,"record","确认 WAL 实际接收记录量","每次用户写的记录数");
-    AddDerivedRatio(&rows,"wal_average_batch_records","WAL","records_per_batch",
-        Delta(b.wal_records,a.wal_records),Delta(b.wal_batches,a.wal_batches),
-        "record/batch","在不增加不必要聚批等待前提下提高批效率","窗口记录数/窗口批数");
+    uint64_t wal_records_delta = 0;
+    uint64_t wal_batches_delta = 0;
+    if (TryDelta(b.wal_records, a.wal_records, &wal_records_delta) &&
+        TryDelta(b.wal_batches, a.wal_batches, &wal_batches_delta)) {
+        AddDerivedRatio(&rows,"wal_average_batch_records","WAL","records_per_batch",
+            wal_records_delta, wal_batches_delta,
+            "record/batch","在不增加不必要聚批等待前提下提高批效率","窗口记录数/窗口批数");
+    } else {
+        AddUnavailable(&rows,"wal_average_batch_records","WAL","records_per_batch",
+            "unavailable","WAL records/batches cumulative counter regressed");
+    }
 
     c("completion_range_search_steps","序列完成","pending_range_search_steps",b.completion_range_search_steps,a.completion_range_search_steps,"step","若扫描高，评估更合适的区间容器","乱序插入搜索");
     c("completion_range_shifted_pairs","序列完成","pending_range_vector_pairs_moved",b.completion_range_shifted_pairs,a.completion_range_shifted_pairs,"pair_move_estimate","若搬移高，避免 vector 中部 insert/erase","根据位置估算");
