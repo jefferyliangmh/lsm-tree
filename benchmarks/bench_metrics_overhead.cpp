@@ -10,6 +10,7 @@
 // ============================================================================
 #include "lsm/db.h"
 #include "bench_temp_dir.h"
+#include "bench_stats.h"
 #include "lsm/options.h"
 
 #include <algorithm>
@@ -183,7 +184,12 @@ namespace {
         out.elapsed_ms = elapsed_ns / 1.0e6;
         out.ns_per_op = elapsed_ns / static_cast<double>(operations);
         out.ops_per_sec = static_cast<double>(operations) * 1.0e9 / elapsed_ns;
-        const auto stats = db.GetStats(true);
+        lsm::Stats stats;
+        if (!bench::WaitForMaintenanceIdle(db, "metrics_overhead final", &stats)) {
+            std::fprintf(stderr, "mode=%s threads=%u repeat=%d maintenance did not quiesce\n",
+                mode, writer_threads, repeat);
+            std::exit(1);
+        }
         if (stats.write_calls < stats_before.write_calls ||
             stats.write_successes < stats_before.write_successes ||
             stats.write_failures < stats_before.write_failures ||

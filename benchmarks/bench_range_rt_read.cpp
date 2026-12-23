@@ -15,6 +15,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "bench_stats.h"
 #include "lsm/db.h"
 #include "lsm/options.h"
 
@@ -291,20 +292,23 @@ int main(int argc, char** argv) {
         }
         const double write_sec = Sec(write_begin);
         if (ok && (write_sec <= 0.0 ||
-            db.GetStats(true).puts != static_cast<uint64_t>(total))) ok = false;
+            db.GetStats().puts != static_cast<uint64_t>(total))) ok = false;
         if (ok && !db.Flush().ok()) ok = false;
         if (ok && !db.Compact().ok()) ok = false;
         if (ok) {
-            const lsm::Stats baseline = db.GetStats(true);
-            if (!MaintenanceIdle(baseline)) ok = false;
-            std::printf("[baseline] writes=%d write_sec=%.3f ops/s=%.0f block_cache_bytes=%zu L0=%zu "
-                "flushes=%llu compactions=%llu\n",
-                total, write_sec, total / write_sec, opt.block_cache_capacity,
-                baseline.level_files.empty() ? 0 : baseline.level_files[0],
-                static_cast<unsigned long long>(baseline.flushes),
-                static_cast<unsigned long long>(baseline.compactions));
-            if (ok) ok = Measure(db, "baseline", survivors, range_keys, absent_keys,
-                value, reads, false);
+            lsm::Stats baseline;
+            if (!bench::WaitForMaintenanceIdle(db, "range_rt_read baseline", &baseline))
+                ok = false;
+            if (ok) {
+                std::printf("[baseline] writes=%d write_sec=%.3f ops/s=%.0f block_cache_bytes=%zu L0=%zu "
+                    "flushes=%llu compactions=%llu\n",
+                    total, write_sec, total / write_sec, opt.block_cache_capacity,
+                    baseline.level_files.empty() ? 0 : baseline.level_files[0],
+                    static_cast<unsigned long long>(baseline.flushes),
+                    static_cast<unsigned long long>(baseline.compactions));
+                ok = Measure(db, "baseline", survivors, range_keys, absent_keys,
+                    value, reads, false);
+            }
         }
 
         const lsm::Stats before_delete = db.GetStats(true);
@@ -312,8 +316,10 @@ int main(int argc, char** argv) {
         if (ok && deleted > 0 && !db.Flush().ok()) ok = false;
         if (ok && deleted > 0 && !db.Compact().ok()) ok = false;
         if (ok) {
-            const lsm::Stats after_delete = db.GetStats(true);
-            if (!MaintenanceIdle(after_delete)) ok = false;
+            lsm::Stats after_delete;
+            if (!bench::WaitForMaintenanceIdle(db, "range_rt_read after-delete", &after_delete))
+                ok = false;
+            if (ok) {
             if (deleted > 0 &&
                 (after_delete.compactions <= before_delete.compactions ||
                  after_delete.compaction_output_bytes <= before_delete.compaction_output_bytes)) {
@@ -329,6 +335,7 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(after_delete.compaction_output_bytes));
             if (ok) ok = Measure(db, "range-tombstone", survivors, range_keys, absent_keys,
                 value, reads, deleted > 0);
+            }
         }
         if (ok && deleted > 0) {
             std::string got;

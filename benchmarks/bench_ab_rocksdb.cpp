@@ -590,6 +590,7 @@ static EngineResult BenchOur(const Params& p, Mode mode, const Prepared& w, cons
             return r;
         }
         r.shape_after_settle = OurShape(settled, "after-settle", logical, "quiescent");
+    }
 
     r.read_settled = RunParallel(p.threads, n, [&](int t, int i) {
         const uint32_t ki = w.read_idx[static_cast<size_t>(t)][static_cast<size_t>(i)];
