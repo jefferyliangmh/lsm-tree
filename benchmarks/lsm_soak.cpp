@@ -849,23 +849,33 @@ int main(int argc, char** argv) {
             const uint64_t write_successes_delta = delta(s.write_successes, prev.write_successes);
             const uint64_t write_failures_delta = delta(s.write_failures, prev.write_failures);
             const uint64_t write_entries_delta = delta(s.write_entries, prev.write_entries);
+            const uint64_t write_error_io_delta = delta(s.write_error_io, prev.write_error_io);
+            const uint64_t write_error_corruption_delta =
+                delta(s.write_error_corruption, prev.write_error_corruption);
+            const uint64_t write_error_invalid_argument_delta =
+                delta(s.write_error_invalid_argument, prev.write_error_invalid_argument);
+            const uint64_t write_error_busy_delta = delta(s.write_error_busy, prev.write_error_busy);
+            const uint64_t write_error_not_found_delta =
+                delta(s.write_error_not_found, prev.write_error_not_found);
+            const bool write_window_valid = !counter_regression_seen;
             SoakLog(report,
-                "[write_outcomes] weak_snapshot=1 metrics_enabled=%d window_s=%.3f calls_delta=%llu success_delta=%llu "
+                "[write_outcomes] weak_snapshot=1 counter_window_valid=%d metrics_enabled=%d "
+                "window_s=%.3f calls_delta=%llu success_delta=%llu "
                 "failure_delta=%llu applied_write_entries_delta=%llu calls_per_s=%.2f success_requests_per_s=%.2f "
                 "applied_write_entries_per_s=%.2f io_errors_delta=%llu corruption_errors_delta=%llu "
                 "invalid_argument_errors_delta=%llu busy_errors_delta=%llu not_found_errors_delta=%llu\n",
-                cfg.measure_write_path ? 1 : 0, window_s,
+                write_window_valid ? 1 : 0, cfg.measure_write_path ? 1 : 0, window_s,
                 static_cast<unsigned long long>(write_calls_delta),
                 static_cast<unsigned long long>(write_successes_delta),
                 static_cast<unsigned long long>(write_failures_delta),
                 static_cast<unsigned long long>(write_entries_delta),
                 write_calls_delta / window_s, write_successes_delta / window_s,
                 write_entries_delta / window_s,
-                static_cast<unsigned long long>(delta(s.write_error_io, prev.write_error_io)),
-                static_cast<unsigned long long>(delta(s.write_error_corruption, prev.write_error_corruption)),
-                static_cast<unsigned long long>(delta(s.write_error_invalid_argument, prev.write_error_invalid_argument)),
-                static_cast<unsigned long long>(delta(s.write_error_busy, prev.write_error_busy)),
-                static_cast<unsigned long long>(delta(s.write_error_not_found, prev.write_error_not_found)));
+                static_cast<unsigned long long>(write_error_io_delta),
+                static_cast<unsigned long long>(write_error_corruption_delta),
+                static_cast<unsigned long long>(write_error_invalid_argument_delta),
+                static_cast<unsigned long long>(write_error_busy_delta),
+                static_cast<unsigned long long>(write_error_not_found_delta));
 
             const uint64_t flush_wait_delta = delta(s.flush_mutex_wait_ns, prev.flush_mutex_wait_ns);
             // 这是 immutable 入队到进入读视图的累计延迟，不是 Publish 阶段自身耗时。
@@ -898,14 +908,15 @@ int main(int argc, char** argv) {
                 "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f flush_mu_hold_delta_ms=%.3f "
                 "compaction_mu_wait_delta_ms=%.3f compaction_lock_owned_hold_delta_ms=%.3f "
                 "immutable_enqueue_to_publish_latency_sum_ms=%.3f background_flush_avg_ms=%.3f "
-                "background_flushes_delta=%llu\n",
+                "background_flushes_delta=%llu counter_window_valid=%d\n",
                 static_cast<double>(flush_wait_delta) / 1.0e6,
                 static_cast<double>(flush_hold_delta) / 1.0e6,
                 static_cast<double>(compact_wait_delta) / 1.0e6,
                 static_cast<double>(compact_hold_delta) / 1.0e6,
                 static_cast<double>(immutable_enqueue_to_publish_delta) / 1.0e6,
                 bg_flush_avg_ms,
-                static_cast<unsigned long long>(bg_flush_count_delta));
+                static_cast<unsigned long long>(bg_flush_count_delta),
+                counter_regression_seen ? 0 : 1);
 
             const uint64_t flush_submitted_delta = delta(s.flush_submitted, prev.flush_submitted);
             const uint64_t flush_started_delta = delta(s.flush_started, prev.flush_started);
@@ -919,6 +930,9 @@ int main(int argc, char** argv) {
                 ? static_cast<double>(flush_wait_window) / flush_started_delta / 1.0e6 : 0.0;
             const double compact_mean_wait_ms = compact_started_delta
                 ? static_cast<double>(compact_wait_window) / compact_started_delta / 1.0e6 : 0.0;
+            const uint64_t flush_task_run_window = delta(s.flush_task_run_ns, prev.flush_task_run_ns);
+            const uint64_t compact_task_run_window =
+                delta(s.compaction_task_run_ns, prev.compaction_task_run_ns);
             const auto backlog_delta = [](size_t now, size_t before) -> long long {
                 return static_cast<long long>(now) - static_cast<long long>(before);
             };
@@ -929,7 +943,7 @@ int main(int argc, char** argv) {
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
                 "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
                 "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
-                "aggregate_task_run_ms_delta=%.3f\n",
+                "aggregate_task_run_ms_delta=%.3f counter_window_valid=%d\n",
                 window_s, s.flush_q, s.flush_backlog,
                 backlog_delta(s.flush_backlog, prev.flush_backlog), s.flush_inflight,
                 static_cast<unsigned long long>(flush_submitted_delta),
@@ -939,13 +953,14 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(flush_completed_delta),
                 flush_completed_delta / window_s, flush_mean_wait_ms,
                 s.flush_queue_oldest_age_ns / 1.0e6, s.flush_inflight_oldest_age_ns / 1.0e6,
-                static_cast<double>(delta(s.flush_task_run_ns, prev.flush_task_run_ns)) / 1.0e6);
+                static_cast<double>(flush_task_run_window) / 1.0e6,
+                counter_regression_seen ? 0 : 1);
             SoakLog(report,
                 "[compaction_queue] weak_snapshot=1 queued=%zu backlog=%zu backlog_delta=%lld inflight=%zu "
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
                 "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
                 "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
-                "aggregate_task_run_ms_delta=%.3f\n",
+                "aggregate_task_run_ms_delta=%.3f counter_window_valid=%d\n",
                 s.compact_q, s.compact_backlog,
                 backlog_delta(s.compact_backlog, prev.compact_backlog), s.compaction_inflight,
                 static_cast<unsigned long long>(compact_submitted_delta),
@@ -956,23 +971,32 @@ int main(int argc, char** argv) {
                 compact_completed_delta / window_s, compact_mean_wait_ms,
                 s.compaction_queue_oldest_age_ns / 1.0e6,
                 s.compaction_inflight_oldest_age_ns / 1.0e6,
-                static_cast<double>(delta(s.compaction_task_run_ns, prev.compaction_task_run_ns)) / 1.0e6);
+                static_cast<double>(compact_task_run_window) / 1.0e6,
+                counter_regression_seen ? 0 : 1);
 
             auto append_duration = [&](std::string* line, const char* name,
                 const lsm::DurationSnapshot& now, const lsm::DurationSnapshot& before) {
                 const bool calls_overflow = now.calls_overflow || before.calls_overflow;
                 const bool eligible_calls_overflow =
                     now.eligible_calls_overflow || before.eligible_calls_overflow;
-                const uint64_t sampled_calls = calls_overflow
-                    ? 0 : delta(now.calls, before.calls);
-                const uint64_t eligible_calls = eligible_calls_overflow
-                    ? 0 : delta(now.eligible_calls, before.eligible_calls);
+                const bool calls_monotonic = now.calls >= before.calls;
+                const bool eligible_calls_monotonic =
+                    now.eligible_calls >= before.eligible_calls;
+                const uint64_t sampled_calls = (calls_overflow || !calls_monotonic)
+                    ? 0 : now.calls - before.calls;
+                const uint64_t eligible_calls = (eligible_calls_overflow || !eligible_calls_monotonic)
+                    ? 0 : now.eligible_calls - before.eligible_calls;
+                if (!calls_monotonic) (void)delta(now.calls, before.calls);
+                if (!eligible_calls_monotonic) (void)delta(now.eligible_calls, before.eligible_calls);
                 const bool total_ns_overflow =
                     now.total_ns_overflow || before.total_ns_overflow;
-                // 一旦窗口任一端累计值已饱和，就无法通过差分恢复真实窗口耗时。
-                // 此时明确输出 unavailable，不能把饱和值或回绕差值当作真实延迟。
-                const uint64_t sampled_ns = total_ns_overflow
-                    ? 0 : delta(now.total_ns, before.total_ns);
+                const bool total_ns_monotonic = now.total_ns >= before.total_ns;
+                // 饱和或回退都不能通过差分恢复真实窗口耗时；回退必须显式标为 unavailable。
+                const uint64_t sampled_ns = (total_ns_overflow || !total_ns_monotonic)
+                    ? 0 : now.total_ns - before.total_ns;
+                if (!total_ns_monotonic) (void)delta(now.total_ns, before.total_ns);
+                const bool counter_delta_valid =
+                    calls_monotonic && eligible_calls_monotonic && total_ns_monotonic;
                 lsm::DurationSnapshot window_snapshot;
                 window_snapshot.total_ns = sampled_ns;
                 window_snapshot.calls = sampled_calls;
@@ -992,11 +1016,11 @@ int main(int argc, char** argv) {
                 const uint64_t estimated_delta_ns = window_snapshot.EstimatedTotalNs();
                 *line += " ";
                 *line += name;
-                *line += "_calls_delta=" + (calls_overflow
+                *line += "_calls_delta=" + ((calls_overflow || !calls_monotonic)
                     ? std::string("unavailable") : std::to_string(sampled_calls));
                 *line += " ";
                 *line += name;
-                *line += "_eligible_delta=" + (eligible_calls_overflow
+                *line += "_eligible_delta=" + ((eligible_calls_overflow || !eligible_calls_monotonic)
                     ? std::string("unavailable") : std::to_string(eligible_calls));
                 *line += " ";
                 *line += name;
@@ -1018,18 +1042,22 @@ int main(int argc, char** argv) {
                     std::to_string(window_snapshot.mixed_sampling_intervals ? 1 : 0);
                 *line += " ";
                 *line += name;
+                *line += "_counter_delta_valid=" +
+                    std::to_string(counter_delta_valid ? 1 : 0);
+                *line += " ";
+                *line += name;
                 *line += "_estimate_available=" +
                     std::to_string(estimated_delta_available ? 1 : 0);
                 *line += " ";
                 *line += name;
-                *line += "_sampled_ms_delta=" + (total_ns_overflow
+                *line += "_sampled_ms_delta=" + ((total_ns_overflow || !total_ns_monotonic)
                     ? std::string("unavailable")
                     : std::to_string(static_cast<double>(sampled_ns) / 1.0e6));
                 *line += " ";
                 *line += name;
                 *line += "_sampled_avg_us=" +
                     ((!now.weakly_consistent && !before.weakly_consistent &&
-                        !calls_overflow && !total_ns_overflow && sampled_calls != 0)
+                        counter_delta_valid && !calls_overflow && !total_ns_overflow && sampled_calls != 0)
                         ? std::to_string(static_cast<double>(sampled_ns) /
                             static_cast<double>(sampled_calls) / 1.0e3)
                         : std::string("unavailable"));
@@ -1044,8 +1072,8 @@ int main(int argc, char** argv) {
                 *line += "_estimate_overflow=" + std::to_string(estimated_delta_overflow ? 1 : 0);
                 *line += " ";
                 *line += name;
-                *line += "_ms_delta=" + ((!estimated_delta_available || total_ns_overflow ||
-                    estimated_delta_overflow)
+                *line += "_ms_delta=" + ((!counter_delta_valid || !estimated_delta_available ||
+                    total_ns_overflow || estimated_delta_overflow)
                     ? std::string("unavailable")
                     : std::to_string(static_cast<double>(estimated_delta_ns) / 1.0e6));
                 const bool total_estimate_available = now.EstimatedTotalNsAvailable();
