@@ -397,16 +397,17 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 | WC-I01 | P0 | WAL Sync 后每批再执行 MANIFEST durable-boundary Sync，严格路径双屏障 | 已由代码路径与诊断确认；默认保留两屏障 | 评估跨 group pipeline，证明独立锚点与每 ticket 等待不变 |
 | WC-I02 | P0 | 仅靠 WAL 内 Commit marker 无法独立证明已确认尾部未被后续截短 | 设计风险已识别 | 明确承诺与独立锚点方案；未解决前不删 MANIFEST barrier |
 | WC-I03 | P1（条件项） | 若产品要求崩溃恢复 WriteBatch 原子性，需引入新 Commit 格式并兼容 v2/tag 7/8/9 | 当前优化默认不改格式 | 仅在明确批准语义扩展后启动格式设计 |
-| WC-I04 | P0 | WAL Sync 与 metadata boundary completion 解耦后的 ticket/sequence 线性化关系需明确 | 已审查现有路径；pipeline 协议待设计 | 明确 WAL Sync、boundary commit、DB 应用、完成水位发布和 waiter 返回顺序 |
+| WC-I04 | P0 | WAL Sync 与 metadata boundary completion 解耦后的 ticket/sequence 线性化关系需明确 | 已形成双水位与 descriptor 协议草案；未实现 | 按协议实现并以 deterministic barrier 验证每 ticket 完成顺序 |
 | WC-I09 | P1（条件项） | CAS/direct-encode/legacy 逻辑 WriteBatch 边界（仅在 crash-recovery 原子性扩展时需要） | 条件性风险；默认 v2 pipeline 不引入 marker | 不纳入当前性能优化；若产品批准 crash-recovery batch atomicity，再独立立项 |
 | WC-I10 | P1（条件项） | v2 逐条 replay 与错误返回批次的恢复行为（本专项保持既有语义） | 条件性风险；默认不改变现有恢复行为 | 只有产品批准 crash-recovery batch atomicity 时才设计新格式 |
 | WC-I11 | P1（条件项） | v3 Commit marker 与 MANIFEST boundary 映射（仅在格式扩展获批时需要） | 条件性风险；当前默认不改 WAL v2 | 格式扩展获批后再覆盖 snapshot/checkpoint/VerifyIntegrity 全链路 |
 | WC-I12 | P1 | 现有物理 group commit 已将多个逻辑写者合并到一次 WAL Sync + 一次 MANIFEST boundary commit | 已由代码审查确认 | 性能计划区分屏障次数、物理批次大小和每逻辑操作 CPU/编码成本 |
-| WC-I13 | P0 | legacy/CAS leader 当前都在 MANIFEST callback 返回后才释放 leader/发布 waiter completion | 已由源码路径确认 | 设计 sync-order descriptor 队列、CAS 节点所有权转移与每 ticket 完成语义 |
-| WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与双阶段 completion pipeline 的排空/错误传播 | 主要生命周期路径已审查；pipeline worker/队列生命周期待设计 | 补 seal/rotate/close/reset 与 metadata worker 退出、失败、排空矩阵 |
+| WC-I13 | P0 | legacy/CAS leader 当前都在 MANIFEST callback 返回后才释放 leader/发布 waiter completion | 已由源码路径确认；descriptor/FIFO/节点引用协议已形成草案 | 实施 legacy/CAS 双路径，保留 MPSC sentinel 引用并验证 TSan |
+| WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与双阶段 completion pipeline 的排空/错误传播 | 生命周期/析构顺序已审查；worker drain 协议已定义，未实现 | 实施 StopAndSync drain、RetireGeneration gate、析构 join 与故障测试 |
 | WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已调整专项矩阵为 20k/线程并保留 5 轮；未运行新矩阵 | 触发专项 marker，核对完整率与样本离散程度 |
 | WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | workflow 已改为重定向输出后 cat；未执行专项 CI | 触发专项 marker，核对 54 组样本及恢复校验 |
 | WC-I08 | P1 | 性能结果需保留 CPU/RSS/context switch 和完整原始样本 | 方案已定义 | 新 workflow 实施 |
+| WC-I14 | P0 | WriteBatch strict/background benchmark 参数此前未生效，两组实际都走 10ms background | bench_wb CLI 已增加 interval/bytes 参数，workflow 已改为显式传参；#1651 验证中 | 核验每组日志中的 sync_policy/interval/bytes，并确认 54 组完整结束 |
 
 ## 10. 完成定义（Definition of Done）
 
