@@ -278,7 +278,9 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 | WC-I01 | P0 | WAL Sync 后每批再执行 MANIFEST durable-boundary Sync，严格路径双屏障 | 已由代码路径与诊断确认 | 设计单屏障协议并证明持久化语义 |
 | WC-I02 | P0 | 仅靠 WAL 内 Commit marker 无法独立证明已确认尾部未被后续截短 | 设计风险已识别 | 明确承诺与独立锚点方案；未解决前不删 MANIFEST barrier |
 | WC-I03 | P0 | 新 Commit 格式需兼容 WAL v2 与 MANIFEST tag 7/8/9 | 待设计 | 格式版本、升级/降级策略与 golden tests |
-| WC-I04 | P0 | Commit 与 DB 可见性、sequence 分配、leader/follower 的线性化关系需明确 | 待审查 | 追踪全部写入入口和调用者 |\n| WC-I09 | P0 | 当前 direct-encode/CAS 路径未保留逻辑 WriteBatch 边界，物理 group-commit 与逻辑 batch 粒度不同 | 已由代码审查确认 | 三条入队路径统一传递 batch descriptor，marker 按逻辑 batch 编码 |
+| WC-I04 | P0 | Commit 与 DB 可见性、sequence 分配、leader/follower 的线性化关系需明确 | 已审查主要写入路径，协议未定 | 明确 WAL 成功、DB 应用、完成水位发布的线性化点 |
+| WC-I09 | P0 | CAS/direct-encode/legacy 需要统一保留逻辑 WriteBatch 边界 | 已由代码审查确认 | 三条入队路径统一传递不可变 batch descriptor，marker 按逻辑 batch 编码 |
+| WC-I10 | P0 | 当前恢复逐条 replay v2 record，缺少逻辑 batch 原子边界；尾部有效记录前缀可能被单独应用 | 已由代码审查确认；产品语义待确认 | 新格式恢复必须先验证完整 Commit 再整体应用；旧 v2 保留兼容语义 |
 | WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与 Commit 边界交互 | 待审查 | 画完整状态机并补竞态/故障矩阵 |
 | WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已确认实验超时 | 降低单组规模或按吞吐自适应 timeout，保持足够样本 |
 | WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | 已确认 CI 脚本缺陷 | 修正 shell 续行并先做 shellcheck/bash -n |
