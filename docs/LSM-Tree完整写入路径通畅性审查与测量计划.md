@@ -1701,3 +1701,26 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
    - 以固定 CPU/runner、交错次序复核 spin=250/1000/4000 的 Mixed P95/P99、CPU 时间与吞吐。
    - 对 Flush builders=1/2/4 做更长的相同输入规模 Soak，比较 flush publish rate、compaction backlog、pending bytes、CPU/RSS 和尾延迟。
    - 将本轮基线、原始日志与环境信息作为当前 runner 的参考点；不得将其外推为生产环境承诺。
+
+## 22. 2026-12-23 fixed CAS 5µs 回归的代码路径核查
+
+### 代码事实
+
+- `src/wal.cpp` 的 CAS leader 在获得 leader 权后决定是否执行 batch wait。只要 `wal_cas_batch_us > 0`，fixed 模式就无条件执行等待窗口；adaptive 模式才会进一步调用 `wal_internal::ShouldWaitForCasBatch`。
+- `include/lsm/wal.h` 中的判定规则为：非 adaptive 一律等待；adaptive 遇到显式 sync 请求不额外等待；其他请求仅在 `active_writers > hardware_threads` 时等待。
+- 当前 CI runner 为 4 个逻辑 CPU。因而 adaptive 5µs 在活跃 writer 数不超过 4 时跳过窗口，超过 4 时才可能执行；fixed 5µs 则不区分负载，leader 每次都支付窗口逻辑。
+- 这与端到端数据方向一致：fixed 5µs 的五轮 Put 中位数为 532,210 op/s，batch=0 为 1,333,727 op/s；adaptive 5µs 为 1,332,041 op/s。该证据支持“无条件等待有害、自适应门控避免大部分低并发等待”的解释，但还不能单独证明唯一根因。
+
+### 原始诊断数据
+
+- adaptive diagnostic 日志记录：`adaptive_skips=301,958`；采样的 batch-wait calls=1,835、eligible=118,200、observed ratio=1.55%，采样 wait 时间合计 5.479ms。
+- diagnostic 中记录的 leader_contention=379,842、completion CPU-relax iterations=257,098,157、completion yields=332,690。以上为该诊断窗口累计计数，不可与五轮未插桩吞吐混为同一统计口径。
+- fixed 5µs 当前缺少与 adaptive 完全同构的端到端诊断日志，因此 fixed wait 的实际调用数、累计等待时间、批大小分布仍未形成直接证据链。
+
+### 审查结论与行动
+
+1. fixed 5µs 不应作为候选默认值；保持默认 `wal_cas_batch_us=0`、`wal_cas_batch_adaptive=false`，不改生产配置。
+2. 下一轮应补齐 fixed/adaptive/0 三种模式完全同构的诊断输出：leader wait calls、eligible、实际等待时间分布、每批 records、每批 bytes、leader handoff 次数、CAS leader contention、完成等待和总 Put wall time。
+3. 同一 runner 以 1/2/4/8 writers 交错运行，每配置至少 5 轮；同时保留统计关闭的吞吐主口径和单独诊断运行。不得从统计开启的诊断吞吐推断生产收益。
+4. 单测需覆盖 adaptive 判定边界：sync 请求不等待、active_writers 等于 hardware_threads 时不等待、严格大于时等待、hardware_threads=0 按 1 处理、fixed 模式不受这些条件影响。
+5. 在诊断数据解释 fixed 5µs 回归之前，不调整 WAL leader、batch wait 或完成水位语义；先补证据，再决定是否删除/重定义 fixed 窗口配置。
