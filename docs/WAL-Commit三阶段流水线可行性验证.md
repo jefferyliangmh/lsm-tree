@@ -484,3 +484,126 @@ MANIFEST 失败后，较高 sequence 的已完成区间即使已经 Apply，也�
 | 真实 C++ 并发/故障测试 | 未运行 |
 
 本轮仍只修改设计文档，没有生产代码或测试代码变更；不需要编译、测试或触发 CI。
+
+
+## 14. MANIFEST worker 生命周期与 generation fence（第四轮审查）
+
+本节依据当前 DB/WAL 生命周期实现，补齐异步 boundary worker 的所有权、退役屏障和 Flush/Rotate 约束。
+
+### 14.1 Worker 必须是 DB 级单例，而不是 WAL 级线程
+
+当前每个 WAL 对象有自己的预算 SyncLoop；DB 只有一个活动 `wal_`，但轮转时会先创建新 WAL，再在 `write_mu_` 独占区退役旧 WAL。新 WAL 构造期间其预算 SyncLoop 可能已经启动，且它的段预建回调会提交 MANIFEST high-water。
+
+因此 MANIFEST boundary worker 应由 DB::Impl 持有，不能放进 WAL：
+- 所有 generation 的 durable descriptor 进入同一 DB 级有界队列。
+- worker 使用 DB 级 `wal_metadata_mu_` 和 VersionSet 提交 edit。
+- descriptor 自带 generation/segment/size/last_sequence/ordinal，不从当前 `wal_` 指针推断所属代际。
+- worker 的寿命覆盖所有 WAL 实例；不能因旧 WAL 退役就销毁。
+- 段范围发布 `publish_segments` 首版仍走原同步回调；它不是 durable boundary，且新 WAL 构造阶段可能发生，不能被误投到只接收 durable descriptor 的队列。
+
+**成员声明顺序建议：**在 `DB::Impl` 中先声明 `VersionSet versions_`，再声明 MANIFEST worker，再声明 `std::unique_ptr<WAL> wal_`。C++ 按声明逆序析构，因此 WAL 先析构、worker 后析构、VersionSet 最后析构。这样即使 WAL 析构中的 `StopAndSync/FinalSync` 仍发布最后 descriptor，worker 和 VersionSet 也都存活。不得把 worker 声明在 WAL 之后，否则成员逆序析构会先销毁 worker。
+
+### 14.2 Worker 的状态机和停止协议
+
+建议 DB 级 worker 状态：
+
+```text
+Created -> Accepting -> Draining -> Stopped
+                  \-> Failed (sticky; still drains/settles all waiters)
+```
+
+- **Created：**构造 DB 期间分配固定队列槽、descriptor 池、同步原语；不允许线程启动后再执行可能抛异常的半构造发布。
+- **Accepting：**DB 完成 WAL generation 创建及 VersionSet 恢复后启动；接受活动 WAL 和预算 SyncLoop 的 durable descriptor。
+- **Draining：**拒绝新 WAL Sync 准入后，接收已在途 Sync 必须发布的 descriptor；队列不再有新的生产者时按 ordinal 顺序消费至水位。
+- **Stopped：**所有已发布 descriptor 都已成功或失败结算，所有 token waiter 均被唤醒，线程 join 完成；不得遗留 outstanding descriptor 或悬空 waiter。
+- **Failed：**MANIFEST 提交错误、VersionSet commit-state uncertain 或 worker 内部异常时进入粘性失败。worker 不可直接退出并遗留 pending token；必须将所有已发布及后续已预留槽对应的 waiter 以 failed/unknown 结算，并唤醒所有等待方。
+
+停止顺序：
+1. DB 停止新写入准入（shutdown/写路径门禁）。
+2. 先停止/排空 DB 后台调度器，确保不再有新的 Flush/Rotate/Checkpoint 工作启动。
+3. 对当前 WAL 执行 `StopAndSync`；预算 SyncLoop join，FinalSync 发布最后一个 descriptor。
+4. 等待 DB worker 的所有 descriptor（包括 FinalSync 的 ordinal）处理完成。
+5. worker 进入 Draining，拒绝新 descriptor，消费到队尾并 join。
+6. 最后才允许 VersionSet、MANIFEST 文件句柄和 DB::Impl 释放。
+
+当前 DB 析构先 join `bg_`、关闭 scheduler，再执行最终 Flush/Compaction；其后 WAL 在 Impl 成员析构阶段才析构。新设计应保留“WAL 晚于 VersionSet 析构”的现有不变量，并增加 worker 的成员顺序/显式 drain。析构中任何提前 return（只读、目录被删除、recovery-required、MANIFEST uncertain）都不能跳过 worker drain；推荐用 Impl 的 RAII shutdown guard 或一个 noexcept `ShutdownDurabilityPipeline()` 在所有析构出口执行收尾。若当前 WAL 仍存在，guard 负责 StopAndSync + worker drain；已停止时操作幂等。
+
+### 14.3 Generation fence：FinalSync 后必须等 MANIFEST
+
+现有 `RetireGeneration` 顺序为：
+- 关闭 writer admission；
+- 等待 admission count、CAS writer、leader、pending/ticket 队列排空；
+- 设置 `stopped_`；
+- `StopAndSync()`，其内部 join budget SyncLoop 并执行 `FinalSync()`；
+- 校验 replacement；
+- 返回给 DB，DB 才切换活动 WAL 指针。
+
+异步 boundary 下必须变为：
+
+```text
+Close old-generation writer admission
+  -> drain all old-generation WAL writers
+  -> StopAndSync / FinalSync
+  -> publish final durable descriptor (if a new durable prefix exists)
+  -> capture final_ordinal for old generation
+  -> WaitGenerationFence(old_generation, final_ordinal)
+  -> validate replacement and return retirement success
+  -> DB switches wal_ / mutable memtable under existing exclusive fence
+```
+
+`WaitGenerationFence` 不能只等待队列为空，因为队列可能在检查瞬间被另一个合法生产者追加；它必须等待指定 generation 的 final ordinal 已被 worker 完成，并验证该 generation 不存在 reserved/published/in-flight descriptor。generation fence 结果携带 MANIFEST failure；失败时 RetireGeneration fail-closed，DB 不得发布新 WAL/MemTable 切换。
+
+**关键边界：**新 WAL 在旧 WAL 退役前已经创建，并且 generation `kCreate` 已同步提交 MANIFEST；预算模式下新 WAL 的段预建线程也可能提交 segment high-water。允许这些“空段/高水位”编辑先于旧 WAL 最终 boundary，因为它们是独立的 generation metadata；但新 WAL 不得接受用户数据写入，直到旧代际 final boundary fence 成功。新 WAL 的 durable descriptor 不能越过旧代际的 final fence；按当前轮转协议，它在切换前不应产生非空 durable boundary。
+
+### 14.4 Flush / Rotate / replay-floor 的互斥规则
+
+当前 WAL boundary 回调通过 `wal_metadata_mu_` 与 Flush 的 replay-floor/obsolete edit 串行化；Flush 发布 SST 的顺序包含 `memtable_mu_ -> wal_metadata_mu_`。新 worker 必须保留这条元数据序列化边界。
+
+必须建立以下规则：
+
+1. **Strict Write：**严格写的 DB caller 在 MANIFEST token 完成前不调用 `CompleteSequenceRange`，也不释放其写路径共享保护。这样 RotateMemtable 的 `write_mu_` 独占端无法越过尚未确认的写入。
+2. **Budget Write：**未要求严格 Sync 的写继续按原预算契约返回；后台 Sync descriptor 可异步提交，但 generation retire/Flush replay-floor 不得删除它仍可能需要的 WAL。
+3. **Flush：**只有 immutable 所属 WAL 的必要 durable boundary 已完成，且 Flush 的 SST/VersionEdit/replay-floor 提交成功后，才可把该 generation 标记 obsolete 并清理文件。Flush worker 不能等待某个持有 `memtable_mu_` 的线程，而该线程又同步等待 MANIFEST worker；必须禁止这种反向等待。
+4. **Rotate：**旧 WAL 的 final generation fence 成功之前，不能替换 `wal_`/mutable memtable。RetireGeneration 在持 `write_mu_` 独占区等待 fence 是安全的前提是 MANIFEST worker 不获取 `write_mu_`、`memtable_mu_` 或 `flush_mu_`。
+5. **Replay floor：**replay-floor、WAL obsolete、durable boundary 均通过同一 `wal_metadata_mu_` 串行化；worker 对已 obsolete generation 的迟到 descriptor 必须失败，不能重新创建/复活其 durable boundary。
+6. **Checkpoint：**检查点捕获 MANIFEST 与 WAL generation/segment 清单前，必须等待或持有现有 checkpoint gate，确保其捕获的 MANIFEST snapshot 与每个 WAL durable boundary 处于同一个已确认前缀；不能直接复制 worker 尚未提交的 descriptor。
+7. **Close/Destructor：**若写路径已 recovery-required，跳过最终 Flush/Compaction 的既有行为必须保留，但仍要停止 WAL、发布/结算 FinalSync descriptor，并 drain worker；MANIFEST uncertain 时 worker 应以 failed 状态唤醒 waiters，不得继续提交新 edit。
+
+### 14.5 必须新增的失败状态传播
+
+目前 `memtable_apply_failed_` 主要表示 WAL 已分配/写入而 MemTable 只应用了前缀，析构和 Rotate 据此保留 WAL。MANIFEST 异步化后，失败不再只发生在前台 Append 调用栈：
+- 后台预算 SyncLoop 的 descriptor 可能没有前台 waiter；
+- worker 可能在某个 DB caller Apply 期间失败；
+- worker 可能在 WAL FinalSync/RetireGeneration fence 等待期间失败。
+
+因此 DB 需要统一的粘性 `write_path_recovery_required_`（可以先复用现有 atomic，但语义文档必须扩展），由 worker 在任何 boundary commit 失败时 release-store。随后唤醒：
+- `ryw_cv_`；
+- `memtable_cv_`；
+- `background_cv_`；
+- worker descriptor/token CV；
+- WAL RetireGeneration 等待者。
+
+所有前台 token wait、后台 Flush/Rotate/Checkpoint、最终析构路径都必须检查该状态。不能仅把失败写进 WAL 的 `last_error_`：异步 worker 并不安全地持有/回调一个可能已经退役的 WAL 对象。
+
+### 14.6 发现的关键死锁禁区
+
+worker 只允许获取 `wal_metadata_mu_`，随后调用 VersionSet；不得获取 `memtable_mu_`、`write_mu_`、`flush_mu_`、`rotate_mu_` 或等待 DB 前台线程。
+
+原因：严格写 caller 会持有 `write_mu_` 共享锁等待 token；Rotate 持有 `rotate_mu_` 并等待 `write_mu_` 独占；如果 MANIFEST worker 反过来等待任何由 Rotate/Flush 持有的锁，就形成闭环。Flush 还有 `memtable_mu_ -> wal_metadata_mu_` 的既定顺序，worker 不可先拿 metadata 锁再尝试获取 memtable 锁。
+
+WAL 侧也要审查现有 `segment_prepare_mu_ → io_mu_ / mu_`、`SealActiveSegment` 的 `mu_ → io_mu_` 及 FinalSync 的 `io_mu_` 路径。上一轮提出的 `sync_order_mu_` 不能简单加在函数入口：若 Seal 持有 `mu_` 再等待 sync-order，而 FlushBatch 持 sync-order 再等待 `io_mu_`，其它路径可能形成环。实现前必须先绘制所有锁持有关系，优先把“取得顺序票/预留槽”与“获取现有 WAL 锁”拆成不会逆序嵌套的阶段；必要时采用单独的 Sync coordinator/ticket，而不是新增一把被任意路径嵌套获取的普通 mutex。
+
+### 14.7 本轮审查结论
+
+| 项目 | 结论 |
+|---|---|
+| DB 级 worker 所有权 | 已确定；必须跨 WAL generation |
+| 成员声明/析构顺序 | 已确定：VersionSet → worker → WAL 声明 |
+| worker drain/stop 状态机 | 已定义 |
+| FinalSync → generation fence | 已定义；RetireGeneration 必须等待 final ordinal |
+| Rotate/Flush/replay-floor 互斥 | 已定义 |
+| 后台预算 Sync 失败传播 | 已发现并定义统一 recovery-required 需求 |
+| sync_order_mu_ 直接加锁方案 | **暂不批准**；需先完成完整锁图与无环证明 |
+| 实现与真实测试 | 未开始 |
+
+本轮仅完成源码审查与设计文档更新；没有生产代码或测试代码变更，不需要编译、测试或触发 CI。
