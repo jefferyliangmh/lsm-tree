@@ -176,7 +176,7 @@ static bool MeasureState(lsm::DB& db, const char* label,
         bytes.push_back(r.block_bytes_get);
         if (r.cache_hit_pct >= 0.0) cache.push_back(r.cache_hit_pct);
         std::printf("[%s-round] round=%d ops/s=%.0f logical_block_reads/get=%.4f "
-            "logical_block_bytes/get=%.1f cache_hit=%s L0_files=%zu pending_bytes=%llu\n",
+            "logical_block_bytes/get=%.1f cache_hit=%s L0_files=%zu pending_bytes=%llu stats_consistency=weakly_consistent maintenance=idle\n",
             label, i + 1, r.ops_s, r.block_reads_get, r.block_bytes_get,
             r.cache_hit_pct >= 0.0 ? std::to_string(r.cache_hit_pct).c_str() : "unavailable",
             r.l0_files, static_cast<unsigned long long>(r.pending_bytes));

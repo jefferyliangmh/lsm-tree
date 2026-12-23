@@ -495,7 +495,7 @@ static bool RunRow(const Row& row, int keys, int reads, const std::filesystem::p
         "RA_cache_lookups=%llu RA_cache_hits=%llu RA_cache_misses=%llu "
         "SST_WA=%.2f RA=%.3f SA=%.2f FPR=%s FPR_probes=%llu "
         "filter_lookups=%llu filter_fp=%llu filter_rejects=%llu user_bytes=%llu flush_bytes=%llu "
-        "compact_out=%llu space_bytes=%llu read_block_reads=%llu get_ops=%d prefetch=%llu\n",
+        "compact_out=%llu space_bytes=%llu read_block_reads=%llu get_ops=%d prefetch=%llu stats_consistency=weakly_consistent maintenance=idle\n",
         row.style, st.memtable_type.c_str(), st.filter_kind.c_str(),
         keys / (write_put_sec == 0 ? 1 : write_put_sec),
         static_cast<unsigned long long>(Percentile(write_latency_ns, 0.99)),

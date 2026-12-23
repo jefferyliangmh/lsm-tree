@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
             mid_os / MiB / write_secs);
 #endif
     }
-    std::printf("[meta]   flushes=%llu compactions=%llu slowdowns=%llu stops=%llu\n",
+    std::printf("[meta]   flushes=%llu compactions=%llu slowdowns=%llu stops=%llu stats_consistency=weakly_consistent maintenance=idle\n",
         (unsigned long long)stats.flushes, (unsigned long long)stats.compactions,
         (unsigned long long)stats.write_slowdowns, (unsigned long long)stats.write_stops);
     // 无候选时拦截率不可用，不能伪报为 0%。

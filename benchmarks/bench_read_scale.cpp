@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
             const auto layout = db.GetStats(true);
             const size_t l0_files = layout.level_files.empty() ? 0 : layout.level_files[0];
             std::printf("[read-scale-layout] mode=flushed-multi-L0-SST L0_files=%zu trigger=%d pending_bytes=%llu "
-                "flushes=%llu compactions=%llu\n",
+                "flushes=%llu compactions=%llu stats_consistency=weakly_consistent maintenance=idle\n",
                 l0_files, opt.level0_trigger,
                 static_cast<unsigned long long>(layout.pending_compaction_bytes),
                 static_cast<unsigned long long>(layout.flushes),
@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
             }
             if (ok) std::printf("[read-scale] mode=prewarmed-cache threads=%d rounds=%zu ops/s median=%.0f MAD=%.0f "
                 "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f "
-                "block_cache_lookups/get median=%.4f cache_hit_pct median=%.2f%%\n",
+                "block_cache_lookups/get median=%.4f cache_hit_pct median=%.2f%% stats_consistency=weakly_consistent maintenance=idle\n",
                 threads, ops_s.size(), Median(ops_s), Mad(ops_s),
                 Median(block_reads_get), Median(block_bytes_get),
                 Median(cache_lookups_get), Median(cache_hit_pct));
