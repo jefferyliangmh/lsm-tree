@@ -106,7 +106,8 @@ static bool WaitForCompactionQuiescence(lsm::DB& db, const lsm::Stats& baseline,
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    *snapshot = db.GetStats(true);
+    // Timeout means maintenance may still be active; retain a weak diagnostic snapshot.
+    *snapshot = db.GetStats();
     return false;
 }
 
