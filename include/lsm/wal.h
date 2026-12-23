@@ -286,6 +286,8 @@ namespace lsm {
         }
         // 读取写路径分段统计快照（relaxed 读，允许轻微滞后）。
         WriteStats GetWriteStats() const noexcept;
+        // true 仅在没有后台预算刷盘 SyncLoop 生产者时才对 WAL 计时字段置静止标志；
+        // 若 SyncLoop 的 jthread 仍 joinable，WAL 子字段继续保持 weakly_consistent。
         WriteStats GetWriteStats(bool quiescent_snapshot) const noexcept;
 
     private:

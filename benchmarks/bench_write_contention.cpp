@@ -322,16 +322,20 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
         }
 
         const auto& wp = stats.write_path;
-        const auto duration_ns_per_op = [total_operations, &stats](
+        const auto duration_ns_per_op = [total_operations](
             const lsm::DurationSnapshot& duration) -> std::string {
             if (total_operations == 0 || !duration.EstimatedTotalNsAvailable())
                 return "unavailable";
             return std::to_string(static_cast<double>(duration.EstimatedTotalNs()) /
                 static_cast<double>(total_operations));
         };
-        const auto raw_ns_per_op = [total_operations, &stats](uint64_t total_ns,
-            uint64_t calls) -> std::string {
-            if (total_operations == 0 || calls == 0)
+        // sync_wal=true 且启用预算刷盘时，后台 SyncLoop 仍可能在该快照后
+        // 完成最后一次 Seal/Sync；它的累计 Sync 标量不是已排空的稳定窗口。
+        const bool background_wal_sync = sync &&
+            (opt.wal_sync_interval_us > 0 || opt.wal_bytes_per_sync > 0);
+        const auto raw_ns_per_op = [total_operations, background_wal_sync](
+            uint64_t total_ns, uint64_t calls) -> std::string {
+            if (total_operations == 0 || calls == 0 || background_wal_sync)
                 return "unavailable";
             return std::to_string(static_cast<double>(total_ns) /
                 static_cast<double>(total_operations));
@@ -393,7 +397,7 @@ bool RunBench(int threads, bool sync, bool collect_stats, uint64_t ops_per_threa
         PrintPercentile("write_p50", wp.write_latency, 50.0);
         PrintPercentile("write_p95", wp.write_latency, 95.0);
         PrintPercentile("write_p99", wp.write_latency, 99.0);
-        std::printf(" weak_snapshot=%d\n", stats.weakly_consistent ? 1 : 0);
+        std::printf(" stats_consistency=weakly_consistent\n");
     }
 
     // DB 析构（含最终 Flush/Compact）已在计时外完成，再清理目录。

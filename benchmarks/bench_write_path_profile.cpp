@@ -240,6 +240,11 @@ void AddRawNanos(std::vector<ProfileRow>* rows, const char* key,
     if (operations == 0) details += "; NO_OPERATIONS";
     rows->push_back({ key, node, metric, value, valid, method, details, 2 });
 }
+void AddUnavailable(std::vector<ProfileRow>* rows, const char* key,
+    const char* node, const char* metric, const char* method, const char* reason) {
+    rows->push_back({ key, node, metric, 0.0, false, method,
+        std::string("unavailable; ") + reason, 2 });
+}
 void AddGauge(std::vector<ProfileRow>* rows, const char* key,
     const char* node, const char* metric, uint64_t value,
     const char* unit, const char* method, const char* note = "") {
@@ -533,8 +538,18 @@ void BuildAndPrintAttribution(const lsm::Stats& before_stats,
     AddRawNanos(&rows,"wal_ticket_wait_ns","WAL","legacy_ticket_order_wait",b.wal_ticket_wait_ns,a.wal_ticket_wait_ns,operations,"缩短编码顺序等待","spin + cv");
     AddRawNanos(&rows,"wal_cas_completion_wait_ns","WAL-CAS","CAS_writer_completion_wait",b.wal_cas_completion_wait_ns,a.wal_cas_completion_wait_ns,operations,"优化 leader 服务时间/排队","inclusive，和 I/O 重叠");
     AddRawNanos(&rows,"wal_append_io_ns","WAL-I/O","WritableFile_Append",b.wal_append_io_ns,a.wal_append_io_ns,operations,"优化批写/系统调用频率","Append call");
-    AddRawNanos(&rows,"wal_flush_to_os_ns","WAL-I/O","WritableFile_Flush",b.wal_flush_to_os_ns,a.wal_flush_to_os_ns,operations,"优化缓冲排空频率","不等于 fsync");
-    AddRawNanos(&rows,"wal_sync_ns","WAL-I/O","WritableFile_Sync",b.wal_sync_ns,a.wal_sync_ns,operations,"合理批量化 Sync，不改变 sync 契约","durability");
+    // WAL 预算刷盘模式下，后台 SyncLoop 也会更新 Flush-to-OS/Sync 原始计时器。
+    // 若 WAL prepare-write 字段仍为弱一致，禁止把这些标量差分报成精确窗口值。
+    const bool wal_sync_metrics_quiescent =
+        !b.wal_prepare_write.weakly_consistent &&
+        !a.wal_prepare_write.weakly_consistent;
+    if (wal_sync_metrics_quiescent) {
+        AddRawNanos(&rows,"wal_flush_to_os_ns","WAL-I/O","WritableFile_Flush",b.wal_flush_to_os_ns,a.wal_flush_to_os_ns,operations,"优化缓冲排空频率","不等于 fsync");
+        AddRawNanos(&rows,"wal_sync_ns","WAL-I/O","WritableFile_Sync",b.wal_sync_ns,a.wal_sync_ns,operations,"合理批量化 Sync，不改变 sync 契约","durability");
+    } else {
+        AddUnavailable(&rows,"wal_flush_to_os_ns","WAL-I/O","WritableFile_Flush","unavailable","budgeted background WAL sync producer remains active");
+        AddUnavailable(&rows,"wal_sync_ns","WAL-I/O","WritableFile_Sync","unavailable","budgeted background WAL sync producer remains active");
+    }
     AddRawNanos(&rows,"flush_mutex_wait_ns","Flush","flush_mu_wait",b.flush_mutex_wait_ns,a.flush_mutex_wait_ns,operations,"减少 Flush 串行等待","lock wait only");
     AddRawNanos(&rows,"flush_mutex_hold_ns","Flush","flush_mu_hold",b.flush_mutex_hold_ns,a.flush_mutex_hold_ns,operations,"缩短 Flush 临界区","actual owned hold; excludes wait");
     AddRawNanos(&rows,"compaction_mutex_wait_ns","Compaction","compaction_mu_wait",b.compaction_mutex_wait_ns,a.compaction_mutex_wait_ns,operations,"降低 Compaction 锁竞争","lock wait only");

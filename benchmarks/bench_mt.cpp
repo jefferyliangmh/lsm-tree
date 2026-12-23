@@ -219,19 +219,27 @@ static void PrintWritePathDelta(const lsm::WritePathStats& before,
         ns_per_op(wal), share(wal), ns_per_op(mem_lock), share(mem_lock),
         ns_per_op(mem_add), share(mem_add),
         ns_per_op(rotation), share(rotation));
-    std::printf("[WAL-DETAIL] avg ns/op: mutex=%.0f queue=%.0f append_io=%.0f sync=%.0f; "
+    // WAL 预算模式下，后台 SyncLoop 也会更新 Sync 原始计时器；
+    // 若 WAL 自身的 prepare-write 端点仍是弱一致，则不能把 Sync 标量伪报为精确 ns/op。
+    const bool wal_sync_window_valid =
+        !before.wal_prepare_write.weakly_consistent &&
+        !after.wal_prepare_write.weakly_consistent;
+    const std::string wal_sync_ns_per_op = wal_sync_window_valid
+        ? std::to_string(ns_per_op(Delta(before.wal_sync_ns, after.wal_sync_ns)))
+        : "N/A(reason=background_wal_sync)";
+    std::printf("[WAL-DETAIL] avg ns/op: mutex=%.0f queue=%.0f append_io=%.0f sync=%s; "
         "batches=%llu records=%llu avg_batch=%.2f\n",
         ns_per_op(Delta(before.wal_mutex_wait_ns, after.wal_mutex_wait_ns)),
         ns_per_op(Delta(before.wal_queue_wait_ns, after.wal_queue_wait_ns)),
         ns_per_op(Delta(before.wal_append_io_ns, after.wal_append_io_ns)),
-        ns_per_op(Delta(before.wal_sync_ns, after.wal_sync_ns)),
+        wal_sync_ns_per_op.c_str(),
         (unsigned long long)batches, (unsigned long long)records,
         batches == 0 ? 0.0 : static_cast<double>(records) / batches);
     // CAS completion wait is per writer and includes leader Append/Sync; it overlaps
     // those stages. Leader batch wait is a separate sampled interval, not additive.
     std::printf("[WAL-CAS] completion_wait_avg_ns/op=%.0f inclusive_overlap=1; "
         "leader_batch_wait_sampled_ms=%.3f avg_sample_ns=%.0f calls=%llu eligible=%llu "
-        "sampling_interval=%u observed_ratio=%.4f adaptive_skips=%llu weak_snapshot=1\n",
+        "sampling_interval=%u observed_ratio=%.4f adaptive_skips=%llu stats_consistency=weakly_consistent\n",
         ns_per_op(cas_completion_wait),
         static_cast<double>(cas_batch_wait_ns) / 1.0e6,
         cas_batch_wait_calls == 0 ? 0.0 :
