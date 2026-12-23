@@ -242,3 +242,11 @@ CI Run 50767979539（commit 0b7720fd15b8c29c75871958e19b940520a7219e）：Linux 
 
 - `bench_amplification` 的 RA 分子在所有 Get 完成后、调用 `Compact()` 之前截取，避免把随后 compaction 的输入读取混进点查 RA。WA/SA 仍使用 Compact 后的最终状态。
 - 任一 Put、Flush、Get 一致性检查或 Compact 失败均令该行失败；任一行失败时整个基准返回非零退出码，防止无效测量被当作有效结果。
+
+
+## 20. 调参工具结果字段审计（2026-12-23）
+
+- `lsm_tune` quick/full 每候选轮数统一为 5/7；2/3 轮只适合早期探索，不足以作为方案比较依据。选择仍是候选中位写吞吐最大值，3% 范围内保守优先；输出必须同时解释混合吞吐、尾延迟和背压数据，不能将自动选择结果直接视为生产默认值。
+- 写延迟采样保留纳秒原值，P95/P99 使用最近秩 `rank=ceil(p*N)`，数组下标为 `rank-1`。输出字段单位明确为 ns，避免先转整数微秒导致亚微秒样本变成 0。
+- `pending_bytes_snapshot` 是每轮收尾 `GetStats()` 的瞬时值，不是负载期间峰值；JSON schema v3 改名为 `median_pending_bytes_snapshot`。不得把它用于描述最大积压或持续增长趋势；峰值应来自 Soak 采样窗口的 high-water 数据。
+- `lsm_tune` 的吞吐主评分仍是有限工作负载下的候选筛选，不包含后台稳态吞吐。写阶段和 mixed 阶段分别计时；mixed ops/s 的 operation 单位是读或写操作总数，不是写请求数。sync_wal=0/1 是不同持久化契约，不可合并比较。

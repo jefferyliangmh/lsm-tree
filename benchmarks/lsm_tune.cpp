@@ -33,8 +33,8 @@
 // 命令行:
 //   lsm_tune [--mode quick|full] [--threads N] [--sync-wal 0|1]
 //            [--out 文件.json] [--db-root 目录] [--verify 文件.json]
-//   quick（默认）: 每候选 2 轮，预写 5 万键，每线程 5 万 ops；
-//   full         : 每候选 3 轮，预写 20 万键，每线程 20 万 ops（≈验收口径）。
+//   quick（默认）: 每候选 5 轮，预写 5 万键，每线程 5 万 ops；
+//   full         : 每候选 7 轮，预写 20 万键，每线程 20 万 ops（≈验收口径）。
 //   --verify     : 不搜索，加载 JSON 的 options 与负载口径复测 1 轮并对比。
 //   --db-root    : 基准目录根（默认系统临时目录）；应指向原生文件系统，
 //                  WSL /mnt/c 之类不落真盘的路径会让结论无效。
@@ -46,6 +46,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -252,7 +253,7 @@ struct Config {
     int ops_override = 0;              // 每线程操作数覆盖（0=按档位默认）
     int preload_override = 0;          // 预写键数覆盖（0=按档位默认）
 
-    int rounds() const { return full ? 3 : 2; }          // 每候选轮数
+    int rounds() const { return full ? 7 : 5; }          // 每候选轮数
     int ops_per_thread() const {
         return ops_override > 0 ? ops_override : (full ? 200000 : 50000);
     }
@@ -266,12 +267,12 @@ struct RunResult {
     bool valid = false;
     double write_ops = 0;      // 并发写吞吐（ops/s，主评分）
     double mixed_ops = 0;      // 混合读写吞吐（ops/s，参考）
-    uint64_t write_p95 = 0;    // 写延迟 p95（µs，每 64 次采样）
-    uint64_t write_p99 = 0;    // 写延迟 p99（µs）
+    uint64_t write_p95_ns = 0;    // 写延迟 P95（ns，每 64 次采样）
+    uint64_t write_p99_ns = 0;    // 写延迟 P99（ns）
     uint64_t slowdowns = 0;    // 全程 slowdown 短睡次数
     uint64_t stops = 0;        // 全程 stop 阻塞次数
     size_t immutable_peak = 0; // immutable 队列峰值（背压健康度）
-    uint64_t pending_bytes = 0; // D.4: 待归并字节峰值口径（写停预警，C.3）
+    uint64_t pending_bytes_snapshot = 0; // 收尾瞬时值，不是运行期峰值
 };
 
 // RAII 目录清理器：任何退出路径都删除本轮数据库目录；失败仅告警。
@@ -357,7 +358,7 @@ static RunResult RunOne(const lsm::Options& base, const Config& cfg,
                     }
                     if (i % 64 == 0)
                         samples.push_back(static_cast<uint64_t>(
-                            std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 Clock::now() - op_start).count()));
                 }
             });
@@ -378,11 +379,11 @@ static RunResult RunOne(const lsm::Options& base, const Config& cfg,
         std::vector<uint64_t> samples;
         // 循环: 拼接各线程样本。
         for (auto& s : latency_by_thread) samples.insert(samples.end(), s.begin(), s.end());
-        // 分支: 有样本才排序取分位（p*(n-1) 向下取整，与 bench_mt 同口径）。
+        // 分支: 有样本才排序取分位（最近秩分位，保留纳秒精度；避免亚微秒样本截断为 0）。
         if (!samples.empty()) {
             std::sort(samples.begin(), samples.end());
-            result.write_p95 = samples[static_cast<size_t>(0.95 * (samples.size() - 1))];
-            result.write_p99 = samples[static_cast<size_t>(0.99 * (samples.size() - 1))];
+            result.write_p95_ns = samples[static_cast<size_t>(std::ceil(0.95 * samples.size())) - 1];
+            result.write_p99_ns = samples[static_cast<size_t>(std::ceil(0.99 * samples.size())) - 1];
         }
 
         // 显式 Flush：混合阶段面对确定磁盘布局（与 bench_mt 一致）。
@@ -442,7 +443,7 @@ static RunResult RunOne(const lsm::Options& base, const Config& cfg,
         result.slowdowns = stats.write_slowdowns;
         result.stops = stats.write_stops;
         result.immutable_peak = stats.immutable_memtables_peak;
-        result.pending_bytes = stats.pending_compaction_bytes;   // D.4
+        result.pending_bytes_snapshot = stats.pending_compaction_bytes;
         result.valid = true;
     } catch (const std::exception& e) {
         // DB 构造/运行异常（非法配置、目录权限等）→ 本轮作废并打印原因。
@@ -467,7 +468,7 @@ struct Candidate {
     double median_p99 = 0;
     double median_slowdowns = 0;
     double median_stops = 0;
-    double median_pending_bytes = 0;   // D.4: 待归并字节中位（写停预警）
+    double median_pending_bytes_snapshot = 0;   // D.4: 待归并字节中位（写停预警）
 };
 
 // 一个阶段：被扫描的选项维度 + 候选列表 + 胜者下标。
@@ -485,11 +486,11 @@ static void Summarize(Candidate* c) {
     for (const auto& r : c->runs) {
         w.push_back(r.write_ops);
         m.push_back(r.mixed_ops);
-        p95.push_back(static_cast<double>(r.write_p95));
-        p99.push_back(static_cast<double>(r.write_p99));
+        p95.push_back(static_cast<double>(r.write_p95_ns));
+        p99.push_back(static_cast<double>(r.write_p99_ns));
         sl.push_back(static_cast<double>(r.slowdowns));
         st.push_back(static_cast<double>(r.stops));
-        pb.push_back(static_cast<double>(r.pending_bytes));   // D.4
+        pb.push_back(static_cast<double>(r.pending_bytes_snapshot));
     }
     c->median_write = Median(std::move(w));
     c->median_mixed = Median(std::move(m));
@@ -497,7 +498,7 @@ static void Summarize(Candidate* c) {
     c->median_p99 = Median(std::move(p99));
     c->median_slowdowns = Median(std::move(sl));
     c->median_stops = Median(std::move(st));
-    c->median_pending_bytes = Median(std::move(pb));   // D.4
+    c->median_pending_bytes_snapshot = Median(std::move(pb));   // D.4
 }
 
 // 功能: 执行一个阶段的全部轮次并选出胜者。
@@ -522,10 +523,10 @@ static bool RunStage(Stage* stage, const Config& cfg, const fs::path& root,
             }
             cand.runs.push_back(res);
             std::printf("  [%s] round %d/%d cand=%s: write=%.0f ops/s mixed=%.0f ops/s "
-                "p95=%llu us p99=%llu us slowdowns=%llu stops=%llu\n",
+                "p95=%llu ns p99=%llu ns slowdowns=%llu stops=%llu\n",
                 stage->name.c_str(), r + 1, rounds, cand.label.c_str(),
                 res.write_ops, res.mixed_ops,
-                (unsigned long long)res.write_p95, (unsigned long long)res.write_p99,
+                (unsigned long long)res.write_p95_ns, (unsigned long long)res.write_p99_ns,
                 (unsigned long long)res.slowdowns, (unsigned long long)res.stops);
         }
     }
@@ -617,12 +618,12 @@ static std::string BuildExportJson(const std::vector<Stage>& stages,
     using lsm::options_json::detail::Quote;
     std::string j = "{\n";
     j += "  \"generator\": \"lsm_tune\",\n";
-    // D.4 schema 版本演进：version=2 在 v1 基础上每候选增 median_pending_bytes
+    // D.4 schema 版本演进：version=2 在 v1 基础上每候选增 median_pending_bytes_snapshot
     //   （C.3 写停预警观测），full 档增归并并行/策略阶段。加载端（--verify 与
     //   options_json::Deserialize）只读 \"options\" 子对象，新增字段向后兼容——
-    //   v1 旧文件仍可加载（缺 median_pending_bytes 时按 0 处理）。
-    j += "  \"version\": 2,\n";
-    j += "  \"schema_notes\": \"v2: +median_pending_bytes per candidate; full mode adds compaction parallelism/style stages; v1 files remain loadable\",\n";
+    //   v1 旧文件仍可加载（缺 median_pending_bytes_snapshot 时按 0 处理）。
+    j += "  \"version\": 3,\n";
+    j += "  \"schema_notes\": \"v3: nearest-rank nanosecond latency; pending bytes are final instantaneous snapshots, not peaks; v1/v2 options remain loadable\",\n";
     j += "  \"generated_at\": " + Quote(TimestampLocal()) + ",\n";
     // 机器指纹：换机器后应重跑调参，此指纹用于人工判断文件是否过期。
     j += "  \"machine\": {\"os\": " + Quote(LSM_TUNE_OS_NAME) +
@@ -657,11 +658,11 @@ static std::string BuildExportJson(const std::vector<Stage>& stages,
             j += "        {\"value\": " + Quote(cd.label) +
                 ", \"median_write_ops\": " + JsonNum(cd.median_write) +
                 ", \"median_mixed_ops\": " + JsonNum(cd.median_mixed) +
-                ", \"median_write_p95_us\": " + JsonNum(cd.median_p95) +
-                ", \"median_write_p99_us\": " + JsonNum(cd.median_p99) +
+                ", \"median_write_p95_ns\": " + JsonNum(cd.median_p95) +
+                ", \"median_write_p99_ns\": " + JsonNum(cd.median_p99) +
                 ", \"median_slowdowns\": " + JsonNum(cd.median_slowdowns) +
                 ", \"median_stops\": " + JsonNum(cd.median_stops) +
-                ", \"median_pending_bytes\": " + JsonNum(cd.median_pending_bytes) +
+                ", \"median_pending_bytes_snapshot\": " + JsonNum(cd.median_pending_bytes_snapshot) +
                 ", \"rounds\": " + JsonNum(static_cast<double>(cd.runs.size())) + "}";
             j += (c + 1 < st.cands.size()) ? ",\n" : "\n";
         }
@@ -745,11 +746,11 @@ static int RunVerify(const Config& cli_cfg, const fs::path& root, uint64_t run_i
         std::fprintf(stderr, "[VERIFY FAIL] correctness errors with recommended options\n");
         return 1;
     }
-    std::printf("[VERIFY] write=%.0f ops/s mixed=%.0f ops/s p95=%llu us p99=%llu us "
+    std::printf("[VERIFY] write=%.0f ops/s mixed=%.0f ops/s p95=%llu ns p99=%llu ns "
         "slowdowns=%llu stops=%llu pending_bytes=%llu\n", res.write_ops, res.mixed_ops,
-        (unsigned long long)res.write_p95, (unsigned long long)res.write_p99,
+        (unsigned long long)res.write_p95_ns, (unsigned long long)res.write_p99_ns,
         (unsigned long long)res.slowdowns, (unsigned long long)res.stops,
-        (unsigned long long)res.pending_bytes);
+        (unsigned long long)res.pending_bytes_snapshot);
     // 分支: 文件记录了 final_write_ops 才做对比（旧文件/手工文件可能没有）。
     if (ExtractNumber(text, "final_write_ops", &d) && d > 0) {
         const double ratio = res.write_ops / d;
@@ -768,8 +769,8 @@ static void PrintUsage() {
     std::fprintf(stderr,
         "usage: lsm_tune [--mode quick|full] [--threads N] [--sync-wal 0|1]\n"
         "                [--out file.json] [--db-root dir] [--verify file.json]\n"
-        "  quick (default): 2 rounds/candidate, 50000 preload keys, 50000 ops/thread\n"
-        "  full           : 3 rounds/candidate, 200000 preload keys, 200000 ops/thread\n"
+        "  quick (default): 5 rounds/candidate, 50000 preload keys, 50000 ops/thread\n"
+        "  full           : 7 rounds/candidate, 200000 preload keys, 200000 ops/thread\n"
         "  --verify       : load a recommended JSON and re-measure one round\n");
 }
 

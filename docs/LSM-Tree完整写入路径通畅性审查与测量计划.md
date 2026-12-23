@@ -1592,3 +1592,32 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 - **同 runner A/B 的 baseline 侧数据（CI #1593）**：1 thread 的 disabled/counters-only/1:64/1:1 中位数分别为 611.3/845.5/880.3/2346.4 ns/op；4 threads 分别为 748.0/864.2/882.0/1423.9 ns/op。这些数值是 baseline revision 在五个交错 A/B round 中的 round 中位数再取中位数，属于版本对照数据，不是独立测量开销主校准。按该组数据相对 disabled 计算，1:64 约为 +44.0%（1 thread）/+17.9%（4 threads），counters-only 约为 +38.3%/+15.5%，1:1 约为 +284.0%/+90.1%；这些比例仅作该 A/B harness 下的参考，不能替代 #1591 主校准结果。1:1 采样代价很高；counters-only 也并非零成本。应在报告中始终显式标注实验批次与测量模式，性能结论优先使用 disabled 或经校准的低开销配置。
 - 已验证：历史 worktree 缺失 `bench_temp_dir.h` 的问题修复有效；A/B 两边使用相同 harness，五轮均执行；Linux GCC/TSan 成功。
 - 未验证/待处理：本轮 sustained Flush builder Soak 未执行；尚未完成真实库完整性能矩阵、持续 Flush Soak、CAS/Flush builder 的正式五轮性能比较；Windows 整体验证仍按计划留到合并主分支前。不得把本次 Put-only A/B 解释为整个 TLS-cache 优化的最终性能结论。
+
+
+## 20. 2026-12-23 全量结果参数审查
+
+本轮统一审查输出字段时采用以下判定：每个字段必须有定义、单位、统计窗口、分母/样本数、采集状态和有效性边界。不能确认的字段标为 unavailable，不得以 0 代替缺失或未触发。
+
+| 输出工具/字段组 | 参数含义与可测性结论 | 使用边界 |
+|---|---|---|
+| `lsm_tune` workload | mode、threads、preload_keys、ops_per_thread、sync_wal、rounds、latency_sample_interval、value_bytes | 记录了负载规模，但仅适用于该合成 workload；sync=0/1 分开解释 |
+| `lsm_tune` write/mixed | write_ops/s、mixed_ops/s、P95/P99、slowdowns、stops | write 与 mixed 是不同阶段；mixed 的 ops 是读写操作总数；延迟为每 64 次采样的近似样本统计 |
+| `lsm_tune` pending bytes | 收尾时 pending_compaction_bytes 瞬时快照 | 不代表运行期峰值；schema v3 使用 `median_pending_bytes_snapshot` |
+| `lsm_soak` workload/config | seconds、keys、threads、read_pct、vmin/vmax、sync、sample_secs、profile、measure_write_path、sample_every、flush/compaction threads、MemTable 阈值、L0 trigger、门禁阈值 | 必须同时归档环境变量覆盖后的 `soak_config`，仅命令行头不足以复现实验 |
+| `lsm_soak` sample | write_entries、gets、flushes、compactions、immutable、queue/backlog、RSS、handles、pending bytes | 采样点瞬时值；峰值必须明确由样本最大值计算；采样间隔与实际窗口秒数同时保留 |
+| `lsm_soak` queue | queued、backlog(queued+running)、inflight、submitted/started/completed delta、rate、mean wait、oldest queue/inflight age、aggregate task run time | task-run 是并行 worker 累计时间，不能当墙钟时间；oldest age 是瞬时年龄；任务计数须分清 scheduler 工单与成功发布的 SST |
+| `lsm_soak` latency/profile | sampled calls、eligible、sample_every、sampling scope、mixed intervals、overflow、estimated/sampled duration、P50/P95/P99 | 采样外推仅在分母、单调性、无溢出及采样策略一致时有效；父子/并行阶段不可相加 |
+| `lsm_soak` final | quiescence、pending bytes、四种 oldest age、backlog/inflight、submitted/started/completed、flush publish、compaction completed/output bytes | 只有 quiescent 状态才可解释最终直方图；最终显式 Flush/Compact 不得计入负载期覆盖门禁 |
+| `lsm_write_path_profile` | key/node/metric/value/method/details、valid、baseline delta | value=0 且 valid=false 表示不可用，不能解释成真实零；百分位为桶上界区间近似 |
+| `lsm_bench_write_contention` | sync_wal、collect_stats、threads、repeat、operations、elapsed、throughput、write outcomes、WAL batches/records、avg batch、stage estimates、sampled/eligible、P50/P95/P99 | Put-only 计时不代表 Flush/Compaction 稳态；阶段 ns/op 是并发累计工作量外推，不是可相加的墙钟分解 |
+| `lsm_bench_metrics_overhead` | disabled/counters-only/1:64/1:1、threads、repeat/order、elapsed、ns/op、effective throughput、eligible/sampled、stage coverage、median/MAD/CV/paired overhead | 只测 Put-only 观测扰动；低频阶段覆盖次数独立报告；不可把 1/64 解释为总开销也缩小到 1/64 |
+| `bench_amplification` | keys/reads、Put/Get throughput、P99、sample count、Flush batches、maintenance drain、Flush/Compaction output、L0、RA、SST_WA、SA、FPR probes/cache counters | 四次前台显式 Flush 与后台 Compaction 分开；FPR 仅统计 missing-key filter decisions；Smoke 不作为正式策略结论 |
+| `bench_flush_breakdown` | 组件阶段耗时 | 裸文件/独立组件代理微基准，不是 DB::Flush 真实阶段分解 |
+| `bench_mt` | 并发工作量、阶段累计时间、clean_open_ms、verify_ms | clean restart 不等于 crash WAL replay；并行累计时间不可相加为总耗时 |
+
+### 已修正的结果参数问题
+
+- `lsm_tune` 延迟采样此前先转整数微秒，亚微秒样本会截断为 0；现改为纳秒保留，并按最近秩计算 P95/P99。
+- `lsm_tune` quick/full 原为 2/3 轮，现改为 5/7 轮，满足至少五轮的比较下限。
+- `pending_bytes` 原字段实际为收尾瞬时快照，现改为 `pending_bytes_snapshot`，JSON schema 升为 v3，并明确不是峰值。
+- 本表是输出参数解释和使用边界，不代表所有路径均已完成正式性能覆盖；缺少独立环境元数据或真实负载覆盖的项目仍须由 CI 归档与专项基准补齐。
