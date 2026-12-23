@@ -172,6 +172,48 @@
 
 **当前结论**：流水化在架构上有明确的潜在收益，但属于 WAL completion 状态机重构，不是局部移动 callback。下一步先设计 sync-order、descriptor 所有权、waiter 完成、sticky failure 与 shutdown 协议，再统一实施 legacy/CAS 两路径；未完成上述证明前不改生产代码。
 
+### 2.13 第七轮审查：completion descriptor 与顺序队列协议
+
+基于当前 WAL/DB 锁结构，形成可实施的协议草案。该协议仍保留 WAL v2、WAL Sync 和 MANIFEST durable-boundary Sync，不改变 API 的成功返回条件。
+
+**Descriptor 结构与分配时机**
+
+每个需要 MANIFEST durable boundary 的物理 Sync group 使用一个不可变完成描述符，至少包含：
+
+- `sync_order`、generation、segment、durable_size、last_sequence；
+- legacy 的 `first_ticket/last_ticket`；
+- CAS 的 `first_sequence/last_sequence`、批内节点链首尾和节点数；
+- WAL Sync 结果/ready 状态、完成通知（promise/future 或等价无分配等待对象）；
+- intrusive `next` 指针，供队列以 `unique_ptr` 链接，入队不再分配内存。
+
+Descriptor、通知状态和 CAS 节点引用必须在 WAL Append/Sync 前准备好。不能在 WAL 已经 Sync 成功后再因 `make_shared`、vector 扩容或 queue node 分配失败而丢失 boundary 请求。队列采用 intrusive FIFO，入队只移动所有权，不分配节点。
+
+**全局顺序线性化**
+
+- 同一活动 segment 的普通严格写入仍由 `io_mu_` 串行化 Append + Sync。Sync 成功后，必须在释放 `io_mu_` 前分配 `sync_order` 并把 descriptor 入 FIFO；后续 Sync 不可能越过前一 descriptor 的入队点。
+- 编号 WAL 的封段 Sync 在 `SealActiveSegment` 中发生于新 segment 已可写之后，不能简单在封段 Sync 返回后才排队。必须在持有 `mu_ -> io_mu_`、交换活动句柄并向新 segment 开放写入之前，先保留一个 FIFO descriptor 位置；旧 segment 的 Sync 在锁外执行，完成后将该 descriptor 标记 ready。metadata worker 遇到 FIFO 头部尚未 ready 时等待，不得越过它提交后续 segment 的 boundary。
+- `SyncFileInPlace` 在 `io_mu_` 内完成 Flush/Sync，可在释放锁前直接入队。FinalSync/StopAndSync 必须等待此前及最终 Sync 对应的所有 descriptor 完成。
+- `publish_segments` 仍在 segment 被新写者使用前完成；generation retire/obsolete 必须等旧 WAL 的 boundary 队列完全排空。现有 `wal_metadata_mu_` 仍是 DB/VersionSet 元数据串行化锁；worker FIFO 是 WAL 内部顺序保证，二者职责不同。
+- 现有 `CommitWalDurableBoundary` 对旧 boundary 的幂等忽略和 size/sequence 双维单调校验保留为防御层，不能依赖它修补正常路径的乱序。
+
+**双水位与调用者完成语义**
+
+- legacy 增加独立的 WAL-synced ticket 水位；现有 `flushed_ticket_` 保持“boundary 已提交、调用者可成功返回”的含义。leader 在 descriptor 入队后即可释放 `leader_active_`，新 leader 可处理后续 group；旧 ticket waiter 只能等待 boundary committed 或 sticky failure。
+- CAS 增加独立的 WAL-synced sequence 水位；下一次 `DrainCas` 从该水位之后继续消费，不能继续用 boundary committed 的 `cas_flushed_seq_` 作为下一批起点。现有 `cas_flushed_seq_` 继续代表可返回成功的持久化完成水位。
+- CAS descriptor 对批内每个节点额外持有一个引用，再把节点链从 `cas_hold_head_` 转交给 descriptor。worker 在 boundary 成功/失败后写入 `ok`，以 release store 发布 `done`，再释放 descriptor 引用；producer 仍持有自己的引用，MPSC sentinel 的保留引用独立处理。descriptor 仅按节点数遍历，不能假设批尾 `next` 永远不再被 producer 更新。
+- 物理 group 内所有 legacy ticket/CAS node 只有在其覆盖的 MANIFEST boundary 成功后才能完成。非严格/预算模式不创建严格 boundary waiter，维持原有语义。
+
+**失败传播、背压与线程生命周期**
+
+- worker 每次只在不持有队列锁时调用 DB callback；callback 返回后再发布完成水位。worker 不持有 boundary queue mutex 调用 `VersionSet`，也不在回调期间持有 `io_mu_`。
+- 第一个 boundary callback 失败成为 WAL sticky error。该 descriptor 和队列中所有后继 descriptor 均以同一首个错误完成；后继不再尝试写 MANIFEST。已经 WAL Sync 的 group 仍是结果不确定，任何 waiter 都不得收到成功。
+- descriptor 队列必须有界，初始上限建议 8 个在途 group。Sync 生产者在进入 Append/Sync 前预留 slot；达到上限时在不持有 `mu_`/`io_mu_` 的条件下等待 worker 释放 slot。封段路径也要先预留 slot，再切换活动文件，避免队列满时留下无法排队的已封段。
+- WAL 构造时启动 metadata worker；线程创建失败作为 WAL open/初始化错误返回。worker 由 WAL 持有，DB::Impl 当前声明顺序为 `VersionSet versions_` 在 `std::unique_ptr<WAL> wal_` 之前，故 WAL 析构先于 VersionSet 析构。WAL 析构必须先停止新任务、排空/失败全部 descriptor、唤醒所有 waiter，再 join worker。
+- `StopAndSync` 先关闭/等待 writer admission 和 WAL I/O，再执行 FinalSync，最后等待 boundary 队列 drain；`RetireGeneration` 只有在这一步成功后才能交接新代际。worker 失败时所有等待者必须被唤醒，不能依赖析构阶段传播错误。
+- 锁序约束：生产者可在 `io_mu_ -> boundary_queue_mu_` 下完成 descriptor 入队；worker pop 后立即释放 queue mutex，再调用 DB callback（其内部锁序是 `wal_metadata_mu_ -> VersionSet`），最后独立更新 WAL waiter 状态。worker 不得在持有 queue mutex 时获取 `mu_`、`io_mu_` 或 `wal_metadata_mu_`，避免形成反向锁序。
+
+**实施前置条件**：先为普通严格 group、CAS group、sealed segment group 分别定义可注入的状态转移点；用 deterministic barrier 测试证明 FIFO 预留顺序、worker 暂停期间后续 WAL group 可继续 Sync、队列满时 admission 有界阻塞、callback 失败时所有已排队 waiter 均被唤醒。以上证明完成后才开始 WC-2 生产代码改造。
+
 ## 3. 关键设计问题：Commit 证明与 MANIFEST 边界
 
 显式 WAL Commit marker 仅是一个候选方向，不是当前默认实施决策。只有产品明确要求 WriteBatch 在崩溃恢复中也全有或全无时，才继续评估该格式变更。若启用，数据记录与 Commit 记录需先完整 Append，再执行 WAL Sync；Commit 记录可包含：
