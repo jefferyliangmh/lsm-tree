@@ -290,6 +290,64 @@ jobs:
                 | tee "out/ci/mt-cas-sync-diagnostic-t${threads}-${mode}.log"
             done
           done
+      - name: Strict per-batch durable-sync writer-count scaling (1/2/4/8 writers; 5 interleaved rounds)
+        # LSM_WAL_SYNC_INTERVAL_US=0：每批返回前完成 WAL 持久化；与 10ms background sync 和 sync_wal=0 完全分开。
+        # diagnostics=0 测吞吐；/usr/bin/time 记录整个 benchmark 进程的 CPU/RSS/context-switch 成本。
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-cas-strict-sync-followup]')
+        timeout-minutes: 180
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci
+          for round in 1 2 3 4 5; do
+            case "$round" in
+              1) modes="0 fixed5 adaptive5" ;;
+              2) modes="adaptive5 0 fixed5" ;;
+              3) modes="fixed5 adaptive5 0" ;;
+              4) modes="0 adaptive5 fixed5" ;;
+              5) modes="fixed5 0 adaptive5" ;;
+            esac
+            for threads in 1 2 4 8; do
+              for mode in $modes; do
+                case "$mode" in
+                  0) batch_us=0; adaptive=0 ;;
+                  fixed5) batch_us=5; adaptive=0 ;;
+                  adaptive5) batch_us=5; adaptive=1 ;;
+                esac
+                log="out/ci/mt-cas-strict-sync-t${threads}-${mode}-r${round}.log"
+                time_log="out/ci/mt-cas-strict-time-t${threads}-${mode}-r${round}.log"
+                echo "[cas-strict-sync] round=$round threads=$threads mode=$mode sync_wal=1 sync_interval_us=0 diagnostics=0"
+                /usr/bin/time -v -o "$time_log" timeout --signal=TERM --kill-after=30s 5m \
+                  env LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$batch_us" \
+                    LSM_CAS_BATCH_ADAPTIVE="$adaptive" LSM_WAL_SYNC_INTERVAL_US=0 \
+                    ./build-linux/lsm_bench_mt "$threads" 100000 100000 1 \
+                    "/tmp/lsm_mt_cas_strict_t${threads}_${mode}_r${round}" 0 \
+                  | tee "$log"
+              done
+            done
+          done
+      - name: Strict per-batch durable-sync CAS wait-path diagnostic (1/2/4/8 writers)
+        # 仅做路径归因，不将 diagnostics=1 的吞吐纳入 A/B；较小工作量控制诊断成本。
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-cas-strict-sync-followup]')
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci
+          for threads in 1 2 4 8; do
+            for mode in 0 fixed5 adaptive5; do
+              case "$mode" in
+                0) batch_us=0; adaptive=0 ;;
+                fixed5) batch_us=5; adaptive=0 ;;
+                adaptive5) batch_us=5; adaptive=1 ;;
+              esac
+              echo "[cas-strict-diagnostic] threads=$threads mode=$mode sync_wal=1 sync_interval_us=0 diagnostics=1"
+              timeout --signal=TERM --kill-after=30s 5m \
+                env LSM_WAL_CAS=1 LSM_CAS_BATCH_US="$batch_us" \
+                  LSM_CAS_BATCH_ADAPTIVE="$adaptive" LSM_WAL_SYNC_INTERVAL_US=0 \
+                  ./build-linux/lsm_bench_mt "$threads" 20000 20000 1 \
+                  "/tmp/lsm_mt_cas_strict_diag_t${threads}_${mode}" 1 \
+                | tee "out/ci/mt-cas-strict-diagnostic-t${threads}-${mode}.log"
+            done
+          done
       - name: CAS batch wait-path diagnostic (0/fixed/adaptive; not a throughput comparison)
         if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
@@ -433,6 +491,9 @@ jobs:
             out/ci/mt-cas*.log
             out/ci/mt-cas-sync-scale-*.log
             out/ci/mt-cas-sync-diagnostic-*.log
+            out/ci/mt-cas-strict-sync-*.log
+            out/ci/mt-cas-strict-diagnostic-*.log
+            out/ci/mt-cas-strict-time-*.log
             out/ci/mt-flush*.log
             out/ci/soak-flush*.log
             out/ci/write-contention-walcas0.log
