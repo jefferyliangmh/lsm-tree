@@ -267,3 +267,94 @@ throughput ≈ 1 / max(WAL service, MANIFEST service, DB Apply service)
 - 三阶段真实仓库实现、Linux/TSan 与性能 A/B。
 
 本次没有修改生产代码或测试代码，不需要编译、测试或触发 CI。
+
+
+## 11. 源码级 ordinal 路径映射（第二轮审查）
+
+本节将 ordinal 方案落实到当前 WAL 实现。审查基于本轮分支源码，而不是仅依据旧设计图。
+
+### 11.1 五类入口与真实 Sync 点
+
+| 路径 | 入口/执行函数 | 当前实际 Sync | 当前 boundary 回调位置 | ordinal 设计要求 |
+|---|---|---|---|---|
+| Legacy/Ticket | `AppendInternal → FlushBatch` | `FlushBatch` 持 `io_mu_` 执行 `file_->Sync()` | 释放 `io_mu_` 后调用 `CommitDurableBoundary` | 在 Sync 前预留 descriptor；在 Sync 成功后、释放全局 Sync 顺序闸门前分配 ordinal 并发布 |
+| CAS Leader | `AppendCasLeader/AppendBatch → DrainCas` | `DrainCas` 持 `io_mu_` 执行 `file_->Sync()` | 释放 `io_mu_` 后调用 `CommitDurableBoundary`，随后才完成 CAS nodes | 与 Legacy 共用同一 descriptor/ordinal 协议；一个物理 drain batch 一个 WAL completion，覆盖其中全部 CAS nodes |
+| Budget SyncLoop | `SyncLoop → SealActiveSegment` | 对封口后的 `sealed` 文件执行 `sealed->Sync()` | Sync 成功后调用 boundary callback | descriptor 在封口/Sync 前预留；必须与活动文件 Sync 共用顺序闸门 |
+| SealActiveSegment | `SealActiveSegment` | 段切换后对旧段执行 Sync；无可用 next 时回退原文件 Sync | sealed Sync 后或回退路径的 `SyncFileInPlace` 中 | 封口操作在取得 Sync 顺序闸门后再交换活动句柄，避免新段 Sync 越过旧段 |
+| FinalSync | `StopAndSync → FinalSync → SyncFileInPlace` | `SyncFileInPlace` 对当前活动文件执行 Flush + Sync | Sync 成功后调用 boundary callback | 与前台 Sync/封口 Sync 共用顺序闸门；FinalSync 的 drain 必须先于 worker 停止/join |
+
+注：Budget SyncLoop 与 SealActiveSegment 是调用关系，不是两次独立的持久化事件；FinalSync 通过 SyncFileInPlace 复用原文件内同步路径。段 high-water 的 `CommitSegmentRange` / `publish_segments` 是段文件创建与发布协议，不是普通 WAL durable boundary，必须保持独立且同步完成。
+
+### 11.2 新增 WAL Sync 顺序闸门
+
+仅使用 `io_mu_` 不足以定义所有 Sync 的统一顺序：活动文件 Sync 持有 `io_mu_`，而封口后的旧段 Sync 在句柄交换后于锁外执行。两者可能并发，ordinal 若只在各自路径分配，不能表达跨文件的全局持久化顺序。
+
+建议新增专用 `sync_order_mu_`，只串行化实际的 WAL Sync 及其 ordinal 发布，不串行化 MANIFEST I/O，也不阻止普通 Append/Flush：
+
+1. 所有会执行 WAL Sync 的路径先取得 `sync_order_mu_`。
+2. descriptor、token/waiter 容量和队列发布槽必须在取得该锁、进入不可逆 Sync 之前预留；队列满时在锁外背压。
+3. 活动文件 Sync 路径采用固定锁序 `sync_order_mu_ → io_mu_`。
+4. `SealActiveSegment` 在真正交换 `file_/next_` 前取得 `sync_order_mu_`，再按既有 `mu_ → io_mu_` 顺序交换句柄，随后对 sealed 文件 Sync。这样后段的 Sync 不会先于已封口前段。
+5. `SyncFileInPlace`、FinalSync、Legacy FlushBatch、CAS DrainCas 均遵守同一顺序闸门；不得出现持有 `io_mu_` 再等待 `sync_order_mu_` 的反向路径。
+6. Sync 成功后，在仍持有 `sync_order_mu_` 时分配单调 ordinal，并把已预留 descriptor 以不分配、不阻塞的方式发布；之后才释放顺序闸门。
+7. Sync 失败不分配 ordinal；预留槽以失败状态回收，WAL 继续 sticky-fail。这样不会产生 ordinal 空洞。
+
+这把锁只覆盖 Sync 的串行化区间和极短的 ordinal 发布，不覆盖 MANIFEST callback/worker 等待。其代价是同一 WAL 代际的物理 Sync 串行化；这是建立可证明全序的必要约束，且 WAL 本身仍可与 MANIFEST、DB Apply 并行。实施时必须测量其等待成本，并确保不把 Append I/O 或 MANIFEST I/O 纳入临界区。
+
+### 11.3 descriptor 的预留、编号、发布、完成、回收
+
+推荐采用有界预分配槽池/环形发布队列，而不是 Sync 后 `std::vector::push_back`：
+
+- **Reserve：**每个潜在 durable event 在进入 Sync 顺序闸门前取得一个槽；槽内的 boundary、generation、segment、sequence、状态和 waiter 容器容量均已准备好。
+- **Assign：**仅 Sync 成功后，在 `sync_order_mu_` 内执行 ordinal 分配。ordinal 与实际 Sync 顺序一一对应。
+- **Publish：**将槽状态以 release 语义发布为 Ready；操作不得分配内存、等待队列空间或调用 MANIFEST。
+- **Consume：**MANIFEST worker 只消费下一个期望 ordinal。更高 ordinal 已发布而低 ordinal 尚未发布时等待，不允许跳过。
+- **Complete：**MANIFEST 成功/失败写入 descriptor 状态并唤醒所有逻辑 waiter；一个物理 WAL group 的多个逻辑写共享同一 boundary completion。
+- **Reclaim：**最后一个 waiter 与 worker 均释放引用后回收槽；代际关闭必须 drain 所有槽和 waiter。
+
+ordinal 只在 Sync 成功后分配，因而不存在“已分配 ordinal、Sync 失败”的常规空洞。仍需用 RAII 处理 Sync 成功后的异常窗口：ordinal 一旦分配，任何后续异常都必须发布 failed/tombstone descriptor，不能让 worker 永久等待该 ordinal。发布操作应设计为 noexcept。
+
+### 11.4 锁序与失败门禁
+
+目标锁序（需要在实现 PR 中通过全局审查确认）：
+
+```text
+sync_order_mu_
+  -> mu_ (仅段交换/现有组提交状态需要时)
+    -> io_mu_
+```
+
+禁止：
+- 持有 `io_mu_` 等待 `sync_order_mu_`；
+- 持有 `sync_order_mu_` 执行 MANIFEST Append/Sync；
+- 持有 descriptor queue mutex 执行文件 I/O；
+- MANIFEST worker 获取 `memtable_mu_`；
+- 队列满时持有 WAL I/O/顺序锁等待消费者。
+
+MANIFEST worker 仍通过 DB 的 `wal_metadata_mu_` 串行化 VersionSet boundary edit 与 Flush/replay-floor/obsolete 提交。descriptor ordinal 解决 WAL durable event 的确定性排序；它不替代 VersionSet 自身的 generation、segment high-water 和 last-sequence 校验。
+
+### 11.5 对五条路径的实施判定
+
+- Legacy/Ticket 与 CAS Leader 可共享同一个 `WalDurableDescriptor` 生产协议；区别只在逻辑 waiter 的收集方式。
+- Budget SyncLoop 不应自行创建第二套队列；它通过 SealActiveSegment 生产同类型 descriptor。
+- SealActiveSegment 的句柄交换必须纳入 Sync 顺序闸门，否则旧段和新段的 Sync 仍可能逆序。
+- FinalSync 必须在关闭 WAL descriptor 准入之前完成最终 descriptor 发布；随后由 DB 侧等待 MANIFEST worker drain，再允许 VersionSet/DB 生命周期结束。
+- `CommitSegmentRange` 和 `publish_segments` 仍属于段可用性/高水位门禁，不能异步化或与普通 boundary descriptor 合并。
+
+## 12. 本轮源码审查结论与状态
+
+**源码映射已完成；协议有一项必要修订：新增跨活动文件与封口文件的 `sync_order_mu_`，并把 SealActiveSegment 的句柄交换纳入该顺序闸门。** 单靠在各个 Sync 返回后做 atomic ordinal fetch-add，虽然能产生某种完成顺序，却不能保证旧段边界先于新段边界；因此不足以作为本库的正确性协议。
+
+| 审查项 | 本轮结论 |
+|---|---|
+| Legacy/Ticket Sync 点 | 已定位：FlushBatch 内 io_mu_ 保护的 Append/Sync |
+| CAS Leader Sync 点 | 已定位：DrainCas 内 io_mu_ 保护的 Append/Sync |
+| Budget SyncLoop | 已定位：SyncLoop 调用 SealActiveSegment |
+| SealActiveSegment | 已定位：句柄交换后 sealed 文件锁外 Sync；必须纳入统一 Sync 顺序闸门 |
+| FinalSync | 已定位：FinalSync 调用 SyncFileInPlace |
+| descriptor 预留与发布 | 协议已定义，尚未实现 |
+| ordinal 全序与锁序 | 已提出 sync_order_mu_ 方案，尚待实现级死锁/竞态审查 |
+| completion token 生命周期 | 尚待下一阶段细化 |
+| C++ 并发原型、真实测试 | 未运行，不能记为通过 |
+
+本轮只完成源码审查和设计文档更新；没有生产代码或测试代码变更，因此不需要编译、测试或触发 CI。
