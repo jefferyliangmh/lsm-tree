@@ -535,5 +535,129 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 
 - 已完成：历史文档与当前专项分支关键源码的定向交叉核对；识别出历史方案中可复用的原则、明确失败/回滚经验，以及当前等待配置注释冲突。
 - 已纳入设计：三级流水线、metadata worker 责任边界、先独立提交后启用聚合的两阶段门槛、历史回滚教训、额外测试和 A/B 指标。
-- 尚未完成：完整调用链锁序审查、metadata descriptor 所有权与 worker shutdown 的代码级证明、VersionEdit 多 boundary 的跨 segment/generation 正确性证明。
+- 已完成定向代码级审查（见第 12 节）；descriptor 所有权/异步完成协议、worker shutdown 的实现证明、VersionEdit 多 boundary 的组合测试仍是实施前门禁，尚未由代码或测试证明。
 - 本次变更只更新设计计划，不修改生产代码，不触发编译、测试或性能 CI。
+
+
+---
+
+## 12. WAL 严格提交路径完整代码审查（2026-12-23）
+
+> 审查对象：当前专项分支 `correctness/wal-commit-strict-durability-optimization-20261223` 的 WAL 写入、durable-boundary 回调、DB 写入完成、VersionSet/MANIFEST 状态机、恢复及代际轮转相关代码。此处“完整审查”指对本专项直接影响的调用链、锁序、错误传播、状态转换和生命周期进行了定向静态审查；不等于已通过新实现的运行时验证，也不代替故障注入/TSan。
+
+### 12.1 当前真实调用链（代码核对）
+
+**严格前台写入：**
+
+1. `DB::WriteInternalT` 先为 sequence completion 预约容量，再调用 `WAL::Append/AppendBatch`。
+2. Legacy/ticket 路径和 CAS leader 路径各自形成物理组；在 `io_mu_` 下顺序 Append，并在要求严格 Sync 时调用 WAL 文件 `Sync()`。
+3. 文件 Sync 成功后捕获精确的 `(generation, segment, durable_size, last_sequence)`，释放 `io_mu_` 后调用 `CommitDurableBoundary`。Legacy/FlushBatch 路径在 leader 的 `FlushBatch` 返回前执行该回调；CAS 路径在发布该批完成状态前执行回调。
+4. DB 回调 `CommitWalDurableBoundary` 获取 `wal_metadata_mu_`，验证 generation/segment 已发布、未 obsolete，以及同段 durable_size/last_sequence 同步前进；再构造一个 `VersionEdit` 调用 `VersionSet::LogAndApply`。
+5. `VersionSet::LogAndApplyLocked` 先复制并校验候选 WAL metadata 状态、准备候选 Version，再执行 MANIFEST Append + Sync。Append/Sync 失败会把 `commit_state_uncertain_` 置为 true，拒绝后续追加。
+6. 只有上述 callback 成功，WAL 组提交才向 DB 返回成功；DB 随后应用 MemTable，调用 `CompleteSequenceRange` 推进连续完成水位，最后才向调用者返回。
+
+**结论：**当前严格写入成功确认包含 WAL 文件 Sync、MANIFEST durable-boundary Append+Sync、MemTable 应用及连续完成发布。Stage 1 的 WAL Sync 成功不是 API 成功点，MANIFEST durable boundary 也不能被降级成后台 best-effort。
+
+**预算模式：**
+- 非显式 Sync 的写入允许在 Flush 到 OS 后返回；后台 `SyncLoop/SyncFileInPlace/SealActiveSegment` 负责 WAL Sync 和 durable-boundary 回调，失败写入 WAL sticky error，由 `StopAndSync` 汇总。
+- 预算模式下显式 `WriteOptions.sync` 仍在返回前执行 WAL Sync 和 boundary callback。
+- 新 worker 必须区分“后台预算持久化事件”和“有严格调用者等待的显式/全局 Sync descriptor”，不能让后台预算语义污染 strict 的完成口径。
+
+### 12.2 确认的架构门禁（P0）
+
+| ID | 发现/约束 | 代码依据 | 对新架构的强制要求 |
+|---|---|---|---|
+| AUD-P0-01 | 当前 WAL callback 是同步返回值契约；WAL leader 在 callback 完成前不能结束当前物理组 | `WAL::FlushBatch`、CAS leader 的 `DrainCas`、`CommitDurableBoundary`；`DB::WriteInternalT` 在 Append 成功后才应用 MemTable | 不能只把 DB callback 改为 enqueue 后立即返回。必须把“WAL 已 Sync”与“boundary 已提交”拆成两个完成阶段，同时保留每个物理组的 completion token；Append 调用者仍须等待自己的 boundary token 后才可应用 MemTable/返回成功 |
+| AUD-P0-02 | 单一 `boundary_committed_ticket/sequence` 标量不足以表达完成状态 | 现有回调在释放 `io_mu_` 后执行；多个线程可能先后完成文件 Sync、却以不同顺序进入 metadata callback；case53 已确定性证明 segment 1 callback 可先于 segment 0 | 每个物理组必须有独立 completion 状态/结果；允许 callback 完成乱序。若另设连续水位，只能表示连续完成前缀，不能拿最大已完成 sequence 冒充连续水位 |
+| AUD-P0-03 | descriptor 到达队列的顺序不等于 WAL Sync/sequence 顺序 | `SealActiveSegment`、`FlushBatch`、`SyncFileInPlace` 都在释放 `io_mu_` 后执行 callback；case53（真实 WAL callback）已覆盖跨 segment 后段先提交 | FIFO 只能定义 worker 的消费顺序，不能假设 enqueue 顺序就是 WAL 顺序。descriptor 至少需要 generation/segment/durable_size/last_sequence 和独立 waiter；同段旧边界迟到时应识别为被新边界覆盖，而不是写入 MANIFEST 或错误地破坏状态 |
+| AUD-P0-04 | 异步 MANIFEST 失败必须恢复当前同步 callback 的 fail-closed 强度 | 当前 callback 失败被写入 WAL `last_error_`；DB 写路径冻结；MANIFEST Append/Sync 失败将 VersionSet commit state 标记 uncertain | worker 必须先发布 generation 级 sticky failure/关闭后续准入，再唤醒所有受影响 waiter；一个 Edit 覆盖的全部 descriptor 均返回失败/结果不确定；不得在失败通知之后继续确认后继 WAL 组 |
+| AUD-P0-05 | WAL 代际退役依赖 StopAndSync 对最终 boundary 的同步完成保证 | `RetireGeneration` 关 writer admission、等待队列/leader/CAS writer 排空，再调用 `StopAndSync` 并校验 replacement；`FinalSync` 还会触发最后一次 boundary callback | 新 worker 必须提供按 generation 的 drain/fence：旧 WAL 的最后一个 descriptor 经 MANIFEST Sync 完成或失败后，`RetireGeneration` 才能返回；不能仅等待 WAL SyncLoop join，也不能只检查 descriptor queue 当时为空 |
+| AUD-P0-06 | worker 生命周期必须覆盖 WAL 最终回调，又必须先于 VersionSet 析构 | `DB::Impl` 当前成员顺序为 `versions_` 后接 `wal_`，反向析构使 WAL 先析构；WAL callback 捕获 DB Impl 并访问 VersionSet | 若 worker 放入 Impl，声明顺序必须保证 WAL 析构/FinalSync 时 worker 仍可接收任务，而 worker drain/join 后 VersionSet 才析构。DB 析构体不能在 WAL 最终 Sync 前提前停止 worker |
+| AUD-P0-07 | 锁序不能引入 metadata→memtable 反向依赖 | 现有 flush 提交锁序是 `memtable_mu_ -> wal_metadata_mu_ -> VersionSet::mu_`；boundary callback 只取 `wal_metadata_mu_` 后调用 VersionSet；RotateMemtable 在写路径独占区内排空旧 WAL | worker 取队列锁后必须先释放队列锁，再获取 `wal_metadata_mu_`；禁止持有队列锁等待 MANIFEST I/O；worker 不得获取 `memtable_mu_` 或 WAL `mu_/io_mu_`；任何队列满等待都不得持有 WAL I/O 锁 |
+| AUD-P0-08 | descriptor 资源必须有界且失败可见 | DB 已在 WAL 调用前预约 `completion_slots_inflight_`，以防 WAL 成功后 completion vector 分配失败；CAS/MPSC 历史上存在空洞、abandon、节点 UAF 风险 | 新 descriptor 应采用同类“提交前预约/预留槽”协议；若资源预留失败，必须在 WAL Sync 前阻止该组进入不可逆阶段，或在 Sync 后立即设置 sticky error 并将该组作为不确定结果处理。不得静默丢弃已 Sync descriptor |
+| AUD-P0-09 | Segment 发布与 durable boundary 是两个不同的持久化门槛 | `PrepareNextSegment` 先创建并 Sync 段文件、SyncDir，再通过 `CommitWalSegmentRange` 提交 MANIFEST high-water，之后才把段交给写者 | 不得把 segment high-water 发布合并成可延迟的普通 boundary batch；新 segment 在 kPublishSegment 的 MANIFEST Sync 成功前不能对写者可见 |
+| AUD-P0-10 | 轮转/Flush 的 replay-floor 编辑必须与 boundary commit 串行 | `FlushImmutable` 路径在 `memtable_mu_` 下获取 `wal_metadata_mu_`，同一 VersionEdit 推进 SST/last_sequence/log_number 并标记 obsolete generation | metadata worker 必须继续使用同一 `wal_metadata_mu_` 串行化，确保 boundary 不会在旧 generation 已 obsolete 或 replay floor 已越过后再提交；不得独立绕过 DB 回调直接操作 VersionSet |
+
+### 12.3 VersionEdit 多 boundary 能力审查
+
+当前代码具备实现 Metadata Group Commit 的必要基础，但这不等于任意聚合顺序都安全：
+
+- `VersionEdit::WalDurableBoundaries()` 是 vector，可在一个 edit 中编码多个 boundary。
+- `ApplyWalMetadataEdits` 先应用 generation transitions，再逐个应用 boundary；之后按 `(generation, segment)` 有序状态检查全局 last_sequence 严格递增。
+- 同一 segment 在同一 edit 中出现多个 boundary 时，事件必须按 durable_size/last_sequence 递增；否则第二个较旧事件会被拒绝。因此 worker 应在构造 edit 前按 `(generation, segment)` coalesce 到最新有效 boundary，并保留所有被覆盖 waiter。
+- 跨 segment/generation 的多个 boundary 只有在对应 segment 已发布、每段的 durable_size/last_sequence 配对前进、最终全局序列严格递增时才可同 edit 提交。VersionSet 的最终状态检查可以拒绝不合法组合，但不能代替 worker 正确保留 waiter 和错误归属。
+- 当前 DB callback 会在 MANIFEST 写入前识别同段迟到旧边界并按已被覆盖处理；VersionSet 状态机则只接受精确重复或严格前进。worker 必须复用同一“相等/被覆盖/非法单侧推进”判定，不能把 stale descriptor 原样塞进 VersionEdit。
+- `LogAndApplyLocked` 的 Append+Sync 是单一 MANIFEST commit point；失败时 commit state uncertain。一个多 boundary edit 中所有 descriptor 共享同一个提交结果，不能部分完成、部分报告成功。
+- metadata-only `LogAndApplyLocked` 当前仍会复制候选 Version 和 WAL generation map，再 Append+Sync；合并 boundary 能减少这些重复复制/分配与 MANIFEST Sync，但也可能增加队列等待和单次 Edit 构建成本，必须实测。
+
+**本轮未找到足以证明以下行为的专项测试：**一个 VersionEdit 同时含多个 generation/segment boundary；同一 segment 多个 boundary 折叠并完成多个 waiter；同段 callback 乱序；metadata batch 的 Append/Sync 失败覆盖全部 waiter。实现前必须补齐这些确定性测试。现有 case45/case53 证明跨 segment callback 可乱序，不能代替以上批处理测试。
+
+### 12.4 生命周期和锁序审查结果
+
+| 路径 | 当前协议 | 新 worker 必须增加的动作 |
+|---|---|---|
+| strict Put/WriteBatch | WAL Append/Sync → boundary callback → MemTable apply → CompleteSequenceRange | leader 先释放 WAL group 以允许下一组推进；每个调用者等待自己 group 的 boundary completion 后，才继续 MemTable apply |
+| CAS leader | MPSC drain/Append/Sync → callback → 完成节点并发布 CAS flushed sequence | 将 WAL-synced 与 boundary-completed 分开；保留节点 ref/abandon/回收顺序，不能因异步 callback 提前回收仍被 waiter 引用的节点 |
+| budget SyncLoop | 后台 Sync/Seal → callback → sticky error | 后台 descriptor 也走 worker，但不应伪造前台 waiter；StopAndSync 必须等待其最终 descriptor |
+| SealActiveSegment | 在 `mu_ + io_mu_` 下切换 file_，锁外对 sealed 文件 Sync，再 callback | descriptor 应在捕获稳定三元组后拥有独立生命周期；worker 不持 sealed 文件句柄，也不负责 WAL 文件 Sync |
+| RetireGeneration | 关 admission → 排空 writer/leader → StopAndSync → 校验 replacement | 等待旧 generation 的 worker fence；失败不替换 WAL，不提交旧 generation obsolete |
+| DB 析构 | join DB bg/scheduler，尽力 Flush/Compact；成员析构时 WAL 先于 VersionSet | 最终 WAL Sync 仍可 enqueue；随后 drain worker 并记录结果；worker 不得先于 WAL 停止，也不得晚于 VersionSet |
+| Flush/replay-floor | `memtable_mu_ -> wal_metadata_mu_ -> VersionSet`，一次 Edit 同步推进 SST/replay floor/obsolete | worker 不能反向获取 memtable；提交时仍由 `wal_metadata_mu_` 串行化 |
+| Segment prebuild | 文件 Sync + SyncDir + MANIFEST high-water commit 后发布 | 保持同步发布，不能排入可延迟 boundary FIFO |
+
+### 12.5 性能与测量审查
+
+1. **单线程严格写入没有 pipeline 重叠收益。** 这是必须的负担测试；额外 descriptor、通知、worker 和 completion token 开销必须可量化。
+2. **Metadata Group Commit 可能减少的不只是 MANIFEST Sync。** 每次 metadata-only `LogAndApply` 当前还复制候选 Version/WAL metadata；需要分别测量候选状态构建、Edit 编码、Append、Sync 和发布成本。
+3. **descriptor 队列必须同时按数量和字节有界。** 单个 descriptor 很小，但 waiter/token、完成状态、异常消息和多个未完成 generation 会增加实际内存；只限制 descriptor 数不足以证明上界。
+4. **队列等待和 MANIFEST I/O 等待不能记入 WAL Sync。** WAL Append/Sync、metadata queue wait、MANIFEST Append/Sync、boundary waiter、DB MemTable apply/CompleteSequenceRange 必须分开统计。
+5. 现有 `metadata_commit` / `durable_boundary` 计时可作为起点，但还需明确 MANIFEST Append/Sync 次数、单 Edit boundary 数、coalesce 数、queue depth/bytes peak、worker backlog、waiter 数、每组完成延迟及失败计数。
+6. `include/lsm/wal.h` 已将 `Tuning::spin_ns` 标为废弃；但 `include/lsm/options.h` 仍将 `wal_spin_ns=12000` 描述为“先自旋再 park”的有效等待策略。当前属于配置注释/口径不一致，实施前应核对真实读取点并同步文档；不把此问题扩展为本专项的等待算法重构。
+
+### 12.6 必须补充的确定性测试
+
+| ID | 场景 | 必须断言 |
+|---|---|---|
+| AUD-T01 | 暂停 metadata worker，strict group N 已 WAL Sync，group N+1 继续 Append/Sync | N/N+1 均未提前向调用者返回成功；WAL leader 不被 N 的 MANIFEST 等待占住 |
+| AUD-T02 | 同段较新 boundary 先到、较旧 boundary 后到 | 旧 descriptor 被新 boundary 覆盖；两组 waiter 都只在覆盖它的 MANIFEST Sync 成功后完成 |
+| AUD-T03 | 复用 case53 的跨段乱序 callback | 不按 enqueue FIFO 错误拒绝；恢复后段序列与 durable size 一致 |
+| AUD-T04 | 多 descriptor 同段 coalesce 为一个 VersionEdit | Edit 只含该段最新 boundary；所有被折叠 waiter 在同一次 MANIFEST Sync 后成功 |
+| AUD-T05 | 一个 Edit 同时含多个 segment/generation boundary | 验证发布前置条件、最终全局 sequence 单调、重开恢复一致；首版可先限制为同 generation |
+| AUD-T06 | MANIFEST Append 失败、MANIFEST Sync 失败（结果不确定） | edit 覆盖的所有 waiter 均失败/unknown；DB/WAL sticky failure 生效；后续不再确认写入；重开按权威 MANIFEST/WAL 恢复 |
+| AUD-T07 | descriptor 槽预留失败/队列满/分配失败 | 不丢 descriptor、不留永久 waiter；失败发生在 WAL Sync 前，或明确冻结并报告不确定结果 |
+| AUD-T08 | Reset/Rotate/RetireGeneration 与 worker backlog 并发 | admission 关闭后不再有旧代际新 descriptor；最终 Sync descriptor 被 drain；旧 generation 不提前 obsolete |
+| AUD-T09 | DB Close/析构时 worker 有排队任务 | WAL FinalSync callback 可完成 enqueue；worker drain/join 后 VersionSet 才析构；无 UAF/丢任务 |
+| AUD-T10 | worker 运行中触发 WAL/DB sticky error | 所有已入队和等待中的组均被唤醒；无后继成功确认、无死锁 |
+| AUD-T11 | 只读恢复、crash/reopen、WAL v2/legacy | 不改变只读零写入、不改变 WAL v2 编码；已确认记录完整，未确认组结果允许 unknown 但不能静默隐藏已确认前缀 |
+| AUD-T12 | metadata queue 高负载与长 MANIFEST Sync | queue 数量/字节有界；背压可恢复；单线程、P99、RSS 与 CPU/op 满足回退门槛 |
+
+### 12.7 审查结论与实施裁决
+
+**当前可以保留的部分**
+- 现有 WAL Append/Sync leader、CAS MPSC、segment prebuild、MANIFEST generation/high-water 和 durable-boundary 状态机。
+- `VersionEdit` 多 boundary 表达能力。
+- DB 的 completion slot 与连续 sequence range 发布机制。
+- `wal_metadata_mu_` 对 boundary、Flush replay-floor/obsolete 提交的串行化。
+
+**当前不能直接按原计划编码的部分**
+- 不能把 `durable_boundary` callback 简单改成 fire-and-forget enqueue。
+- 不能用单一最大 ticket/sequence watermark 代替每物理组 completion。
+- 不能把 callback 入队顺序当成 WAL 顺序。
+- 不能在 MANIFEST worker 失败后仅设置 worker 自身错误而不冻结 WAL/DB 准入。
+- 不能在 RetireGeneration/FinalSync/析构尚有未完成 descriptor 时替换或销毁旧 WAL。
+- 不能在未完成多 boundary waiter 归属与 stale descriptor coalesce 证明前启用 Metadata Group Commit。
+
+**建议的实现协议（本审查后修订）**
+1. 先定义 `WalGroupCompletion`（每物理 WAL group 一个共享完成对象），其状态至少区分：未 Sync、WAL 已 Sync、boundary 已提交、失败/结果不确定；所有同组调用者共享该对象。
+2. WAL leader 完成 Append+Sync 后捕获 descriptor，预留/提交到有界队列，发布 WAL-synced 状态并释放 leader；不等待 MANIFEST Sync 持有 leader 身份或 WAL 内部锁。
+3. 每个调用者仍等待自己的 `WalGroupCompletion` 到 boundary committed，之后才从 `WAL::Append/AppendBatch` 返回成功；DB 的 MemTable apply 和 `CompleteSequenceRange` 顺序不变。
+4. metadata worker 只消费已 Sync descriptor；每次提交前按 generation/segment 对当前状态做 stale/equal/advance/invalid 分类；第一阶段每 descriptor 独立 MANIFEST commit，第二阶段再合并 ready descriptor 并保留 waiter 列表。
+5. worker 失败时原子设置 generation/DB sticky failure，完成当前 Edit 覆盖的所有 completion 为失败/unknown，并拒绝后续组成功；VersionSet uncertain 后不再尝试追加 MANIFEST。
+6. `StopAndSync/RetireGeneration/DB close` 增加 worker fence，保证指定 generation 最后一个 descriptor 完成后才允许代际切换或析构。
+7. metadata worker 只持有自己的 queue/state mutex 做短操作；释放后再拿 `wal_metadata_mu_` 和 VersionSet 锁。禁止持有 queue mutex 做文件 I/O 或等待 WAL。
+
+**审查状态**
+- 已完成：strict 前台写入、CAS/legacy leader、WAL Sync/Seal/FinalSync 回调、DB completion range、MANIFEST 状态机、恢复边界、Reset/Rotate/Close 关键生命周期与锁序的定向代码审查。
+- 已确认的实施门禁：AUD-P0-01 至 AUD-P0-10。
+- 尚未验证：新 completion token/queue/worker 的任何实现正确性；多 boundary Edit 组合故障矩阵；Linux TSan/压力测试；性能 A/B。
+- 本次未修改生产代码、未修改测试代码、未运行编译/测试/性能测试，也未触发 CI。文档更新仅记录审查结果和实施约束。
