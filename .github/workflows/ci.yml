@@ -293,7 +293,7 @@ jobs:
       # [run-strict-sync-writebatch-diagnostic] 专项触发；先做 shell 语法修复后的 WriteBatch 聚合诊断。
       - name: Strict-sync WriteBatch aggregation diagnostic (strict vs 10ms background)
         if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-strict-sync-writebatch-diagnostic]')
-        timeout-minutes: 90
+        timeout-minutes: 180
         run: |
           set -euo pipefail
           mkdir -p out/ci
