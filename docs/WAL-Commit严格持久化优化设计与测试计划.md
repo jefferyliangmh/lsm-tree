@@ -425,3 +425,115 @@ H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commi
 ---
 
 **当前状态声明**：本文件只定义优化范围、协议风险、实施顺序和测试门槛。尚未修改生产 WAL/DB/VersionSet 代码；尚未新增 Commit record；尚未改变默认配置或持久化语义。
+
+---
+
+## 11. 历史重构复盘与本方案修订（2026-12-23）
+
+> 本节是对历史设计记录的证据复核，不把历史文档中的“已完成/最优/正确”直接视为当前事实。历史性能数字只描述其对应提交、平台、配置和负载；当前实现以本专项分支代码为准。若历史结论与当前源码、测试或更新后的负载不一致，以可复现的当前证据重新裁决。
+
+### 11.1 本次复核范围与证据等级
+
+本次核对了以下仓库材料，并抽查了当前专项分支的对应源码：
+
+- `docs/读写路径分析与重构经验总结.md`（原始评估 2026-12-09，审订 2026-12-13）：写路径 pipeline/CAS、MPSC 生命周期、失败方案、资源成本和历史 A/B 结论。
+- `doc/08-WAL连续Leader优化实施与10轮AB稳定性验证.md`：连续 leader 的动机、实现边界和 10 轮历史 A/B。
+- `doc/09-重构项完成状态检查与剩余项分析.md`：区分已实施、未实施、测量后否决和已回滚项目。
+- `doc/10-重构完成报告-WAL锁外编码与mmap与MultiGet.md`：两阶段写入试验的回滚原因。
+- `docs/sync-wal分支分析与修正.md`：严格/预算同步分离、WAL 分段、聚批窗口和锁序。
+- `docs/WAL代际元数据与Reset事务化协议.md`：MANIFEST generation/durable-boundary 的引入动机、状态机、Reset 故障矩阵及兼容边界。
+- 当前专项分支 `6d2fccd376974c668f4dfb53fe17a23df4d0e8e0` 及 `include/lsm/wal.h`、`include/lsm/options.h`、`src/wal.cpp` 的对应实现。
+
+证据等级：
+1. **当前源码可核对**：可以作为当前设计约束，但仍需通过新增测试验证新 worker 的交互。
+2. **历史测试/基准记录**：只作为风险线索和实验假设，不能当作当前性能验收数据。
+3. **历史文档中的结论性描述**：必须由当前源码与当前 workload 重新验证；文档文字本身不是证明。
+4. **本次尚未完成的事项**：不能以本节复盘代替完整锁序、调用链和生命周期审查。
+
+### 11.2 历史经验：应继承的设计原则
+
+| 历史经验 | 当时观察到的问题/证据 | 对本专项的约束 |
+|---|---|---|
+| WAL 数据 Sync 不应简单迁移到普通后台线程 | 早期 pipeline 后台刷盘历史记录为单线程写吞吐约 -78%、读约 -25%、延迟抖动约 10 倍；虽然预算模式曾有收益，但严格同步路径不能照搬 | **Stage 1 继续由有序 WAL leader 执行 Append/Sync**。本方案的后台 worker 只负责已完成 WAL Sync 之后的 MANIFEST 元数据提交，不接管 WAL Sync，不改变 strict 返回语义 |
+| 锁外编码、短临界区有效，但额外阶段未必有效 | WAL 锁外编码历史 A/B 有收益；另一轮 Enqueue/WaitFlushed 两阶段写入实验，因两次 mutex 获取成本高于实际重叠收益，写吞吐约 -6%、p99 约 +4%，DB 层调用最终回滚 | descriptor 传递应是轻量、不可变、单次所有权转移；避免在热路径增加重复锁、重复拷贝、重复状态查询。worker 设计必须证明确有跨组重叠或 MANIFEST Sync 摊销 |
+| 聚批必须是自适应的，不能把等待者封死 | 固定睡满 200µs 会让稀疏 leader 白付完整窗口；后续改为约 1µs 片轮询、连续约 2µs 无新增即提前结束。放宽 `MaybeGather` 到 `sync_wal=false` 曾造成读吞吐从约 800k 降到 8066 ops/s、p99 从约 22µs 升至约 3700µs，随后回滚 | metadata worker **只做 opportunistic drain**：队列已有 ready descriptor 就立即取连续前缀；不得为凑 batch 设置固定等待窗口，不得在释放队列锁期间设置会阻止 WAL leader/follower 前进的 gathering 状态 |
+| “连续 leader”收益来自消除交接，不代表可以无条件扩展 leader 工作 | 历史 10 轮测试中读 p99 中位改善约 36.7%、读吞吐约 +23.2%，写吞吐约 +3.8%；测试配置是 Windows、sync_wal=false，不是当前 strict workload | 保留当前 leader/follower 的公平交接和唤醒约束；不把历史读写收益外推到 strict 路径，也不让 metadata worker 回头控制 WAL leader |
+| 失败必须推进/终结水位，不能制造永久空洞 | 历史 CAS 失败批不推进水位会导致永久等待；编码异常需 abandon 占位并设置 sticky error；节点释放曾导致 MPSC dummy UAF | descriptor 队列必须有明确 ticket 范围、入队序号、完成/失败状态及引用所有权；失败时终结本组和后继 waiter，不得留下永远等待的 FIFO 空洞 |
+| 生命周期准入和排空是协议的一部分 | Reset 历史修复发现，仅统计已登记 writer 不足以保护等待准入的调用者；现有原子 admission gate 关闭准入并等待计数归零；StopAndSync 要执行最终同步 | 新 worker 必须纳入 RetireGeneration/Reset/Rotate/Close 的准入关闭和排空顺序；不得只 drain 队列长度而忽略“已准入但尚未入队”的 writer |
+| “就绪即提交”优于等待整批最慢任务 | flush 批收尾实验因首个完成者等待整批构建结束，增加背压释放延迟；改为 worker 完成后立即 SyncAndClose，吞吐持平且慢态减少 | metadata worker 不等待尚未 WAL-synced 的 descriptor；只合并已经 ready 的连续 FIFO 前缀。任何等待都必须有上限或由真实工作完成事件驱动 |
+| 微基准机制收益不等于端到端收益 | 历史 MANIFEST LogAndApplyBatch 小程序显示 n 次 fsync 合并为一次可摊薄约 3–15 倍且 37/37 测试通过，但 bench_mt 端到端无收益（batch=8 约 -2.2%），最终回退 | Metadata Group Commit 是**有条件的候选优化，不是已证明的收益**。必须在当前 strict WAL Commit 负载下同时验证 MANIFEST Sync 次数、单/多线程吞吐、P95/P99、CPU/内存和错误恢复；若仅减少局部 Sync 却不改善端到端目标或明显损害尾延迟，则不启用 |
+| 并发原语复杂度不能以“lock-free”标签替代测量 | 128-bit CAS 特化的历史记录显示裸竞争吞吐未必优于轻量锁；主要价值是确定性与减少 libatomic 依赖 | 不重写现有 CAS/MPSC，不因新 worker 引入另一套无锁队列；先使用有界 FIFO + 清晰互斥/条件变量协议，测量证明锁成为瓶颈后再单独评估 |
+| 性能必须同时核算资源与慢态 | 大 memtable、后台并行 flush/compaction、超订阅等历史实验出现吞吐收益被内存、CPU 抢占或慢态抵消 | 除吞吐外必须报告 P50/P95/P99/max、CPU/op、RSS/队列峰值、上下文切换和慢态轮次；不得只报告 MANIFEST Sync 摊薄倍率 |
+
+### 11.3 历史结论中需要纠正或重新核验的内容
+
+1. **历史数字不具备跨版本可比性。** `docs/读写路径分析与重构经验总结.md` 已明确 12 月 9 日之前的数据属于历史代码形态；连续 leader A/B 又是 Windows `sync_wal=false`。这些数字不能作为本专项 strict WAL/Manifest 的基线、收益预测或验收门槛。
+2. **MANIFEST 批提交的历史回滚不能直接否定当前方案，也不能被忽略。** 旧实验针对 compaction/flush 的 Edit 提交频率，提交段只占相关路径约 10–20%；当前 strict 写路径每个物理 WAL Sync 之后都需要 durable-boundary callback，瓶颈结构不同。因此旧实验只能说明“局部 fsync 摊薄不必然改善端到端吞吐”，本方案必须在 strict Put/WriteBatch 中重新验证。
+3. **当前注释存在等待策略陈旧/冲突，必须在实现前澄清。** 当前 `include/lsm/wal.h` 注释称原 `spin_ns>0` 路径已删除、等待已收敛到 condition_variable；但 `include/lsm/options.h` 仍保留 `wal_spin_ns=12000` 及“默认 spin 路径”的旧说明，`src/wal.cpp` 又同时包含 CV leader/follower 注释和 CpuRelax 相关逻辑。不能仅凭某一处注释判断实际等待策略。实施前需逐个构造配置和调用路径，确认字段是否已废弃、环境变量是否仍生效、哪些 CpuRelax 属于 CAS completion 而非 leader 等待，并统一注释/配置/测试；除非该核验证明与本专项直接相关，否则不顺手重构等待策略。
+4. **历史“MANIFEST 每 Edit 即 Sync”不等于当前每个逻辑写入各自 Sync。** 当前物理 WAL group commit 已可把多个逻辑写者合并到一个 WAL Sync 和一个 boundary callback。所有新测量必须分别统计逻辑写入数、物理 WAL group 数、descriptor 数、MANIFEST edit 数和 MANIFEST Sync 数，不能把逻辑批次直接当作屏障次数。
+5. **历史 Reset/代际文档存在阶段性覆盖。** 早期章节中的“尚未实现”状态被后续 10.7/10.8 更新覆盖；本专项应以当前代码和对应 HEAD 的测试为准，尤其不能把旧阶段状态误报为当前缺陷，也不能把早期 CI PASS 外推到后续提交。
+
+### 11.4 对当前目标架构的修订：三级提交流水线
+
+历史复盘支持“分离 WAL 持久化与元数据提交”，但不支持把 WAL Sync 移交后台线程，也不支持无条件等待更多请求。目标架构修订为：
+
+**Stage 1 — 有序 WAL 写入与 Sync（保留现有 leader 模型）**
+- CAS 与 legacy 两条入口继续共用既有严格语义。
+- 由当前有序 leader 完成 Append/Sync；不将 WAL Sync 移到新后台线程。
+- 每个物理 group 完成 Sync 后，产生不可变 completion descriptor，至少包含 ticket 范围、generation、segment、durable_size、last_sequence 和 Sync 结果。
+- 发布独立的 `wal_synced_ticket/sequence` 水位；此水位只表示 WAL 文件 Sync 已成功，不代表严格提交已经完成。
+
+**Stage 2 — 有界、FIFO 的 MANIFEST Metadata Commit**
+- 新增有界 descriptor FIFO 和独立 metadata worker；worker 只消费 Stage 1 已完成 WAL Sync 的连续前缀。
+- worker 被唤醒后立即 drain 当前 ready 前缀，不使用固定时间窗口，不等待未来 WAL group 到达。
+- **Metadata Group Commit 采用“先保守、后合并”的规则：**
+  - 初始正确性实现允许一个 descriptor 对应一个 MANIFEST edit/Sync，以先验证流水线和生命周期。
+  - 在确认 VersionEdit 多 boundary 的排序与恢复语义后，再允许一次 Edit 携带多个已 ready boundary。
+  - 同 generation、同 segment 的连续 boundary 只有在后一个 boundary 严格覆盖前一个字节前缀、sequence 单调且不跨越未完成 descriptor 时，才可在 edit 中折叠为该段最新边界；所有被折叠 descriptor 的 waiter 仍必须保留并在同一次 MANIFEST Sync 成功后完成。
+  - 不同 segment/generation 可否放入同一 VersionEdit，必须由 VersionSet 当前状态机和恢复顺序证明；第一版默认不跨 generation 合并。跨 segment 合并仅在连续发布、全局 sequence 单调、每个 boundary 独立校验及 snapshot replay 均有确定性测试后开放。
+- MANIFEST Append/Sync 成功后，才发布 `boundary_committed_ticket/sequence` 水位。
+- MANIFEST 失败或结果不确定时，当前 edit 覆盖的所有 descriptor 及其后继均 fail-closed；sticky error 阻止任何后续成功确认。WAL 已 Sync 而 boundary 未提交的批次继续按“不确定结果”处理。
+
+**Stage 3 — DB 完成与可见性发布**
+- DB 按 ticket/sequence 对应 descriptor waiter；只有对应 durable boundary 已提交且 DB 原有应用/完成条件满足后，才能向严格模式调用者返回成功。
+- `visible_sequence` 是独立水位，不得直接跟随 WAL Sync 水位或 MANIFEST boundary 水位推进；继续遵守当前 DB 的批次应用和连续完成规则。
+- Stage 1、Stage 2、Stage 3 均不得越过各自顺序；错误不得跳过前序失败项。
+
+### 11.5 新增的历史风险门禁与实施顺序
+
+| ID | 优先级 | 历史教训对应的风险 | 新门禁/动作 |
+|---|---|---|---|
+| WC-H01 | P0 | 后台 WAL Sync 曾造成单线程/读路径严重回归 | 明确禁止把 WAL Append/Sync 移入 metadata worker；worker 只提交 MANIFEST |
+| WC-H02 | P0 | MANIFEST 批提交历史上有局部收益、端到端无收益并回滚 | Metadata Group Commit 必须独立 A/B；未证实端到端收益不得默认启用 |
+| WC-H03 | P0 | 新的两阶段写路径曾因额外锁/队列开销而负收益 | descriptor 结构轻量化；核算每次写入额外锁获取、分配、拷贝、唤醒与 CPU/op |
+| WC-H04 | P0 | 固定聚批窗口及锁外 sleep 曾使 follower 全面阻塞 | worker 只 opportunistic drain；不得为凑 batch 固定 sleep 或阻塞 WAL leader |
+| WC-H05 | P0 | CAS 空洞、abandon、节点 UAF、Reset admission 竞态曾导致卡死/数据风险 | 保留现有 MPSC 节点引用/abandon/sticky error/admission gate；对 descriptor 引用与 FIFO head/tail 建立同等明确的所有权证明 |
+| WC-H06 | P0 | Reset/Rotate/Close 的 writer admission 与 final sync 是持久化协议的一部分 | worker drain/join 必须发生在 VersionSet/WAL owner 析构之前；StopAndSync/RetireGeneration 的最终 boundary 必须等待 worker 完成 |
+| WC-H07 | P1 | 旧等待配置注释互相冲突 | 实施前核实 `wal_spin_ns` 实际生效范围并修正文档；不把旧注释当作代码事实 |
+| WC-H08 | P1 | 头文件增量编译曾混用模板实例导致 ODR 问题 | 修改公共头文件后使用干净 build 目录完成全目标重编，不能只重编 lsm 库 |
+
+建议实施分成两个可审查门槛，但仍按集中批次完成：
+1. **正确性先行门槛**：实现 Stage 1→Stage 2 有界 FIFO、worker、每 descriptor 独立 boundary 提交、watermark、错误传播和全生命周期 drain；先不做 boundary 折叠。
+2. **Metadata Group Commit 门槛**：在第一阶段正确性通过后，启用 ready-prefix 多 boundary edit/安全折叠，并补充同段、跨段、跨代际的独立证明和 A/B。若批处理收益不足，可保留流水线但关闭合并，不得为了追求架构完整而强行启用。
+
+### 11.6 修订后的性能验收与回退标准
+
+保留原第 6 节的 strict 配置、恢复校验和 Linux/TSan/Windows 平台策略，并增加：
+
+- A：当前 strict 基线（现有物理 WAL group + 每 group boundary commit）。
+- B：仅 Stage 1/2 流水化、每 descriptor 独立 MANIFEST commit。
+- C：仅 Metadata Group Commit（不做 WAL/metadata 阶段重叠）。
+- D：流水化 + Metadata Group Commit。
+- 四组必须保持相同 WAL Sync、MANIFEST durable boundary 和 API 成功返回语义；预算后台模式只作为非等价参考，不参与 strict 优胜判断。
+- 单线程 Put 是强制门槛：因为没有后续 group 可重叠，不能期待 pipeline 自身带来吞吐提升；额外队列/线程/唤醒开销若导致显著退化，应优化或关闭该路径。
+- 1/2/4/8 writers 分别统计逻辑 Put/WriteBatch 数、物理 WAL group 数、descriptor 数、MANIFEST edit 数、MANIFEST Sync 数。报告 `MANIFEST Sync / successful logical writes` 与 `MANIFEST Sync / physical WAL groups`，不得混淆分母。
+- 至少 5 轮交错测试，保留逐轮原始数据；同时报告 P50/P95/P99/max、吞吐、CPU/op、RSS、队列峰值、上下文切换、descriptor 合并比例及 MANIFEST Sync 摊薄比例。
+- Metadata Group Commit 若降低 Sync 数但没有端到端吞吐/尾延迟收益，或增加明显的 CPU、内存、排队延迟，则不启用合并；不得用微基准的 fsync 摊薄倍率代替端到端验收。
+- pipeline 若导致单线程明显退化、P99 放大、队列积压无法有界收敛或 worker 退出无法确定完成状态，应回退到当前同步 boundary callback；不能牺牲正确性换性能。
+
+### 11.7 本次复盘状态
+
+- 已完成：历史文档与当前专项分支关键源码的定向交叉核对；识别出历史方案中可复用的原则、明确失败/回滚经验，以及当前等待配置注释冲突。
+- 已纳入设计：三级流水线、metadata worker 责任边界、先独立提交后启用聚合的两阶段门槛、历史回滚教训、额外测试和 A/B 指标。
+- 尚未完成：完整调用链锁序审查、metadata descriptor 所有权与 worker shutdown 的代码级证明、VersionEdit 多 boundary 的跨 segment/generation 正确性证明。
+- 本次变更只更新设计计划，不修改生产代码，不触发编译、测试或性能 CI。
