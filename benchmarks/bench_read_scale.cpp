@@ -256,15 +256,22 @@ int main(int argc, char** argv) {
                 block_bytes_get.push_back(static_cast<double>(
                     after.block_read_bytes - before.block_read_bytes) / total);
                 cache_lookups_get.push_back(static_cast<double>(cache_lookups) / total);
-                cache_hit_pct.push_back(cache_lookups == 0 ? -1.0 :
-                    static_cast<double>(cache_hits) / cache_lookups * 100.0);
+                if (cache_lookups != 0)
+                    cache_hit_pct.push_back(
+                        static_cast<double>(cache_hits) / cache_lookups * 100.0);
             }
-            if (ok) std::printf("[read-scale] mode=prewarmed-cache threads=%d rounds=%zu ops/s median=%.0f MAD=%.0f "
-                "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f "
-                "block_cache_lookups/get median=%.4f cache_hit_pct median=%.2f%% stats_consistency=weakly_consistent maintenance=idle\n",
-                threads, ops_s.size(), Median(ops_s), Mad(ops_s),
-                Median(block_reads_get), Median(block_bytes_get),
-                Median(cache_lookups_get), Median(cache_hit_pct));
+            if (ok) {
+                const bool cache_hit_pct_available =
+                    cache_hit_pct.size() == ops_s.size();
+                const std::string cache_hit_pct_summary = cache_hit_pct_available
+                    ? std::to_string(Median(cache_hit_pct)) : "unavailable";
+                std::printf("[read-scale] mode=prewarmed-cache threads=%d rounds=%zu ops/s median=%.0f MAD=%.0f "
+                    "logical_block_reads/get median=%.4f logical_block_bytes/get median=%.1f "
+                    "block_cache_lookups/get median=%.4f cache_hit_pct median=%s stats_consistency=weakly_consistent maintenance=idle\n",
+                    threads, ops_s.size(), Median(ops_s), Mad(ops_s),
+                    Median(block_reads_get), Median(block_bytes_get),
+                    Median(cache_lookups_get), cache_hit_pct_summary.c_str());
+            }
         }
     }
     fs::remove_all(dir, ec);

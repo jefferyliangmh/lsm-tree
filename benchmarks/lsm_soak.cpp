@@ -888,10 +888,12 @@ int main(int argc, char** argv) {
                 delta(s.compaction_lock_hold_ns, prev.compaction_lock_hold_ns);
             const uint64_t bg_flush_ns_delta = delta(s.background_flush_ns, prev.background_flush_ns);
             const uint64_t bg_flush_count_delta = delta(s.background_flushes, prev.background_flushes);
-            const double bg_flush_avg_ms = bg_flush_count_delta
-                ? static_cast<double>(bg_flush_ns_delta) /
-                    static_cast<double>(bg_flush_count_delta) / 1.0e6
-                : 0.0;
+            char bg_flush_avg_ms[32] = "unavailable";
+            if (bg_flush_count_delta != 0) {
+                std::snprintf(bg_flush_avg_ms, sizeof(bg_flush_avg_ms), "%.3f",
+                    static_cast<double>(bg_flush_ns_delta) /
+                        static_cast<double>(bg_flush_count_delta) / 1.0e6);
+            }
             SoakLog(report, "[lock_latency] flush_wait %s\n",
                 HistogramWindowSummary(prev.write_path.flush_mutex_wait_latency,
                     s.write_path.flush_mutex_wait_latency).c_str());
@@ -907,7 +909,7 @@ int main(int argc, char** argv) {
             SoakLog(report,
                 "[profile] weak_snapshot=1 flush_mu_wait_delta_ms=%.3f flush_mu_hold_delta_ms=%.3f "
                 "compaction_mu_wait_delta_ms=%.3f compaction_lock_owned_hold_delta_ms=%.3f "
-                "immutable_enqueue_to_publish_latency_sum_ms=%.3f background_flush_avg_ms=%.3f "
+                "immutable_enqueue_to_publish_latency_sum_ms=%.3f background_flush_avg_ms=%s "
                 "background_flushes_delta=%llu counter_window_valid=%d\n",
                 static_cast<double>(flush_wait_delta) / 1.0e6,
                 static_cast<double>(flush_hold_delta) / 1.0e6,
@@ -926,10 +928,16 @@ int main(int argc, char** argv) {
             const uint64_t compact_completed_delta = delta(s.compaction_completed, prev.compaction_completed);
             const uint64_t flush_wait_window = delta(s.flush_queue_wait_ns, prev.flush_queue_wait_ns);
             const uint64_t compact_wait_window = delta(s.compaction_queue_wait_ns, prev.compaction_queue_wait_ns);
-            const double flush_mean_wait_ms = flush_started_delta
-                ? static_cast<double>(flush_wait_window) / flush_started_delta / 1.0e6 : 0.0;
-            const double compact_mean_wait_ms = compact_started_delta
-                ? static_cast<double>(compact_wait_window) / compact_started_delta / 1.0e6 : 0.0;
+            char flush_mean_wait_ms[32] = "unavailable";
+            if (flush_started_delta != 0) {
+                std::snprintf(flush_mean_wait_ms, sizeof(flush_mean_wait_ms), "%.3f",
+                    static_cast<double>(flush_wait_window) / flush_started_delta / 1.0e6);
+            }
+            char compact_mean_wait_ms[32] = "unavailable";
+            if (compact_started_delta != 0) {
+                std::snprintf(compact_mean_wait_ms, sizeof(compact_mean_wait_ms), "%.3f",
+                    static_cast<double>(compact_wait_window) / compact_started_delta / 1.0e6);
+            }
             const uint64_t flush_task_run_window = delta(s.flush_task_run_ns, prev.flush_task_run_ns);
             const uint64_t compact_task_run_window =
                 delta(s.compaction_task_run_ns, prev.compaction_task_run_ns);
@@ -941,7 +949,7 @@ int main(int argc, char** argv) {
             SoakLog(report,
                 "[queue] weak_snapshot=1 window_s=%.3f flush_queued=%zu flush_backlog=%zu backlog_delta=%lld inflight=%zu "
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
-                "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
+                "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%s "
                 "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
                 "aggregate_task_run_ms_delta=%.3f counter_window_valid=%d\n",
                 window_s, s.flush_q, s.flush_backlog,
@@ -958,7 +966,7 @@ int main(int argc, char** argv) {
             SoakLog(report,
                 "[compaction_queue] weak_snapshot=1 queued=%zu backlog=%zu backlog_delta=%lld inflight=%zu "
                 "submitted_delta=%llu submit_rate_s=%.2f started_delta=%llu start_rate_s=%.2f "
-                "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%.3f "
+                "completed_delta=%llu complete_rate_s=%.2f mean_wait_ms=%s "
                 "oldest_queue_age_ms=%.3f oldest_inflight_age_ms=%.3f "
                 "aggregate_task_run_ms_delta=%.3f counter_window_valid=%d\n",
                 s.compact_q, s.compact_backlog,

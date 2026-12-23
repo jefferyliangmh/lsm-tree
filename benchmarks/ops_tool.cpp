@@ -181,18 +181,22 @@ namespace {
         r->Field("compactions", s.compactions);
         r->Bytes("user_write_bytes", s.user_write_bytes);
         r->Bytes("flush_bytes", s.flush_bytes);
-        const double wa = s.user_write_bytes
-            ? static_cast<double>(s.compaction_output_bytes) / static_cast<double>(s.user_write_bytes)
-            : 0.0;
-        char wa_buf[32];
-        std::snprintf(wa_buf, sizeof(wa_buf), "%.3f", wa);
-        r->Field("write_amplification", wa_buf);
+        if (s.user_write_bytes != 0) {
+            char wa_buf[32];
+            std::snprintf(wa_buf, sizeof(wa_buf), "%.3f",
+                static_cast<double>(s.compaction_output_bytes) /
+                    static_cast<double>(s.user_write_bytes));
+            r->Field("write_amplification", wa_buf);
+        } else {
+            r->Field("write_amplification", "unavailable");
+        }
         r->Field("write_slowdowns", s.write_slowdowns);
         r->Field("write_stops", s.write_stops);
         if (watch_deltas) {
             r->Field("delta_stops", delta_stops_available
                 ? std::to_string(delta_stops) : "unavailable");
-            r->Field("delta_stops_available", delta_stops_available ? "true" : "false");
+            r->Field("delta_stops_available",
+                static_cast<uint64_t>(delta_stops_available ? 1 : 0));
         }
         r->Field("memtable_entries", static_cast<uint64_t>(s.memtable_entries));
         r->Bytes("memtable_arena_bytes", s.memtable_arena_bytes);
@@ -206,18 +210,26 @@ namespace {
         r->Field("block_cache_hits", s.block_cache_hits);
         r->Field("block_cache_misses", s.block_cache_misses);
         r->Field("block_reads", s.block_reads);
-        char hit[32];
-        std::snprintf(hit, sizeof(hit), "%.1f",
-            lookups ? 100.0 * s.block_cache_hits / static_cast<double>(lookups) : 0.0);
-        r->Field("block_cache_hit_pct", hit);
+        if (lookups != 0) {
+            char hit[32];
+            std::snprintf(hit, sizeof(hit), "%.1f",
+                100.0 * s.block_cache_hits / static_cast<double>(lookups));
+            r->Field("block_cache_hit_pct", hit);
+        } else {
+            r->Field("block_cache_hit_pct", "unavailable");
+        }
         r->Field("active_snapshots", static_cast<uint64_t>(s.active_snapshots));
         r->Field("memtable_type", s.memtable_type);
         r->Field("filter_kind", s.filter_kind);
         const uint64_t filter_denom = s.filter_false_positives + s.filter_rejects;
-        char fpr[32];
-        std::snprintf(fpr, sizeof(fpr), "%.4f",
-            filter_denom ? static_cast<double>(s.filter_false_positives) / filter_denom : 0.0);
-        r->Field("filter_fpr", fpr);
+        if (filter_denom != 0) {
+            char fpr[32];
+            std::snprintf(fpr, sizeof(fpr), "%.4f",
+                static_cast<double>(s.filter_false_positives) / filter_denom);
+            r->Field("filter_fpr", fpr);
+        } else {
+            r->Field("filter_fpr", "unavailable");
+        }
 
         uint64_t l0 = s.level_files.empty() ? 0 : s.level_files[0];
         for (size_t i = 0; i < s.level_files.size(); ++i)
