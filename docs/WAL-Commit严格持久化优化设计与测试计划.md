@@ -1,0 +1,257 @@
+# WAL Commit：严格持久化路径优化设计与测试计划
+
+> 状态：设计/实施计划（本分支首个提交仅建立计划，不代表实现完成）
+>
+> 基线：`correctness/integrity-gate-20261213b`，commit `ab76c06903cf85246ef3bc9c2192c15eebeea1ca`
+>
+> 专项分支：`correctness/wal-commit-strict-durability-optimization-20261223`
+
+## 1. 目标与边界
+
+本工作包只优化 `sync_wal=true` 且 `wal_sync_interval_us=0`、`wal_bytes_per_sync=0` 的**严格逐批持久化**路径。每个成功返回的写入批次必须满足：该批次及其提交证明已达到稳定存储；进程崩溃或系统掉电恢复后，不能静默丢失已确认批次，也不能把未提交/不完整批次作为已提交数据应用。
+
+主要目标是消除当前严格路径中每个写批次串行承担的两次持久化屏障：
+
+1. WAL 数据 `Append + Sync`；
+2. `durable-boundary callback -> VersionSet::LogAndApply -> MANIFEST Append + Sync`。
+
+优化目标不是把 strict 改成 10ms 后台同步，也不是简单删除 MANIFEST Sync。严格持久化语义、WAL/MANIFEST 兼容、恢复 fail-closed 和现有写入/Reset/轮转协议均是硬约束。
+
+本工作包不做：默认值调整、固定等待窗口调参、降低 CRC 校验、忽略 MANIFEST 错误、把 clean-restart 测试当作掉电证明、macOS 支持、Windows 日常 CI（按现行平台策略，合并前补测）。
+
+## 2. 当前基线与已知证据
+
+### 2.1 代码路径
+
+- `src/wal.cpp`：严格模式由 `budget_mode_ = sync_interval_us > 0 || bytes_per_sync > 0` 区分；strict 模式下没有后台预算同步线程。同步请求会走 WAL durable sync。
+- `src/db.cpp`：DB 将 WAL metadata callback 绑定到 `CommitWalDurableBoundary(generation, segment, durable_size, last_sequence)`。
+- `src/version_set.cpp` / `src/version_edit.cpp`：MANIFEST WAL durable-boundary 元数据持久化；VersionSet 状态在 MANIFEST Append+Sync 成功后发布。
+- `src/wal_recover.cpp`：恢复时检查 WAL 文件长度不得小于 MANIFEST durable boundary；boundary 内损坏、CRC 错误或记录边界不完整必须拒绝打开。boundary 后的完整记录仍可解析，尾部残缺按 recovery mode 处理。
+- WAL v2 磁盘记录格式有逐字节守护，既有 v2 格式不得被静默改写。
+
+### 2.2 测量证据（仅作诊断，不作跨机器门槛）
+
+独立严格路径诊断在 Ubuntu 26.04.1 / GCC 15.2 / Intel Xeon 6975P-C（4 logical CPUs）上完成 3 轮，CAS0、每轮 20k/线程、诊断配置另行标注：
+
+| 线程数 | Strict Put 中位数 | Strict 并发 Writes 中位数 | 10ms 后台 Put 中位数 | 10ms 后台 Writes 中位数 |
+|---:|---:|---:|---:|---:|
+| 1 | 5,355 ops/s | 5,226 ops/s | 666,027 ops/s | 742,731 ops/s |
+| 4 | 5,351 ops/s | 14,418 ops/s | 757,717 ops/s | 581,932 ops/s |
+| 8 | 5,167 ops/s | 27,509 ops/s | 751,473 ops/s | 265,170 ops/s |
+
+10ms 后台同步不是严格逐批持久化，不能作为等价性能对照或替代 strict。
+
+严格路径采样归因显示 WAL Sync 与 Durable Boundary 两阶段占写路径测量阶段总和约 99%；单线程平均 WAL Sync 约 86.3us/record，durable-boundary callback 约 90.2us/record。8 线程平均 batch 约 4.05 records，两个阶段的摊销成本约 20.4us 和 14.1us/record。采样统计是弱一致诊断值，不能将包含重叠等待的 completion-wait 再与阶段耗时简单相加。
+
+### 2.3 已知 CI 结果及失败分类
+
+- 严格同步扩展实验 #1636（run `51253012859`）Linux GCC 失败原因是严格同步 8-thread/fixed5 的单次 benchmark 超过 5 分钟 timeout（exit 124）；Linux TSan 成功，Windows 跳过。它没有完成 60 组完整矩阵，不能作为性能结论。
+- WriteBatch 诊断 #51259775631（run `51259775631`）Linux GCC 在 shell 中因管道续行语法错误（`syntax error near unexpected token '|'`，exit 2）而失败；Linux TSan 成功，Windows 跳过。该结果是 CI 脚本错误，不是库正确性失败，也没有产生可用的 WriteBatch A/B 数据。
+- 因此本分支必须修正实验运行时限和 shell 管道脚本，再运行完整专项矩阵。不得将上述失败标记为实现失败或测试通过。
+
+## 3. 关键设计问题：Commit 证明与 MANIFEST 边界
+
+候选方向是在 WAL 中引入显式 Commit 记录：同一批次的数据记录与 Commit 记录先完整 Append，再执行一次 WAL Sync；Sync 成功后才向调用方返回成功。Commit 记录可包含：
+
+- 格式版本与记录类型；
+- batch/transaction ID；
+- first/last sequence；
+- record count；
+- 覆盖该批次数据记录的 digest/CRC；
+- 前一 Commit 的链式摘要（用于检测批次顺序、重复、断链）；
+- Commit 记录自身 CRC。
+
+恢复时只应用具有完整、校验通过 Commit 记录覆盖的批次；没有完整 Commit 记录的尾部批次视为未提交。所有长度、序号、计数、CRC、digest、前驱关系均须严格验证。
+
+**但 Commit 记录不能自动等价于当前 MANIFEST durable boundary。** 如果恢复只依赖 WAL 内部的尾部 Commit 记录，单纯的进程/机器崩溃可由“完整 Commit marker = 已提交”协议处理；但在已确认数据随后发生文件截短、尾部 Commit marker 丢失或存储介质损坏时，WAL 自身无法证明丢失的尾部曾经被确认。当前 MANIFEST boundary 提供独立于 WAL 文件内容的已确认前缀锚点。只删除每批 MANIFEST Sync 会改变这项检测能力。
+
+因此实现前必须完成以下设计判定：
+
+1. **持久化承诺定义**：严格模式承诺范围是否是操作系统/文件系统成功完成 WAL Sync 后的掉电恢复；还是还要求在 WAL 文件后续被截短/静默损坏时，仍能识别曾确认但已丢失的尾部。
+2. **证明链**：若需要保留第二项能力，必须提供独立于活动 WAL 尾部、且不再引入每批第二次 Sync 的可信锚点方案；否则不得声称与当前 MANIFEST durable boundary 完全等价。
+3. **兼容路径**：旧 WAL v2 与现有 MANIFEST tag 7/8/9 必须继续读取；新格式需显式版本/feature 标记，不能通过猜测文件内容启用。
+4. **提交发布顺序**：Commit Sync 失败、写入部分成功、回调失败、MANIFEST 失败、segment seal、generation rotate、Reset、Close 等状态必须定义清楚；不得把不确定提交错误当作成功。
+
+如果无法证明新协议保留当前严格承诺，保守方案是保留当前双屏障语义，只优化 MANIFEST durable-boundary 的**合并/批量提交**，并继续由每批调用等待其边界提交完成；该方案可能无法消除第二次 Sync，但不降低正确性。任何语义降级必须单独列为产品决策，不能作为性能重构的隐式副作用。
+
+## 4. 目标架构与状态机草案
+
+### 4.1 写入批次状态
+
+`Prepared -> WALAppended -> CommitAppended -> WALSynced -> Published -> Returned`
+
+失败态：
+
+- `AppendFailed`：本批未提交，错误返回；后续写入按 WAL sticky-error/恢复策略处理。
+- `CommitAppendFailed`：不得发布该批；恢复不得应用缺少完整 Commit 的记录。
+- `WalSyncFailed`：提交结果不确定或失败，必须 fail-closed；不得向调用方返回成功。
+- `MetadataAnchorFailed`（若最终方案仍需要独立锚点）：不返回成功；恢复/重试策略必须避免重复提交和序号错乱。
+- `Close/Rotate/Reset`：必须等待在途批次完成或明确失败，再封存当前代际。
+
+状态转移必须有唯一线性化点，明确 WAL batch、Commit marker、sequence high-water、MANIFEST durable boundary 与 DB 可见性发布的先后关系。
+
+### 4.2 WAL 格式
+
+- 保留现有 v2 编码与恢复逻辑；新 Commit 记录使用明确的新格式版本/记录类型，不改变旧记录字节含义。
+- 评估采用 v3 envelope，或在 WAL generation feature metadata 中显式声明 Commit-record 格式；不得让旧版本把未知 Commit 记录误读为普通用户数据。
+- Commit record 至少验证 batch ID、sequence 连续性、record count、数据摘要、前驱摘要和自身 CRC。
+- 处理空 batch、Delete/Put 混合、超大 batch、sequence 溢出、重复 Commit、缺失 Commit、跨 segment batch、segment rollover 与 WAL generation rotate。
+- 原则上一个 Commit 覆盖一个逻辑 WriteBatch；如果当前 WAL AppendBatch 接口可能把多个逻辑 batch 合并成一次 I/O，必须保留每个逻辑 batch 的独立提交边界，不能错误扩大原子性范围。
+- 任何跨 WAL segment 的 batch 必须要么禁止并在边界前封段，要么定义可验证的跨段 Commit 协议；第一版优先禁止。
+
+### 4.3 MANIFEST 交互
+
+- MANIFEST 仍是 generation/segment 生命周期、replay floor、obsolete 和 sealed-segment 元数据的权威来源。
+- 只有经过验证的方案才可减少活动 WAL 每批 durable-boundary 的 MANIFEST Sync。
+- Segment seal 时必须先确保所有 Commit 已 WAL Sync，再持久化 seal 元数据（包括文件长度、last sequence、commit digest/high-water）；之后才可发布下一 segment 或 obsolete 旧 generation。
+- Open 时必须验证 MANIFEST 中 generation/segment 集合、文件存在性、长度下限、格式版本、sealed boundary 与 Commit 链一致。
+- 对活动 segment 的恢复上限和未封存尾部策略必须明确；不能把 MANIFEST stale boundary 与未确认 WAL tail 混为一谈。
+- MANIFEST Append/Sync 的错误、部分写、重放重复 edit、snapshot rewrite、CURRENT 切换均纳入故障矩阵。
+
+### 4.4 API / 模块职责
+
+- WAL 负责记录编码、batch commit marker、顺序/校验、Sync、恢复解析和 segment seal callback。
+- DB 负责逻辑写批次边界、sequence 分配、可见性发布、generation 生命周期。
+- VersionSet 负责 generation/segment/replay-floor 的权威元数据状态机，不直接依赖 WAL 内部 buffer。
+- Commit metadata 使用小型不可变结构体/接口传递；避免 WAL 直接持有 VersionSet 具体类型，继续保持依赖方向清晰。
+- 回调不得在 WAL 内部锁下调用可能阻塞的 MANIFEST Sync，除非已有锁序审查证明无死锁；不得破坏 Reset admission gate 和 leader/follower drain。
+
+## 5. 集中实施工作包
+
+按依赖顺序实施；同一批次的实现、测试、文档和测量尽量一次性完成后再提交。
+
+| ID | 优先级 | 工作包 | 主要内容 | 依赖 |
+|---|---|---|---|---|
+| WC-0 | P0 | 契约与不变量审查 | 明确严格持久化承诺、线性化点、故障语义；梳理 WAL/DB/VersionSet/Reset/Rotate/Flush/Recovery 全调用链 | 无 |
+| WC-1 | P0 | Commit 格式与恢复协议 | 新格式版本、Commit marker 编码、digest/CRC、batch/sequence 连续性、v2 兼容、格式守护 | WC-0 |
+| WC-2 | P0 | 写入状态机与单屏障提交 | 数据 + Commit append、一次 WAL Sync、错误粘性、提交可见性、必要的元数据锚点策略 | WC-1 |
+| WC-3 | P0 | MANIFEST / generation 集成 | segment seal、generation publish/rotate、replay floor、obsolete、Reset、Close/Destroy、只读 Open | WC-2 |
+| WC-4 | P0 | 恢复与故障注入 | 每个提交状态点崩溃、Commit 损坏/截断、WAL Sync 失败、MANIFEST 失败、segment 缺失/错序 | WC-1..3 |
+| WC-5 | P1 | 并发与生命周期 | CAS/legacy writer、MPSC/leader-follower、Reset admission、close/rotate、并发读写、TSan | WC-2..4 |
+| WC-6 | P1 | 测量与性能 A/B | strict Put/WriteBatch、线程扩展、批量大小、CPU/系统调用/上下文切换/延迟、诊断开销 | WC-2..5 |
+| WC-7 | P1 | 文档与 API 稳定性 | 格式兼容矩阵、配置语义、故障语义、注释、示例、迁移/降级限制 | WC-1..6 |
+
+## 6. 测试方案
+
+### 6.1 单元与格式测试
+
+- Commit record 编码/解码逐字节测试：长度、端序、CRC、digest、未知版本、未知 type、字段溢出。
+- v2 WAL 原始字节 golden test 不变；旧 WAL v2 读取与新 WAL 格式共存恢复。
+- batch record count、first/last sequence、连续序号、重复/跳号/倒序、重复 Commit、缺失 Commit、跨批引用。
+- Put/Delete 混合、空 key/value、边界长度、超大记录、空 batch、sequence 上限。
+- digest 覆盖范围必须无歧义；Commit record 自身不能包含在其数据摘要计算范围内。
+
+### 6.2 恢复与持久化故障注入（P0）
+
+对每个逻辑 batch 在下列位置注入进程崩溃/模拟掉电/IO 故障：
+
+1. 数据记录 Append 前、部分 Append 后、完整 Append 后；
+2. Commit record 部分写、完整写后；
+3. WAL Sync 调用前、Sync 返回成功后、Sync 返回错误/结果不确定；
+4. DB 可见性发布前后；
+5. MANIFEST append 前、部分写后、Sync 前、Sync 成功后（若该阶段仍保留）；
+6. segment seal 前后、generation create/publish 前后、Rotate/Reset 前后；
+7. Close/StopAndSync 与后台线程失败路径。
+
+每次恢复逐项验证 key/value/type/sequence，不能只验证 Open 返回 OK：
+
+- 已确认 Commit 必须全部恢复；
+- 未确认/不完整 Commit 不得作为已提交批次应用；
+- 不能重复应用同一 batch 或造成 sequence gap；
+- 已确认前缀内任意字节损坏、CRC/digest 不匹配、MANIFEST 锚点冲突必须 fail-closed；
+- 所有恢复模式（tolerate tail / absolute consistency / point-in-time / read-only）必须定义一致的 Commit 处理规则；
+- read-only Open 不得截断或修改任何 WAL/目录文件。
+
+需要区分“进程崩溃测试”“文件系统/设备故障模拟”和“真实掉电测试”；软件 fault injection 不可冒称真实掉电验证。
+
+### 6.3 并发与生命周期
+
+- 1/2/4/8 writers，CAS 与 legacy append 两路径；单 Put、WriteBatch(1/16/64/256 records)。
+- 并发 Put/Delete、Get/Mixed、Flush/Compaction、WAL segment rollover。
+- Reset 与写入准入/排空竞争；Close/Destroy 与在途 Commit；Rotate 与新旧 WAL 发布。
+- leader/follower 竞争、CAS queue hole、失败 leader、sticky error、回调失败、线程异常退出。
+- Linux TSan 覆盖所有新增共享状态与故障路径；并发模型测试验证每个 batch 原子性。
+
+### 6.4 性能矩阵与计量口径
+
+严格模式配置固定为：`sync_wal=true`、`wal_sync_interval_us=0`、`wal_bytes_per_sync=0`。所有结果必须从 benchmark 输出中再次校验配置，不能只依赖 workflow echo。
+
+| 维度 | 取值 |
+|---|---|
+| Writers | 1 / 2 / 4 / 8 |
+| 逻辑 batch size | 1 / 16 / 64 / 256 records |
+| Workload | Put-only / mixed Put+Get / Put+Delete / sustained write |
+| Commit strategy | 当前双屏障 baseline / 新 Commit 候选 |
+| rounds | 至少 5 轮交错顺序；runner 资源不稳定时至少 7 轮 |
+| Stats | 生产吞吐 stats disabled；独立诊断 stats enabled |
+| Latency | P50/P95/P99/max，说明采样间隔及样本数 |
+| CPU | user/system CPU、CPU time/op、RSS、voluntary/involuntary context switches |
+| Integrity | 每轮 post-write verify、close/reopen、完整 key/value/sequence 校验 |
+| Storage | 文件系统、挂载选项、runner 型号、内核、编译器、构建类型 |
+
+必须报告中位数、离散程度（CV 或 MAD）、原始日志和每轮值。不得将不同 runner 的绝对吞吐直接做因果比较。严格模式与 10ms budgeted background 仅可作为不同语义的参考组，不得作为等价 A/B。
+
+### 6.5 CI / 本地验证顺序
+
+1. 低成本：格式单测、WAL recovery、MANIFEST recovery、DB write/reopen、静态检查。
+2. Linux GCC Release：完整 CTest + 新增故障注入集 + 目标 benchmark。
+3. Linux TSan Debug：新增并发、Reset/Rotate/Close 竞态及完整 TSan smoke。
+4. 性能 A/B 单独触发，不与普通 correctness CI 重复执行；脚本设置足够 timeout，避免 5 分钟硬超时造成整组数据不完整。
+5. Windows MSVC：合并前一次性 clean configure/build/CTest，核验 POSIX/Windows 文件同步和原子替换语义。
+6. 若 CI 失败，先读取 job 完整日志，分类代码/测试/脚本/环境问题，再集中修复；不得逐个小问题碎片化提交。
+
+## 7. 性能验收标准
+
+- 正确性与严格持久化承诺是先决条件，任何性能提升不能抵消 P0 数据安全失败。
+- 必须与同一 runner、同一 workload、同一输入规模、同一编译配置下的双屏障 baseline 对照。
+- 单 Put（batch=1）和 WriteBatch(16/64/256) 分开报告，不能用大 batch 提升掩盖单 Put 回归。
+- 至少报告 1/2/4/8 writers 的吞吐与 P95/P99；不能只看 ops/s。
+- 目标是明确减少每个逻辑 batch 的持久化屏障数，并在 strict mode 获得可重复提升；在结果稳定前不设置绝对 ops/s 门槛。
+- 若新协议仅提升大 WriteBatch，而单 Put 无改善，应明确限定收益适用范围。
+- 任何 P95/P99、CPU、上下文切换或错误率明显恶化，都要解释并给出是否接受的依据。
+- 未完成掉电/故障矩阵、兼容性或 Windows 验证前，不允许将新策略设为默认。
+
+## 8. 开发轮转方式（遵照 infra docx #49）
+
+本分支严格按《49-development-work-rotation.md》执行：
+
+A. **范围与基线**：固定分支/HEAD、核实 CI、读取代码/调用方/文档/工作流。  
+B. **完整审查**：按正确性、并发、API、性能、测量、测试、构建、文档建立可定位问题台账，区分真实缺陷/脚本错误/测量问题。  
+C. **整体批次规划**：先契约与格式，再 WAL 状态机，再 DB/VersionSet 集成，再恢复/故障注入，再并发与测量；同根因合并处理。  
+D. **整体实施**：实现、所有调用方、测试、CI、文档同轮闭环；不以临时绕过、吞错、弱化断言换绿。  
+E. **提交前审查**：完整 diff、调用点、锁序、资源生命周期、错误传播、格式兼容、测量口径、文档一致性。  
+F. **统一提交**：一个完整工作包一次提交；只有独立回滚/风险门槛或阻断修复才拆分。  
+G. **集中验证**：先低成本本地检查，再 Linux GCC/TSan；性能实验单独触发；Windows 合并前验证。  
+H. **结果闭环**：每轮报告基线/HEAD、发现项、修改文件、commit、测试数量与结果、CI run/job、性能样本与原始日志、未验证风险。
+
+每次轮转输出必须区分：**已审查、已修改、已本地验证、CI 运行中、CI 成功、CI 失败、未验证、待处理**。不得将 skipped/in_progress/timeout 说成成功。
+
+## 9. 问题台账（初始）
+
+| ID | 级别 | 现象/风险 | 状态 | 下一步 |
+|---|---|---|---|---|
+| WC-I01 | P0 | WAL Sync 后每批再执行 MANIFEST durable-boundary Sync，严格路径双屏障 | 已由代码路径与诊断确认 | 设计单屏障协议并证明持久化语义 |
+| WC-I02 | P0 | 仅靠 WAL 内 Commit marker 无法独立证明已确认尾部未被后续截短 | 设计风险已识别 | 明确承诺与独立锚点方案；未解决前不删 MANIFEST barrier |
+| WC-I03 | P0 | 新 Commit 格式需兼容 WAL v2 与 MANIFEST tag 7/8/9 | 待设计 | 格式版本、升级/降级策略与 golden tests |
+| WC-I04 | P0 | Commit 与 DB 可见性、sequence 分配、leader/follower 的线性化关系需明确 | 待审查 | 追踪全部写入入口和调用者 |
+| WC-I05 | P0 | Reset/Rotate/Close/Flush/replay-floor 与 Commit 边界交互 | 待审查 | 画完整状态机并补竞态/故障矩阵 |
+| WC-I06 | P1 | 当前严格实验超时，无法完成完整性能矩阵 | 已确认实验超时 | 降低单组规模或按吞吐自适应 timeout，保持足够样本 |
+| WC-I07 | P1 | WriteBatch 实验脚本管道语法错误 | 已确认 CI 脚本缺陷 | 修正 shell 续行并先做 shellcheck/bash -n |
+| WC-I08 | P1 | 性能结果需保留 CPU/RSS/context switch 和完整原始样本 | 方案已定义 | 新 workflow 实施 |
+
+## 10. 完成定义（Definition of Done）
+
+- [ ] 严格持久化语义及故障模型形成明确、经审查的协议。
+- [ ] WAL Commit 格式/状态机完成；旧 WAL v2、旧 MANIFEST 兼容测试通过。
+- [ ] 所有写入入口及 DB/VersionSet/Reset/Rotate/Close/Flush 调用链完成接线。
+- [ ] 新增格式、恢复、故障注入、并发、TSan 测试全部通过。
+- [ ] 已确认 Commit 在进程崩溃/系统崩溃恢复中不丢失、不重复、不乱序。
+- [ ] 当前承诺范围内的已确认数据损坏/截短检测能力未被静默削弱。
+- [ ] Linux GCC 与 TSan 成功；Windows 合并前成功。
+- [ ] 严格模式性能 A/B 有足够轮次、完整原始日志和 CPU/延迟/正确性数据。
+- [ ] 文档、代码注释、配置说明、CI 和格式兼容矩阵一致。
+- [ ] 提交前按 docx #49 完成整体自审，并在交付报告中列出所有未验证事项。
+
+---
+
+**当前状态声明**：本文件只定义优化范围、协议风险、实施顺序和测试门槛。尚未修改生产 WAL/DB/VersionSet 代码；尚未新增 Commit record；尚未改变默认配置或持久化语义。
