@@ -54,8 +54,13 @@ int main(int argc, char** argv) {
     opt.db_path = dir.string();
     opt.sync_wal = sync_wal != 0;
     opt.wal_cas = cas != 0;
-    opt.wal_bytes_per_sync = 1048576;
-    opt.wal_sync_interval_us = 10000;
+    // 诊断覆盖：允许 CI 在不改 DB API 的前提下对比严格逐批持久化与预算同步。
+    const char* sync_interval_env = std::getenv("LSM_BENCH_WB_SYNC_INTERVAL_US");
+    const char* bytes_per_sync_env = std::getenv("LSM_BENCH_WB_BYTES_PER_SYNC");
+    opt.wal_sync_interval_us = sync_interval_env
+        ? std::strtoull(sync_interval_env, nullptr, 10) : 10000;
+    opt.wal_bytes_per_sync = bytes_per_sync_env
+        ? std::strtoull(bytes_per_sync_env, nullptr, 10) : 1048576;
     opt.bg_interval_ms = 3600000;
     opt.memtable_entries = static_cast<size_t>(total + 1);
     opt.memtable_bytes = 16ull * 1024 * 1024 * 1024;
@@ -124,7 +129,9 @@ int main(int argc, char** argv) {
                 "seconds=%.3f records/s=%.0f user_payload_MiB=%.2f payload_MiB/s=%.1f "
                 "puts_delta=%llu errors=0 stats_snapshot=weakly_consistent\n",
                 threads, batch_size, static_cast<unsigned long long>(total), sync_wal,
-                sync_wal ? "budgeted_background" : "disabled",
+                !sync_wal ? "disabled" :
+                    (opt.wal_sync_interval_us == 0 && opt.wal_bytes_per_sync == 0
+                        ? "strict_per_batch" : "budgeted_background"),
                 static_cast<unsigned long long>(opt.wal_sync_interval_us),
                 static_cast<unsigned long long>(opt.wal_bytes_per_sync), cas,
                 seconds, static_cast<double>(total) / seconds, payload_mib,
