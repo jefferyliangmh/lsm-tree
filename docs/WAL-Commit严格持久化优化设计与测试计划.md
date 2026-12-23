@@ -112,6 +112,20 @@
 - MANIFEST snapshot rewrite、CURRENT 切换、checkpoint/restore、VerifyIntegrity：新旧格式 feature/high-water/Commit digest 一致；
 - MANIFEST durable boundary 分别位于 v2 record 末尾、v3 data record 末尾、v3 Commit marker 末尾时，字节偏移与逻辑 last sequence 校验正确。
 
+### 2.11 第六轮审查：WriteBatch 同步模式参数未真正生效
+
+检查 `benchmarks/bench_wb.cpp` 后发现，前一轮修复只修正了 Bash 续行，但 benchmark 本身把 `wal_sync_interval_us=10000`、`wal_bytes_per_sync=1048576` 写死，且不读取 workflow 传入的 `LSM_BENCH_WB_*` 环境变量。因此此前新增的 strict/background 两组实际上都会走 10ms budgeted background sync，不能作为严格持久化对照。
+
+本轮修正：
+
+- `lsm_bench_wb` 新增可选第 6/7 参数：`wal_sync_interval_us` 与 `wal_bytes_per_sync`；不传参数时保持旧默认值，兼容已有基准调用。
+- strict 组明确传 `0 0`，且 `sync_wal=1`，即每个 DB WriteBatch 返回前 WAL Sync；background 组传 `10000 1048576`。
+- benchmark 输出的 `sync_policy` 根据实际配置打印 `strict_per_batch` / `budgeted_background` / `disabled`，便于从日志核验，不再把所有 sync_wal=1 误报为 background。
+- workflow 不再传递无效环境变量，直接把同步参数作为 CLI 参数传入。
+- 增加参数范围校验；`sync_wal=0` 时只接受 `0 0`，避免把关闭 WAL Sync 的配置伪装成持久化策略。
+
+本轮涉及 benchmark 代码和 workflow，必须进行 Linux GCC 编译及 WriteBatch 专项 CI 验证；Windows 仍按当前阶段约定跳过。此前的 54 组诊断没有产生有效 strict/background 对照数据，必须以修复后的新结果为准。
+
 ### 2.7 CI #1645 验证结果
 
 - Linux GCC Release：全目标构建成功；回归（含磁盘格式守护）通过；`lsm_tune` quick smoke、`lsm_soak` write-path profile smoke、measurement benchmark smoke 通过。
