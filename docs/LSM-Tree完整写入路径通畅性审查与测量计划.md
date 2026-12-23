@@ -1567,3 +1567,27 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 - 解释限制：4-thread counters-only 有单轮 2154.3 ns/op 离群值，CV 22.33%、配对最大值 104.47%，因此该项暂不能视为稳定的精确开销估计；应保留原始轮次并复测。1-thread disabled 基线 CV 14.88%，配对结果也应优先于非配对汇总值解读。1/64 与 1/1 的 4-thread CV 较低，但这只是该 runner/负载的测量开销，不可直接外推生产环境。
 - 同 runner pre-cache/TLS-cache 对照失败于基准 harness 编译：历史 worktree 缺少当前 harness 引入的 `benchmarks/bench_temp_dir.h`。旧脚本只复制 `bench_metrics_overhead.cpp`，未复制该头文件；不是库实现编译失败，也未产生任何 A/B 性能样本。
 - 修复：对 baseline 与 TLS-cache 两个 worktree 同步复制并比较 `bench_metrics_overhead.cpp` 和 `bench_temp_dir.h`，再分别构建。修复提交后的 CI 必须重新运行；在成功完成五轮交错 A/B 前，该比较仍标记为未验证。
+
+
+## 64. 2026-12-23 CI #1593 测量开销及 TLS-cache 同 runner A/B 验证
+
+- Run #1593：`51207097372`，event=`workflow_dispatch`，HEAD=`3feecd9784627663eefbd7ad53228cc9807d23bc`。Linux GCC、Linux TSan、主测量开销校准、同 runner A/B、测量 Smoke 均成功；Windows 按分支约定跳过。数据完整性专项 `PASS=770 BUG=0 FAIL=0`。Sustained Flush parallel-builder Soak 本轮 skipped，不计为通过。
+- 同 runner 对照版本：baseline=`84546f9c246b92ab6af0cab05bb793314c18f9b3`，TLS-cache=`57661d7dd048d15c34ec9d896efe73fc4b8634e6`，当前 harness HEAD=`3feecd9`。两版本 library diff 仅为 `include/lsm/metrics.h`；两版本使用完全相同的 `bench_metrics_overhead.cpp` 和 `bench_temp_dir.h`（SHA256 harness=`d4012f76fcf63a688cbfa05f7ee9acc11216ae19dea24aadf333b94944639a84`）。两个独立 worktree 均成功构建。
+- A/B 执行 5 个交错 round（baseline/TLS-cache 次序交替）；每个版本每个 round 执行 20,000 Put × 5 repeats，1/4 writer threads，disabled/counters-only/1:64/1:1 四模式。下表为五个 round 内各自五次 repeats 的 ns/op 中位数，再对五个 round 中位数取中位数；不是把所有原始样本混成一个总体分布。
+
+| Threads | Mode | baseline median ns/op | TLS-cache median ns/op | TLS-cache vs baseline |
+|---:|---|---:|---:|---:|
+| 1 | disabled | 611.3 | 619.1 | +1.28% |
+| 1 | counters-only | 845.5 | 865.4 | +2.35% |
+| 1 | 1:64 | 880.3 | 876.4 | -0.44% |
+| 1 | 1:1 | 2346.4 | 2361.0 | +0.62% |
+| 4 | disabled | 748.0 | 727.3 | -2.77% |
+| 4 | counters-only | 864.2 | 844.3 | -2.30% |
+| 4 | 1:64 | 882.0 | 863.8 | -2.06% |
+| 4 | 1:1 | 1423.9 | 1414.8 | -0.64% |
+
+- 解释：本次 TLS-cache 与 baseline 的差异落在约 -2.77% 至 +2.35% 范围，方向随线程数/模式变化，没有显示出稳定且显著的 Put-only 吞吐回归或收益。该结论仅限当前 runner、当前 Put-only 负载和该两个 revision；不能替代真实混合读写/Flush/Compaction 负载，也不能据此调整生产默认值。
+- 主校准与同 runner A/B 需区分：主校准单次执行的五轮配对开销反映 instrumentation 相对 disabled 的成本；同 runner A/B 则对比两个库 revision，二者回答不同问题。
+- 主要测量开销结论：1 thread 主校准中 disabled/counters-only/1:64/1:1 中位数约为 611.3/845.5/880.3/2346.4 ns/op；4 threads 约为 748.0/864.2/882.0/1423.9 ns/op（取自 baseline 五个交错 round 中位数的中位数）。1:1 采样代价很高；1:64 仍有约 44.0%（1 thread）和 17.9%（4 threads）的汇总开销；counters-only 也并非零成本。应在报告中始终显式标注测量模式，性能结论优先使用 disabled 或经校准的低开销配置。
+- 已验证：历史 worktree 缺失 `bench_temp_dir.h` 的问题修复有效；A/B 两边使用相同 harness，五轮均执行；Linux GCC/TSan 成功。
+- 未验证/待处理：本轮 sustained Flush builder Soak 未执行；尚未完成真实库完整性能矩阵、持续 Flush Soak、CAS/Flush builder 的正式五轮性能比较；Windows 整体验证仍按计划留到合并主分支前。不得把本次 Put-only A/B 解释为整个 TLS-cache 优化的最终性能结论。
