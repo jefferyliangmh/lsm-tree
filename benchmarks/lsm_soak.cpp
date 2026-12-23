@@ -213,8 +213,11 @@ namespace {
         const lsm::LatencyHistogramSnapshot& after) {
         lsm::LatencyHistogramSnapshot window;
         window.sampling_interval = after.sampling_interval;
-        // 两端都来自运行中的弱一致快照，因此不能要求它们是静止快照；
-        // 但必须确认窗口使用同一采样策略，且样本数不超过 eligible 次数。
+        // 窗口差分跨越活跃负载，但两端必须是调用方在 producer 停止后取得的静止
+        // histogram snapshot；否则桶与 count 的多个 relaxed 读取无法形成可靠分位。
+        if (before.weakly_consistent || after.weakly_consistent ||
+            !before.quiescent_snapshot || !after.quiescent_snapshot)
+            return "status=unavailable reason=non_quiescent_endpoint";
         if (before.mixed_sampling_intervals || after.mixed_sampling_intervals ||
             before.sampling_interval == 0 ||
             before.sampling_interval != after.sampling_interval ||
@@ -1324,11 +1327,16 @@ int main(int argc, char** argv) {
         const auto emit_histogram = [&](const char* name,
             const lsm::LatencyHistogramSnapshot& before,
             const lsm::LatencyHistogramSnapshot& after) {
-            const std::string summary = final_maintenance_quiescent
+            const bool field_endpoints_quiescent =
+                !before.weakly_consistent && before.quiescent_snapshot &&
+                !after.weakly_consistent && after.quiescent_snapshot;
+            const bool histogram_window_available =
+                final_maintenance_quiescent && field_endpoints_quiescent;
+            const std::string summary = histogram_window_available
                 ? HistogramWindowSummary(before, after)
-                : "status=unavailable reason=maintenance_not_quiescent";
+                : "status=unavailable reason=non_quiescent_endpoint_or_maintenance";
             SoakLog(report, "[latency_final] metric=%s snapshot=%s %s\n",
-                name, final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
+                name, field_endpoints_quiescent ? "quiescent" : "weakly_consistent",
                 summary.c_str());
         };
         emit_histogram("write", run_start_stats.write_path.write_latency,
@@ -1372,10 +1380,11 @@ int main(int argc, char** argv) {
             ? std::to_string(run_end_stats.compaction_output_bytes - run_start_stats.compaction_output_bytes)
             : "unavailable";
         SoakLog(report,
-            "[profile_final] snapshot=%s immutable_enqueue_to_publish_latency_sum_ms=%s "
+            "[profile_final] stats_consistency=weakly_consistent maintenance=%s "
+            "immutable_enqueue_to_publish_latency_sum_ms=%s "
             "flush_published_delta=%s flush_scheduler_completed_delta=%s "
             "compaction_completed_delta=%s compaction_output_bytes_delta=%s\n",
-            final_maintenance_quiescent ? "quiescent" : "weakly_consistent",
+            final_maintenance_quiescent ? "idle" : "not_idle_or_unverified",
             immutable_publish_ms.c_str(), flush_published_value.c_str(),
             flush_scheduler_completed_value.c_str(), compaction_completed_value.c_str(),
             compaction_output_value.c_str());

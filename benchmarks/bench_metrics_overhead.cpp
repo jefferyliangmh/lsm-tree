@@ -158,7 +158,9 @@ namespace {
         while (ready.load(std::memory_order_acquire) != writer_threads)
             std::this_thread::yield();
 
-        const auto stats_before = db.GetStats(true);
+        // worker 已创建但仍在闸门等待，尚未 join；基线只读取稳定的单项累计计数，
+        // 不请求 Duration/Histogram 的静止采样。
+        const auto stats_before = db.GetStats();
         const auto begin = Clock::now();
         start.store(true, std::memory_order_release);
         for (auto& worker : workers) worker.join();

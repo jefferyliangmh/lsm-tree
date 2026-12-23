@@ -625,7 +625,7 @@ static EngineResult BenchOur(const Params& p, Mode mode, const Prepared& w, cons
         return true;
     }, true);
     r.shape_final = OurShape(db->GetStats(), "final", logical,
-        "weakly_consistent");
+        "unconfirmed");
 
     const uint64_t op_errors = r.write.errors + r.read_live.errors + r.read_settled.errors +
         r.overwrite.errors + r.mixed.errors;

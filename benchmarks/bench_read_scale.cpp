@@ -187,7 +187,8 @@ int main(int argc, char** argv) {
                     });
                 }
                 while (ready.load(std::memory_order_acquire) != threads) std::this_thread::yield();
-                const auto before = db.GetStats(true);
+                // reader workers 已创建并在 start gate 等待；基线只用于单项计数差分。
+                const auto before = db.GetStats();
                 const auto t0 = Clock::now();
                 start.store(true, std::memory_order_release);
                 for (auto& worker : workers) worker.join();
