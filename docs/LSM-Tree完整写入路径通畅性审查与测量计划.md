@@ -1724,3 +1724,11 @@ CI #1590 的最终 Soak 日志同时报告了 `flush_completed_delta=685` 与最
 3. 同一 runner 以 1/2/4/8 writers 交错运行，每配置至少 5 轮；同时保留统计关闭的吞吐主口径和单独诊断运行。不得从统计开启的诊断吞吐推断生产收益。
 4. 单测需覆盖 adaptive 判定边界：sync 请求不等待、active_writers 等于 hardware_threads 时不等待、严格大于时等待、hardware_threads=0 按 1 处理、fixed 模式不受这些条件影响。
 5. 在诊断数据解释 fixed 5µs 回归之前，不调整 WAL leader、batch wait 或完成水位语义；先补证据，再决定是否删除/重定义 fixed 窗口配置。
+
+## 23. 2026-12-23 fixed/adaptive CAS 三模式同构诊断补充
+
+- 第 21 节五轮端到端 A/B 已确认 fixed 5µs 存在明显吞吐退化；第 22 节代码审查确认 fixed 模式无条件执行窗口，而 adaptive 模式会根据显式 sync、活跃 writer 数与硬件并发数跳过窗口。
+- 为避免只拿 adaptive 的诊断计数解释 fixed 的吞吐回归，CI 已将原 adaptive-only 诊断改为同一 runner、同一负载、同一 diagnostics 模式下依次执行 batch=0、fixed 5µs、adaptive 5µs 三种诊断，并分别归档 `mt-cas0-diagnostic.log`、`mt-casfixed5-diagnostic.log`、`mt-casadaptive5-diagnostic.log`。
+- 诊断字段需重点比较 leader batch-wait calls/eligible、wait sampled duration、adaptive skips、leader contention、completion CPU relax/yields、batch records/bytes（若现有输出未覆盖则明确记为缺口）。
+- diagnostics=1 会改变运行成本；三组诊断只用于解释内部路径，不参与吞吐排名。吞吐结论仍取第 21 节 diagnostics=0 的五轮交错数据。
+- 本次后续专用 CI 由提交标记 `[run-write-path-experiments]` 触发；其余已经通过的回归、Soak 和 A/B 不重复扩大运行范围。
