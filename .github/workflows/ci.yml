@@ -292,6 +292,7 @@ jobs:
           done
       - name: Strict-sync path focused diagnostic (strict per-batch vs 10ms background)
         # 独立于 #1636：小工作量隔离 sync_interval_us=0 的每批 Sync 成本，不触碰原分支。
+        # 三轮交错顺序，避免固定先后顺序带来的热缓存/温度偏差。
         if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-strict-sync-path-diagnostic]')
         timeout-minutes: 45
         run: |
@@ -305,11 +306,11 @@ jobs:
                 log="out/ci/mt-strict-path-t${threads}-${mode}-r${round}.log"
                 time_log="out/ci/mt-strict-path-time-t${threads}-${mode}-r${round}.log"
                 echo "[strict-sync-path] round=$round threads=$threads mode=$mode sync_wal=1 sync_interval_us=$interval diagnostics=0"
-                /usr/bin/time -v -o "$time_log" timeout --signal=TERM --kill-after=15s 3m \\
-                  env LSM_WAL_CAS=1 LSM_CAS_BATCH_US=0 LSM_CAS_BATCH_ADAPTIVE=0 \\
-                    LSM_WAL_SYNC_INTERVAL_US="$interval" \\
-                    ./build-linux/lsm_bench_mt "$threads" 10000 10000 1 \\
-                    "/tmp/lsm_strict_path_t${threads}_${mode}_r${round}" 0 \\
+                /usr/bin/time -v -o "$time_log" timeout --signal=TERM --kill-after=15s 3m \
+                  env LSM_WAL_CAS=1 LSM_CAS_BATCH_US=0 LSM_CAS_BATCH_ADAPTIVE=0 \
+                    LSM_WAL_SYNC_INTERVAL_US="$interval" \
+                    ./build-linux/lsm_bench_mt "$threads" 10000 10000 1 \
+                    "/tmp/lsm_strict_path_t${threads}_${mode}_r${round}" 0 \
                   | tee "$log"
               done
             done
@@ -319,11 +320,11 @@ jobs:
             for mode in strict background; do
               if [[ "$mode" == strict ]]; then interval=0; else interval=10000; fi
               echo "[strict-sync-path-diagnostic] threads=$threads mode=$mode sync_interval_us=$interval diagnostics=1"
-              timeout --signal=TERM --kill-after=15s 3m \\
-                env LSM_WAL_CAS=1 LSM_CAS_BATCH_US=0 LSM_CAS_BATCH_ADAPTIVE=0 \\
-                  LSM_WAL_SYNC_INTERVAL_US="$interval" \\
-                  ./build-linux/lsm_bench_mt "$threads" 5000 5000 1 \\
-                  "/tmp/lsm_strict_path_diag_t${threads}_${mode}" 1 \\
+              timeout --signal=TERM --kill-after=15s 3m \
+                env LSM_WAL_CAS=1 LSM_CAS_BATCH_US=0 LSM_CAS_BATCH_ADAPTIVE=0 \
+                  LSM_WAL_SYNC_INTERVAL_US="$interval" \
+                  ./build-linux/lsm_bench_mt "$threads" 5000 5000 1 \
+                  "/tmp/lsm_strict_path_diag_t${threads}_${mode}" 1 \
                 | tee "out/ci/mt-strict-path-diagnostic-t${threads}-${mode}.log"
             done
           done
