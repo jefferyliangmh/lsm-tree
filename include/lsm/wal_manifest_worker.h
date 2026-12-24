@@ -47,6 +47,9 @@ namespace lsm {
         void FailAll(Status error) noexcept;
         void WaitDrained();
         void WaitGenerationDrained(uint64_t generation);
+        // 仅在 WAL 已永久关闭该 generation 且其 fence 已排空后调用；
+        // 释放 ordinal 连续性记账，避免长期运行数据库的 generation 表无界增长。
+        void ForgetDrainedGeneration(uint64_t generation);
         WalBoundaryQueue::Stats GetStats() const noexcept;
         Status GetFailure() const;
 
@@ -60,6 +63,7 @@ namespace lsm {
         FailureCallback failure_callback_;
         mutable std::mutex lifecycle_mu_;
         mutable std::mutex failure_mu_;
+        mutable std::mutex ordinal_mu_;
         std::unordered_map<uint64_t, uint64_t> last_ordinal_by_generation_;
         WalBoundaryDescriptor pending_descriptor_;
         bool has_pending_descriptor_ = false;

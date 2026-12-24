@@ -958,6 +958,11 @@ namespace lsm {
         static bool WaitPausedCompletionEnteredForTesting(int timeout_ms) noexcept;
         // 释放被暂停的完成登记，让其继续发布水位。
         static void ReleasePausedCompletionForTesting() noexcept;
+        // Group Commit 集成测试：暂停下一次 DB durable-boundary batch callback，
+        // 使测试能够在 worker 不提交 MANIFEST 的窗口内积累多个已发布 descriptor。
+        static void PauseNextWalManifestBatchForTesting() noexcept;
+        static bool WaitPausedWalManifestBatchEnteredForTesting(int timeout_ms) noexcept;
+        static void ReleasePausedWalManifestBatchForTesting() noexcept;
         // 测试钩子：让下一次点查路径抛出 bad_alloc，验证 Get/MultiGet 错误边界与 RAII。
         static void FailNextPointReadForTesting() noexcept;
         // 仅测试用：让当前活跃 WAL 的后台同步循环以错误退出，

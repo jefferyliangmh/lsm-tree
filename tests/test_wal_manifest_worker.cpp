@@ -282,6 +282,28 @@ namespace {
             "capped batching metrics report callbacks, descriptors, and maximum batch size separately");
     }
 
+    void TestWorkerReleasesDrainedGenerationOrdinalState() {
+        lsm::WalManifestWorker worker({ 2, 1024 },
+            [](const std::vector<lsm::WalBoundaryDescriptor>&) {
+                return lsm::Status::OK();
+            }, {}, 2);
+        CHECK(worker.Start().ok(), "generation bookkeeping worker starts");
+
+        auto publish_one = [&](uint64_t sequence) {
+            lsm::WalBoundaryQueue::Reservation reservation;
+            if (!worker.Reserve(303, 128, &reservation).ok()) return false;
+            auto token = reservation.completion();
+            reservation.Publish(303, 0, 128 + sequence, sequence, 1);
+            return token->Wait().ok();
+        };
+
+        CHECK(publish_one(10), "first incarnation of a drained generation commits ordinal one");
+        worker.ForgetDrainedGeneration(303);
+        CHECK(publish_one(11),
+            "explicitly retired generation releases its ordinal state after the fence");
+        CHECK(worker.StopAndJoin().ok(), "generation bookkeeping worker drains and stops");
+    }
+
     void TestWorkerDoesNotBatchAcrossGenerations() {
         std::mutex mu;
         std::vector<uint64_t> committed_generations;
@@ -331,6 +353,7 @@ int main() {
     TestWorkerBatchesReadyPrefixWithoutWaiting();
     TestWorkerDefaultsToOneDescriptorPerCallback();
     TestWorkerRespectsConfiguredBatchLimit();
+    TestWorkerReleasesDrainedGenerationOrdinalState();
     TestWorkerDoesNotBatchAcrossGenerations();
     std::printf("WAL manifest worker: %s (%d failures)\n",
         g_failures == 0 ? "PASS" : "FAIL", g_failures);

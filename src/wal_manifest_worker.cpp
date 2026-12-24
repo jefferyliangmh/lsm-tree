@@ -79,6 +79,16 @@ namespace lsm {
         queue_.WaitGenerationDrained(generation);
     }
 
+    void WalManifestWorker::ForgetDrainedGeneration(uint64_t generation) {
+        if (generation == 0) return;
+        // 先等待 queue 将该 generation 的 Reserved/Queued/InFlight 全部结算。
+        // Run() 在 CompleteBatch 释放 outstanding 前已写入最后 ordinal；
+        // ordinal_mu_ 同时保护 worker 更新和本处 erase，避免与新 generation 交错。
+        queue_.WaitGenerationDrained(generation);
+        std::lock_guard<std::mutex> lock(ordinal_mu_);
+        last_ordinal_by_generation_.erase(generation);
+    }
+
     WalBoundaryQueue::Stats WalManifestWorker::GetStats() const noexcept {
         return queue_.GetStats();
     }
@@ -162,10 +172,14 @@ namespace lsm {
                         // 所有 WAL Sync 路径必须在 ordinal 线性化区间内完成 Sync
                         // 与 Publish。worker 在整个 batch callback 前验证 ordinal
                         // 连续，不允许一个 MANIFEST edit 跨过缺号或重排边界。
-                        auto [it, inserted] = last_ordinal_by_generation_.try_emplace(
-                            generation, 0);
-                        (void)inserted;
-                        uint64_t expected = it->second;
+                        uint64_t expected = 0;
+                        {
+                            std::lock_guard<std::mutex> ordinal_lock(ordinal_mu_);
+                            auto [it, inserted] = last_ordinal_by_generation_.try_emplace(
+                                generation, 0);
+                            (void)inserted;
+                            expected = it->second;
+                        }
                         for (const auto& descriptor : batch) {
                             if (descriptor.generation != generation ||
                                 expected == (std::numeric_limits<uint64_t>::max)() ||
@@ -179,7 +193,20 @@ namespace lsm {
                         if (result.ok()) {
                             result = commit_(batch);
                         }
-                        if (result.ok()) it->second = expected;
+                        if (result.ok()) {
+                            // 只有 callback 成功、且 batch 仍处于 outstanding 时才推进
+                            // 该 generation 的 ordinal。ForgetDrainedGeneration 必须先等
+                            // queue fence，因此不能在此更新前删除正在使用的状态。
+                            std::lock_guard<std::mutex> ordinal_lock(ordinal_mu_);
+                            const auto it = last_ordinal_by_generation_.find(generation);
+                            if (it == last_ordinal_by_generation_.end()) {
+                                result = Status::Corruption(
+                                    "WAL generation ordinal state was forgotten before its fence drained");
+                            }
+                            else {
+                                it->second = expected;
+                            }
+                        }
                     }
                 }
                 catch (const std::exception& error) {

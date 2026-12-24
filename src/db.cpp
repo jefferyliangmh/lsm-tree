@@ -199,6 +199,13 @@ namespace lsm {
         std::atomic<bool> g_completion_pause_release{ false };
         std::mutex g_completion_pause_mu;
         std::condition_variable g_completion_pause_cv;
+        // Group Commit 集成测试钩子：暂停下一次真正进入 DB MANIFEST boundary
+        // commit helper 的 worker callback，使随后已发布的 descriptor 确定性排队。
+        std::atomic<bool> g_pause_next_wal_manifest_batch{ false };
+        std::atomic<bool> g_wal_manifest_batch_pause_entered{ false };
+        std::atomic<bool> g_wal_manifest_batch_pause_release{ false };
+        std::mutex g_wal_manifest_batch_pause_mu;
+        std::condition_variable g_wal_manifest_batch_pause_cv;
 
         // 功能: 把 db_path 规范化为同进程登记表的键。
         // 原理: weakly_canonical 允许路径尚不存在；失败时退回 lexically_normal
@@ -723,6 +730,19 @@ namespace lsm {
               versions_(opt_.db_path, opt_, block_cache_),
               manifest_worker_({ 256, 256 * 1024 },
                   [this](const std::vector<WalBoundaryDescriptor>& descriptors) {
+                      // 测试钩子位于真实 DB batch commit helper 之前；暂停期间不持有
+                      // queue/metadata/VersionSet 锁，其他 strict 写者可继续 Sync 并排队。
+                      if (g_pause_next_wal_manifest_batch.exchange(
+                              false, std::memory_order_acq_rel)) {
+                          std::unique_lock pause_lock(g_wal_manifest_batch_pause_mu);
+                          g_wal_manifest_batch_pause_entered.store(
+                              true, std::memory_order_release);
+                          g_wal_manifest_batch_pause_cv.notify_all();
+                          g_wal_manifest_batch_pause_cv.wait(pause_lock, [] {
+                              return g_wal_manifest_batch_pause_release.load(
+                                  std::memory_order_acquire);
+                          });
+                      }
                       // boundary 已从 WAL 同步 callback 移入异步 worker；计时仍需
                       // 归属原有写路径指标，保持调用数、采样分母和耗时口径连续。
                       ScopedDurationRecorder boundary_timer(
@@ -2459,6 +2479,26 @@ namespace lsm {
         g_completion_pause_cv.notify_all();
     }
 
+    void DB::PauseNextWalManifestBatchForTesting() noexcept {
+        g_wal_manifest_batch_pause_release.store(false, std::memory_order_release);
+        g_wal_manifest_batch_pause_entered.store(false, std::memory_order_release);
+        g_pause_next_wal_manifest_batch.store(true, std::memory_order_release);
+    }
+
+    bool DB::WaitPausedWalManifestBatchEnteredForTesting(int timeout_ms) noexcept {
+        std::unique_lock lock(g_wal_manifest_batch_pause_mu);
+        return g_wal_manifest_batch_pause_cv.wait_for(lock,
+            std::chrono::milliseconds(timeout_ms), [] {
+                return g_wal_manifest_batch_pause_entered.load(std::memory_order_acquire);
+            });
+    }
+
+    void DB::ReleasePausedWalManifestBatchForTesting() noexcept {
+        std::lock_guard lock(g_wal_manifest_batch_pause_mu);
+        g_wal_manifest_batch_pause_release.store(true, std::memory_order_release);
+        g_wal_manifest_batch_pause_cv.notify_all();
+    }
+
     void DB::FailNextPointReadForTesting() noexcept {
         g_fail_next_point_read_for_testing.store(true, std::memory_order_release);
     }
@@ -3430,6 +3470,9 @@ namespace lsm {
                         new_wal.reset();
                         return st;
                     }
+                    // RetireGeneration 已关闭旧 WAL admission 并等待最终 descriptor fence；
+                    // 此后不会再发布该代际的 ordinal，可以回收 worker 的连续性记账。
+                    impl_->manifest_worker_.ForgetDrainedGeneration(retired_generation);
                 }
                 if (impl_->opt_.collect_write_path_stats && impl_->wal_)
                     old_wal_stats = impl_->wal_->GetWriteStats();

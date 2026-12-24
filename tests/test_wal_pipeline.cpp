@@ -296,6 +296,16 @@ namespace {
 
         {
             lsm::DB db(options);
+            lsm::DB::PauseNextWalManifestBatchForTesting();
+            std::thread first_writer([&] {
+                if (!db.Put("manifest-gate-first", "first-value").ok())
+                    failures.fetch_add(1, std::memory_order_relaxed);
+            });
+            const bool first_callback_paused =
+                lsm::DB::WaitPausedWalManifestBatchEnteredForTesting(5000);
+            CHECK(first_callback_paused,
+                "first DB boundary callback pauses before the real MANIFEST batch helper");
+
             std::vector<std::thread> writers;
             writers.reserve(kWriters);
             for (int writer = 0; writer < kWriters; ++writer) {
@@ -310,6 +320,23 @@ namespace {
                     }
                 });
             }
+
+            // queued_descriptors excludes the first in-flight descriptor and any
+            // pre-Sync reservations. Requiring two queued items guarantees the next
+            // callback has a real ready prefix to batch after the gate is released.
+            const auto deadline = std::chrono::steady_clock::now() + 5s;
+            bool ready_prefix_queued = false;
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (db.GetStats().write_path.wal_manifest_queued_descriptors >= 2) {
+                    ready_prefix_queued = true;
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            CHECK(ready_prefix_queued,
+                "at least two additional DB durable descriptors are published before releasing the worker");
+            lsm::DB::ReleasePausedWalManifestBatchForTesting();
+            first_writer.join();
             for (auto& writer : writers) writer.join();
 
             CHECK(failures.load(std::memory_order_relaxed) == 0,
@@ -319,6 +346,9 @@ namespace {
                 stats.write_path.wal_manifest_boundary_descriptors >=
                     stats.write_path.wal_manifest_boundary_batches,
                 "DB exports successful durable-boundary batch and descriptor counters");
+            CHECK(stats.write_path.wal_manifest_batched_descriptors > 0 &&
+                stats.write_path.wal_manifest_max_batch_descriptors >= 2,
+                "DB integration deterministically exercises a multi-descriptor MANIFEST commit");
             CHECK(stats.write_path.wal_manifest_batched_descriptors +
                 stats.write_path.wal_manifest_boundary_batches ==
                     stats.write_path.wal_manifest_boundary_descriptors,
@@ -343,6 +373,11 @@ namespace {
                 property.find("wal_manifest_batched_descriptors=") != std::string::npos,
                 "write-path property publishes versioned MANIFEST batching metrics");
 
+            {
+                std::string value;
+                CHECK(db.Get("manifest-gate-first", &value).ok() && value == "first-value",
+                    "the first strict write committed before the queued batch remains visible");
+            }
             for (int writer = 0; writer < kWriters; ++writer) {
                 for (int index = 0; index < kWritesPerWriter; ++index) {
                     const std::string key = "writer-" + std::to_string(writer) +
@@ -358,6 +393,12 @@ namespace {
 
         {
             lsm::DB recovered(options);
+            {
+                std::string value;
+                CHECK(recovered.Get("manifest-gate-first", &value).ok() &&
+                    value == "first-value",
+                    "reopen recovers the first strict write committed before the batch");
+            }
             for (int writer = 0; writer < kWriters; ++writer) {
                 for (int index = 0; index < kWritesPerWriter; ++index) {
                     const std::string key = "writer-" + std::to_string(writer) +
