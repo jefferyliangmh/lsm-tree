@@ -381,6 +381,36 @@ jobs:
                 | tee "out/ci/mt-cas-strict-diagnostic-t${threads}-${mode}.log"
             done
           done
+      - name: WAL MANIFEST strict Group Commit A/B (cap 1/2/4/8; 5 interleaved rounds)
+        # Same strict WAL contract in every cell; only the ready-prefix MANIFEST cap changes.
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-wal-manifest-group-commit-ab]')
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci
+          for round in 1 2 3 4 5; do
+            case "$round" in
+              1) limits="1 2 4 8" ;;
+              2) limits="8 4 2 1" ;;
+              3) limits="2 4 8 1" ;;
+              4) limits="4 8 1 2" ;;
+              5) limits="8 1 4 2" ;;
+            esac
+            for threads in 1 2 4 8; do
+              for cap in $limits; do
+                log="out/ci/wal-manifest-group-r${round}-t${threads}-cap${cap}.log"
+                time_log="out/ci/wal-manifest-group-time-r${round}-t${threads}-cap${cap}.log"
+                echo "[wal-manifest-ab-run] round=$round threads=$threads cap=$cap batch_size=16 records=20000 cas=1 strict=1"
+                /usr/bin/time -v -o "$time_log" timeout --signal=TERM --kill-after=20s 3m \
+                  ./build-linux/lsm_bench_wal_manifest_batch "$threads" 16 20000 1 "$cap" \
+                  > "$log" 2>&1
+                cat "$log"
+              done
+            done
+          done
+          python3 scripts/summarize_wal_manifest_batch.py \
+            --input-dir out/ci --output out/ci/wal-manifest-group-commit-summary.csv \
+            --expected-rounds 5
       - name: CAS batch wait-path diagnostic (0/fixed/adaptive; not a throughput comparison)
         if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |
@@ -536,6 +566,8 @@ jobs:
             out/ci/write-contention-shards8.log
             out/ci/measurement-environment.log
             out/ci/measurement-smoke.log
+            out/ci/wal-manifest-group-*.log
+            out/ci/wal-manifest-group-commit-summary.csv
           if-no-files-found: warn
           retention-days: 30
 

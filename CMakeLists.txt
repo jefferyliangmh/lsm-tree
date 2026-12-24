@@ -452,6 +452,11 @@ add_executable(lsm_bench_wb benchmarks/bench_wb.cpp)
 target_link_libraries(lsm_bench_wb PRIVATE lsm)
 set_platform_options(lsm_bench_wb)
 
+# Strict WAL MANIFEST ready-prefix A/B: same durability contract, configurable batch cap.
+add_executable(lsm_bench_wal_manifest_batch benchmarks/bench_wal_manifest_batch.cpp)
+target_link_libraries(lsm_bench_wal_manifest_batch PRIVATE lsm)
+set_platform_options(lsm_bench_wal_manifest_batch)
+
 add_executable(lsm_bench_read_amp benchmarks/bench_read_amp.cpp)
 target_link_libraries(lsm_bench_read_amp PRIVATE lsm)
 set_platform_options(lsm_bench_read_amp)

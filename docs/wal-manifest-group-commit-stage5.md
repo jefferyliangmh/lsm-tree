@@ -41,4 +41,4 @@ Stage 5 hardens the opt-in Stage 4 implementation. It does not change the defaul
 | Strict workload performance A/B | Not run | Default remains 1; no performance claim |
 | Windows MSVC | Not run | Deferred until pre-merge validation |
 
-The preceding Stage 4 remote CI (#1656) passed Linux GCC and TSan, but it predates Stage 5 and is not evidence for the Stage 5 changes. Stage 5 has not been pushed and has no remote CI run.
+Stage 5 was pushed as commit `b9b5a29b19070f06d5eaea69595a56b491d3c302`. Remote CI run #1657 passed Linux GCC (all targets and regressions) and Linux TSan; Windows MSVC was skipped under the development-branch policy. The strict performance A/B steps were skipped, so no Stage 5 throughput improvement is claimed.
