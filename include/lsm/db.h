@@ -276,6 +276,10 @@ namespace lsm {
         uint64_t wal_manifest_edit_successes = 0;
         uint64_t wal_manifest_edit_failures = 0;
         uint64_t wal_manifest_noop_batches = 0;
+        uint64_t wal_manifest_batch_wait_us = 0; // 配置的最大等待窗口
+        uint64_t wal_manifest_batch_wait_calls = 0;
+        uint64_t wal_manifest_batch_wait_timeouts = 0;
+        uint64_t wal_manifest_batch_wait_ns = 0;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；

@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -304,6 +305,146 @@ namespace {
         CHECK(worker.StopAndJoin().ok(), "generation bookkeeping worker drains and stops");
     }
 
+
+    bool WaitForTimedWaitCalls(const lsm::WalManifestWorker& worker,
+        uint64_t expected, std::chrono::milliseconds timeout = 1s) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (worker.GetStats().timed_wait_calls >= expected) return true;
+            std::this_thread::yield();
+        }
+        return worker.GetStats().timed_wait_calls >= expected;
+    }
+
+    void TestBatchWaitCoalescesAlreadyReservedDescriptor() {
+        std::mutex mu;
+        std::vector<size_t> commit_sizes;
+        lsm::WalManifestWorker worker({ 8, 4096 },
+            [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
+                std::lock_guard<std::mutex> lock(mu);
+                commit_sizes.push_back(batch.size());
+                return lsm::Status::OK();
+            }, {}, 8, 5000);
+        lsm::WalBoundaryQueue::Reservation first, second;
+        CHECK(worker.Reserve(411, 128, &first).ok() &&
+            worker.Reserve(411, 128, &second).ok(),
+            "reserve two same-generation descriptors before the first boundary is consumed");
+        const auto first_token = first.completion();
+        const auto second_token = second.completion();
+        first.Publish(411, 0, 128, 10, 1);
+        CHECK(worker.Start().ok(), "start worker with a bounded 5ms candidate wait window");
+        CHECK(WaitForTimedWaitCalls(worker, 1),
+            "worker begins waiting only after observing another same-generation reservation");
+        second.Publish(411, 0, 256, 20, 2);
+        CHECK(first_token->Wait().ok() && second_token->Wait().ok(),
+            "a descriptor published within the bounded wait window joins the same commit");
+        CHECK(worker.StopAndJoin().ok(), "bounded-wait worker drains and stops");
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            CHECK(commit_sizes.size() == 1 && commit_sizes.front() == 2,
+                "bounded wait aggregates the newly published descriptor into one callback");
+        }
+        const auto stats = worker.GetStats();
+        CHECK(stats.timed_wait_calls == 1 && stats.timed_wait_timeouts == 0 &&
+            stats.batched_descriptors == 1,
+            "wait and aggregation counters reflect the single successful timed wait");
+    }
+
+    void TestBatchWaitDoesNotPenalizeSoloDescriptor() {
+        std::atomic<int> commits{ 0 };
+        lsm::WalManifestWorker worker({ 4, 2048 },
+            [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
+                if (batch.size() == 1) commits.fetch_add(1, std::memory_order_relaxed);
+                return lsm::Status::OK();
+            }, {}, 8, 5000);
+        lsm::WalBoundaryQueue::Reservation only;
+        CHECK(worker.Reserve(412, 128, &only).ok(),
+            "reserve a lone descriptor for the no-unnecessary-wait path");
+        const auto token = only.completion();
+        only.Publish(412, 0, 128, 10, 1);
+        CHECK(worker.Start().ok() && token->Wait().ok(),
+            "a lone strict descriptor commits without waiting for a future writer");
+        CHECK(worker.StopAndJoin().ok(), "solo-descriptor worker stops cleanly");
+        const auto stats = worker.GetStats();
+        CHECK(commits.load(std::memory_order_relaxed) == 1 &&
+            stats.timed_wait_calls == 0 && stats.timed_wait_ns == 0,
+            "the configured wait window is skipped when no same-generation follower exists");
+    }
+
+    void TestBatchWaitTimeoutCommitsCurrentPrefix() {
+        std::mutex mu;
+        std::vector<size_t> commit_sizes;
+        lsm::WalManifestWorker worker({ 4, 2048 },
+            [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
+                std::lock_guard<std::mutex> lock(mu);
+                commit_sizes.push_back(batch.size());
+                return lsm::Status::OK();
+            }, {}, 4, 5000);
+        lsm::WalBoundaryQueue::Reservation first, delayed;
+        CHECK(worker.Reserve(413, 128, &first).ok() &&
+            worker.Reserve(413, 128, &delayed).ok(),
+            "reserve one ready and one delayed descriptor for deadline behavior");
+        const auto first_token = first.completion();
+        const auto delayed_token = delayed.completion();
+        first.Publish(413, 0, 128, 10, 1);
+        CHECK(worker.Start().ok() && WaitForTimedWaitCalls(worker, 1),
+            "worker starts its single absolute batch deadline for the delayed follower");
+        CHECK(first_token->Wait().ok(),
+            "worker commits the current prefix after the batch deadline expires");
+        delayed.Publish(413, 0, 256, 20, 2);
+        CHECK(delayed_token->Wait().ok() && worker.StopAndJoin().ok(),
+            "the late descriptor is committed by a later callback without blocking shutdown");
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            CHECK(commit_sizes.size() == 2 && commit_sizes[0] == 1 && commit_sizes[1] == 1,
+                "deadline expiry commits the first prefix and never waits again for its late follower");
+        }
+        const auto stats = worker.GetStats();
+        CHECK(stats.timed_wait_calls == 1 && stats.timed_wait_timeouts == 1 &&
+            stats.outstanding_descriptors == 0,
+            "timeout accounting and final queue drain remain consistent");
+    }
+
+    void TestBatchWaitFailureWakesAllReservations() {
+        lsm::WalManifestWorker worker({ 4, 2048 },
+            [](const std::vector<lsm::WalBoundaryDescriptor>&) {
+                return lsm::Status::OK();
+            }, {}, 4, 5000);
+        lsm::WalBoundaryQueue::Reservation first, delayed;
+        CHECK(worker.Reserve(414, 128, &first).ok() &&
+            worker.Reserve(414, 128, &delayed).ok(),
+            "reserve descriptors for failure while the worker is waiting");
+        const auto first_token = first.completion();
+        const auto delayed_token = delayed.completion();
+        first.Publish(414, 0, 128, 10, 1);
+        CHECK(worker.Start().ok() && WaitForTimedWaitCalls(worker, 1),
+            "worker is in the bounded wait when failure is injected");
+        worker.FailAll(lsm::Status::IOError("injected worker failure during batch wait"));
+        CHECK(delayed_token->state() == lsm::WalGroupCompletionState::kReserved,
+            "failure preserves a reservation whose WAL Sync outcome is not yet known");
+        // The producer now reports that its already-reserved WAL Sync succeeded. Since the
+        // worker is failed, Publish must settle it as FailedUncertain and release its fence.
+        delayed.Publish(414, 0, 256, 20, 2);
+        CHECK(!first_token->Wait().ok() && !delayed_token->Wait().ok(),
+            "worker failure interrupts timed wait and fails every WAL-synced strict token");
+        CHECK(!worker.StopAndJoin().ok(),
+            "shutdown preserves the failure observed while collecting a batch");
+        CHECK(worker.GetStats().outstanding_descriptors == 0,
+            "failure during timed wait releases all descriptor reservations");
+    }
+
+    void TestBatchWaitLimitValidation() {
+        bool rejected = false;
+        try {
+            lsm::WalManifestWorker worker({ 2, 512 },
+                [](const std::vector<lsm::WalBoundaryDescriptor>&) {
+                    return lsm::Status::OK();
+                }, {}, 2, 5001);
+        }
+        catch (const std::invalid_argument&) { rejected = true; }
+        CHECK(rejected, "worker rejects a batch wait window larger than the 5ms safety bound");
+    }
+
     void TestWorkerDoesNotBatchAcrossGenerations() {
         std::mutex mu;
         std::vector<uint64_t> committed_generations;
@@ -354,6 +495,11 @@ int main() {
     TestWorkerDefaultsToOneDescriptorPerCallback();
     TestWorkerRespectsConfiguredBatchLimit();
     TestWorkerReleasesDrainedGenerationOrdinalState();
+    TestBatchWaitCoalescesAlreadyReservedDescriptor();
+    TestBatchWaitDoesNotPenalizeSoloDescriptor();
+    TestBatchWaitTimeoutCommitsCurrentPrefix();
+    TestBatchWaitFailureWakesAllReservations();
+    TestBatchWaitLimitValidation();
     TestWorkerDoesNotBatchAcrossGenerations();
     std::printf("WAL manifest worker: %s (%d failures)\n",
         g_failures == 0 ? "PASS" : "FAIL", g_failures);

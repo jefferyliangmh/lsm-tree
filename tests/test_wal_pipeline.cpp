@@ -366,11 +366,13 @@ namespace {
 
             std::string property;
             CHECK(db.GetProperty("lsm.write-path", &property).ok() &&
-                property.find("schema=5") != std::string::npos &&
+                property.find("schema=6") != std::string::npos &&
                 property.find("wal_manifest_boundary_batches=") != std::string::npos &&
                 property.find("wal_manifest_edit_attempts=") != std::string::npos &&
                 property.find("wal_manifest_batch_limit_descriptors=8") != std::string::npos &&
-                property.find("wal_manifest_batched_descriptors=") != std::string::npos,
+                property.find("wal_manifest_batched_descriptors=") != std::string::npos &&
+                property.find("wal_manifest_batch_wait_us=0") != std::string::npos &&
+                property.find("wal_manifest_batch_wait_calls=") != std::string::npos,
                 "write-path property publishes versioned MANIFEST batching metrics");
 
             {

@@ -71,7 +71,7 @@ bool ParseUnsigned(const char* text, uint64_t minimum, uint64_t maximum,
 }
 
 lsm::Options MakeOptions(const fs::path& dir, int cas, size_t manifest_batch_limit,
-    uint64_t total) {
+    uint32_t manifest_batch_wait_us, uint64_t total) {
     lsm::Options opt;
     opt.db_path = dir.generic_string();
     opt.sync_wal = true;
@@ -82,6 +82,7 @@ lsm::Options MakeOptions(const fs::path& dir, int cas, size_t manifest_batch_lim
     opt.wal_cas_batch_us = 0;
     opt.wal_cas_batch_adaptive = false;
     opt.wal_manifest_max_batch_descriptors = manifest_batch_limit;
+    opt.wal_manifest_batch_wait_us = manifest_batch_wait_us;
     opt.collect_write_path_stats = false;
     opt.bg_interval_ms = 3600000;
     opt.write_buffer_bytes = 0;
@@ -112,14 +113,17 @@ int main(int argc, char** argv) {
     uint64_t total = 20000;
     uint64_t parsed_cas = 1;
     uint64_t manifest_limit = 1;
+    uint64_t manifest_wait_us = 0;
     if ((argc > 1 && !ParseUnsigned(argv[1], 1, 256, &parsed_threads)) ||
         (argc > 2 && !ParseUnsigned(argv[2], 1, 1000000, &parsed_batch_size)) ||
         (argc > 3 && !ParseUnsigned(argv[3], 100, 2000000, &total)) ||
         (argc > 4 && !ParseUnsigned(argv[4], 0, 1, &parsed_cas)) ||
-        (argc > 5 && !ParseUnsigned(argv[5], 1, 256, &manifest_limit)) || argc > 6) {
+        (argc > 5 && !ParseUnsigned(argv[5], 1, 256, &manifest_limit)) ||
+        (argc > 6 && !ParseUnsigned(argv[6], 0, 5000, &manifest_wait_us)) || argc > 7) {
         std::fprintf(stderr,
             "usage: %s [threads:1..256=8] [batch_size:1..1000000=16] "
-            "[total:100..2000000=20000] [cas:0|1=1] [manifest_batch_limit:1..256=1]\n",
+            "[total:100..2000000=20000] [cas:0|1=1] "
+            "[manifest_batch_limit:1..256=1] [manifest_batch_wait_us:0..5000=0]\n",
             argv[0]);
         return 2;
     }
@@ -159,7 +163,8 @@ int main(int argc, char** argv) {
 
     try {
         {
-            lsm::DB db(MakeOptions(dir, cas, static_cast<size_t>(manifest_limit), total));
+            lsm::DB db(MakeOptions(dir, cas, static_cast<size_t>(manifest_limit),
+                static_cast<uint32_t>(manifest_wait_us), total));
             const uint64_t base = total / static_cast<uint64_t>(threads);
             const uint64_t remainder = total % static_cast<uint64_t>(threads);
             std::vector<std::thread> writers;
@@ -238,6 +243,8 @@ int main(int argc, char** argv) {
             wp.wal_manifest_boundary_batch_failures == 0 &&
             wp.wal_manifest_boundary_descriptors >= wp.wal_manifest_boundary_batches &&
             wp.wal_manifest_batch_limit_descriptors == manifest_limit &&
+            wp.wal_manifest_batch_wait_us == manifest_wait_us &&
+            wp.wal_manifest_batch_wait_timeouts <= wp.wal_manifest_batch_wait_calls &&
             wp.wal_manifest_max_batch_descriptors <= manifest_limit &&
             wp.wal_manifest_batched_descriptors ==
                 wp.wal_manifest_boundary_descriptors - wp.wal_manifest_boundary_batches &&
@@ -249,6 +256,7 @@ int main(int argc, char** argv) {
                 "invalid strict A/B sample: errors=%llu first_error=%s puts=%llu/%llu "
                 "write_batches=%zu/%llu descriptors=%llu outstanding=%llu "
                 "boundary_batches=%llu batched_descriptors=%llu max_batch=%llu limit=%llu "
+                "wait_us=%llu wait_calls=%llu wait_timeouts=%llu "
                 "edit_attempts=%llu edit_successes=%llu edit_failures=%llu\n",
                 static_cast<unsigned long long>(errors.load()), first_error.c_str(),
                 static_cast<unsigned long long>(puts_delta), static_cast<unsigned long long>(total),
@@ -259,6 +267,9 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(wp.wal_manifest_batched_descriptors),
                 static_cast<unsigned long long>(wp.wal_manifest_max_batch_descriptors),
                 static_cast<unsigned long long>(wp.wal_manifest_batch_limit_descriptors),
+                static_cast<unsigned long long>(wp.wal_manifest_batch_wait_us),
+                static_cast<unsigned long long>(wp.wal_manifest_batch_wait_calls),
+                static_cast<unsigned long long>(wp.wal_manifest_batch_wait_timeouts),
                 static_cast<unsigned long long>(wp.wal_manifest_edit_attempts),
                 static_cast<unsigned long long>(wp.wal_manifest_edit_successes),
                 static_cast<unsigned long long>(wp.wal_manifest_edit_failures));
@@ -268,7 +279,7 @@ int main(int argc, char** argv) {
             const double mib = static_cast<double>(total * 37ull) / (1024.0 * 1024.0);
             std::printf(
                 "[wal-manifest-ab] threads=%d batch_size=%d records=%llu cas=%d "
-                "sync_wal=1 sync_interval_us=0 bytes_per_sync=0 manifest_limit=%llu "
+                "sync_wal=1 sync_interval_us=0 bytes_per_sync=0 manifest_limit=%llu manifest_wait_us=%llu "
                 "seconds=%.6f records_per_second=%.1f payload_MiB_per_second=%.2f "
                 "write_batches=%llu batch_latency_ns_p50=%llu batch_latency_ns_p95=%llu "
                 "batch_latency_ns_p99=%llu batch_latency_ns_max=%llu "
@@ -277,9 +288,11 @@ int main(int argc, char** argv) {
                 "outstanding_descriptors=%llu manifest_edit_attempts=%llu "
                 "manifest_edit_successes=%llu manifest_edit_failures=%llu "
                 "noop_batches=%llu peak_outstanding_descriptors=%llu peak_outstanding_bytes=%llu "
+                "manifest_wait_calls=%llu manifest_wait_timeouts=%llu manifest_wait_ns=%llu "
                 "recovery_check=outside_timed_window accounting=valid\n",
                 threads, batch_size, static_cast<unsigned long long>(total), cas,
-                static_cast<unsigned long long>(manifest_limit), elapsed_seconds,
+                static_cast<unsigned long long>(manifest_limit),
+                static_cast<unsigned long long>(manifest_wait_us), elapsed_seconds,
                 static_cast<double>(total) / elapsed_seconds, mib / elapsed_seconds,
                 static_cast<unsigned long long>(expected_batches),
                 static_cast<unsigned long long>(latency.p50_ns),
@@ -297,14 +310,18 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(wp.wal_manifest_edit_failures),
                 static_cast<unsigned long long>(wp.wal_manifest_noop_batches),
                 static_cast<unsigned long long>(wp.wal_manifest_peak_outstanding_descriptors),
-                static_cast<unsigned long long>(wp.wal_manifest_peak_outstanding_bytes));
+                static_cast<unsigned long long>(wp.wal_manifest_peak_outstanding_bytes),
+                static_cast<unsigned long long>(wp.wal_manifest_batch_wait_calls),
+                static_cast<unsigned long long>(wp.wal_manifest_batch_wait_timeouts),
+                static_cast<unsigned long long>(wp.wal_manifest_batch_wait_ns));
         }
 
         // The benchmark's timing excludes reopen/verification. Reopen is still a
         // hard validity gate: every acknowledged key/value must survive recovery.
         if (measurement_ok) {
             lsm::DB reopened(MakeOptions(dir, cas,
-                static_cast<size_t>(manifest_limit), total));
+                static_cast<size_t>(manifest_limit),
+                static_cast<uint32_t>(manifest_wait_us), total));
             std::string recovered;
             for (uint64_t i = 0; i < total; ++i) {
                 if (!reopened.Get(keys[static_cast<size_t>(i)], &recovered).ok() ||

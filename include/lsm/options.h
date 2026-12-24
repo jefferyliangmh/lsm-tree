@@ -163,6 +163,10 @@ namespace lsm {
         // 连续 ordinal 前缀，不等待未来 descriptor。最大值受内部 descriptor 队列
         // 容量限制；必须经 strict WAL 端到端 A/B 验证后再调整，不能只凭 Sync 摊薄率启用。
         size_t      wal_manifest_max_batch_descriptors = 1;
+        // 实验性 MANIFEST ready-prefix 等待窗口（微秒）。仅当同一 generation 已有
+        // 其他 descriptor 处于 reserved/queued 状态时等待；单写者不额外等待。
+        // 0 = 关闭；最大 5000µs。默认 0，必须通过 strict A/B 与 P99 验收后再考虑启用。
+        uint32_t    wal_manifest_batch_wait_us = 0;
         // 实验性自适应 CAS 聚批：仅当当前已准入 WAL 写者数超过硬件并发数时，
         // 才执行上面的聚批窗口；单个显式 sync 写请求不额外等待。
         // 默认 false，完全保留 wal_cas_batch_us 的旧语义；需用 A/B 证明后再考虑启用。

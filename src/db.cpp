@@ -755,7 +755,8 @@ namespace lsm {
                       // MANIFEST durable-boundary 提交失败后，冻结 DB 的全部后续变更；
                       // 不能让未确认的 WAL group 之后还有更高写入被继续确认。
                       superversion_publish_failed_.store(true, std::memory_order_release);
-                  }, opt_.wal_manifest_max_batch_descriptors) {
+                  }, opt_.wal_manifest_max_batch_descriptors,
+                  opt_.wal_manifest_batch_wait_us) {
             if (!read_only_) {
                 const Status worker_status = manifest_worker_.Start();
                 if (!worker_status.ok())
@@ -6553,7 +6554,7 @@ namespace lsm {
             const auto& wp = s.write_path;
             // 不输出阶段百分比：WAL Append 与其 queue/encode/append/Sync 子项、
             // Flush/Compaction 父子阶段以及并行任务可能重叠，不能构造一个可加总分母。
-            out += "schema=5 units=ns counters=since_open validity=explicit timing=overlap-aware\n";
+            out += "schema=6 units=ns counters=since_open validity=explicit timing=overlap-aware\n";
             out += "snapshot_consistency=weak\nattribution=overlapping_not_additive\n";
             append_kv("write_path_stats_enabled", s.write_path_stats_enabled ? 1 : 0);
             append_kv("write_path_timing_sample_interval", wp.write_latency.sampling_interval);
@@ -6609,6 +6610,10 @@ namespace lsm {
             append_kv("wal_manifest_edit_successes", wp.wal_manifest_edit_successes);
             append_kv("wal_manifest_edit_failures", wp.wal_manifest_edit_failures);
             append_kv("wal_manifest_noop_batches", wp.wal_manifest_noop_batches);
+            append_kv("wal_manifest_batch_wait_us", wp.wal_manifest_batch_wait_us);
+            append_kv("wal_manifest_batch_wait_calls", wp.wal_manifest_batch_wait_calls);
+            append_kv("wal_manifest_batch_wait_timeouts", wp.wal_manifest_batch_wait_timeouts);
+            append_kv("wal_manifest_batch_wait_ns", wp.wal_manifest_batch_wait_ns);
             append_kv("memtable_lock_wait_ns", wp.memtable_lock_wait_ns);
             append_kv("memtable_add_ns", wp.memtable_add_ns);
             append_kv("rotation_ns", wp.rotation_ns);
@@ -7160,6 +7165,11 @@ namespace lsm {
                 impl_->wal_manifest_edit_failures_.load(std::memory_order_relaxed);
             s.write_path.wal_manifest_noop_batches =
                 impl_->wal_manifest_noop_batches_.load(std::memory_order_relaxed);
+            s.write_path.wal_manifest_batch_wait_us =
+                static_cast<uint64_t>(impl_->opt_.wal_manifest_batch_wait_us);
+            s.write_path.wal_manifest_batch_wait_calls = manifest_stats.timed_wait_calls;
+            s.write_path.wal_manifest_batch_wait_timeouts = manifest_stats.timed_wait_timeouts;
+            s.write_path.wal_manifest_batch_wait_ns = manifest_stats.timed_wait_ns;
         }
         {
             std::lock_guard lk(impl_->memtable_mu_);

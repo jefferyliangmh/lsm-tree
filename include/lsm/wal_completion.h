@@ -17,6 +17,7 @@
 // ============================================================================
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -115,6 +116,10 @@ namespace lsm {
             uint64_t batched_descriptors = 0;
             size_t max_descriptors_per_batch = 0;
             uint64_t boundary_batch_failures = 0;
+            // Worker 的有界 ready-prefix 等待诊断；只统计实际调用 timed wait 的次数与时长。
+            uint64_t timed_wait_calls = 0;
+            uint64_t timed_wait_timeouts = 0;
+            uint64_t timed_wait_ns = 0;
             bool closed = false;
             bool failed = false;
         };
@@ -176,6 +181,13 @@ namespace lsm {
         // ManifestWorker 单消费者使用：取出一个 descriptor；正常 Close 后会先排空
         // 所有已预约任务再返回 false。FailAll 后立即返回 false。
         bool WaitPop(WalBoundaryDescriptor* descriptor);
+        // 在绝对 deadline 前等待下一个已发布 descriptor。返回 false 表示 deadline 到期、
+        // 队列失败或已关闭且所有 reservation 均已发布/结算；不会延长 deadline。
+        bool WaitPopUntil(std::chrono::steady_clock::time_point deadline,
+            uint64_t generation, size_t in_batch, WalBoundaryDescriptor* descriptor);
+        // 检查当前 generation 是否存在当前 batch 之外的 outstanding descriptor。
+        // 这样单写者/单 descriptor 情况不会为不可能形成的 batch 支付等待窗口。
+        bool HasOutstandingGenerationBeyond(uint64_t generation, size_t in_batch) const noexcept;
         // 非阻塞取出当前已发布队列头。worker 用它 drain 已 ready 的连续前缀；
         // 不等待未来 descriptor，不引入固定聚批窗口。
         bool TryPop(WalBoundaryDescriptor* descriptor);
@@ -208,6 +220,7 @@ namespace lsm {
 
     private:
         using SharedState = Reservation::SharedState;
+        static bool PopLocked(SharedState& state, WalBoundaryDescriptor* descriptor) noexcept;
         static void ReleaseSlotLocked(SharedState& state, size_t slot) noexcept;
         static void FailAllLocked(SharedState& state, const Status& error) noexcept;
 

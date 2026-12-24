@@ -415,6 +415,41 @@ jobs:
             --input-dir out/ci --output out/ci/wal-manifest-group-commit-summary.csv \
             --paired-output out/ci/wal-manifest-group-commit-paired-rounds.csv \
             --expected-rounds 7
+      - name: WAL MANIFEST bounded wait A/B (cap 1 baseline; cap 8 wait 0/5/10/25us; 7 rounds)
+        # Same strict WAL contract and WriteBatch shape; vary only the bounded MANIFEST wait policy.
+        if: github.event_name == 'push' && contains(github.event.head_commit.message, '[run-wal-manifest-batch-wait-ab]')
+        timeout-minutes: 120
+        run: |
+          set -euo pipefail
+          mkdir -p out/ci
+          python3 tests/test_summarize_wal_manifest_wait_ab.py
+          for round in 1 2 3 4 5 6 7; do
+            case "$round" in
+              1) policies="1:0 8:0 8:5 8:10 8:25" ;;
+              2) policies="8:0 8:5 8:10 8:25 1:0" ;;
+              3) policies="8:5 8:10 8:25 1:0 8:0" ;;
+              4) policies="8:10 8:25 1:0 8:0 8:5" ;;
+              5) policies="8:25 1:0 8:0 8:5 8:10" ;;
+              6) policies="8:0 1:0 8:10 8:25 8:5" ;;
+              7) policies="8:5 1:0 8:25 8:10 8:0" ;;
+            esac
+            for threads in 1 2 4 8; do
+              for policy in $policies; do
+                cap="${policy%%:*}"
+                wait_us="${policy##*:}"
+                log="out/ci/wal-manifest-wait-r${round}-t${threads}-cap${cap}-wait${wait_us}.log"
+                time_log="out/ci/wal-manifest-wait-time-r${round}-t${threads}-cap${cap}-wait${wait_us}.log"
+                echo "[wal-manifest-wait-ab-run] round=$round threads=$threads cap=$cap wait_us=$wait_us batch_size=16 records=50000 cas=1 strict=1"
+                /usr/bin/time -v -o "$time_log" timeout --signal=TERM --kill-after=20s 3m \
+                  ./build-linux/lsm_bench_wal_manifest_batch "$threads" 16 50000 1 "$cap" "$wait_us" \
+                  > "$log" 2>&1
+                cat "$log"
+              done
+            done
+          done
+          python3 scripts/summarize_wal_manifest_wait_ab.py \
+            --input-dir out/ci --output out/ci/wal-manifest-wait-summary.csv \
+            --paired-output out/ci/wal-manifest-wait-paired-rounds.csv --expected-rounds 7
       - name: CAS batch wait-path diagnostic (0/fixed/adaptive; not a throughput comparison)
         if: inputs.run_performance == true || inputs.run_write_path_experiments == true || (github.event_name == 'push' && contains(github.event.head_commit.message, '[run-write-path-experiments]'))
         run: |

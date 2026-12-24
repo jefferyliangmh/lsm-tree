@@ -266,6 +266,53 @@ namespace {
         queue.Close();
     }
 
+    void TestTimedWaitEndsWhenSameGenerationFollowerCancels() {
+        lsm::WalBoundaryQueue queue({ 4, 1024 });
+        lsm::WalBoundaryQueue::Reservation first, follower;
+        CHECK(queue.Reserve(708, 128, &first).ok() &&
+            queue.Reserve(708, 128, &follower).ok(),
+            "reserve a current descriptor and a same-generation follower");
+        auto first_token = first.completion();
+        first.Publish(708, 0, 128, 10, 1);
+
+        lsm::WalBoundaryDescriptor current;
+        CHECK(queue.WaitPop(&current), "move the first descriptor into the in-flight batch");
+
+        std::atomic<bool> wait_returned{ false };
+        std::atomic<bool> wait_popped_descriptor{ false };
+        std::thread waiter([&] {
+            lsm::WalBoundaryDescriptor next;
+            const bool popped = queue.WaitPopUntil(
+                std::chrono::steady_clock::now() + std::chrono::seconds(2),
+                708, 1, &next);
+            wait_popped_descriptor.store(popped, std::memory_order_release);
+            wait_returned.store(true, std::memory_order_release);
+        });
+        const auto wait_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (queue.GetStats().timed_wait_calls == 0 &&
+            std::chrono::steady_clock::now() < wait_deadline)
+            std::this_thread::yield();
+        CHECK(queue.GetStats().timed_wait_calls == 1,
+            "timed collection wait observes the outstanding same-generation follower");
+
+        follower.Cancel(lsm::Status::IOError("injected pre-Sync follower cancellation"));
+        waiter.join();
+        CHECK(wait_returned.load(std::memory_order_acquire) &&
+            !wait_popped_descriptor.load(std::memory_order_acquire),
+            "timed wait returns immediately when the only follower cancels before Sync");
+        CHECK(queue.GetStats().timed_wait_timeouts == 0,
+            "follower cancellation is distinguished from exhausting the batch deadline");
+
+        queue.Complete(std::move(current), lsm::Status::OK());
+        CHECK(first_token->Wait().ok(),
+            "cancelling the follower does not affect the current in-flight descriptor");
+        queue.Close();
+        queue.WaitDrained();
+        CHECK(queue.GetStats().outstanding_descriptors == 0,
+            "early wait cancellation leaves no outstanding queue accounting");
+    }
+
     void TestConcurrentProducersSingleConsumer() {
         constexpr int kProducers = 4;
         constexpr int kPerProducer = 300;
@@ -336,6 +383,7 @@ int main() {
     TestInvalidCompletionStateFailsClosed();
     TestCloseAllowsExistingReservationsToDrain();
     TestGenerationOutstandingFenceIncludesReservedAndInflight();
+    TestTimedWaitEndsWhenSameGenerationFollowerCancels();
     TestConcurrentProducersSingleConsumer();
     std::printf("\nWAL completion protocol: %s (%d failures)\n",
         g_failures == 0 ? "PASS" : "FAIL", g_failures);

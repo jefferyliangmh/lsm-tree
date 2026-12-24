@@ -151,6 +151,9 @@ namespace lsm {
         uint64_t batched_descriptors = 0;
         size_t max_descriptors_per_batch = 0;
         uint64_t boundary_batch_failures = 0;
+        uint64_t timed_wait_calls = 0;
+        uint64_t timed_wait_timeouts = 0;
+        uint64_t timed_wait_ns = 0;
         std::unordered_map<uint64_t, size_t> outstanding_by_generation;
         bool closed = false;
         bool failed = false;
@@ -478,6 +481,31 @@ namespace lsm {
         return Status::OK();
     }
 
+    bool WalBoundaryQueue::PopLocked(SharedState& state,
+        WalBoundaryDescriptor* descriptor) noexcept {
+        if (!descriptor || state.failed || state.ring_count == 0) return false;
+
+        const size_t slot_index = state.ring[state.ring_head];
+        state.ring_head = (state.ring_head + 1) % state.ring.size();
+        --state.ring_count;
+        if (slot_index >= state.slots.size()) {
+            FailAllLocked(state, Status::Corruption(
+                "WAL boundary queue ring contains an invalid slot"));
+            return false;
+        }
+        auto& slot = state.slots[slot_index];
+        if (slot.state != SlotState::kQueued) {
+            FailAllLocked(state, Status::Corruption(
+                "WAL boundary queue ring references a non-queued slot"));
+            return false;
+        }
+        slot.state = SlotState::kInFlight;
+        ++state.in_flight_descriptors;
+        *descriptor = std::move(slot.descriptor);
+        state.work_cv.notify_all();
+        return true;
+    }
+
     bool WalBoundaryQueue::WaitPop(WalBoundaryDescriptor* descriptor) {
         if (!descriptor) return false;
         const auto state = state_;
@@ -486,54 +514,56 @@ namespace lsm {
             return state->failed || state->ring_count != 0 ||
                 (state->closed && state->reserved_descriptors == 0);
         });
-        if (state->failed || state->ring_count == 0) return false;
+        return PopLocked(*state, descriptor);
+    }
 
-        const size_t slot_index = state->ring[state->ring_head];
-        state->ring_head = (state->ring_head + 1) % state->ring.size();
-        --state->ring_count;
-        if (slot_index >= state->slots.size()) {
-            FailAllLocked(*state, Status::Corruption(
-                "WAL boundary queue ring contains an invalid slot"));
+    bool WalBoundaryQueue::WaitPopUntil(
+        std::chrono::steady_clock::time_point deadline,
+        uint64_t generation, size_t in_batch, WalBoundaryDescriptor* descriptor) {
+        if (!descriptor) return false;
+        const auto state = state_;
+        std::unique_lock<std::mutex> lock(state->mutex);
+        ++state->timed_wait_calls;
+        const auto started = std::chrono::steady_clock::now();
+        const auto has_same_generation_follower = [&] {
+            const auto found = state->outstanding_by_generation.find(generation);
+            return generation != 0 && found != state->outstanding_by_generation.end() &&
+                found->second > in_batch;
+        };
+        const bool ready = state->work_cv.wait_until(lock, deadline, [&] {
+            return state->failed || state->ring_count != 0 ||
+                (state->closed && state->reserved_descriptors == 0) ||
+                !has_same_generation_follower();
+        });
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        if (elapsed > 0)
+            state->timed_wait_ns += static_cast<uint64_t>(elapsed);
+        if (!ready) ++state->timed_wait_timeouts;
+        if (!ready) return false;
+        // A same-generation reservation can be cancelled before WAL Sync. Once no
+        // follower remains, stop collecting immediately instead of charging the
+        // current batch for the remainder of an otherwise unnecessary wait window.
+        if (!state->failed && state->ring_count == 0 && !has_same_generation_follower())
             return false;
-        }
-        auto& slot = state->slots[slot_index];
-        if (slot.state != SlotState::kQueued) {
-            FailAllLocked(*state, Status::Corruption(
-                "WAL boundary queue ring references a non-queued slot"));
-            return false;
-        }
-        slot.state = SlotState::kInFlight;
-        ++state->in_flight_descriptors;
-        *descriptor = std::move(slot.descriptor);
-        state->work_cv.notify_all();
-        return true;
+        return PopLocked(*state, descriptor);
+    }
+
+    bool WalBoundaryQueue::HasOutstandingGenerationBeyond(
+        uint64_t generation, size_t in_batch) const noexcept {
+        if (generation == 0) return false;
+        const auto state = state_;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        const auto found = state->outstanding_by_generation.find(generation);
+        return found != state->outstanding_by_generation.end() &&
+            found->second > in_batch;
     }
 
     bool WalBoundaryQueue::TryPop(WalBoundaryDescriptor* descriptor) {
         if (!descriptor) return false;
         const auto state = state_;
         std::lock_guard<std::mutex> lock(state->mutex);
-        if (state->failed || state->ring_count == 0) return false;
-
-        const size_t slot_index = state->ring[state->ring_head];
-        state->ring_head = (state->ring_head + 1) % state->ring.size();
-        --state->ring_count;
-        if (slot_index >= state->slots.size()) {
-            FailAllLocked(*state, Status::Corruption(
-                "WAL boundary queue ring contains an invalid slot"));
-            return false;
-        }
-        auto& slot = state->slots[slot_index];
-        if (slot.state != SlotState::kQueued) {
-            FailAllLocked(*state, Status::Corruption(
-                "WAL boundary queue ring references a non-queued slot"));
-            return false;
-        }
-        slot.state = SlotState::kInFlight;
-        ++state->in_flight_descriptors;
-        *descriptor = std::move(slot.descriptor);
-        state->work_cv.notify_all();
-        return true;
+        return PopLocked(*state, descriptor);
     }
 
     void WalBoundaryQueue::ReleaseSlotLocked(SharedState& state, size_t slot) noexcept {
@@ -735,6 +765,9 @@ namespace lsm {
         stats.batched_descriptors = state->batched_descriptors;
         stats.max_descriptors_per_batch = state->max_descriptors_per_batch;
         stats.boundary_batch_failures = state->boundary_batch_failures;
+        stats.timed_wait_calls = state->timed_wait_calls;
+        stats.timed_wait_timeouts = state->timed_wait_timeouts;
+        stats.timed_wait_ns = state->timed_wait_ns;
         stats.closed = state->closed;
         stats.failed = state->failed;
         return stats;

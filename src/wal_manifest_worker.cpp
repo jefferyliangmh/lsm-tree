@@ -10,13 +10,17 @@
 namespace lsm {
 
     WalManifestWorker::WalManifestWorker(WalBoundaryQueue::Limits limits,
-        CommitCallback commit, FailureCallback failure, size_t max_batch_descriptors)
+        CommitCallback commit, FailureCallback failure, size_t max_batch_descriptors,
+        uint32_t max_batch_wait_us)
         : queue_(limits),
           max_batch_descriptors_((std::min)(max_batch_descriptors, limits.max_descriptors)),
+          max_batch_wait_(max_batch_wait_us),
           commit_(std::move(commit)), failure_callback_(std::move(failure)) {
         if (!commit_) throw std::invalid_argument("WAL manifest worker requires a commit callback");
         if (max_batch_descriptors == 0)
             throw std::invalid_argument("WAL manifest worker batch limit must be nonzero");
+        if (max_batch_wait_us > 5000)
+            throw std::invalid_argument("WAL manifest worker batch wait must not exceed 5000us");
     }
 
     WalManifestWorker::~WalManifestWorker() {
@@ -139,14 +143,20 @@ namespace lsm {
                 }
 
                 const uint64_t generation = batch.front().generation;
-                // Opportunistic drain：只取此刻已经发布的连续队列前缀，不等待未来
-                // writer，不 sleep，也不跨 generation 建立隐式提交顺序。
+                // Ready-prefix：先立即消费已经发布的连续前缀。若同一 generation
+                // 还有其他 reservation 正处于 WAL Sync/发布阶段，可选地等待到一个
+                // 绝对 deadline；单写者/单 descriptor 不等待，避免空付延迟。
+                const auto batch_deadline = std::chrono::steady_clock::now() + max_batch_wait_;
                 while (batch.size() < max_batch_descriptors_) {
                     WalBoundaryDescriptor next;
                     if (!queue_.TryPop(&next)) {
-                        const Status queue_failure = queue_.GetFailure();
-                        if (!queue_failure.ok()) publish_queue_failure(queue_failure);
-                        break;
+                        if (max_batch_wait_.count() == 0 ||
+                            !queue_.HasOutstandingGenerationBeyond(generation, batch.size()))
+                            break;
+                        // 单次绝对 deadline，不按每个 descriptor 重新计时；超时后
+                        // 必须提交当前 batch，不能让后续写者无限延长 strict waiter。
+                        if (!queue_.WaitPopUntil(batch_deadline, generation,
+                                batch.size(), &next)) break;
                     }
                     if (next.generation != generation) {
                         pending_descriptor_ = std::move(next);

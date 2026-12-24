@@ -6,6 +6,7 @@
 // ============================================================================
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -27,7 +28,7 @@ namespace lsm {
 
         explicit WalManifestWorker(WalBoundaryQueue::Limits limits,
             CommitCallback commit, FailureCallback failure = {},
-            size_t max_batch_descriptors = 1);
+            size_t max_batch_descriptors = 1, uint32_t max_batch_wait_us = 0);
         WalManifestWorker(const WalManifestWorker&) = delete;
         WalManifestWorker& operator=(const WalManifestWorker&) = delete;
         ~WalManifestWorker();
@@ -59,6 +60,7 @@ namespace lsm {
 
         WalBoundaryQueue queue_;
         const size_t max_batch_descriptors_;
+        const std::chrono::microseconds max_batch_wait_;
         CommitCallback commit_;
         FailureCallback failure_callback_;
         mutable std::mutex lifecycle_mu_;
