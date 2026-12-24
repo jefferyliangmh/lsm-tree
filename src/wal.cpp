@@ -267,6 +267,21 @@ namespace lsm {
             std::lock_guard<std::mutex> guard(mu_);
             if (last_error_.ok()) last_error_ = Status(Code::kIOError);
         }
+        // FinalSync 可能刚刚发布一个 descriptor。worker 必须保持运行直到
+        // 本 generation 的 reserved/queued/in-flight 全部进入成功或失败终态。
+        if (metadata_callbacks_.generation != 0 &&
+            metadata_callbacks_.wait_generation_drained) {
+            Status boundary_status;
+            try {
+                boundary_status = metadata_callbacks_.wait_generation_drained(
+                    metadata_callbacks_.generation);
+            }
+            catch (...) { boundary_status = Status(Code::kIOError); }
+            if (!boundary_status.ok()) {
+                std::lock_guard<std::mutex> guard(mu_);
+                if (last_error_.ok()) last_error_ = boundary_status;
+            }
+        }
         std::lock_guard<std::mutex> lk(mu_);
         return last_error_;
     }
@@ -323,6 +338,8 @@ namespace lsm {
         node->value.seq = 0;
         node->value.sync = false;
         node->value.ok = false;
+        node->value.wait_boundary = false;
+        node->value.completion.reset();
         node->value.abandon = false;
         node->value.done.store(false, std::memory_order_relaxed);
         node->value.ref.store(1, std::memory_order_relaxed);
@@ -505,6 +522,8 @@ namespace lsm {
             return Status(Code::kIOError);
         }
         node->value.sync = sync;
+        node->value.wait_boundary = sync || (sync_ && !budget_mode_);
+        node->value.completion.reset();
         node->value.done.store(false, std::memory_order_relaxed);
         node->value.ok = false;
         MpscQueue<CasNode>::BatchTicket ticket;
@@ -635,12 +654,14 @@ namespace lsm {
             cas_completion_yields_.fetch_add(yields, std::memory_order_relaxed);
         }
         const bool ok = node->value.ok;
+        const bool wait_boundary = node->value.wait_boundary;
+        const auto boundary_completion = node->value.completion;
         if (collect_write_path_stats_)
             cas_completion_wait_ns_.fetch_add(
                 NanosSince(completion_wait_started), std::memory_order_relaxed);
         if (node->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
             RecycleCasNode(node);
-        if (ok) return Status::OK();
+        if (ok) return WaitCasBoundary(boundary_completion, wait_boundary);
         // last_error_ 由 leader 在 mu_ 下写，这里必须加锁读，否则数据竞争。
         Status err;
         {
@@ -810,7 +831,12 @@ namespace lsm {
             if ((sync_ || need_sync) && !full && !cas_queue_.IsEmpty())
                 continue;
 
+            const bool must_sync = need_sync || (sync_ && !budget_mode_);
+            WalBoundaryQueue::Reservation boundary_reservation;
+            std::shared_ptr<WalGroupCompletion> boundary_completion;
             Status st;
+            bool append_attempted = false;
+            bool queued_boundary = false;
             bool did_sync = false;
             uint32_t synced_segment = 0;
             uint64_t synced_size = 0;
@@ -830,7 +856,11 @@ namespace lsm {
             }
             if (sticky_error) {
                 st = Status(Code::kIOError);
-            } else if (write_size != 0) {
+            } else if (write_size != 0 && must_sync && metadata_callbacks_.reserve_boundary) {
+                st = ReserveDurableBoundary(&boundary_reservation);
+                if (st.ok()) boundary_completion = boundary_reservation.completion();
+            }
+            if (st.ok() && !sticky_error && write_size != 0) {
                 try {
                     std::unique_lock<std::mutex> io(io_mu_, std::defer_lock);
                     {
@@ -846,6 +876,7 @@ namespace lsm {
                         const auto a0 = collect_write_path_stats_
                             ? std::chrono::steady_clock::now()
                             : std::chrono::steady_clock::time_point{};
+                        append_attempted = true;
                         st = file_->Append(write_slice);
                         // Append I/O 只包含 Append 调用；Sync 在下方独立计入 sync_ns，
                         // 不把同一段设备同步延迟重复记入两个阶段。
@@ -865,15 +896,23 @@ namespace lsm {
                                 const auto s0 = collect_write_path_stats_
                                     ? std::chrono::steady_clock::now()
                                     : std::chrono::steady_clock::time_point{};
-                                st = file_->Sync();
+                                {
+                                    std::lock_guard<std::mutex> sync_order(durable_sync_order_mu_);
+                                    st = file_->Sync();
+                                    if (st.ok()) {
+                                        did_sync = true;
+                                        synced_segment = segment_index_;
+                                        synced_size = file_->Size();
+                                        synced_sequence = active_segment_last_sequence_;
+                                        if (boundary_reservation) {
+                                            PublishDurableBoundaryLocked(&boundary_reservation,
+                                                synced_segment, synced_size, synced_sequence);
+                                            queued_boundary = true;
+                                        }
+                                    }
+                                }
                                 if (collect_write_path_stats_)
                                     sync_ns_.fetch_add(NanosSince(s0), std::memory_order_relaxed);
-                                if (st.ok()) {
-                                    did_sync = true;
-                                    synced_segment = segment_index_;
-                                    synced_size = file_->Size();
-                                    synced_sequence = active_segment_last_sequence_;
-                                }
                                 if (st.ok() && budget_mode_)
                                     unsynced_bytes_.store(0, std::memory_order_relaxed);
                             } else if (budget_mode_) {
@@ -908,8 +947,23 @@ namespace lsm {
                 }
             }
 
-            if (st.ok() && did_sync)
+            if (boundary_reservation) {
+                if (append_attempted && !queued_boundary)
+                    boundary_reservation.FailUncertain(st.ok() ? Status(Code::kIOError) : st);
+                else if (!queued_boundary)
+                    boundary_reservation.Cancel(st.ok() ? Status(Code::kIOError) : st);
+            }
+            if (st.ok() && did_sync && !queued_boundary)
                 st = CommitDurableBoundary(synced_segment, synced_size, synced_sequence);
+
+            if (boundary_completion) {
+                auto* completion_node = cas_hold_head_;
+                for (size_t i = 0; i < n && completion_node != nullptr; ++i) {
+                    completion_node->value.completion = boundary_completion;
+                    completion_node = completion_node == cas_hold_tail_ ? nullptr
+                        : completion_node->next.load(std::memory_order_acquire);
+                }
+            }
 
             if (collect_write_path_stats_) {
                 batches_.fetch_add(1, std::memory_order_relaxed);
@@ -970,12 +1024,19 @@ namespace lsm {
             using QNode = MpscQueue<CasNode>::Node;
             // 节点在入队预留之前分配完。中途 new 失败不能留下已经预留的序号空洞。
             std::vector<QNode*> nodes;
+            // 一次逻辑 AppendBatch 可能跨越多个物理 CAS group；预分配 token
+            // 收集区，等所有 node 引用释放后再逐个等待，避免 MANIFEST 延迟占住节点池。
+            std::vector<std::shared_ptr<WalGroupCompletion>> boundary_completions;
             try {
                 ScopedDurationRecorder acquire_timer(cas_node_acquire_duration_,
                     collect_write_path_stats_);
                 nodes.reserve(entries.size());
                 for (size_t i = 0; i < entries.size(); ++i)
                     nodes.push_back(AcquireCasNode());
+                // 在全部 QNode 创建后、序号预留前分配 token 收集区。
+                // 这样保留既有“部分对齐节点创建后分配失败”的故障语义，
+                // 同时任何额外分配失败仍发生在 CAS sequence reserve 之前。
+                boundary_completions.reserve(entries.size());
             }
             catch (...) {
                 for (auto* n : nodes) RecycleCasNode(n);
@@ -1003,6 +1064,8 @@ namespace lsm {
             for (size_t i = 0; i < entries.size(); ++i) {
                 nodes[i]->value.seq = first + i;
                 nodes[i]->value.sync = sync;
+                nodes[i]->value.wait_boundary = sync || (sync_ && !budget_mode_);
+                nodes[i]->value.completion.reset();
                 nodes[i]->value.done.store(false, std::memory_order_relaxed);
                 nodes[i]->value.ok = false;
             }
@@ -1083,6 +1146,10 @@ namespace lsm {
                 completion_spin_iterations += spin_iterations;
                 completion_yields += yields;
                 if (!n->value.ok) any_bad = true;
+                if (n->value.wait_boundary && n->value.completion &&
+                    (boundary_completions.empty() ||
+                        boundary_completions.back() != n->value.completion))
+                    boundary_completions.push_back(n->value.completion);
                 if (n->value.ref.fetch_sub(1, std::memory_order_acq_rel) == 1)
                     RecycleCasNode(n);
             }
@@ -1092,7 +1159,14 @@ namespace lsm {
                 cas_completion_spin_iterations_.fetch_add(completion_spin_iterations, std::memory_order_relaxed);
                 cas_completion_yields_.fetch_add(completion_yields, std::memory_order_relaxed);
             }
-            if (!any_bad) return Status::OK();
+            if (!any_bad) {
+                // nodes 与其 consumer 引用已全部回收，metadata 等待不会占用 CAS pool。
+                for (const auto& completion : boundary_completions) {
+                    const Status boundary_status = WaitCasBoundary(completion, true);
+                    if (!boundary_status.ok()) return boundary_status;
+                }
+                return Status::OK();
+            }
             Status err;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -1104,9 +1178,15 @@ namespace lsm {
         Status admission_error;
         if (!TryEnterWriter(&admission_error)) return admission_error;
         WriterAdmissionGuard writer_admission(this);
+        LegacyTicketWaiter boundary_waiter;
+        boundary_waiter.wait_boundary = sync || (sync_ && !budget_mode_);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
+        auto finish_legacy_success = [&]() -> Status {
+            lk.unlock();
+            return WaitLegacyBoundary(boundary_waiter);
+        };
         if (stopped_)
             return last_error_.ok()
                 ? Status::IOError("WAL generation has been stopped") : last_error_;
@@ -1156,6 +1236,7 @@ namespace lsm {
             if (!last_error_.ok())
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             try {
+                active_waiters_.push_back(&boundary_waiter);
                 active_buf_.append(*combined);
                 active_buffer_last_sequence_ = first + static_cast<uint64_t>(entries.size()) - 1;
             } catch (...) {
@@ -1175,6 +1256,7 @@ namespace lsm {
                 uint64_t seq = first;
                 for (const auto& e : entries)
                     EncodeRecord(&active_buf_, seq++, e.type, e.key, e.value);
+                active_waiters_.push_back(&boundary_waiter);
                 active_buffer_last_sequence_ = first + static_cast<uint64_t>(entries.size()) - 1;
             } catch (...) {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
@@ -1213,7 +1295,7 @@ namespace lsm {
                     combined.append(payload);
                 }
                 pending_.push_back({ std::move(combined), my_ticket,
-                    first + static_cast<uint64_t>(entries.size()) - 1 });
+                    first + static_cast<uint64_t>(entries.size()) - 1, &boundary_waiter });
             } catch (...) {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
@@ -1233,7 +1315,7 @@ namespace lsm {
                 ? !active_buf_.empty() : !pending_.empty();
             // 循环顶出口：队列已空则按票号判定返回（cv 路径）。
             if (!queue_nonempty) {
-                if (my_ticket < flushed_ticket_) return Status::OK();
+                if (my_ticket < flushed_ticket_) return finish_legacy_success();
                 if (my_ticket < failed_ticket_)  return last_error_;
             }
 
@@ -1250,10 +1332,12 @@ namespace lsm {
                 const bool batch_sync = pending_sync_;
                 pending_sync_ = false;
                 std::string direct;
+                std::vector<LegacyTicketWaiter*> direct_waiters;
                 uint64_t batch_end;
                 uint64_t batch_last_sequence = 0;
                 if (tuning_.direct_encode) {
                     direct.swap(active_buf_);
+                    active_waiters_.swap(direct_waiters);
                     batch_last_sequence = active_buffer_last_sequence_;
                     active_buffer_last_sequence_ = 0;
                     // 只发布已经接进缓冲的票号。锁外还在编码的写者票号更高，
@@ -1278,7 +1362,8 @@ namespace lsm {
                 try {
                     st = FlushBatch(batch_scratch_,
                         tuning_.direct_encode ? &direct : nullptr, batch_sync,
-                        batch_last_sequence);
+                        batch_last_sequence,
+                        tuning_.direct_encode ? &direct_waiters : nullptr);
                 } catch (...) {
                     // 抛异常的 WritableFile 适配器或批缓冲分配失败
                     // 不得让 leader_active_ 或等待该票号的跟随者卡住。
@@ -1324,12 +1409,12 @@ namespace lsm {
                 const bool drained = tuning_.direct_encode
                     ? active_buf_.empty() : pending_.empty();
                 if (drained) {
-                    if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                    if (my_ticket < flushed_ticket_) { return finish_legacy_success(); }
                     if (my_ticket < failed_ticket_)  return last_error_;
                 }
                 // cv 路径: 票号已 flush 即返回（让新 leader 接手），
                 //          否则继续带队（连续 leader 优化）
-                if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                if (my_ticket < flushed_ticket_) { return finish_legacy_success(); }
                 if (my_ticket < failed_ticket_)  return last_error_;
                 // 票号未 flush: 队列非空时继续带队，跳过 follower 唤醒延迟
                 continue;
@@ -1363,9 +1448,15 @@ namespace lsm {
         Status admission_error;
         if (!TryEnterWriter(&admission_error)) return admission_error;
         WriterAdmissionGuard writer_admission(this);
+        LegacyTicketWaiter boundary_waiter;
+        boundary_waiter.wait_boundary = sync || (sync_ && !budget_mode_);
         const auto lock_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::unique_lock lk(mu_);
+        auto finish_legacy_success = [&]() -> Status {
+            lk.unlock();
+            return WaitLegacyBoundary(boundary_waiter);
+        };
         if (stopped_)
             return last_error_.ok()
                 ? Status::IOError("WAL generation has been stopped") : last_error_;
@@ -1406,6 +1497,7 @@ namespace lsm {
             if (!last_error_.ok())
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             try {
+                active_waiters_.push_back(&boundary_waiter);
                 active_buf_.append(*record);
                 active_buffer_last_sequence_ = assigned_sequence;
             } catch (...) {
@@ -1437,7 +1529,8 @@ namespace lsm {
                 record.append(reinterpret_cast<const char*>(&length), sizeof(length));
                 record.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
                 record.append(payload);
-                pending_.push_back({ std::move(record), my_ticket, assigned_sequence });
+                pending_.push_back({ std::move(record), my_ticket, assigned_sequence,
+                    &boundary_waiter });
             } catch (...) {
                 return FailLegacyTicketLocked(my_ticket, &encode_error);
             }
@@ -1453,7 +1546,7 @@ namespace lsm {
                 ? !active_buf_.empty() : !pending_.empty();
             // 循环顶出口：队列已空则按票号判定返回（cv 路径）。
             if (!queue_nonempty) {
-                if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                if (my_ticket < flushed_ticket_) { return finish_legacy_success(); }
                 if (my_ticket < failed_ticket_)  return last_error_;
             }
 
@@ -1471,11 +1564,13 @@ namespace lsm {
                 pending_sync_ = false;
 
                 std::string direct;
+                std::vector<LegacyTicketWaiter*> direct_waiters;
                 uint64_t batch_end;
                 uint64_t batch_last_sequence = 0;
                 if (tuning_.direct_encode) {
                     // active_buf_ 里就是本批全部字节，无需再拼接。
                     direct.swap(active_buf_);
+                    active_waiters_.swap(direct_waiters);
                     batch_last_sequence = active_buffer_last_sequence_;
                     active_buffer_last_sequence_ = 0;
                     // 只发布已经接进缓冲的票号。锁外还在编码的写者票号更高，
@@ -1501,7 +1596,8 @@ namespace lsm {
                 try {
                     st = FlushBatch(batch_scratch_,
                         tuning_.direct_encode ? &direct : nullptr, batch_sync,
-                        batch_last_sequence);
+                        batch_last_sequence,
+                        tuning_.direct_encode ? &direct_waiters : nullptr);
                 } catch (...) {
                     // 抛异常的 WritableFile 适配器或批缓冲分配失败
                     // 不得让 leader_active_ 或等待该票号的跟随者卡住。
@@ -1531,7 +1627,7 @@ namespace lsm {
                 PublishProgress();
 
                 // 票号已发布即返回（cv 路径）：follower 会被 notify_all 唤醒接手。
-                if (my_ticket < flushed_ticket_) { return Status::OK(); }
+                if (my_ticket < flushed_ticket_) { return finish_legacy_success(); }
                 if (my_ticket < failed_ticket_)  return last_error_;
                 continue;
             }
@@ -1554,6 +1650,7 @@ namespace lsm {
         if (failed_ticket_ < next_ticket_) failed_ticket_ = next_ticket_;
         pending_.clear();
         active_buf_.clear();
+        active_waiters_.clear();
         pending_records_ = 0;
         pending_sync_ = false;
     }
@@ -1722,6 +1819,53 @@ namespace lsm {
         std::lock_guard lk(g_boundary_pause_mu);
         g_boundary_pause_release.store(true, std::memory_order_release);
         g_boundary_pause_cv.notify_all();
+    }
+
+    Status WAL::ReserveDurableBoundary(WalBoundaryQueue::Reservation* reservation) {
+        if (!reservation || !metadata_callbacks_.reserve_boundary) return Status::OK();
+        try {
+            return metadata_callbacks_.reserve_boundary(reservation);
+        }
+        catch (const std::exception& e) {
+            return Status::IOError(std::string("WAL boundary reservation threw: ") + e.what());
+        }
+        catch (...) { return Status(Code::kIOError); }
+    }
+
+    // 调用者必须持有 durable_sync_order_mu_，并且刚刚完成对应文件的 Sync。
+    // ordinal 与 reservation.Publish 位于同一个线性化区间；queue 到达顺序
+    // 因而严格等于真实 Sync 顺序，而不是 callback/线程调度顺序。
+    void WAL::PublishDurableBoundaryLocked(WalBoundaryQueue::Reservation* reservation,
+        uint32_t segment, uint64_t durable_size, uint64_t last_sequence) noexcept {
+        if (!reservation || !static_cast<bool>(*reservation)) return;
+        const uint64_t ordinal = ++next_durable_sync_ordinal_;
+        reservation->Publish(metadata_callbacks_.generation, segment, durable_size,
+            last_sequence, ordinal);
+    }
+
+    Status WAL::WaitLegacyBoundary(LegacyTicketWaiter& waiter) {
+        if (!waiter.wait_boundary || !waiter.completion) return Status::OK();
+        Status result;
+        try { result = waiter.completion->Wait(); }
+        catch (...) { result = Status(Code::kIOError); }
+        if (!result.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (last_error_.ok()) last_error_ = result;
+        }
+        return result;
+    }
+
+    Status WAL::WaitCasBoundary(const std::shared_ptr<WalGroupCompletion>& completion,
+        bool wait_boundary) {
+        if (!wait_boundary || !completion) return Status::OK();
+        Status result;
+        try { result = completion->Wait(); }
+        catch (...) { result = Status(Code::kIOError); }
+        if (!result.ok()) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (last_error_.ok()) last_error_ = result;
+        }
+        return result;
     }
 
     Status WAL::CommitDurableBoundary(uint32_t segment, uint64_t durable_size,
@@ -1898,13 +2042,28 @@ namespace lsm {
         uint64_t synced_size = 0;
         uint64_t synced_sequence = 0;
         bool did_sync = false;
+        bool queued_boundary = false;
+        bool flush_attempted = false;
+        WalBoundaryQueue::Reservation boundary_reservation;
+        if (metadata_callbacks_.reserve_boundary) {
+            st = ReserveDurableBoundary(&boundary_reservation);
+            if (!st.ok()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (last_error_.ok()) last_error_ = st;
+                return;
+            }
+        }
         {
             std::lock_guard<std::mutex> io(io_mu_);
-            if (!file_) return;
+            if (!file_) {
+                boundary_reservation.Cancel(Status(Code::kIOError));
+                return;
+            }
             if (collect_write_path_stats_)
                 flush_to_os_calls_.fetch_add(1, std::memory_order_relaxed);
             const auto flush_started = collect_write_path_stats_
                 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            flush_attempted = true;
             st = file_->Flush();
             if (collect_write_path_stats_)
                 flush_to_os_ns_.fetch_add(NanosSince(flush_started), std::memory_order_relaxed);
@@ -1913,19 +2072,42 @@ namespace lsm {
                     sync_calls_.fetch_add(1, std::memory_order_relaxed);
                 const auto sync_started = collect_write_path_stats_
                     ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                st = file_->Sync();
+                {
+                    std::lock_guard<std::mutex> sync_order(durable_sync_order_mu_);
+                    st = file_->Sync();
+                    if (st.ok()) {
+                        synced_segment = segment_index_;
+                        synced_size = file_->Size();
+                        synced_sequence = active_segment_last_sequence_;
+                        did_sync = true;
+                        if (synced_size != 0 && synced_sequence == 0 &&
+                            (metadata_callbacks_.reserve_boundary ||
+                                metadata_callbacks_.durable_boundary)) {
+                            st = Status::Corruption(
+                                "nonempty WAL segment has no durable sequence boundary");
+                        }
+                        else if (synced_size != 0 && boundary_reservation) {
+                            PublishDurableBoundaryLocked(&boundary_reservation,
+                                synced_segment, synced_size, synced_sequence);
+                            queued_boundary = true;
+                        }
+                        unsynced_bytes_.store(0, std::memory_order_relaxed);
+                    }
+                }
                 if (collect_write_path_stats_)
                     sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
             }
-            if (st.ok()) {
-                synced_segment = segment_index_;
-                synced_size = file_->Size();
-                synced_sequence = active_segment_last_sequence_;
-                did_sync = true;
-                unsynced_bytes_.store(0, std::memory_order_relaxed);
-            }
         }
-        if (st.ok() && did_sync && synced_size != 0) {
+        if (boundary_reservation) {
+            if (st.ok() && did_sync && synced_size == 0)
+                boundary_reservation.Cancel(Status(Code::kIOError));
+            else if (flush_attempted && !queued_boundary)
+                boundary_reservation.FailUncertain(st.ok()
+                    ? Status(Code::kIOError) : st);
+            else if (!queued_boundary)
+                boundary_reservation.Cancel(st.ok() ? Status(Code::kIOError) : st);
+        }
+        if (st.ok() && did_sync && synced_size != 0 && !queued_boundary) {
             if (synced_sequence == 0 && metadata_callbacks_.durable_boundary)
                 st = Status::Corruption("nonempty WAL segment has no durable sequence boundary");
             else
@@ -2040,22 +2222,55 @@ namespace lsm {
         if (!sealed) return;
         // 目录项在预建这一批空段时已经同步过。这里只刷封口文件的数据，
         // 避免每个 10ms 窗口都对目录做一次 FlushFileBuffers。
+        WalBoundaryQueue::Reservation boundary_reservation;
+        Status st = Status::OK();
+        if (metadata_callbacks_.reserve_boundary) {
+            // 已经切换到新活动段，但旧句柄尚未 Sync。预约等待不持有 mu_/io_mu_，
+            // 新段写入可以继续，且旧 descriptor 资源一定在不可逆 Sync 前取得。
+            st = ReserveDurableBoundary(&boundary_reservation);
+            if (!st.ok()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (last_error_.ok()) last_error_ = st;
+                return;
+            }
+        }
         if (collect_write_path_stats_)
             sync_calls_.fetch_add(1, std::memory_order_relaxed);
         const auto sync_started = collect_write_path_stats_
             ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        Status st = sealed->Sync();
+        uint64_t sealed_size = 0;
+        bool queued_boundary = false;
+        {
+            // sealed handle 不再参与 Append；只需和其它所有真实 WAL Sync 竞争
+            // 全代际顺序门闩，不能依赖 io_mu_（它已保护新活动段）。
+            std::lock_guard<std::mutex> sync_order(durable_sync_order_mu_);
+            st = sealed->Sync();
+            if (st.ok()) {
+                sealed_size = sealed->Size();
+                if (sealed_size != 0 && sealed_last_sequence == 0 &&
+                    (metadata_callbacks_.reserve_boundary ||
+                        metadata_callbacks_.durable_boundary)) {
+                    st = Status::Corruption(
+                        "sealed WAL segment has no durable sequence boundary");
+                }
+                else if (sealed_size != 0 && boundary_reservation) {
+                    PublishDurableBoundaryLocked(&boundary_reservation,
+                        sealed_segment_index, sealed_size, sealed_last_sequence);
+                    queued_boundary = true;
+                }
+            }
+        }
         if (collect_write_path_stats_)
             sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
-        if (st.ok()) {
-            if (sealed->Size() != 0 && sealed_last_sequence == 0 &&
-                metadata_callbacks_.durable_boundary) {
-                st = Status::Corruption("sealed WAL segment has no durable sequence boundary");
-            }
-            else {
-                st = CommitDurableBoundary(sealed_segment_index, sealed->Size(),
-                    sealed_last_sequence);
-            }
+        if (!st.ok()) {
+            boundary_reservation.FailUncertain(st);
+        }
+        else if (sealed_size != 0 && !queued_boundary) {
+            st = CommitDurableBoundary(sealed_segment_index, sealed_size,
+                sealed_last_sequence);
+        }
+        else if (boundary_reservation) {
+            boundary_reservation.Cancel(Status(Code::kIOError));
         }
         if (!st.ok()) {
             std::lock_guard<std::mutex> lk(mu_);
@@ -2109,7 +2324,8 @@ namespace lsm {
     // 否则把 batch 各记录拼进成员 io_buf_（容量跨批复用）。
     // batch_sync=本批有写者要求强制 fsync；与全局 sync_ 取 OR 决定是否 Sync。
     Status WAL::FlushBatch(const std::vector<PendingWrite>& batch,
-        const std::string* direct_buf, bool batch_sync, uint64_t last_sequence) {
+        const std::string* direct_buf, bool batch_sync, uint64_t last_sequence,
+        const std::vector<LegacyTicketWaiter*>* direct_waiters) {
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (!last_error_.ok()) return last_error_;
@@ -2131,8 +2347,34 @@ namespace lsm {
         if (last_sequence == 0 && metadata_callbacks_.durable_boundary)
             return Status::Corruption("WAL durable Sync batch has no last record sequence");
 
+        const bool need_sync = batch_sync || (sync_ && !budget_mode_);
+        WalBoundaryQueue::Reservation boundary_reservation;
+        std::shared_ptr<WalGroupCompletion> boundary_completion;
+        if (need_sync && metadata_callbacks_.reserve_boundary) {
+            // 必须在 io_mu_ 和 DB/WAL 写入锁之外预约；队列满的背压绝不能阻塞
+            // 正在推进 Append/Sync 的线程，也不能让已写入的 batch 丢失证明槽位。
+            Status reserve_status = ReserveDurableBoundary(&boundary_reservation);
+            if (!reserve_status.ok()) return reserve_status;
+            boundary_completion = boundary_reservation.completion();
+            // flushed_ticket_ 仍只表示 WAL I/O 完成。先在 mu_ 下把 token 交给批内
+            // 每个逻辑等待者，随后 leader 才可能发布 flushed_ticket_ 唤醒它们。
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (direct_waiters) {
+                    for (auto* waiter : *direct_waiters)
+                        if (waiter) waiter->completion = boundary_completion;
+                }
+                else {
+                    for (const auto& pending : batch)
+                        if (pending.waiter) pending.waiter->completion = boundary_completion;
+                }
+            }
+        }
+
         bool kick_sync = false;
         bool did_sync = false;
+        bool append_attempted = false;
+        bool queued_boundary = false;
         uint32_t synced_segment = 0;
         uint64_t synced_size = 0;
         uint64_t synced_sequence = 0;
@@ -2144,49 +2386,69 @@ namespace lsm {
                     collect_write_path_stats_);
                 io.lock();
             }
-            if (!file_) return Status::IOError("WAL not open");
+            if (!file_) {
+                st = Status::IOError("WAL not open");
+                boundary_reservation.Cancel(st);
+                return st;
+            }
             if (tuning_.preallocate_bytes > 0) {
                 ScopedDurationRecorder prepare_timer(prepare_write_duration_,
                     collect_write_path_stats_);
                 Status prep = file_->PrepareWrite(file_->Size(), written_bytes);
-                if (!prep.ok()) return prep;
+                if (!prep.ok()) {
+                    boundary_reservation.Cancel(prep);
+                    return prep;
+                }
             }
             if (collect_write_path_stats_)
                 append_io_calls_.fetch_add(1, std::memory_order_relaxed);
             const auto append_started = collect_write_path_stats_
-                ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                ? std::chrono::steady_clock::now()
+                : std::chrono::steady_clock::time_point{};
+            append_attempted = true;
             st = file_->Append(Slice(*payload_buf));
             if (collect_write_path_stats_)
                 append_io_ns_.fetch_add(NanosSince(append_started), std::memory_order_relaxed);
-            if (!st.ok()) return st;
+            if (!st.ok()) {
+                boundary_reservation.FailUncertain(st);
+                return st;
+            }
             active_segment_last_sequence_ = last_sequence;
-
             bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
 
-            // 落盘判定（持久性契约，不可削弱）：
-            //   batch_sync=调用方对「本批」的显式 fsync 要求（WriteOptions.sync），
-            //     无论预算开关如何都必须返回前 Sync——预算只能放宽全局默认
-            //     sync_ 的等待方式，绝不能静默降级显式要求。
-            //   全局 sync_ 且无预算：每批返回前 Sync（旧语义）。
-            //   全局 sync_ 且开预算：只排空用户态缓冲进内核（进程崩溃不丢），
-            //     真正 fsync 由后台按间隔/字节封口刷盘（掉电最多丢未刷窗口）。
-            if (batch_sync || (sync_ && !budget_mode_)) {
+            // 落盘判定（持久性契约，不可削弱）：显式 sync 始终逐批 Sync；
+            // 全局 strict 模式也逐批 Sync；预算模式的普通写仅 Flush 到 OS。
+            if (need_sync) {
                 if (collect_write_path_stats_)
                     sync_calls_.fetch_add(1, std::memory_order_relaxed);
                 const auto sync_started = collect_write_path_stats_
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                st = file_->Sync();
+                    ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{};
+                {
+                    // io_mu_ 串行化当前活动段；此额外门闩同时覆盖封口句柄 Sync，
+                    // 使 ordinal、真实 Sync 与 descriptor 发布具有全代际唯一顺序。
+                    std::lock_guard<std::mutex> sync_order(durable_sync_order_mu_);
+                    st = file_->Sync();
+                    if (st.ok()) {
+                        did_sync = true;
+                        synced_segment = segment_index_;
+                        synced_size = file_->Size();
+                        synced_sequence = active_segment_last_sequence_;
+                        if (boundary_reservation) {
+                            PublishDurableBoundaryLocked(&boundary_reservation,
+                                synced_segment, synced_size, synced_sequence);
+                            queued_boundary = true;
+                        }
+                    }
+                }
                 if (collect_write_path_stats_)
                     sync_ns_.fetch_add(NanosSince(sync_started), std::memory_order_relaxed);
-                if (!st.ok()) return st;
-                did_sync = true;
-                synced_segment = segment_index_;
-                synced_size = file_->Size();
-                synced_sequence = active_segment_last_sequence_;
+                if (!st.ok()) {
+                    boundary_reservation.FailUncertain(st);
+                    return st;
+                }
                 if (budget_mode_) {
-                    // 显式 sync 批已整文件落盘（Sync 覆盖此前所有未刷字节）。
-                    // 累计后在 io_mu_ 内清零，与 SealActiveSegment 的读-判-清
-                    // 同锁串行，不会丢并发增量；避免后台对已刷数据空封口。
+                    // 显式 sync 已整文件落盘；在 io_mu_ 内与封口线程串行清零。
                     unsynced_bytes_.fetch_add(written_bytes, std::memory_order_relaxed);
                     unsynced_bytes_.store(0, std::memory_order_relaxed);
                 }
@@ -2195,7 +2457,8 @@ namespace lsm {
                 if (collect_write_path_stats_)
                     flush_to_os_calls_.fetch_add(1, std::memory_order_relaxed);
                 const auto flush_started = collect_write_path_stats_
-                    ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                    ? std::chrono::steady_clock::now()
+                    : std::chrono::steady_clock::time_point{};
                 st = file_->Flush();
                 if (collect_write_path_stats_)
                     flush_to_os_ns_.fetch_add(NanosSince(flush_started), std::memory_order_relaxed);
@@ -2204,7 +2467,15 @@ namespace lsm {
                 kick_sync = true;
             }
         }
-        if (did_sync) {
+        if (boundary_reservation) {
+            // 理论上仅剩无 Sync 的意外控制流；一旦 Append 已执行，不能归类为
+            // 明确未写入，必须以 uncertain 结束并释放 generation fence。
+            if (append_attempted && !queued_boundary)
+                boundary_reservation.FailUncertain(st.ok() ? Status(Code::kIOError) : st);
+            else if (!queued_boundary)
+                boundary_reservation.Cancel(st.ok() ? Status(Code::kIOError) : st);
+        }
+        if (did_sync && !queued_boundary) {
             st = CommitDurableBoundary(synced_segment, synced_size, synced_sequence);
             if (!st.ok()) {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -2304,6 +2575,8 @@ namespace lsm {
         const uint64_t old_generation = metadata_callbacks_.generation;
         if (old_generation == 0 || !metadata_callbacks_.publish_segments ||
             !metadata_callbacks_.durable_boundary ||
+            (metadata_callbacks_.reserve_boundary &&
+                !metadata_callbacks_.wait_generation_drained) ||
             !IsGenerationPath(path_, old_generation))
             return Status::InvalidArgument(
                 "WAL retirement requires a canonical MANIFEST-tracked generation path");
@@ -2384,6 +2657,12 @@ namespace lsm {
         if (!IsGenerationPath(next.path_, next.metadata_callbacks_.generation)) return false;
         if (!next.metadata_callbacks_.publish_segments ||
             !next.metadata_callbacks_.durable_boundary) return false;
+        // 允许既有独立/测试 WAL 继续使用同步 boundary callback；DB 生产路径
+        // 的 worker-enabled generation 必须成对提供 reservation 与 drain fence。
+        if (static_cast<bool>(next.metadata_callbacks_.reserve_boundary) !=
+            static_cast<bool>(metadata_callbacks_.reserve_boundary)) return false;
+        if (next.metadata_callbacks_.reserve_boundary &&
+            !next.metadata_callbacks_.wait_generation_drained) return false;
         if (!next.OpenStatus().ok() || !next.file_) return false;
         if (next.path_ == path_ || next.stopped_) return false;
         if (next.segment_index_ != 0 || !next.segment_switch_) return false;

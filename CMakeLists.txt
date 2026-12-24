@@ -381,6 +381,13 @@ add_executable(lsm_wal_manifest_worker_test tests/test_wal_manifest_worker.cpp s
 target_include_directories(lsm_wal_manifest_worker_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME wal_manifest_worker COMMAND lsm_wal_manifest_worker_test)
 
+
+# WAL Commit pipeline integration: real Legacy/CAS Sync paths publish before waiting for MANIFEST.
+add_executable(lsm_wal_pipeline_test tests/test_wal_pipeline.cpp)
+target_link_libraries(lsm_wal_pipeline_test PRIVATE lsm)
+set_platform_options(lsm_wal_pipeline_test)
+add_test(NAME wal_pipeline COMMAND lsm_wal_pipeline_test)
+
 # 生产化 B.5: MANIFEST 恢复策略专项（尾部半写备份+截断/中部损坏拒开/备份失败）。
 add_executable(lsm_manifest_recovery_test tests/test_manifest_recovery.cpp)
 target_link_libraries(lsm_manifest_recovery_test PRIVATE lsm)

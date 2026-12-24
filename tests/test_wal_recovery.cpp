@@ -4653,8 +4653,15 @@ namespace {
                 "case50 Flush reports MANIFEST append failure before replay-floor commit");
             Check(!plan->IsArmed(),
                 "case50 targeted flush MANIFEST append fault was consumed");
-            Check(flushed.ToString().find("injected filesystem failure") != std::string::npos,
-                "case50 failure is the injected MANIFEST append error");
+            const std::string flush_error = flushed.ToString();
+            const bool direct_append_error =
+                flush_error.find("injected filesystem failure") != std::string::npos;
+            const bool uncertain_manifest_error =
+                flush_error.find("uncertain") != std::string::npos;
+            if (!direct_append_error && !uncertain_manifest_error)
+                std::printf("[case50 diagnostic] Flush returned: %s\n", flush_error.c_str());
+            Check(direct_append_error || uncertain_manifest_error,
+                "case50 reports the injected MANIFEST append failure or its fail-closed uncertain state");
             if (!old_wal_path.empty())
                 Check(lsm::FileSystem::Default()->FileExists(old_wal_path).ok(),
                     "case50 old WAL remains present after failed flush commit");

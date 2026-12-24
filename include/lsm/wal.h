@@ -24,6 +24,7 @@
 #include "lsm/env.h"
 #include "lsm/write_batch.h"
 #include "lsm/mpsc_queue.h"
+#include "lsm/wal_completion.h"
 
 namespace lsm {
 
@@ -128,6 +129,11 @@ namespace lsm {
             uint64_t generation;
             std::function<Status(uint32_t first_segment, uint32_t last_segment)> publish_segments;
             std::function<Status(uint32_t segment, uint64_t durable_size, uint64_t last_sequence)> durable_boundary;
+            // 新流水线：在 WAL Sync 前预约 bounded descriptor；Reservation 由 WAL 持有，
+            // Sync 成功后在 ordinal 线性化区间内无失败发布。
+            std::function<Status(WalBoundaryQueue::Reservation*)> reserve_boundary;
+            // StopAndSync/RetireGeneration 等待本代际所有预留、排队及 in-flight descriptor。
+            std::function<Status(uint64_t generation)> wait_generation_drained;
 
             MetadataCallbacks() noexcept : generation(0) {}
             // 保留原有的双回调花括号初始化形式。
@@ -298,11 +304,19 @@ namespace lsm {
         bool ValidateReplacement(const WAL& next, uint64_t old_generation,
             uint64_t old_next_sequence) const;
 
+        // 每个 Legacy 逻辑写者的栈上等待状态。该指针只在写者尚未越过
+        // flushed_ticket_ 时由 mu_ 保护；leader 发布 ticket 前先写入共享 token。
+        struct LegacyTicketWaiter {
+            bool wait_boundary = false;
+            std::shared_ptr<WalGroupCompletion> completion;
+        };
+
         // 待刷盘队列元素：一条（或一整批拼接的）编码字节 + 领取的票号。
         struct PendingWrite {
             std::string record;   // 仅 legacy 编码路径使用
             uint64_t    ticket;   // 票号：刷盘进度以「票号 < 水位」判定完成
             uint64_t    last_sequence; // 本队列元素最后一条真实编码记录的序列号
+            LegacyTicketWaiter* waiter = nullptr;
         };
 
         // CAS leader 快速路径的队列节点：一条编码好的记录 + 序列号。
@@ -312,6 +326,8 @@ namespace lsm {
             bool        sync = false;
             std::atomic<bool> done{ false };
             bool        ok = false;
+            bool        wait_boundary = false;
+            std::shared_ptr<WalGroupCompletion> completion;
             // 编码失败（通常是内存不足）：序列号已经取走，必须入队占位，
             // 否则 leader 会永远等这个空洞，所有写者卡死。占位记录不落字节。
             bool        abandon = false;
@@ -326,7 +342,14 @@ namespace lsm {
         // batch_sync=本批有写者显式要求 fsync：无条件返回前 Sync；
         // 全局 sync_ 仅在未开预算时才逐批 Sync（预算模式交后台封口刷盘）。
         Status FlushBatch(const std::vector<PendingWrite>& batch,
-            const std::string* direct_buf, bool batch_sync, uint64_t last_sequence);
+            const std::string* direct_buf, bool batch_sync, uint64_t last_sequence,
+            const std::vector<LegacyTicketWaiter*>* direct_waiters = nullptr);
+        Status ReserveDurableBoundary(WalBoundaryQueue::Reservation* reservation);
+        void PublishDurableBoundaryLocked(WalBoundaryQueue::Reservation* reservation,
+            uint32_t segment, uint64_t durable_size, uint64_t last_sequence) noexcept;
+        Status WaitLegacyBoundary(LegacyTicketWaiter& waiter);
+        Status WaitCasBoundary(const std::shared_ptr<WalGroupCompletion>& completion,
+            bool wait_boundary);
         // 多写者且本批真要 fsync 时，短暂放开锁让跟随者入队，再合并成一次刷盘。
         void MaybeGather(std::unique_lock<std::mutex>& lk, uint64_t my_ticket);
         void SyncLoop();
@@ -472,6 +495,9 @@ namespace lsm {
 
         // legacy 编码路径的待刷盘队列（mu_ 保护）；就地编码路径不用它。
         std::vector<PendingWrite> pending_;
+        // direct-encode 路径中与 active_buf_ 一一对应的栈上 waiter；与 active_buf_
+        // 在同一 mu_ 临界区内 append/swap，避免为每条记录额外构造 PendingWrite。
+        std::vector<LegacyTicketWaiter*> active_waiters_;
         // 就地编码路径下，本批已入队的记录条数（仅用于统计）。
         size_t      pending_records_ = 0;
         // 当前待刷盘批是否有写者要求强制 fsync（mu_ 保护）。入队时按 OR 累积，
@@ -511,6 +537,10 @@ namespace lsm {
         // RetireGeneration 本身不获取此锁，也不在此处执行目录清理。
         std::mutex              segment_prepare_mu_;
         std::mutex              io_mu_;
+        // 覆盖所有能产生 durable boundary 的真实 Sync：锁定顺序、Sync、ordinal
+        // 分配和 descriptor 发布构成一个线性化区间。持有此锁时绝不获取 io_mu_。
+        std::mutex              durable_sync_order_mu_;
+        uint64_t                next_durable_sync_ordinal_ = 0;
         std::mutex              sync_mu_;
         std::condition_variable sync_cv_;
         std::atomic<bool>       stop_sync_{ false };

@@ -30,6 +30,7 @@
 // ============================================================================
 #include "lsm/db.h"
 #include "lsm/env.h"
+#include "lsm/wal_manifest_worker.h"
 #include "meta_query.h"
 #include "read_primitive.h"
 #include "write_primitive.h"
@@ -340,8 +341,10 @@ namespace lsm {
         std::condition_variable memtable_cv_;
         std::shared_ptr<ShardedLRUCache> block_cache_;
         VersionSet versions_;
-        // VersionSet 必须比 WAL 晚析构：WAL::~WAL 在停止其后端 Sync 线程时，
-        // 可能经 MetadataCallbacks 提交最后一个 durable boundary。
+        // 声明在 VersionSet 之后、WAL 之前：逆序析构时 WAL 先 FinalSync 并发布，
+        // worker 再 drain/join，最后才析构 VersionSet 与 wal_metadata_mu_。
+        WalManifestWorker manifest_worker_;
+        // WAL 必须比 ManifestWorker 先析构，以保证 FinalSync descriptor 仍有消费者。
         std::unique_ptr<WAL> wal_;
         VersionManager version_mgr_;
         std::unique_ptr<CompactionPolicy> policy_;
@@ -447,6 +450,11 @@ namespace lsm {
             }
         }
 
+        Status PreferManifestWorkerFailure(Status fallback) const {
+            const Status worker_failure = manifest_worker_.GetFailure();
+            return worker_failure.ok() ? fallback : worker_failure;
+        }
+
         WAL::MetadataCallbacks MakeWalMetadataCallbacks(uint64_t generation) {
             WAL::MetadataCallbacks callbacks;
             callbacks.generation = generation;
@@ -457,6 +465,17 @@ namespace lsm {
             callbacks.durable_boundary = [this, generation](
                 uint32_t segment, uint64_t durable_size, uint64_t last_sequence) {
                 return CommitWalDurableBoundary(generation, segment, durable_size, last_sequence);
+            };
+            callbacks.reserve_boundary = [this, generation](
+                WalBoundaryQueue::Reservation* reservation) {
+                constexpr size_t kDescriptorAccountingBytes =
+                    sizeof(WalBoundaryDescriptor) + sizeof(WalGroupCompletion) + 64;
+                return manifest_worker_.Reserve(generation,
+                    kDescriptorAccountingBytes, reservation);
+            };
+            callbacks.wait_generation_drained = [this](uint64_t id) {
+                manifest_worker_.WaitGenerationDrained(id);
+                return manifest_worker_.GetFailure();
             };
             return callbacks;
         }
@@ -545,7 +564,30 @@ namespace lsm {
               opt_(std::move(opt)),
               block_cache_(std::make_shared<ShardedLRUCache>(
                   opt_.block_cache_capacity, opt_.block_cache_shard_bits)),
-              versions_(opt_.db_path, opt_, block_cache_) {}
+              versions_(opt_.db_path, opt_, block_cache_),
+              manifest_worker_({ 256, 256 * 1024 },
+                  [this](const WalBoundaryDescriptor& descriptor) {
+                      // boundary 已从 WAL 同步 callback 移入异步 worker；计时仍需
+                      // 归属原有写路径指标，保持调用数、采样分母和耗时口径连续。
+                      ScopedDurationRecorder boundary_timer(
+                          &stats_.wal_durable_boundary, opt_.collect_write_path_stats);
+                      ScopedDurationRecorder metadata_timer(
+                          &stats_.wal_metadata_commit, opt_.collect_write_path_stats);
+                      return CommitWalDurableBoundary(descriptor.generation,
+                          descriptor.segment, descriptor.durable_size,
+                          descriptor.last_sequence);
+                  },
+                  [this](const Status&) {
+                      // MANIFEST durable-boundary 提交失败后，冻结 DB 的全部后续变更；
+                      // 不能让未确认的 WAL group 之后还有更高写入被继续确认。
+                      superversion_publish_failed_.store(true, std::memory_order_release);
+                  }) {
+            if (!read_only_) {
+                const Status worker_status = manifest_worker_.Start();
+                if (!worker_status.ok())
+                    throw std::runtime_error("start WAL manifest worker: " + worker_status.ToString());
+            }
+        }
     };
 
     // ============================================================================
@@ -4912,7 +4954,7 @@ namespace lsm {
         // B.6: 只读实例无刷盘语义（不建 SST、不动 MANIFEST/WAL）。
         if (impl_->read_only_) return Status::IOError("database is read-only");
         if (impl_->superversion_publish_failed_.load(std::memory_order_acquire))
-            return Status(Code::kIOError);
+            return impl_->PreferManifestWorkerFailure(Status(Code::kIOError));
         if (impl_->memtable_apply_failed_.load(std::memory_order_acquire))
             return Status(Code::kIOError);
         // WR-D6: 前台 Flush 是冻结态的显式恢复入口——bg_error_ 时不拒绝，
@@ -4921,7 +4963,7 @@ namespace lsm {
         // 持久化来源（后台失败才需要粘滞态替调用方把关）。
         try {
             Status st = RotateMemtable();
-            if (!st.ok()) return st;
+            if (!st.ok()) return impl_->PreferManifestWorkerFailure(st);
             // C2: impl_->flush_mu_ 获取等待计时（与后台工单同一计数器）。
             TimedFlushLock flush_lock(impl_->flush_mu_,
                 impl_->stats_.flush_mutex_wait_ns, impl_->stats_.flush_mutex_hold_ns,
@@ -4949,14 +4991,14 @@ namespace lsm {
                         : static_cast<size_t>(impl_->opt_.parallel_flush_builders),
                         impl_->opt_.parallel_flush_builders < 0)
                     : FlushOldestImmutable();
-                if (!st.ok()) return st;
+                if (!st.ok()) return impl_->PreferManifestWorkerFailure(st);
             }
         }
         catch (...) {
             // Flush 在暂存 builder、version 或 vector 时会分配内存。
             // 提交路径按提交不确定性保留 WAL/SST；应返回 Status，
             // 而不是让 bad_alloc 经 API 外泄。
-            return Status(Code::kIOError);
+            return impl_->PreferManifestWorkerFailure(Status(Code::kIOError));
         }
     }
 
