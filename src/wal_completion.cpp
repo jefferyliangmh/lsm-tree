@@ -146,6 +146,11 @@ namespace lsm {
         uint64_t published_descriptors = 0;
         uint64_t completed_descriptors = 0;
         uint64_t failed_descriptors = 0;
+        uint64_t boundary_completion_batches = 0;
+        uint64_t boundary_committed_descriptors = 0;
+        uint64_t batched_descriptors = 0;
+        size_t max_descriptors_per_batch = 0;
+        uint64_t boundary_batch_failures = 0;
         std::unordered_map<uint64_t, size_t> outstanding_by_generation;
         bool closed = false;
         bool failed = false;
@@ -504,6 +509,33 @@ namespace lsm {
         return true;
     }
 
+    bool WalBoundaryQueue::TryPop(WalBoundaryDescriptor* descriptor) {
+        if (!descriptor) return false;
+        const auto state = state_;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        if (state->failed || state->ring_count == 0) return false;
+
+        const size_t slot_index = state->ring[state->ring_head];
+        state->ring_head = (state->ring_head + 1) % state->ring.size();
+        --state->ring_count;
+        if (slot_index >= state->slots.size()) {
+            FailAllLocked(*state, Status::Corruption(
+                "WAL boundary queue ring contains an invalid slot"));
+            return false;
+        }
+        auto& slot = state->slots[slot_index];
+        if (slot.state != SlotState::kQueued) {
+            FailAllLocked(*state, Status::Corruption(
+                "WAL boundary queue ring references a non-queued slot"));
+            return false;
+        }
+        slot.state = SlotState::kInFlight;
+        ++state->in_flight_descriptors;
+        *descriptor = std::move(slot.descriptor);
+        state->work_cv.notify_all();
+        return true;
+    }
+
     void WalBoundaryQueue::ReleaseSlotLocked(SharedState& state, size_t slot) noexcept {
         ReleaseSlot(state, slot);
     }
@@ -539,34 +571,98 @@ namespace lsm {
 
     void WalBoundaryQueue::Complete(WalBoundaryDescriptor&& descriptor, Status result) noexcept {
         const auto state = state_;
-        const size_t slot_index = descriptor.reservation_slot_;
-        if (slot_index >= state->slots.size()) return;
         std::lock_guard<std::mutex> lock(state->mutex);
-        auto& slot = state->slots[slot_index];
-        if (slot.state != SlotState::kInFlight ||
-            slot.epoch != descriptor.reservation_epoch_) return;
-
-        if (result.ok()) {
-            const bool completed = slot.completion && slot.completion->MarkBoundaryCommitted();
-            if (completed) ++state->completed_descriptors;
-            else {
-                const Status invariant_error = Status::Corruption(
-                    "WAL boundary completion state is not WalSynced");
-                if (slot.completion) slot.completion->FailUncertain(invariant_error);
-                ++state->failed_descriptors;
-                ReleaseSlot(*state, slot_index);
-                FailAllLocked(*state, invariant_error);
-                return;
-            }
-            ReleaseSlot(*state, slot_index);
-            NotifyReleased(*state);
+        if (!result.ok()) {
+            ++state->boundary_batch_failures;
+            FailAllLocked(*state, result);
             return;
         }
+        if (state->failed) return;
 
-        if (slot.completion) slot.completion->FailUncertain(result);
-        ++state->failed_descriptors;
+        const size_t slot_index = descriptor.reservation_slot_;
+        if (slot_index >= state->slots.size()) {
+            FailAllLocked(*state, Status::Corruption(
+                "WAL boundary completion references an invalid reservation slot"));
+            return;
+        }
+        auto& slot = state->slots[slot_index];
+        if (slot.state != SlotState::kInFlight ||
+            slot.epoch != descriptor.reservation_epoch_ || !slot.completion ||
+            slot.completion->state() != WalGroupCompletionState::kWalSynced) {
+            FailAllLocked(*state, Status::Corruption(
+                "WAL boundary completion references a stale slot or non-synced token"));
+            return;
+        }
+        if (!slot.completion->MarkBoundaryCommitted()) {
+            FailAllLocked(*state, Status::Corruption(
+                "WAL boundary token changed while completing a validated descriptor"));
+            return;
+        }
+        ++state->boundary_completion_batches;
+        ++state->boundary_committed_descriptors;
+        ++state->completed_descriptors;
+        state->max_descriptors_per_batch =
+            (std::max)(state->max_descriptors_per_batch, size_t{ 1 });
         ReleaseSlot(*state, slot_index);
-        FailAllLocked(*state, result);
+        NotifyReleased(*state);
+    }
+
+    void WalBoundaryQueue::CompleteBatch(
+        const std::vector<WalBoundaryDescriptor>& descriptors, Status result) noexcept {
+        if (descriptors.empty()) return;
+        const auto state = state_;
+        std::lock_guard<std::mutex> lock(state->mutex);
+
+        if (!result.ok()) {
+            ++state->boundary_batch_failures;
+            FailAllLocked(*state, result);
+            return;
+        }
+        // 外部 FailAll 可能在 callback 执行期间抢先结束了整个队列。此时每个
+        // token 已进入 FailedUncertain，绝不能因 callback 的迟到 OK 被覆盖。
+        if (state->failed) return;
+
+        // 先验证整批所有权及状态，再改动任一 token，确保不出现部分成功发布。
+        for (const auto& descriptor : descriptors) {
+            const size_t slot_index = descriptor.reservation_slot_;
+            if (slot_index >= state->slots.size()) {
+                FailAllLocked(*state, Status::Corruption(
+                    "WAL boundary batch references an invalid reservation slot"));
+                return;
+            }
+            const auto& slot = state->slots[slot_index];
+            if (slot.state != SlotState::kInFlight ||
+                slot.epoch != descriptor.reservation_epoch_ || !slot.completion ||
+                slot.completion->state() != WalGroupCompletionState::kWalSynced) {
+                FailAllLocked(*state, Status::Corruption(
+                    "WAL boundary batch contains a stale slot or non-synced token"));
+                return;
+            }
+        }
+
+        for (const auto& descriptor : descriptors) {
+            const size_t slot_index = descriptor.reservation_slot_;
+            auto& slot = state->slots[slot_index];
+            if (!slot.completion->MarkBoundaryCommitted()) {
+                // 已在完整性检查阶段验证；若仍失败则视为队列协议损坏。
+                FailAllLocked(*state, Status::Corruption(
+                    "WAL boundary token changed while completing a validated batch"));
+                return;
+            }
+        }
+
+        ++state->boundary_completion_batches;
+        state->boundary_committed_descriptors += descriptors.size();
+        if (descriptors.size() > 1)
+            // 这是同一次 boundary callback 共同完成的额外 descriptor 数，
+            // 不等同于 VersionEdit 中被折叠掉的 tag8 数量。
+            state->batched_descriptors += descriptors.size() - 1;
+        state->max_descriptors_per_batch = (std::max)(
+            state->max_descriptors_per_batch, descriptors.size());
+        state->completed_descriptors += descriptors.size();
+        for (const auto& descriptor : descriptors)
+            ReleaseSlot(*state, descriptor.reservation_slot_);
+        NotifyReleased(*state);
     }
 
     void WalBoundaryQueue::Close() noexcept {
@@ -611,6 +707,12 @@ namespace lsm {
         });
     }
 
+    Status WalBoundaryQueue::GetFailure() const {
+        const auto state = state_;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        return state->failed ? state->sticky_error : Status::OK();
+    }
+
     WalBoundaryQueue::Stats WalBoundaryQueue::GetStats() const noexcept {
         const auto state = state_;
         std::lock_guard<std::mutex> lock(state->mutex);
@@ -628,6 +730,11 @@ namespace lsm {
         stats.published_descriptors = state->published_descriptors;
         stats.completed_descriptors = state->completed_descriptors;
         stats.failed_descriptors = state->failed_descriptors;
+        stats.boundary_completion_batches = state->boundary_completion_batches;
+        stats.boundary_committed_descriptors = state->boundary_committed_descriptors;
+        stats.batched_descriptors = state->batched_descriptors;
+        stats.max_descriptors_per_batch = state->max_descriptors_per_batch;
+        stats.boundary_batch_failures = state->boundary_batch_failures;
         stats.closed = state->closed;
         stats.failed = state->failed;
         return stats;

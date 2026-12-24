@@ -108,6 +108,13 @@ namespace lsm {
             uint64_t published_descriptors = 0;
             uint64_t completed_descriptors = 0;
             uint64_t failed_descriptors = 0;
+            // Durable-boundary worker 观测。一次成功回调可能因为 boundary 已被
+            // 已提交前缀覆盖而不产生新 Edit；真实 VersionEdit 次数由 DB 单独统计。
+            uint64_t boundary_completion_batches = 0;
+            uint64_t boundary_committed_descriptors = 0;
+            uint64_t batched_descriptors = 0;
+            size_t max_descriptors_per_batch = 0;
+            uint64_t boundary_batch_failures = 0;
             bool closed = false;
             bool failed = false;
         };
@@ -169,10 +176,18 @@ namespace lsm {
         // ManifestWorker 单消费者使用：取出一个 descriptor；正常 Close 后会先排空
         // 所有已预约任务再返回 false。FailAll 后立即返回 false。
         bool WaitPop(WalBoundaryDescriptor* descriptor);
+        // 非阻塞取出当前已发布队列头。worker 用它 drain 已 ready 的连续前缀；
+        // 不等待未来 descriptor，不引入固定聚批窗口。
+        bool TryPop(WalBoundaryDescriptor* descriptor);
 
         // MANIFEST Append+Sync 成功时传 OK；失败时传原始错误。失败会自动 fail-closed，
         // 并唤醒所有已 Sync 的排队/in-flight waiter。成功提交的 token 不会被后续错误改写。
         void Complete(WalBoundaryDescriptor&& descriptor, Status result) noexcept;
+        // 一个 worker callback 覆盖一组 descriptor（DB 可执行一个 Edit/Sync，
+        // 也可识别整组已被现有 boundary 覆盖而 no-op）。先整体校验槽及 token，
+        // 再统一发布成功，避免部分 waiter 在队列不变量损坏时提前成功。
+        void CompleteBatch(const std::vector<WalBoundaryDescriptor>& descriptors,
+            Status result) noexcept;
 
         // 关闭新预约，但允许既有 reservation 发布并由 worker 排空。
         void Close() noexcept;
@@ -188,6 +203,7 @@ namespace lsm {
         void WaitDrained();
         void WaitGenerationDrained(uint64_t generation);
         Stats GetStats() const noexcept;
+        Status GetFailure() const;
         const Limits& GetLimits() const noexcept { return limits_; }
 
     private:

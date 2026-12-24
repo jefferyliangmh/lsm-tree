@@ -11,6 +11,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #include "lsm/wal_completion.h"
 
@@ -18,11 +19,15 @@ namespace lsm {
 
     class WalManifestWorker final {
     public:
-        using CommitCallback = std::function<Status(const WalBoundaryDescriptor&)>;
+        // 一次 callback 对应一次 MANIFEST Append+Sync，可携带同一 generation
+        // 当前已 ready 的连续 descriptor 前缀。
+        using CommitCallback = std::function<Status(
+            const std::vector<WalBoundaryDescriptor>&)>;
         using FailureCallback = std::function<void(const Status&)>;
 
         explicit WalManifestWorker(WalBoundaryQueue::Limits limits,
-            CommitCallback commit, FailureCallback failure = {});
+            CommitCallback commit, FailureCallback failure = {},
+            size_t max_batch_descriptors = 1);
         WalManifestWorker(const WalManifestWorker&) = delete;
         WalManifestWorker& operator=(const WalManifestWorker&) = delete;
         ~WalManifestWorker();
@@ -50,11 +55,14 @@ namespace lsm {
         void SetFailure(const Status& error) noexcept;
 
         WalBoundaryQueue queue_;
+        const size_t max_batch_descriptors_;
         CommitCallback commit_;
         FailureCallback failure_callback_;
         mutable std::mutex lifecycle_mu_;
         mutable std::mutex failure_mu_;
         std::unordered_map<uint64_t, uint64_t> last_ordinal_by_generation_;
+        WalBoundaryDescriptor pending_descriptor_;
+        bool has_pending_descriptor_ = false;
         std::thread worker_;
         Status failure_;
         bool started_ = false;

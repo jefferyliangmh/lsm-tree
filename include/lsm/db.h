@@ -110,7 +110,7 @@ namespace lsm {
         // EstimatedTotalNs() 是按间隔扩展的估计值。并行任务以及 inclusive 父子阶段可能重叠，
         // 不可简单相加推导端到端耗时或百分比。
         DurationSnapshot wal_encode;               // WAL 记录编码/CRC（Append、AppendBatch）
-        DurationSnapshot wal_metadata_commit;      // WAL durable boundary 与段范围发布的 MANIFEST 元数据提交
+        DurationSnapshot wal_metadata_commit;      // WAL durable-boundary batch callback（含真实 Edit 与 no-op 覆盖判定）
         DurationSnapshot flush_builder_open;         // 创建/打开 flush TableBuilder 输出文件
         DurationSnapshot flush_iterate_add;           // immutable 遍历、Add 与 meta block 构建
         DurationSnapshot flush_finish;              // TableBuilder Finish/FinishUnsynced 内容收尾
@@ -206,7 +206,7 @@ namespace lsm {
         DurationSnapshot wal_io_mutex_wait;
         DurationSnapshot wal_batch_buffer_build;
         DurationSnapshot wal_prepare_write;
-        DurationSnapshot wal_durable_boundary;
+        DurationSnapshot wal_durable_boundary;     // Durable-boundary callback/batch，记录 WAL Sync 后元数据提交耗时
         uint64_t wal_cas_pool_hits = 0;
         uint64_t wal_cas_pool_misses = 0;
         uint64_t wal_cas_queue_reserve_retries = 0;
@@ -257,6 +257,25 @@ namespace lsm {
         LatencyHistogramSnapshot flush_mutex_hold_latency;
         LatencyHistogramSnapshot compaction_mutex_wait_latency;
         LatencyHistogramSnapshot compaction_mutex_hold_latency;
+        // WAL MANIFEST group commit：队列瞬时状态为弱一致观测；提交批次数/descriptor
+        // 数均为自打开以来累计值。batched_descriptors 表示同批额外 descriptor 数，
+        // 不等同于 VersionEdit 中被折叠掉的 tag8 数量。
+        uint64_t wal_manifest_outstanding_descriptors = 0;
+        uint64_t wal_manifest_outstanding_bytes = 0;
+        uint64_t wal_manifest_queued_descriptors = 0;
+        uint64_t wal_manifest_inflight_descriptors = 0;
+        uint64_t wal_manifest_peak_outstanding_descriptors = 0;
+        uint64_t wal_manifest_peak_outstanding_bytes = 0;
+        uint64_t wal_manifest_boundary_batches = 0;
+        uint64_t wal_manifest_boundary_descriptors = 0;
+        uint64_t wal_manifest_batched_descriptors = 0;
+        uint64_t wal_manifest_batch_limit_descriptors = 1; // 配置上限；默认 1 表示关闭聚合
+        uint64_t wal_manifest_max_batch_descriptors = 0;   // 自打开以来观测到的最大批大小
+        uint64_t wal_manifest_boundary_batch_failures = 0;
+        uint64_t wal_manifest_edit_attempts = 0;
+        uint64_t wal_manifest_edit_successes = 0;
+        uint64_t wal_manifest_edit_failures = 0;
+        uint64_t wal_manifest_noop_batches = 0;
     };
 
     // 引擎观测快照（GetStats 一次性拷贝）。纯值类型，无并发属性；

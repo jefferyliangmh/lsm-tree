@@ -303,8 +303,10 @@ int main(int argc, char** argv) {
 
         std::string write_path_property;
         REQUIRE_METRIC(db.GetProperty("lsm.write-path", &write_path_property).ok());
-        REQUIRE_METRIC(write_path_property.find("schema=4") != std::string::npos);
+        REQUIRE_METRIC(write_path_property.find("schema=5") != std::string::npos);
         REQUIRE_METRIC(write_path_property.find("write_path_stats_enabled=1") != std::string::npos);
+        REQUIRE_METRIC(write_path_property.find("wal_manifest_boundary_batches=") != std::string::npos);
+        REQUIRE_METRIC(write_path_property.find("wal_manifest_edit_attempts=") != std::string::npos);
         const char* histogram_ratio_properties[] = {
             "write_latency_sampling_ratio",
             "flush_latency_sampling_ratio",

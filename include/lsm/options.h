@@ -158,6 +158,11 @@ namespace lsm {
         // 批大 → 刷盘/交接次数少。0=关（默认，就绪即刷）。仅基准/实验用，
         // 生产默认关（写者延迟换吞吐的权衡）。
         uint32_t    wal_cas_batch_us = 0;
+        // WAL MANIFEST durable-boundary ready-prefix 最大聚批数。1 = 关闭 Metadata
+        // Group Commit（默认保守策略）；>1 时 worker 只合并当前已 ready 的同代际
+        // 连续 ordinal 前缀，不等待未来 descriptor。最大值受内部 descriptor 队列
+        // 容量限制；必须经 strict WAL 端到端 A/B 验证后再调整，不能只凭 Sync 摊薄率启用。
+        size_t      wal_manifest_max_batch_descriptors = 1;
         // 实验性自适应 CAS 聚批：仅当当前已准入 WAL 写者数超过硬件并发数时，
         // 才执行上面的聚批窗口；单个显式 sync 写请求不额外等待。
         // 默认 false，完全保留 wal_cas_batch_us 的旧语义；需用 A/B 证明后再考虑启用。

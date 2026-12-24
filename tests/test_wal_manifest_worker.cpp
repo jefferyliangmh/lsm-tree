@@ -21,9 +21,10 @@ namespace {
     void TestWorkerCommitsInOrdinalOrderAndDrains() {
         std::mutex mu;
         std::vector<uint64_t> committed;
-        lsm::WalManifestWorker worker({ 8, 4096 }, [&](const lsm::WalBoundaryDescriptor& d) {
+        lsm::WalManifestWorker worker({ 8, 4096 }, [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
             std::lock_guard<std::mutex> lock(mu);
-            committed.push_back(d.ordinal);
+            for (const auto& descriptor : batch)
+                committed.push_back(descriptor.ordinal);
             return lsm::Status::OK();
         });
         CHECK(worker.Start().ok(), "manifest worker starts after dependencies are ready");
@@ -51,7 +52,7 @@ namespace {
 
     void TestWorkerRejectsOrdinalReordering() {
         std::atomic<int> commits{ 0 };
-        lsm::WalManifestWorker worker({ 4, 1024 }, [&](const lsm::WalBoundaryDescriptor&) {
+        lsm::WalManifestWorker worker({ 4, 1024 }, [&](const std::vector<lsm::WalBoundaryDescriptor>&) {
             commits.fetch_add(1, std::memory_order_relaxed);
             return lsm::Status::OK();
         });
@@ -75,19 +76,21 @@ namespace {
 
     void TestManifestFailureBroadcastsAndCallsOwner() {
         std::atomic<int> failure_callbacks{ 0 };
-        lsm::WalManifestWorker worker({ 4, 1024 }, [](const lsm::WalBoundaryDescriptor&) {
+        std::atomic<size_t> failed_batch_size{ 0 };
+        lsm::WalManifestWorker worker({ 4, 1024 }, [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
+            failed_batch_size.store(batch.size(), std::memory_order_relaxed);
             return lsm::Status::IOError("injected MANIFEST Sync failure");
         }, [&](const lsm::Status& error) {
             if (!error.ok()) failure_callbacks.fetch_add(1, std::memory_order_relaxed);
-        });
-        CHECK(worker.Start().ok(), "start worker for MANIFEST failure path");
+        }, 4);
         lsm::WalBoundaryQueue::Reservation first, second;
         CHECK(worker.Reserve(100, &first).ok() && worker.Reserve(100, &second).ok(),
-            "reserve current and queued strict groups");
+            "reserve two strict groups before starting the failing worker");
         auto first_token = first.completion();
         auto second_token = second.completion();
         first.Publish(101, 0, 100, 10, 1);
         second.Publish(101, 0, 200, 20, 2);
+        CHECK(worker.Start().ok(), "start worker for MANIFEST failure path");
         const auto first_result = first_token->Wait();
         const auto second_result = second_token->Wait();
         CHECK(!first_result.ok() && !second_result.ok(),
@@ -97,6 +100,11 @@ namespace {
             "MANIFEST failure never misreports WAL-synced data as definitely absent");
         CHECK(failure_callbacks.load(std::memory_order_relaxed) == 1,
             "DB owner receives one worker failure notification");
+        CHECK(failed_batch_size.load(std::memory_order_relaxed) == 2,
+            "one failed MANIFEST callback covers both ready descriptors in the batch");
+        const auto stats = worker.GetStats();
+        CHECK(stats.boundary_batch_failures == 1 && stats.failed_descriptors == 2,
+            "one failed MANIFEST callback fails every descriptor and increments batch failure accounting once");
         CHECK(!worker.StopAndJoin().ok(), "worker shutdown propagates its sticky failure");
     }
 
@@ -104,9 +112,9 @@ namespace {
         std::mutex mu;
         std::condition_variable cv;
         bool stop_entered = false;
-        lsm::WalManifestWorker worker({ 2, 512 }, [&](const lsm::WalBoundaryDescriptor&) {
+        lsm::WalManifestWorker worker({ 2, 512 }, [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
             std::lock_guard<std::mutex> lock(mu);
-            stop_entered = true;
+            stop_entered = !batch.empty();
             cv.notify_all();
             return lsm::Status::OK();
         });
@@ -132,6 +140,187 @@ namespace {
             CHECK(stop_entered, "shutdown worker consumed the final published descriptor");
         }
     }
+
+    void TestWorkerBatchesReadyPrefixWithoutWaiting() {
+        std::mutex mu;
+        std::vector<size_t> commit_sizes;
+        std::vector<uint64_t> committed_ordinals;
+        lsm::WalManifestWorker worker({ 8, 4096 },
+            [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
+                std::lock_guard<std::mutex> lock(mu);
+                commit_sizes.push_back(batch.size());
+                for (const auto& descriptor : batch)
+                    committed_ordinals.push_back(descriptor.ordinal);
+                return lsm::Status::OK();
+            }, {}, 8);
+
+        lsm::WalBoundaryQueue::Reservation first, second, third;
+        CHECK(worker.Reserve(77, 128, &first).ok() &&
+            worker.Reserve(77, 128, &second).ok() &&
+            worker.Reserve(77, 128, &third).ok(),
+            "reserve three bounded descriptors for deterministic ready-prefix batching");
+        auto first_token = first.completion();
+        auto second_token = second.completion();
+        auto third_token = third.completion();
+        first.Publish(77, 0, 128, 10, 1);
+        second.Publish(77, 0, 256, 20, 2);
+        third.Publish(77, 1, 128, 30, 3);
+
+        // 所有 descriptor 均在 worker 启动前就绪；这验证 ready-prefix 能被一次提交，
+        // 不依赖 sleep/固定聚批窗口或调度器时序。
+        CHECK(worker.Start().ok(), "start worker after three descriptors are already ready");
+        CHECK(first_token->Wait().ok() && second_token->Wait().ok() && third_token->Wait().ok(),
+            "one successful batch completes all three strict waiter tokens");
+        CHECK(worker.StopAndJoin().ok(), "batched worker drains and stops");
+
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            CHECK(commit_sizes.size() == 1 && commit_sizes.front() == 3,
+                "ready contiguous prefix is submitted through exactly one MANIFEST callback");
+            CHECK(committed_ordinals.size() == 3 && committed_ordinals[0] == 1 &&
+                committed_ordinals[1] == 2 && committed_ordinals[2] == 3,
+                "batch preserves the exact durable ordinal order across segments");
+        }
+        const auto stats = worker.GetStats();
+        CHECK(stats.boundary_completion_batches == 1 &&
+            stats.boundary_committed_descriptors == 3 &&
+            stats.batched_descriptors == 2 &&
+            stats.max_descriptors_per_batch == 3,
+            "batch metrics distinguish boundary completion callbacks from committed descriptors");
+        CHECK(stats.outstanding_descriptors == 0 && stats.completed_descriptors == 3,
+            "batch completion releases every bounded slot exactly once");
+    }
+
+    void TestWorkerDefaultsToOneDescriptorPerCallback() {
+        std::mutex mu;
+        std::vector<size_t> commit_sizes;
+        lsm::WalManifestWorker worker({ 4, 2048 },
+            [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
+                std::lock_guard<std::mutex> lock(mu);
+                commit_sizes.push_back(batch.size());
+                return lsm::Status::OK();
+            });
+        std::vector<lsm::WalBoundaryQueue::Reservation> reservations(3);
+        std::vector<std::shared_ptr<lsm::WalGroupCompletion>> tokens;
+        tokens.reserve(reservations.size());
+        bool reserved = true;
+        for (auto& reservation : reservations) {
+            if (!worker.Reserve(204, 128, &reservation).ok()) {
+                reserved = false;
+                break;
+            }
+            tokens.push_back(reservation.completion());
+        }
+        CHECK(reserved, "reserve three descriptors for conservative default batch behavior");
+        if (!reserved) return;
+        for (size_t i = 0; i < reservations.size(); ++i)
+            reservations[i].Publish(204, 0, 128 * (i + 1), 10 * (i + 1), i + 1);
+        CHECK(worker.Start().ok(), "start worker with the default batch limit");
+        bool all_committed = true;
+        for (const auto& token : tokens)
+            all_committed = all_committed && token->Wait().ok();
+        CHECK(all_committed, "all default-mode descriptor waiters complete");
+        CHECK(worker.StopAndJoin().ok(), "default-mode worker drains and stops");
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            CHECK(commit_sizes.size() == 3 && commit_sizes[0] == 1 &&
+                commit_sizes[1] == 1 && commit_sizes[2] == 1,
+                "default batch limit keeps one descriptor per MANIFEST callback");
+        }
+        const auto stats = worker.GetStats();
+        CHECK(stats.boundary_completion_batches == 3 &&
+            stats.boundary_committed_descriptors == 3 &&
+            stats.batched_descriptors == 0 &&
+            stats.max_descriptors_per_batch == 1,
+            "default single-descriptor mode produces no group-commit metrics");
+    }
+
+    void TestWorkerRespectsConfiguredBatchLimit() {
+        std::mutex mu;
+        std::vector<size_t> commit_sizes;
+        lsm::WalManifestWorker worker({ 8, 4096 },
+            [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
+                std::lock_guard<std::mutex> lock(mu);
+                commit_sizes.push_back(batch.size());
+                return lsm::Status::OK();
+            }, {}, 2);
+
+        std::vector<lsm::WalBoundaryQueue::Reservation> reservations(5);
+        std::vector<std::shared_ptr<lsm::WalGroupCompletion>> tokens;
+        tokens.reserve(reservations.size());
+        bool reserved = true;
+        for (auto& reservation : reservations) {
+            if (!worker.Reserve(203, 128, &reservation).ok()) {
+                reserved = false;
+                break;
+            }
+            tokens.push_back(reservation.completion());
+        }
+        CHECK(reserved, "reserve five descriptors for configured ready-prefix batch cap");
+        if (!reserved) return;
+        for (size_t i = 0; i < reservations.size(); ++i)
+            reservations[i].Publish(203, 0,
+                128 * (i + 1), 10 * (i + 1), i + 1);
+        CHECK(true, "publish all five ordered descriptors before worker start");
+        CHECK(worker.Start().ok(), "start worker with a two-descriptor batch cap");
+        bool all_committed = true;
+        for (const auto& token : tokens)
+            all_committed = all_committed && token->Wait().ok();
+        CHECK(all_committed, "all waiters complete across capped batches");
+        CHECK(worker.StopAndJoin().ok(), "capped-batch worker drains and stops");
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            CHECK(commit_sizes.size() == 3 &&
+                commit_sizes[0] == 2 && commit_sizes[1] == 2 && commit_sizes[2] == 1,
+                "ready-prefix is split into 2/2/1 without exceeding configured batch cap");
+        }
+        const auto stats = worker.GetStats();
+        CHECK(stats.boundary_completion_batches == 3 &&
+            stats.boundary_committed_descriptors == 5 &&
+            stats.batched_descriptors == 2 &&
+            stats.max_descriptors_per_batch == 2,
+            "capped batching metrics report callbacks, descriptors, and maximum batch size separately");
+    }
+
+    void TestWorkerDoesNotBatchAcrossGenerations() {
+        std::mutex mu;
+        std::vector<uint64_t> committed_generations;
+        bool invalid_batch_size = false;
+        lsm::WalManifestWorker worker({ 4, 2048 },
+            [&](const std::vector<lsm::WalBoundaryDescriptor>& batch) {
+                std::lock_guard<std::mutex> lock(mu);
+                invalid_batch_size = invalid_batch_size || batch.size() != 1;
+                if (!batch.empty()) committed_generations.push_back(batch.front().generation);
+                return lsm::Status::OK();
+            }, {}, 8);
+
+        lsm::WalBoundaryQueue::Reservation old_generation, new_generation;
+        CHECK(worker.Reserve(201, 128, &old_generation).ok() &&
+            worker.Reserve(202, 128, &new_generation).ok(),
+            "reserve descriptors for adjacent WAL generations");
+        auto old_token = old_generation.completion();
+        auto new_token = new_generation.completion();
+        old_generation.Publish(201, 0, 128, 10, 1);
+        new_generation.Publish(202, 0, 128, 20, 1);
+        CHECK(worker.Start().ok(), "start worker after adjacent generations are ready");
+        CHECK(old_token->Wait().ok() && new_token->Wait().ok(),
+            "both generations complete independently");
+        CHECK(worker.StopAndJoin().ok(), "multi-generation worker drains");
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            CHECK(!invalid_batch_size,
+                "generation boundary prevents a cross-generation MANIFEST batch");
+            CHECK(committed_generations.size() == 2 &&
+                committed_generations[0] == 201 && committed_generations[1] == 202,
+                "worker preserves FIFO order while isolating generation commits");
+        }
+        const auto stats = worker.GetStats();
+        CHECK(stats.boundary_completion_batches == 2 &&
+            stats.boundary_committed_descriptors == 2 &&
+            stats.batched_descriptors == 0 &&
+            stats.max_descriptors_per_batch == 1,
+            "different generations do not inflate group-commit metrics");
+    }
 }
 
 int main() {
@@ -139,6 +328,10 @@ int main() {
     TestWorkerRejectsOrdinalReordering();
     TestManifestFailureBroadcastsAndCallsOwner();
     TestStopWaitsForPreexistingReservation();
+    TestWorkerBatchesReadyPrefixWithoutWaiting();
+    TestWorkerDefaultsToOneDescriptorPerCallback();
+    TestWorkerRespectsConfiguredBatchLimit();
+    TestWorkerDoesNotBatchAcrossGenerations();
     std::printf("WAL manifest worker: %s (%d failures)\n",
         g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

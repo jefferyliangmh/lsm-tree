@@ -1,6 +1,8 @@
 #include "lsm/wal_manifest_worker.h"
 
+#include <algorithm>
 #include <exception>
+#include <limits>
 #include <string>
 #include <stdexcept>
 #include <utility>
@@ -8,10 +10,13 @@
 namespace lsm {
 
     WalManifestWorker::WalManifestWorker(WalBoundaryQueue::Limits limits,
-        CommitCallback commit, FailureCallback failure)
-        : queue_(limits), commit_(std::move(commit)),
-          failure_callback_(std::move(failure)) {
+        CommitCallback commit, FailureCallback failure, size_t max_batch_descriptors)
+        : queue_(limits),
+          max_batch_descriptors_((std::min)(max_batch_descriptors, limits.max_descriptors)),
+          commit_(std::move(commit)), failure_callback_(std::move(failure)) {
         if (!commit_) throw std::invalid_argument("WAL manifest worker requires a commit callback");
+        if (max_batch_descriptors == 0)
+            throw std::invalid_argument("WAL manifest worker batch limit must be nonzero");
     }
 
     WalManifestWorker::~WalManifestWorker() {
@@ -92,29 +97,89 @@ namespace lsm {
     }
 
     void WalManifestWorker::Run() noexcept {
+        const auto publish_queue_failure = [this](const Status& error) noexcept {
+            if (error.ok()) return;
+            SetFailure(error);
+            try {
+                if (failure_callback_) failure_callback_(error);
+            }
+            catch (...) {}
+        };
         try {
-            WalBoundaryDescriptor descriptor;
-            while (queue_.WaitPop(&descriptor)) {
+            // 该 vector 只由 worker 线程使用，并在进入循环前一次性预留队列
+            // 最大容量。批内 descriptor 的 move 不会在每次提交时扩容。
+            std::vector<WalBoundaryDescriptor> batch;
+            batch.reserve(max_batch_descriptors_);
+
+            for (;;) {
+                batch.clear();
+                if (has_pending_descriptor_) {
+                    batch.push_back(std::move(pending_descriptor_));
+                    pending_descriptor_ = WalBoundaryDescriptor{};
+                    has_pending_descriptor_ = false;
+                }
+                else {
+                    WalBoundaryDescriptor first;
+                    if (!queue_.WaitPop(&first)) {
+                        const Status queue_failure = queue_.GetFailure();
+                        if (!queue_failure.ok()) publish_queue_failure(queue_failure);
+                        break;
+                    }
+                    batch.push_back(std::move(first));
+                }
+
+                const uint64_t generation = batch.front().generation;
+                // Opportunistic drain：只取此刻已经发布的连续队列前缀，不等待未来
+                // writer，不 sleep，也不跨 generation 建立隐式提交顺序。
+                while (batch.size() < max_batch_descriptors_) {
+                    WalBoundaryDescriptor next;
+                    if (!queue_.TryPop(&next)) {
+                        const Status queue_failure = queue_.GetFailure();
+                        if (!queue_failure.ok()) publish_queue_failure(queue_failure);
+                        break;
+                    }
+                    if (next.generation != generation) {
+                        pending_descriptor_ = std::move(next);
+                        has_pending_descriptor_ = true;
+                        break;
+                    }
+                    batch.push_back(std::move(next));
+                }
+
+                const Status queue_failure = queue_.GetFailure();
+                if (!queue_failure.ok()) {
+                    publish_queue_failure(queue_failure);
+                    return;
+                }
+
                 Status result;
                 try {
-                    if (descriptor.generation == 0 || descriptor.ordinal == 0) {
-                        result = Status::Corruption("WAL boundary descriptor has no generation/ordinal");
+                    if (generation == 0 || batch.front().ordinal == 0) {
+                        result = Status::Corruption(
+                            "WAL boundary descriptor has no generation/ordinal");
                     }
                     else {
-                        // 所有 WAL Sync 路径必须在同一 generation ordinal 锁下完成
-                        // Sync + ordinal 分配 + Publish。worker 再验证 FIFO 与 ordinal
-                        // 一致，防止未来路径绕过该线性化协议。
+                        // 所有 WAL Sync 路径必须在 ordinal 线性化区间内完成 Sync
+                        // 与 Publish。worker 在整个 batch callback 前验证 ordinal
+                        // 连续，不允许一个 MANIFEST edit 跨过缺号或重排边界。
                         auto [it, inserted] = last_ordinal_by_generation_.try_emplace(
-                            descriptor.generation, 0);
+                            generation, 0);
                         (void)inserted;
-                        if (descriptor.ordinal != it->second + 1) {
-                            result = Status::Corruption(
-                                "WAL durable-boundary ordinal is missing or out of order");
+                        uint64_t expected = it->second;
+                        for (const auto& descriptor : batch) {
+                            if (descriptor.generation != generation ||
+                                expected == (std::numeric_limits<uint64_t>::max)() ||
+                                descriptor.ordinal != expected + 1) {
+                                result = Status::Corruption(
+                                    "WAL durable-boundary batch ordinal is missing or out of order");
+                                break;
+                            }
+                            expected = descriptor.ordinal;
                         }
-                        else {
-                            result = commit_(descriptor);
-                            if (result.ok()) it->second = descriptor.ordinal;
+                        if (result.ok()) {
+                            result = commit_(batch);
                         }
+                        if (result.ok()) it->second = expected;
                     }
                 }
                 catch (const std::exception& error) {
@@ -135,23 +200,27 @@ namespace lsm {
                         if (failure_callback_) failure_callback_(result);
                     }
                     catch (...) {}
-                    // Complete 对当前 descriptor 置 FailedUncertain，并将所有尚未
-                    // boundary committed 的已 Sync token 统一 fail-closed。
-                    queue_.Complete(std::move(descriptor), result);
+                    // MANIFEST edit 覆盖整批 descriptors；失败/不确定时当前批次
+                    // 与所有后继 descriptor 统一 fail-closed，不能部分完成 waiter。
+                    queue_.CompleteBatch(batch, result);
                     return;
                 }
-                queue_.Complete(std::move(descriptor), Status::OK());
+                queue_.CompleteBatch(batch, Status::OK());
             }
         }
         catch (...) {
             const Status error(Code::kIOError, "WAL manifest worker terminated unexpectedly");
             SetFailure(error);
-            queue_.FailAll(error);
+            // 与正常 callback 失败保持相同发布顺序：先冻结 DB owner，再唤醒
+            // token waiter，避免异常退出时出现短暂的后续写入准入窗口。
             try {
                 if (failure_callback_) failure_callback_(error);
             }
             catch (...) {}
+            queue_.FailAll(error);
         }
+        pending_descriptor_ = WalBoundaryDescriptor{};
+        has_pending_descriptor_ = false;
     }
 
 } // namespace lsm

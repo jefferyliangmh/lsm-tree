@@ -6,7 +6,9 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "lsm/db.h"
 #include "lsm/wal.h"
 #include "lsm/wal_manifest_worker.h"
 
@@ -71,6 +73,13 @@ namespace {
                 std::to_string(stamp) + ".log")).string();
     }
 
+    std::string TestDbPath(const char* suffix) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        return (std::filesystem::temp_directory_path() /
+            (std::string("lsm_wal_manifest_batch_") + suffix + "_" +
+                std::to_string(stamp))).string();
+    }
+
     lsm::WAL::MetadataCallbacks MakeCallbacks(uint64_t generation,
         lsm::WalManifestWorker* worker) {
         lsm::WAL::MetadataCallbacks callbacks;
@@ -97,7 +106,7 @@ namespace {
     void TestStrictWritersPipelinePastBlockedManifest(bool cas, bool direct_encode) {
         Gate gate;
         std::atomic<int> commits{ 0 };
-        lsm::WalManifestWorker worker({ 8, 8192 }, [&](const lsm::WalBoundaryDescriptor&) {
+        lsm::WalManifestWorker worker({ 8, 8192 }, [&](const std::vector<lsm::WalBoundaryDescriptor>&) {
             const int index = commits.fetch_add(1, std::memory_order_relaxed);
             if (index == 0) gate.EnterAndWait();
             return lsm::Status::OK();
@@ -149,7 +158,7 @@ namespace {
     void TestCasAppendBatchCollectsEveryPhysicalGroupToken() {
         Gate gate;
         std::atomic<int> commits{ 0 };
-        lsm::WalManifestWorker worker({ 8, 256 * 1024 }, [&](const lsm::WalBoundaryDescriptor&) {
+        lsm::WalManifestWorker worker({ 8, 256 * 1024 }, [&](const std::vector<lsm::WalBoundaryDescriptor>&) {
             if (commits.fetch_add(1, std::memory_order_relaxed) == 0)
                 gate.EnterAndWait();
             return lsm::Status::OK();
@@ -194,7 +203,7 @@ namespace {
 
     void TestReservationBackpressurePrecedesSecondSync() {
         Gate gate;
-        lsm::WalManifestWorker worker({ 1, 1024 }, [&](const lsm::WalBoundaryDescriptor&) {
+        lsm::WalManifestWorker worker({ 1, 1024 }, [&](const std::vector<lsm::WalBoundaryDescriptor>&) {
             static std::atomic<int> calls{ 0 };
             if (calls.fetch_add(1, std::memory_order_relaxed) == 0) gate.EnterAndWait();
             return lsm::Status::OK();
@@ -237,7 +246,7 @@ namespace {
 
     void TestWorkerFailureReachesStrictWriters() {
         Gate gate;
-        lsm::WalManifestWorker worker({ 8, 8192 }, [&](const lsm::WalBoundaryDescriptor&) {
+        lsm::WalManifestWorker worker({ 8, 8192 }, [&](const std::vector<lsm::WalBoundaryDescriptor>&) {
             gate.EnterAndWait();
             return lsm::Status::IOError("injected MANIFEST Sync failure");
         });
@@ -271,6 +280,100 @@ namespace {
         (void)worker.StopAndJoin();
         std::filesystem::remove(path);
     }
+
+    void TestDatabaseManifestBatchMetricsAndRecovery() {
+        const std::string db_path = TestDbPath("db-integration");
+        lsm::Options options;
+        options.db_path = db_path;
+        options.sync_wal = true;
+        options.wal_sync_interval_us = 0;
+        options.wal_bytes_per_sync = 0;
+        options.collect_write_path_stats = true;
+        options.wal_manifest_max_batch_descriptors = 8; // 明确启用候选聚批路径；生产默认仍为 1。
+        constexpr int kWriters = 4;
+        constexpr int kWritesPerWriter = 24;
+        std::atomic<int> failures{ 0 };
+
+        {
+            lsm::DB db(options);
+            std::vector<std::thread> writers;
+            writers.reserve(kWriters);
+            for (int writer = 0; writer < kWriters; ++writer) {
+                writers.emplace_back([&, writer] {
+                    for (int index = 0; index < kWritesPerWriter; ++index) {
+                        const std::string key = "writer-" + std::to_string(writer) +
+                            "-key-" + std::to_string(index);
+                        const std::string value = "value-" + std::to_string(writer) +
+                            "-" + std::to_string(index);
+                        if (!db.Put(key, value).ok())
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+            for (auto& writer : writers) writer.join();
+
+            CHECK(failures.load(std::memory_order_relaxed) == 0,
+                "concurrent strict DB writers all complete successfully through the MANIFEST worker");
+            const auto stats = db.GetStats();
+            CHECK(stats.write_path.wal_manifest_boundary_batches > 0 &&
+                stats.write_path.wal_manifest_boundary_descriptors >=
+                    stats.write_path.wal_manifest_boundary_batches,
+                "DB exports successful durable-boundary batch and descriptor counters");
+            CHECK(stats.write_path.wal_manifest_batched_descriptors +
+                stats.write_path.wal_manifest_boundary_batches ==
+                    stats.write_path.wal_manifest_boundary_descriptors,
+                "DB batch accounting separates callbacks from additional descriptors");
+            CHECK(stats.write_path.wal_manifest_edit_attempts > 0 &&
+                stats.write_path.wal_manifest_edit_successes ==
+                    stats.write_path.wal_manifest_edit_attempts &&
+                stats.write_path.wal_manifest_edit_failures == 0 &&
+                stats.write_path.wal_manifest_edit_attempts +
+                    stats.write_path.wal_manifest_noop_batches ==
+                        stats.write_path.wal_manifest_boundary_batches,
+                "DB distinguishes real MANIFEST edits from already-covered no-op batches");
+            CHECK(stats.write_path.wal_manifest_outstanding_descriptors == 0,
+                "all strict DB writers return only after their boundary slots are released");
+
+            std::string property;
+            CHECK(db.GetProperty("lsm.write-path", &property).ok() &&
+                property.find("schema=5") != std::string::npos &&
+                property.find("wal_manifest_boundary_batches=") != std::string::npos &&
+                property.find("wal_manifest_edit_attempts=") != std::string::npos &&
+                property.find("wal_manifest_batch_limit_descriptors=8") != std::string::npos &&
+                property.find("wal_manifest_batched_descriptors=") != std::string::npos,
+                "write-path property publishes versioned MANIFEST batching metrics");
+
+            for (int writer = 0; writer < kWriters; ++writer) {
+                for (int index = 0; index < kWritesPerWriter; ++index) {
+                    const std::string key = "writer-" + std::to_string(writer) +
+                        "-key-" + std::to_string(index);
+                    const std::string expected = "value-" + std::to_string(writer) +
+                        "-" + std::to_string(index);
+                    std::string value;
+                    CHECK(db.Get(key, &value).ok() && value == expected,
+                        "strict DB write is visible before successful Get");
+                }
+            }
+        }
+
+        {
+            lsm::DB recovered(options);
+            for (int writer = 0; writer < kWriters; ++writer) {
+                for (int index = 0; index < kWritesPerWriter; ++index) {
+                    const std::string key = "writer-" + std::to_string(writer) +
+                        "-key-" + std::to_string(index);
+                    const std::string expected = "value-" + std::to_string(writer) +
+                        "-" + std::to_string(index);
+                    std::string value;
+                    CHECK(recovered.Get(key, &value).ok() && value == expected,
+                        "reopen recovers every strict write committed through the batch worker");
+                }
+            }
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(db_path, ec);
+        CHECK(!ec, "database integration test removes its temporary directory");
+    }
 }
 
 int main() {
@@ -280,6 +383,7 @@ int main() {
     TestCasAppendBatchCollectsEveryPhysicalGroupToken();
     TestReservationBackpressurePrecedesSecondSync();
     TestWorkerFailureReachesStrictWriters();
+    TestDatabaseManifestBatchMetricsAndRecovery();
     std::printf("WAL strict durability pipeline: %s (%d failures)\n",
         g_failures == 0 ? "PASS" : "FAIL", g_failures);
     return g_failures == 0 ? 0 : 1;

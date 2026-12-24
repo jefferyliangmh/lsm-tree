@@ -371,6 +371,12 @@ namespace lsm {
         std::atomic<int> flush_running_{ 0 };
         std::atomic<int> compaction_running_{ 0 };
         mutable DB::AtomicStats stats_;
+        // 这些计数分开表示 worker boundary batch 与真实 MANIFEST LogAndApply；
+        // 一批 descriptor 若已被现存 boundary 覆盖，可能成功完成但不产生新 Edit。
+        std::atomic<uint64_t> wal_manifest_edit_attempts_{ 0 };
+        std::atomic<uint64_t> wal_manifest_edit_successes_{ 0 };
+        std::atomic<uint64_t> wal_manifest_edit_failures_{ 0 };
+        std::atomic<uint64_t> wal_manifest_noop_batches_{ 0 };
         void* lock_handle_ = nullptr;
         bool lock_registered_ = false;
         std::string lock_key_;
@@ -418,6 +424,7 @@ namespace lsm {
             if (last_sequence == 0 || last_sequence > kMaxAssignableSequenceNumber)
                 return Status::Corruption("WAL durable boundary has no valid last sequence");
             std::lock_guard<std::mutex> metadata_lock(wal_metadata_mu_);
+            bool edit_attempted = false;
             try {
                 const auto states = versions_.WalGenerations();
                 const auto found = states.find(generation);
@@ -430,23 +437,172 @@ namespace lsm {
                     old->second.has_durable_boundary) {
                     const uint64_t old_size = old->second.durable_size;
                     const uint64_t old_sequence = old->second.last_sequence;
-                    if (durable_size < old_size && last_sequence <= old_sequence)
+                    if (durable_size < old_size && last_sequence <= old_sequence) {
+                        wal_manifest_noop_batches_.fetch_add(1, std::memory_order_relaxed);
                         return Status::OK(); // 较旧的 Sync 回调晚于较新的回调到达
-                    if (durable_size == old_size && last_sequence == old_sequence)
+                    }
+                    if (durable_size == old_size && last_sequence == old_sequence) {
+                        wal_manifest_noop_batches_.fetch_add(1, std::memory_order_relaxed);
                         return Status::OK(); // 同一稳定前缀的重复 Sync
+                    }
                     if (durable_size <= old_size || last_sequence <= old_sequence)
                         return Status::Corruption(
                             "WAL durable size/sequence boundary did not advance together");
                 }
                 VersionEdit edit;
                 edit.AddWalDurableBoundary(generation, segment, durable_size, last_sequence);
-                return versions_.LogAndApply(&edit, {});
+                wal_manifest_edit_attempts_.fetch_add(1, std::memory_order_relaxed);
+                edit_attempted = true;
+                const Status commit_status = versions_.LogAndApply(&edit, {});
+                if (commit_status.ok())
+                    wal_manifest_edit_successes_.fetch_add(1, std::memory_order_relaxed);
+                else
+                    wal_manifest_edit_failures_.fetch_add(1, std::memory_order_relaxed);
+                return commit_status;
             }
             catch (const std::exception& e) {
+                if (edit_attempted)
+                    wal_manifest_edit_failures_.fetch_add(1, std::memory_order_relaxed);
                 return Status::IOError(std::string("WAL durable-boundary commit failed: ") + e.what());
             }
             catch (...) {
+                if (edit_attempted)
+                    wal_manifest_edit_failures_.fetch_add(1, std::memory_order_relaxed);
                 return Status::IOError("WAL durable-boundary commit failed");
+            }
+        }
+
+        // 将 worker 当前 ready 的同代际 ordinal 连续前缀折叠为一个 VersionEdit。
+        // 同一 segment 只保留本批最新 boundary；不同 segment 仍分别写入 tag8，
+        // 由 VersionSet 在同一次 MANIFEST Append+Sync 中校验整个最终状态。
+        Status CommitWalDurableBoundaries(
+            const std::vector<WalBoundaryDescriptor>& descriptors) {
+            if (descriptors.empty()) return Status::InvalidArgument(
+                "empty WAL durable-boundary commit batch");
+            // 单 descriptor 保留原单边界快路径，避免每个常见 singleton batch
+            // 额外分配 folded vector；真实 Edit/no-op 仍由该 helper 统一计数。
+            if (descriptors.size() == 1) {
+                const auto& descriptor = descriptors.front();
+                return CommitWalDurableBoundary(descriptor.generation,
+                    descriptor.segment, descriptor.durable_size,
+                    descriptor.last_sequence);
+            }
+            const uint64_t generation = descriptors.front().generation;
+            if (generation == 0) return Status::Corruption(
+                "WAL durable-boundary batch has no generation");
+
+            std::lock_guard<std::mutex> metadata_lock(wal_metadata_mu_);
+            bool edit_attempted = false;
+            try {
+                const auto states = versions_.WalGenerations();
+                const auto found = states.find(generation);
+                if (found == states.end() || found->second.obsolete)
+                    return Status::Corruption(
+                        "WAL durable-boundary batch references an absent/obsolete generation");
+
+                std::vector<VersionEdit::WalDurableBoundary> folded;
+                folded.reserve(descriptors.size());
+                uint64_t previous_ordinal = 0;
+                bool have_previous = false;
+
+                for (const auto& descriptor : descriptors) {
+                    if (descriptor.generation != generation ||
+                        descriptor.ordinal == 0 ||
+                        (have_previous && (previous_ordinal ==
+                            (std::numeric_limits<uint64_t>::max)() ||
+                            descriptor.ordinal != previous_ordinal + 1)))
+                        return Status::Corruption(
+                            "WAL durable-boundary batch is not one generation's contiguous ordinal prefix");
+                    if (descriptor.segment > found->second.highest_segment)
+                        return Status::Corruption(
+                            "WAL durable-boundary batch references an unpublished segment");
+                    if (descriptor.durable_size == 0 || descriptor.last_sequence == 0 ||
+                        descriptor.last_sequence > kMaxAssignableSequenceNumber)
+                        return Status::Corruption(
+                            "WAL durable-boundary batch contains an invalid byte/sequence boundary");
+                    auto current = std::find_if(folded.begin(), folded.end(),
+                        [&descriptor](const auto& boundary) {
+                            return boundary.segment == descriptor.segment;
+                        });
+                    uint64_t old_size = 0;
+                    uint64_t old_sequence = 0;
+                    bool has_old = false;
+                    if (current != folded.end()) {
+                        old_size = current->durable_size;
+                        old_sequence = current->last_sequence;
+                        has_old = true;
+                    }
+                    else {
+                        const auto old = found->second.durable_segments.find(
+                            descriptor.segment);
+                        if (old != found->second.durable_segments.end() &&
+                            old->second.has_durable_boundary) {
+                            old_size = old->second.durable_size;
+                            old_sequence = old->second.last_sequence;
+                            has_old = true;
+                        }
+                    }
+
+                    if (has_old) {
+                        if (descriptor.durable_size == old_size &&
+                            descriptor.last_sequence == old_sequence) {
+                            // FinalSync/重复 Sync 可以再次发布同一稳定前缀。
+                        }
+                        else if (descriptor.durable_size < old_size &&
+                            descriptor.last_sequence <= old_sequence) {
+                            // 该 descriptor 已被 MANIFEST 中更高的同段 boundary 覆盖。
+                        }
+                        else if (descriptor.durable_size <= old_size ||
+                            descriptor.last_sequence <= old_sequence) {
+                            return Status::Corruption(
+                                "WAL durable size/sequence boundary did not advance together");
+                        }
+                        else if (current != folded.end()) {
+                            current->durable_size = descriptor.durable_size;
+                            current->last_sequence = descriptor.last_sequence;
+                        }
+                        else {
+                            folded.push_back({ generation, descriptor.segment,
+                                descriptor.durable_size, descriptor.last_sequence });
+                        }
+                    }
+                    else {
+                        folded.push_back({ generation, descriptor.segment,
+                            descriptor.durable_size, descriptor.last_sequence });
+                    }
+
+                    previous_ordinal = descriptor.ordinal;
+                    have_previous = true;
+                }
+
+                if (folded.empty()) {
+                    wal_manifest_noop_batches_.fetch_add(1, std::memory_order_relaxed);
+                    return Status::OK();
+                }
+                VersionEdit edit;
+                for (const auto& boundary : folded) {
+                    edit.AddWalDurableBoundary(boundary.generation, boundary.segment,
+                        boundary.durable_size, boundary.last_sequence);
+                }
+                wal_manifest_edit_attempts_.fetch_add(1, std::memory_order_relaxed);
+                edit_attempted = true;
+                const Status commit_status = versions_.LogAndApply(&edit, {});
+                if (commit_status.ok())
+                    wal_manifest_edit_successes_.fetch_add(1, std::memory_order_relaxed);
+                else
+                    wal_manifest_edit_failures_.fetch_add(1, std::memory_order_relaxed);
+                return commit_status;
+            }
+            catch (const std::exception& e) {
+                if (edit_attempted)
+                    wal_manifest_edit_failures_.fetch_add(1, std::memory_order_relaxed);
+                return Status::IOError(std::string(
+                    "WAL durable-boundary batch commit failed: ") + e.what());
+            }
+            catch (...) {
+                if (edit_attempted)
+                    wal_manifest_edit_failures_.fetch_add(1, std::memory_order_relaxed);
+                return Status::IOError("WAL durable-boundary batch commit failed");
             }
         }
 
@@ -566,22 +722,20 @@ namespace lsm {
                   opt_.block_cache_capacity, opt_.block_cache_shard_bits)),
               versions_(opt_.db_path, opt_, block_cache_),
               manifest_worker_({ 256, 256 * 1024 },
-                  [this](const WalBoundaryDescriptor& descriptor) {
+                  [this](const std::vector<WalBoundaryDescriptor>& descriptors) {
                       // boundary 已从 WAL 同步 callback 移入异步 worker；计时仍需
                       // 归属原有写路径指标，保持调用数、采样分母和耗时口径连续。
                       ScopedDurationRecorder boundary_timer(
                           &stats_.wal_durable_boundary, opt_.collect_write_path_stats);
                       ScopedDurationRecorder metadata_timer(
                           &stats_.wal_metadata_commit, opt_.collect_write_path_stats);
-                      return CommitWalDurableBoundary(descriptor.generation,
-                          descriptor.segment, descriptor.durable_size,
-                          descriptor.last_sequence);
+                      return CommitWalDurableBoundaries(descriptors);
                   },
                   [this](const Status&) {
                       // MANIFEST durable-boundary 提交失败后，冻结 DB 的全部后续变更；
                       // 不能让未确认的 WAL group 之后还有更高写入被继续确认。
                       superversion_publish_failed_.store(true, std::memory_order_release);
-                  }) {
+                  }, opt_.wal_manifest_max_batch_descriptors) {
             if (!read_only_) {
                 const Status worker_status = manifest_worker_.Start();
                 if (!worker_status.ok())
@@ -6356,7 +6510,7 @@ namespace lsm {
             const auto& wp = s.write_path;
             // 不输出阶段百分比：WAL Append 与其 queue/encode/append/Sync 子项、
             // Flush/Compaction 父子阶段以及并行任务可能重叠，不能构造一个可加总分母。
-            out += "schema=4 units=ns counters=since_open validity=explicit timing=overlap-aware\n";
+            out += "schema=5 units=ns counters=since_open validity=explicit timing=overlap-aware\n";
             out += "snapshot_consistency=weak\nattribution=overlapping_not_additive\n";
             append_kv("write_path_stats_enabled", s.write_path_stats_enabled ? 1 : 0);
             append_kv("write_path_timing_sample_interval", wp.write_latency.sampling_interval);
@@ -6396,6 +6550,22 @@ namespace lsm {
             append_kv("wal_sync_ns", wp.wal_sync_ns);
             append_kv("wal_sync_calls", wp.wal_sync_calls);
             append_kv("wal_metadata_commit_ns", wp.wal_metadata_commit.total_ns);
+            append_kv("wal_manifest_outstanding_descriptors", wp.wal_manifest_outstanding_descriptors);
+            append_kv("wal_manifest_outstanding_bytes", wp.wal_manifest_outstanding_bytes);
+            append_kv("wal_manifest_queued_descriptors", wp.wal_manifest_queued_descriptors);
+            append_kv("wal_manifest_inflight_descriptors", wp.wal_manifest_inflight_descriptors);
+            append_kv("wal_manifest_peak_outstanding_descriptors", wp.wal_manifest_peak_outstanding_descriptors);
+            append_kv("wal_manifest_peak_outstanding_bytes", wp.wal_manifest_peak_outstanding_bytes);
+            append_kv("wal_manifest_boundary_batches", wp.wal_manifest_boundary_batches);
+            append_kv("wal_manifest_boundary_descriptors", wp.wal_manifest_boundary_descriptors);
+            append_kv("wal_manifest_batched_descriptors", wp.wal_manifest_batched_descriptors);
+            append_kv("wal_manifest_batch_limit_descriptors", wp.wal_manifest_batch_limit_descriptors);
+            append_kv("wal_manifest_max_batch_descriptors", wp.wal_manifest_max_batch_descriptors);
+            append_kv("wal_manifest_boundary_batch_failures", wp.wal_manifest_boundary_batch_failures);
+            append_kv("wal_manifest_edit_attempts", wp.wal_manifest_edit_attempts);
+            append_kv("wal_manifest_edit_successes", wp.wal_manifest_edit_successes);
+            append_kv("wal_manifest_edit_failures", wp.wal_manifest_edit_failures);
+            append_kv("wal_manifest_noop_batches", wp.wal_manifest_noop_batches);
             append_kv("memtable_lock_wait_ns", wp.memtable_lock_wait_ns);
             append_kv("memtable_add_ns", wp.memtable_add_ns);
             append_kv("rotation_ns", wp.rotation_ns);
@@ -6914,6 +7084,39 @@ namespace lsm {
                 s.write_path.wal_batch_hist[i] =
                     impl_->stats_.wal_batch_hist[i].load(std::memory_order_relaxed) +
                     wal_stats.batch_size_hist[i];
+        }
+        {
+            // Worker 队列自己用一把短锁生成一致的局部计数快照；与 WAL/DB 其它字段
+            // 仍非同一线性化时刻，因此整个 Stats 继续标记为 weakly_consistent。
+            const auto manifest_stats = impl_->manifest_worker_.GetStats();
+            s.write_path.wal_manifest_outstanding_descriptors =
+                manifest_stats.outstanding_descriptors;
+            s.write_path.wal_manifest_outstanding_bytes = manifest_stats.outstanding_bytes;
+            s.write_path.wal_manifest_queued_descriptors = manifest_stats.queued_descriptors;
+            s.write_path.wal_manifest_inflight_descriptors = manifest_stats.in_flight_descriptors;
+            s.write_path.wal_manifest_peak_outstanding_descriptors =
+                manifest_stats.peak_outstanding_descriptors;
+            s.write_path.wal_manifest_peak_outstanding_bytes =
+                manifest_stats.peak_outstanding_bytes;
+            s.write_path.wal_manifest_boundary_batches =
+                manifest_stats.boundary_completion_batches;
+            s.write_path.wal_manifest_boundary_descriptors =
+                manifest_stats.boundary_committed_descriptors;
+            s.write_path.wal_manifest_batched_descriptors = manifest_stats.batched_descriptors;
+            s.write_path.wal_manifest_batch_limit_descriptors =
+                static_cast<uint64_t>(impl_->opt_.wal_manifest_max_batch_descriptors);
+            s.write_path.wal_manifest_max_batch_descriptors =
+                manifest_stats.max_descriptors_per_batch;
+            s.write_path.wal_manifest_boundary_batch_failures =
+                manifest_stats.boundary_batch_failures;
+            s.write_path.wal_manifest_edit_attempts =
+                impl_->wal_manifest_edit_attempts_.load(std::memory_order_relaxed);
+            s.write_path.wal_manifest_edit_successes =
+                impl_->wal_manifest_edit_successes_.load(std::memory_order_relaxed);
+            s.write_path.wal_manifest_edit_failures =
+                impl_->wal_manifest_edit_failures_.load(std::memory_order_relaxed);
+            s.write_path.wal_manifest_noop_batches =
+                impl_->wal_manifest_noop_batches_.load(std::memory_order_relaxed);
         }
         {
             std::lock_guard lk(impl_->memtable_mu_);
