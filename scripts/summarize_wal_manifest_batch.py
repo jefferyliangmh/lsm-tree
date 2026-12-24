@@ -46,8 +46,9 @@ def parse_log(path: Path) -> dict[str, str]:
         "batch_latency_ns_p50", "batch_latency_ns_p95",
         "batch_latency_ns_p99", "batch_latency_ns_max", "boundary_descriptors",
         "boundary_callback_batches", "batched_descriptors",
-        "max_manifest_batch", "manifest_edit_attempts", "manifest_edit_successes",
-        "manifest_edit_failures", "peak_outstanding_descriptors",
+        "max_manifest_batch", "manifest_batch_failures", "outstanding_descriptors",
+        "manifest_edit_attempts", "manifest_edit_successes", "manifest_edit_failures",
+        "peak_outstanding_descriptors",
         "peak_outstanding_bytes", "accounting",
     }
     missing = required.difference(values)
@@ -156,12 +157,47 @@ def median_float(rows: list[dict[str, str]], key: str) -> float:
     return float(statistics.median(float(row[key]) for row in rows))
 
 
+def paired_percentage_deltas(
+    candidate_rows: list[dict[str, str]],
+    baseline_rows: list[dict[str, str]],
+    metric_key: str,
+) -> list[float]:
+    """Return same-round percentage deltas; reject unpaired or duplicate rounds."""
+    def index(rows: list[dict[str, str]], label: str) -> dict[int, float]:
+        result: dict[int, float] = {}
+        for row in rows:
+            round_id = int(row["round_id"])
+            if round_id in result:
+                raise ValueError(f"duplicate {label} round {round_id}")
+            value = float(row[metric_key])
+            if not math.isfinite(value):
+                raise ValueError(f"non-finite {metric_key} in {label} round {round_id}")
+            result[round_id] = value
+        return result
+
+    candidate = index(candidate_rows, "candidate")
+    baseline = index(baseline_rows, "baseline")
+    if candidate.keys() != baseline.keys():
+        raise ValueError(
+            f"unpaired rounds for {metric_key}: candidate={sorted(candidate)} "
+            f"baseline={sorted(baseline)}"
+        )
+    if any(value <= 0.0 for value in baseline.values()):
+        raise ValueError(f"baseline {metric_key} must be positive for paired comparison")
+    return [
+        (candidate[round_id] / baseline[round_id] - 1.0) * 100.0
+        for round_id in sorted(baseline)
+    ]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--input-dir", default="out/ci")
     parser.add_argument("--pattern", default="wal-manifest-group-r*-t*-cap*.log")
     parser.add_argument("--output", default="out/ci/wal-manifest-group-commit-summary.csv")
-    parser.add_argument("--expected-rounds", type=int, default=5)
+    parser.add_argument("--paired-output", default=None,
+        help="round-level paired CSV (default: <output-stem>-paired-rounds.csv)")
+    parser.add_argument("--expected-rounds", type=int, default=7)
     args = parser.parse_args()
 
     files = sorted(Path(p) for p in glob.glob(str(Path(args.input_dir) / args.pattern)))
@@ -195,16 +231,23 @@ def main() -> int:
         return 2
 
     rows_out: list[dict[str, object]] = []
-    baseline: dict[int, tuple[float, int]] = {}
+    paired_rows_out: list[dict[str, object]] = []
+    baseline_by_threads: dict[int, list[dict[str, str]]] = {}
     for threads in sorted(expected_threads):
         baseline_rows = groups[(threads, 1)]
         if len(baseline_rows) != args.expected_rounds:
             print(f"threads={threads} cap=1: expected {args.expected_rounds} rounds, got {len(baseline_rows)}", file=sys.stderr)
             return 2
-        baseline[threads] = (
-            median_float(baseline_rows, "records_per_second"),
-            median_int(baseline_rows, "batch_latency_ns_p99"),
-        )
+        if {int(row["round_id"]) for row in baseline_rows} != set(range(1, args.expected_rounds + 1)):
+            print(f"threads={threads} cap=1: round identifiers are incomplete", file=sys.stderr)
+            return 2
+        baseline_by_threads[threads] = baseline_rows
+
+    for threads in sorted(expected_threads):
+        baseline_rows = baseline_by_threads[threads]
+        baseline_by_round = {int(row["round_id"]): row for row in baseline_rows}
+        base_throughput = median_float(baseline_rows, "records_per_second")
+        base_p99 = median_int(baseline_rows, "batch_latency_ns_p99")
 
         for limit in sorted(expected_limits):
             rows = groups[(threads, limit)]
@@ -225,7 +268,48 @@ def main() -> int:
 
             throughput = median_float(rows, "records_per_second")
             p99 = median_int(rows, "batch_latency_ns_p99")
-            base_throughput, base_p99 = baseline[threads]
+            paired_throughput = paired_percentage_deltas(
+                rows, baseline_rows, "records_per_second")
+            paired_p99 = paired_percentage_deltas(
+                rows, baseline_rows, "batch_latency_ns_p99")
+            paired_edit_reduction: list[float] = []
+            paired_merge_share: list[float] = []
+
+            candidate_by_round = {int(row["round_id"]): row for row in rows}
+            for round_id in range(1, args.expected_rounds + 1):
+                candidate = candidate_by_round[round_id]
+                baseline = baseline_by_round[round_id]
+                baseline_edits = int(baseline["manifest_edit_attempts"])
+                candidate_edits = int(candidate["manifest_edit_attempts"])
+                if baseline_edits <= 0:
+                    raise ValueError(f"threads={threads} round={round_id}: baseline MANIFEST edits must be positive")
+                edit_reduction = (1.0 - candidate_edits / baseline_edits) * 100.0
+                merge_share = (
+                    int(candidate["batched_descriptors"]) /
+                    max(1, int(candidate["boundary_descriptors"])) * 100.0
+                )
+                paired_edit_reduction.append(edit_reduction)
+                paired_merge_share.append(merge_share)
+                paired_rows_out.append({
+                    "threads": threads,
+                    "round_id": round_id,
+                    "manifest_limit": limit,
+                    "records_per_second": round(float(candidate["records_per_second"]), 1),
+                    "cap1_records_per_second": round(float(baseline["records_per_second"]), 1),
+                    "paired_throughput_delta_vs_cap1_pct": round(paired_throughput[round_id - 1], 2),
+                    "batch_latency_ns_p99": int(candidate["batch_latency_ns_p99"]),
+                    "cap1_batch_latency_ns_p99": int(baseline["batch_latency_ns_p99"]),
+                    "paired_p99_delta_vs_cap1_pct": round(paired_p99[round_id - 1], 2),
+                    "boundary_descriptors": int(candidate["boundary_descriptors"]),
+                    "boundary_callback_batches": int(candidate["boundary_callback_batches"]),
+                    "batched_descriptors": int(candidate["batched_descriptors"]),
+                    "max_manifest_batch": int(candidate["max_manifest_batch"]),
+                    "manifest_edit_attempts": candidate_edits,
+                    "cap1_manifest_edit_attempts": baseline_edits,
+                    "paired_manifest_edit_reduction_vs_cap1_pct": round(edit_reduction, 2),
+                    "batched_descriptor_share_pct": round(merge_share, 3),
+                })
+
             rows_out.append({
                 "threads": threads,
                 "manifest_limit": limit,
@@ -233,11 +317,23 @@ def main() -> int:
                 "records": int(rows[0]["records"]),
                 "write_batch_size": int(rows[0]["batch_size"]),
                 "median_records_per_second": round(throughput, 1),
-                "throughput_delta_vs_cap1_pct": round((throughput / base_throughput - 1.0) * 100.0, 2),
+                # Kept as a descriptive cell-median ratio; paired deltas below are
+                # the primary comparison because each cap is order-rotated by round.
+                "ratio_of_medians_throughput_delta_vs_cap1_pct": round((throughput / base_throughput - 1.0) * 100.0, 2),
+                "median_paired_throughput_delta_vs_cap1_pct": round(statistics.median(paired_throughput), 2),
+                "min_paired_throughput_delta_vs_cap1_pct": round(min(paired_throughput), 2),
+                "max_paired_throughput_delta_vs_cap1_pct": round(max(paired_throughput), 2),
+                "paired_rounds_with_throughput_gain": sum(value > 0.0 for value in paired_throughput),
                 "median_batch_latency_p50_ns": median_int(rows, "batch_latency_ns_p50"),
                 "median_batch_latency_p95_ns": median_int(rows, "batch_latency_ns_p95"),
                 "median_batch_latency_p99_ns": p99,
-                "p99_delta_vs_cap1_pct": round((p99 / base_p99 - 1.0) * 100.0, 2) if base_p99 else 0.0,
+                "ratio_of_medians_p99_delta_vs_cap1_pct": round((p99 / base_p99 - 1.0) * 100.0, 2) if base_p99 else 0.0,
+                "median_paired_p99_delta_vs_cap1_pct": round(statistics.median(paired_p99), 2),
+                "min_paired_p99_delta_vs_cap1_pct": round(min(paired_p99), 2),
+                "max_paired_p99_delta_vs_cap1_pct": round(max(paired_p99), 2),
+                "paired_rounds_with_p99_improvement": sum(value < 0.0 for value in paired_p99),
+                "median_paired_manifest_edit_reduction_vs_cap1_pct": round(statistics.median(paired_edit_reduction), 2),
+                "median_batched_descriptor_share_pct": round(statistics.median(paired_merge_share), 3),
                 "median_boundary_descriptors": median_int(rows, "boundary_descriptors"),
                 "median_boundary_callback_batches": median_int(rows, "boundary_callback_batches"),
                 "median_batched_descriptors": median_int(rows, "batched_descriptors"),
@@ -255,21 +351,34 @@ def main() -> int:
             })
 
     output = Path(args.output)
+    paired_output = Path(args.paired_output) if args.paired_output else output.with_name(
+        f"{output.stem}-paired-rounds.csv")
     output.parent.mkdir(parents=True, exist_ok=True)
+    paired_output.parent.mkdir(parents=True, exist_ok=True)
+    if output.resolve() == paired_output.resolve():
+        print("summary and paired output paths must be different", file=sys.stderr)
+        return 2
     with output.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows_out[0].keys()))
         writer.writeheader()
         writer.writerows(rows_out)
+    with paired_output.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(paired_rows_out[0].keys()))
+        writer.writeheader()
+        writer.writerows(paired_rows_out)
 
     print(f"validated_logs={len(files)} matrix_cells={len(rows_out)} rounds_per_cell={args.expected_rounds}")
     print(f"summary_csv={output}")
+    print(f"paired_rounds_csv={paired_output}")
     for row in rows_out:
         print(
             f"threads={row['threads']} cap={row['manifest_limit']} "
             f"median_ops_s={row['median_records_per_second']} "
-            f"delta_vs_cap1_pct={row['throughput_delta_vs_cap1_pct']} "
-            f"median_batch_p99_ns={row['median_batch_latency_p99_ns']} "
-            f"p99_delta_vs_cap1_pct={row['p99_delta_vs_cap1_pct']} "
+            f"paired_delta_pct={row['median_paired_throughput_delta_vs_cap1_pct']} "
+            f"paired_gain_rounds={row['paired_rounds_with_throughput_gain']}/{row['rounds']} "
+            f"paired_p99_delta_pct={row['median_paired_p99_delta_vs_cap1_pct']} "
+            f"paired_p99_improved_rounds={row['paired_rounds_with_p99_improvement']}/{row['rounds']} "
+            f"merge_share_pct={row['median_batched_descriptor_share_pct']} "
             f"descriptors_per_callback={row['median_boundary_descriptors']}/"
             f"{row['median_boundary_callback_batches']} "
             f"cpu_us_per_record={row['median_cpu_us_per_record']} "

@@ -89,7 +89,7 @@ Keep `wal_manifest_max_batch_descriptors=1` until all 16 cells (four writer coun
 | Summarizer negative fixture | Pass | Deliberately nonzero outstanding descriptors were rejected; a missing matrix cell was also rejected |
 | Workflow YAML parse | Pass | Workflow parses and includes the marker-gated measurement step |
 | Full CMake all-target rebuild | Not completed locally | CMake regeneration succeeded, but rebuilding the large library under the local 300-second execution limit was terminated; no compiler diagnostic was emitted |
-| Linux Release 80-run A/B | Pending | Runs only after the package is pushed with the marker in its commit message |
+| Linux Release 80-run A/B | Pass | CI #1658 completed all 80 process runs; all close/reopen recovery checks passed |
 | Windows MSVC | Deferred | Continues to be skipped on the development branch |
 
-Production performance conclusions remain pending the opt-in Linux Release matrix; this Stage 6 package does not change production defaults.
+Stage 6 Release matrix CI #1658 completed successfully, but the original summary computed deltas as ratios of independent cell medians. Stage 7 adds same-round paired deltas and re-evaluates the existing artifact. The paired re-analysis shows substantial run-to-run variance and sparse coalescing; no production performance win is established. The default remains 1.
