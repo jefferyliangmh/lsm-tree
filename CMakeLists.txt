@@ -109,6 +109,7 @@ add_library(lsm STATIC
     src/version_edit.cpp
     src/version_set.cpp
     src/wal.cpp
+    src/wal_completion.cpp
     src/wal_recover.cpp
     src/crc32c_hw_sse42.cpp
     src/hash_avx2_msvc.cpp
@@ -368,6 +369,12 @@ add_executable(lsm_l0_slowdown_test tests/test_l0_slowdown.cpp)
 target_link_libraries(lsm_l0_slowdown_test PRIVATE lsm)
 set_platform_options(lsm_l0_slowdown_test)
 add_test(NAME l0_slowdown COMMAND lsm_l0_slowdown_test)
+
+# WAL Commit strict pipeline：完成 token 与预留式 bounded descriptor queue 独立协议测试。
+add_executable(lsm_wal_completion_test tests/test_wal_completion.cpp src/wal_completion.cpp)
+target_include_directories(lsm_wal_completion_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set_platform_options(lsm_wal_completion_test)
+add_test(NAME wal_completion COMMAND lsm_wal_completion_test)
 
 # 生产化 B.5: MANIFEST 恢复策略专项（尾部半写备份+截断/中部损坏拒开/备份失败）。
 add_executable(lsm_manifest_recovery_test tests/test_manifest_recovery.cpp)
