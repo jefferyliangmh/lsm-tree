@@ -110,6 +110,7 @@ add_library(lsm STATIC
     src/version_set.cpp
     src/wal.cpp
     src/wal_completion.cpp
+    src/wal_manifest_worker.cpp
     src/wal_recover.cpp
     src/crc32c_hw_sse42.cpp
     src/hash_avx2_msvc.cpp
@@ -375,6 +376,10 @@ add_executable(lsm_wal_completion_test tests/test_wal_completion.cpp src/wal_com
 target_include_directories(lsm_wal_completion_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set_platform_options(lsm_wal_completion_test)
 add_test(NAME wal_completion COMMAND lsm_wal_completion_test)
+
+add_executable(lsm_wal_manifest_worker_test tests/test_wal_manifest_worker.cpp src/wal_completion.cpp src/wal_manifest_worker.cpp)
+target_include_directories(lsm_wal_manifest_worker_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME wal_manifest_worker COMMAND lsm_wal_manifest_worker_test)
 
 # 生产化 B.5: MANIFEST 恢复策略专项（尾部半写备份+截断/中部损坏拒开/备份失败）。
 add_executable(lsm_manifest_recovery_test tests/test_manifest_recovery.cpp)

@@ -1,0 +1,157 @@
+#include "lsm/wal_manifest_worker.h"
+
+#include <exception>
+#include <string>
+#include <stdexcept>
+#include <utility>
+
+namespace lsm {
+
+    WalManifestWorker::WalManifestWorker(WalBoundaryQueue::Limits limits,
+        CommitCallback commit, FailureCallback failure)
+        : queue_(limits), commit_(std::move(commit)),
+          failure_callback_(std::move(failure)) {
+        if (!commit_) throw std::invalid_argument("WAL manifest worker requires a commit callback");
+    }
+
+    WalManifestWorker::~WalManifestWorker() {
+        try { (void)StopAndJoin(); }
+        catch (...) { FailAll(Status(Code::kIOError)); }
+    }
+
+    Status WalManifestWorker::Start() {
+        std::lock_guard<std::mutex> lock(lifecycle_mu_);
+        if (started_) return Status::InvalidArgument("WAL manifest worker already started");
+        if (joined_) return Status::InvalidArgument("WAL manifest worker already stopped");
+        try {
+            worker_ = std::thread([this] { Run(); });
+            started_ = true;
+            return Status::OK();
+        }
+        catch (...) {
+            const Status error(Code::kIOError, "failed to start WAL manifest worker");
+            SetFailure(error);
+            queue_.FailAll(error);
+            return error;
+        }
+    }
+
+    Status WalManifestWorker::Reserve(size_t accounted_bytes,
+        WalBoundaryQueue::Reservation* reservation) {
+        return queue_.Reserve(accounted_bytes, reservation);
+    }
+
+    Status WalManifestWorker::Reserve(uint64_t generation, size_t accounted_bytes,
+        WalBoundaryQueue::Reservation* reservation) {
+        return queue_.Reserve(generation, accounted_bytes, reservation);
+    }
+
+    Status WalManifestWorker::StopAndJoin() {
+        std::lock_guard<std::mutex> lock(lifecycle_mu_);
+        if (joined_) return GetFailure();
+        queue_.Close();
+        if (worker_.joinable()) worker_.join();
+        joined_ = true;
+        // DB 调用此方法时 WAL 生产者应已退出；WaitDrained 额外验证 reservation
+        // 没有跨越 worker 生命周期遗留。正在 Sync 的预约可在 Close 后正常 Publish。
+        queue_.WaitDrained();
+        return GetFailure();
+    }
+
+    void WalManifestWorker::FailAll(Status error) noexcept {
+        if (error.ok()) error = Status(Code::kIOError);
+        SetFailure(error);
+        queue_.FailAll(error);
+        try {
+            if (failure_callback_) failure_callback_(error);
+        }
+        catch (...) {}
+    }
+
+    void WalManifestWorker::WaitDrained() { queue_.WaitDrained(); }
+
+    void WalManifestWorker::WaitGenerationDrained(uint64_t generation) {
+        queue_.WaitGenerationDrained(generation);
+    }
+
+    WalBoundaryQueue::Stats WalManifestWorker::GetStats() const noexcept {
+        return queue_.GetStats();
+    }
+
+    Status WalManifestWorker::GetFailure() const {
+        std::lock_guard<std::mutex> lock(failure_mu_);
+        return failure_;
+    }
+
+    void WalManifestWorker::SetFailure(const Status& error) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(failure_mu_);
+            if (failure_.ok()) failure_ = error.ok() ? Status(Code::kIOError) : error;
+        }
+        catch (...) {}
+    }
+
+    void WalManifestWorker::Run() noexcept {
+        try {
+            WalBoundaryDescriptor descriptor;
+            while (queue_.WaitPop(&descriptor)) {
+                Status result;
+                try {
+                    if (descriptor.generation == 0 || descriptor.ordinal == 0) {
+                        result = Status::Corruption("WAL boundary descriptor has no generation/ordinal");
+                    }
+                    else {
+                        // 所有 WAL Sync 路径必须在同一 generation ordinal 锁下完成
+                        // Sync + ordinal 分配 + Publish。worker 再验证 FIFO 与 ordinal
+                        // 一致，防止未来路径绕过该线性化协议。
+                        auto [it, inserted] = last_ordinal_by_generation_.try_emplace(
+                            descriptor.generation, 0);
+                        (void)inserted;
+                        if (descriptor.ordinal != it->second + 1) {
+                            result = Status::Corruption(
+                                "WAL durable-boundary ordinal is missing or out of order");
+                        }
+                        else {
+                            result = commit_(descriptor);
+                            if (result.ok()) it->second = descriptor.ordinal;
+                        }
+                    }
+                }
+                catch (const std::exception& error) {
+                    result = Status::IOError(std::string("WAL manifest worker callback threw: ") +
+                        error.what());
+                }
+                catch (...) {
+                    result = Status::IOError("WAL manifest worker callback threw");
+                }
+
+                if (!result.ok()) {
+                    // 先发布 worker sticky failure，再唤醒 token waiter；这样 waiter
+                    // 观察到终态时，DB/worker 的错误状态也已经可见，不存在通知竞态。
+                    SetFailure(result);
+                    // DB owner 的 sticky state 也必须先于 token 通知生效；严格写者
+                    // 被唤醒后即可观察到同一失败，不会在短暂窗口继续尝试后继写入。
+                    try {
+                        if (failure_callback_) failure_callback_(result);
+                    }
+                    catch (...) {}
+                    // Complete 对当前 descriptor 置 FailedUncertain，并将所有尚未
+                    // boundary committed 的已 Sync token 统一 fail-closed。
+                    queue_.Complete(std::move(descriptor), result);
+                    return;
+                }
+                queue_.Complete(std::move(descriptor), Status::OK());
+            }
+        }
+        catch (...) {
+            const Status error(Code::kIOError, "WAL manifest worker terminated unexpectedly");
+            SetFailure(error);
+            queue_.FailAll(error);
+            try {
+                if (failure_callback_) failure_callback_(error);
+            }
+            catch (...) {}
+        }
+    }
+
+} // namespace lsm
